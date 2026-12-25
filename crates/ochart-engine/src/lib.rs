@@ -1,5 +1,71 @@
-//! OChart chart engine (M0 scaffold). Planned: panes, scales, axes, series renderers, crosshair, drawing geometry, replay view and display-list emission. No implementation yet.
+//! OChart chart engine: multi-pane chart model, linear/log price scales, time scale and
+//! calendar-aware ticks, series renderers, study overlays and own-pane plots, crosshair,
+//! interaction, data-space drawing geometry and deterministic display-list emission.
 //!
-//! Status: M0 scaffold. See the repository ADRs for the approved architecture and crate boundaries.
+//! The engine depends only on `ochart-core` (bars, civil time, formatting) and `ochart-render`
+//! (display-list vocabulary and geometry). It performs no IO, rendering, windowing or
+//! persistence: the app owns window events, undo history and storage. See `docs/engine.md` for
+//! the full guide to coordinates, data-space semantics, interaction, drawing tools and replay.
+//!
+//! ```
+//! use ochart_core::ClosedBar;
+//! use ochart_engine::{Chart, ChartTheme, DrawingTool, InputModifiers, SeriesData, SeriesKind};
+//! use ochart_render::{Point, Rect};
+//!
+//! let bars: Vec<ClosedBar> = (0..120)
+//!     .map(|index| {
+//!         let base = 100.0 + (index as f64 * 0.1).sin() * 3.0 + index as f64 * 0.05;
+//!         ClosedBar::new(index * 60_000, base, base + 1.0, base - 1.0, base + 0.2, 10.0)
+//!             .expect("valid bar")
+//!     })
+//!     .collect();
+//! let mut chart = Chart::new(
+//!     Rect::new(0.0, 0.0, 960.0, 540.0),
+//!     SeriesData::new("DEMO:BTCUSD", SeriesKind::Candles, bars),
+//! )
+//! .with_theme(ChartTheme::dark());
+//! chart.reset_view();
+//!
+//! // Hover to update the crosshair and read OHLC values.
+//! chart.pointer_move(Point::new(400.0, 200.0), InputModifiers::NONE);
+//! if let Some(info) = chart.crosshair_info() {
+//!     assert!(info.price.is_finite());
+//! }
+//!
+//! // Arm a drawing tool and click twice to create a trendline.
+//! chart.set_drawing_tool(DrawingTool::Trendline);
+//! chart.pointer_down(Point::new(120.0, 220.0), InputModifiers::NONE);
+//! chart.pointer_down(Point::new(320.0, 160.0), InputModifiers::NONE);
+//! assert_eq!(chart.drawings.len(), 1);
+//!
+//! // Emit backend-independent display-list items for ochart-render.
+//! let list = chart.build_display_list();
+//! assert!(!list.is_empty());
+//! ```
 
 #![forbid(unsafe_code)]
+
+pub mod chart;
+pub mod drawing;
+pub mod layout;
+pub mod model;
+mod render;
+pub mod scale;
+pub mod theme;
+pub mod ticks;
+
+pub use chart::{Chart, ChartEvent, CrosshairInfo, InputModifiers, LegendInfo, LegendPlot};
+pub use drawing::{
+    ANGLE_SNAP_STEP_DEGREES, DEFAULT_HIT_TOLERANCE, DataAnchor, Drawing, DrawingHit, DrawingId,
+    DrawingStyle, DrawingTool, FIBONACCI_LEVELS, HANDLE_HIT_TOLERANCE, HANDLE_RADIUS, MeasureStats,
+    PlotTransform, constrain_angle, fibonacci_level_label, fibonacci_level_price, fibonacci_levels,
+    fibonacci_price, fibonacci_prices, handle_positions, hit_handle, hit_test, measure_stats,
+    ray_endpoint, resize_drawing_handle, snap_anchor, text_bounds, translate_drawing,
+};
+pub use layout::{ChartLayout, MIN_PANE_HEIGHT, PaneLayout, StudyPaneLayout, compute_layout};
+pub use model::{
+    BarData, PaneId, PaneModel, PlotKind, PlotPlacement, SeriesData, SeriesKind, StudyPlot,
+};
+pub use scale::{PriceScale, TimeScale};
+pub use theme::{ChartTheme, ThemeKind};
+pub use ticks::{PriceTick, TimeGranularity, TimeTick, nice_step, price_ticks, time_ticks};

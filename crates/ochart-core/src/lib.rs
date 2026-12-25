@@ -2,14 +2,23 @@
 //!
 //! This crate owns the market-data vocabulary shared by every product crate: UTC epoch-millisecond
 //! time, supported timeframes, validated closed and forming bars, canonical series keys and bar
-//! updates. It performs no IO, OS calls, UI logic, threading or network access.
+//! updates. It also provides std-only civil-time and numeric-formatting helpers, including a
+//! bundled subset of the public-domain IANA timezone database.
+//!
+//! The crate does no IO, OS calls, UI logic, threading or network access.
 
 #![forbid(unsafe_code)]
 
 mod bar;
+pub mod civil;
+pub mod format;
 mod series;
 mod timeframe;
 
 pub use bar::{BarError, BarUpdate, ClosedBar, FormingBar, Time};
+pub use civil::{
+    DateTime, TimeZone, TimeZoneError, Weekday, civil_from_days, days_from_civil, format_datetime,
+    utc_parts, weekday_from_days,
+};
 pub use series::{SeriesKey, SeriesKeyError};
 pub use timeframe::{Timeframe, TimeframeParseError};

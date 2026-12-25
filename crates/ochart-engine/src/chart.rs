@@ -1,0 +1,2360 @@
+//! The chart state machine: panes, scales, crosshair, pointer/keyboard interaction, drawings
+//! and display-list emission.
+//!
+//! [`Chart`] owns everything a single chart widget needs: pane models, the chart area in
+//! physical pixels, the active theme, display timezone, drawing objects, selection, the active
+//! drawing tool and the magnet flag. Input methods ([`Chart::pointer_down`],
+//! [`Chart::pointer_move`], [`Chart::pointer_up`], [`Chart::pointer_leave`], [`Chart::wheel`])
+//! update state and return a [`ChartEvent`] when the app needs to react (for example to push an
+//! undo snapshot). [`Chart::build_display_list`] is pure and deterministic: it never measures
+//! text and emits the same items for the same state.
+
+use ochart_core::civil::TimeZone;
+use ochart_render::{Color, Point, Rect};
+
+use crate::drawing::{
+    ANGLE_SNAP_STEP_DEGREES, DEFAULT_HIT_TOLERANCE, DataAnchor, Drawing, DrawingHit, DrawingId,
+    DrawingStyle, DrawingTool, HANDLE_HIT_TOLERANCE, PlotTransform, constrain_angle, hit_handle,
+    hit_test, resize_drawing_handle, snap_anchor, translate_drawing,
+};
+use crate::layout::{ChartLayout, MIN_PANE_HEIGHT, compute_layout, effective_price_scale};
+use crate::model::{BarData, PaneId, PaneModel, PlotKind, PlotPlacement, SeriesData};
+use crate::scale::series_bar_step_ms;
+use crate::theme::{ChartTheme, ThemeKind};
+
+/// Modifier keys passed to pointer and wheel methods.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct InputModifiers {
+    /// Shift: constrain trendline/ray angles to 45 degrees while creating or resizing.
+    pub shift: bool,
+    /// Control: wheel zooms the price axis instead of the time axis.
+    pub ctrl: bool,
+    /// Alt (reserved for future use).
+    pub alt: bool,
+}
+
+impl InputModifiers {
+    /// No modifier keys held.
+    pub const NONE: Self = Self {
+        shift: false,
+        ctrl: false,
+        alt: false,
+    };
+
+    /// Creates a modifier set.
+    pub const fn new(shift: bool, ctrl: bool, alt: bool) -> Self {
+        Self { shift, ctrl, alt }
+    }
+
+    /// Only Shift held.
+    pub const fn shift() -> Self {
+        Self::new(true, false, false)
+    }
+
+    /// Only Control held.
+    pub const fn ctrl() -> Self {
+        Self::new(false, true, false)
+    }
+}
+
+/// Event returned by chart input methods so the app can update undo history or UI state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChartEvent {
+    /// A different pane became active; carries the new pane index.
+    ActivePaneChanged(usize),
+    /// The active drawing tool created a drawing; carries its new id.
+    DrawingCreated(DrawingId),
+    /// The drawing selection changed; `None` means nothing is selected.
+    DrawingSelected(Option<DrawingId>),
+    /// A drawing was moved or resized. Emitted on pointer moves that change the drawing and on
+    /// pointer-up when the drag actually modified it.
+    DrawingModified(DrawingId),
+    /// The time or price view changed (pan, zoom, fit, splitter drag).
+    ViewChanged,
+}
+
+/// Crosshair readout exposed by [`Chart::crosshair_info`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CrosshairInfo {
+    /// Pane index the crosshair is over.
+    pub pane: usize,
+    /// Snapped bar slot index under the cursor, if any.
+    pub bar_index: Option<usize>,
+    /// Time of the hovered bar, or the time at the cursor x when no bar is under it.
+    pub time: Option<i64>,
+    /// Price at the crosshair y (nearest OHLC when magnet is enabled over a bar).
+    pub price: f64,
+    /// Bar sample under the crosshair, if any.
+    pub bar: Option<BarData>,
+    /// True when `price` was snapped to one of the bar's open/high/low/close values.
+    pub snapped_to_ohlc: bool,
+}
+
+/// One study plot value in [`LegendInfo`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct LegendPlot {
+    /// Owning study identifier.
+    pub study_id: String,
+    /// Plot identifier.
+    pub plot_id: String,
+    /// Display label.
+    pub label: String,
+    /// Value at the legend bar index (`None` during warmup or when no bar exists).
+    pub value: Option<f64>,
+    /// Plot color.
+    pub color: Color,
+    /// Overlay or own-pane placement.
+    pub placement: PlotPlacement,
+    /// Plot kind.
+    pub kind: PlotKind,
+}
+
+/// Data for a pane header/legend: the hovered bar (or last bar when not hovering), its change
+/// and every visible study plot value at that bar.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LegendInfo {
+    /// Pane index.
+    pub pane: usize,
+    /// Pane title.
+    pub title: String,
+    /// Series key.
+    pub key: String,
+    /// Bar shown in the legend (crosshair bar when hovering this pane, otherwise last bar).
+    pub bar: Option<BarData>,
+    /// `close - open` of the legend bar.
+    pub change: Option<f64>,
+    /// `(close - open) / open * 100` of the legend bar.
+    pub change_percent: Option<f64>,
+    /// Visible study plots with their value at the legend bar.
+    pub plots: Vec<LegendPlot>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PendingCreate {
+    pub(crate) tool: DrawingTool,
+    pub(crate) start: DataAnchor,
+    pub(crate) current: DataAnchor,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CrosshairState {
+    pub(crate) pane: usize,
+    pub(crate) x: f32,
+    pub(crate) bar_index: Option<usize>,
+    pub(crate) price: f64,
+    pub(crate) snapped: bool,
+}
+
+#[derive(Debug, Clone)]
+enum DragState {
+    Pan {
+        last_x: f32,
+    },
+    Splitter {
+        splitter: usize,
+        last_y: f32,
+    },
+    MoveDrawing {
+        id: DrawingId,
+        last: Point,
+        moved: bool,
+    },
+    ResizeDrawing {
+        id: DrawingId,
+        handle: usize,
+        moved: bool,
+    },
+}
+
+/// Interactive chart state.
+///
+/// The public fields mirror the model the app reads and edits directly (`panes`, `area`,
+/// `theme`, `drawings`, `selection`, `drawing_tool`, `magnet`, `timezone`, `sync_time`). After
+/// replacing bar data in a pane call [`Chart::refresh_scales`] (or just rebuild; auto scales are
+/// also fitted during layout) so stored auto bounds and the splitter layout stay current.
+#[derive(Debug, Clone)]
+pub struct Chart {
+    /// Panes from top to bottom.
+    pub panes: Vec<PaneModel>,
+    /// Index of the active pane in `panes` (clamped when panes change).
+    pub active_pane: usize,
+    /// Chart widget bounds in physical pixels (window coordinates).
+    pub area: Rect,
+    /// Active theme.
+    pub theme: ChartTheme,
+    /// Drawing objects in z-order: later entries are drawn on top and hit-tested first.
+    pub drawings: Vec<Drawing>,
+    /// Selected drawing id, if any.
+    pub selection: Option<DrawingId>,
+    /// Active drawing tool ([`DrawingTool::Select`] pans and selects).
+    pub drawing_tool: DrawingTool,
+    /// When true, drawing anchors and the crosshair price snap to bar OHLC values.
+    pub magnet: bool,
+    /// Display timezone name (view-only). Must be a bundled zone; unknown names fall back to UTC.
+    pub timezone: String,
+    /// When true (default), pan/zoom applies to every pane's time scale and new panes copy the
+    /// primary pane's time scale.
+    pub sync_time: bool,
+    pub(crate) crosshair: Option<CrosshairState>,
+    pub(crate) pending: Option<PendingCreate>,
+    drag: Option<DragState>,
+    next_drawing_id: u64,
+}
+
+impl Chart {
+    /// Creates a single-pane chart with the dark theme, UTC display timezone and `Select` tool.
+    pub fn new(area: Rect, series: SeriesData) -> Self {
+        let title = series.key.clone();
+        let pane = PaneModel::new(PaneId(1), title, series);
+        Self::with_panes(area, ChartTheme::default(), vec![pane])
+    }
+
+    /// Creates a chart from existing panes. When `panes` is non-empty every pane's time scale is
+    /// synchronized to the first pane's scale. Zero panes are allowed (an empty chart renders a
+    /// background and empty time axis).
+    pub fn with_panes(mut area: Rect, theme: ChartTheme, mut panes: Vec<PaneModel>) -> Self {
+        if !area.w.is_finite() || area.w < 0.0 {
+            area.w = 0.0;
+        }
+        if !area.h.is_finite() || area.h < 0.0 {
+            area.h = 0.0;
+        }
+        if !area.x.is_finite() {
+            area.x = 0.0;
+        }
+        if !area.y.is_finite() {
+            area.y = 0.0;
+        }
+        if let Some(first) = panes.first() {
+            let scale = first.time_scale;
+            for pane in &mut panes {
+                pane.time_scale = scale;
+            }
+        }
+        Self {
+            panes,
+            active_pane: 0,
+            area,
+            theme,
+            drawings: Vec::new(),
+            selection: None,
+            drawing_tool: DrawingTool::Select,
+            magnet: false,
+            timezone: String::from("UTC"),
+            sync_time: true,
+            crosshair: None,
+            pending: None,
+            drag: None,
+            next_drawing_id: 1,
+        }
+    }
+
+    /// Creates an empty chart with the given theme and no panes.
+    pub fn empty(area: Rect, theme: ChartTheme) -> Self {
+        Self::with_panes(area, theme, Vec::new())
+    }
+
+    /// Returns the chart with a new area (builder style, chainable).
+    pub fn with_area(mut self, area: Rect) -> Self {
+        self.area = area;
+        self
+    }
+
+    /// Returns the chart with a replaced theme (builder style, chainable).
+    pub fn with_theme(mut self, theme: ChartTheme) -> Self {
+        self.theme = theme;
+        self
+    }
+
+    /// Sets the chart bounds in window pixels.
+    pub fn set_area(&mut self, area: Rect) {
+        if area.x.is_finite() && area.y.is_finite() && area.w.is_finite() && area.h.is_finite() {
+            self.area = Rect::new(area.x, area.y, area.w.max(0.0), area.h.max(0.0));
+        }
+    }
+
+    /// Resizes the chart to `width x height` keeping the origin of `area`.
+    pub fn resize(&mut self, width: f32, height: f32) {
+        if width.is_finite() && height.is_finite() {
+            self.area.w = width.max(0.0);
+            self.area.h = height.max(0.0);
+        }
+    }
+
+    /// Switches to a built-in theme.
+    pub fn set_theme(&mut self, theme: ChartTheme) {
+        self.theme = theme;
+    }
+
+    /// Applies a theme by kind.
+    pub fn set_theme_kind(&mut self, kind: ThemeKind) {
+        self.theme = kind.theme();
+    }
+
+    /// Sets the display timezone if `name` is bundled; returns `false` and keeps the current
+    /// timezone otherwise.
+    pub fn set_timezone(&mut self, name: &str) -> bool {
+        if TimeZone::bundled(name).is_some() {
+            self.timezone = String::from(name);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Resolved display timezone (falls back to UTC for unknown names).
+    pub fn resolved_timezone(&self) -> &'static TimeZone {
+        TimeZone::bundled(&self.timezone).unwrap_or_else(|| TimeZone::utc())
+    }
+
+    /// Adds a pane at the bottom of the chart, copying the primary pane's time scale.
+    pub fn add_pane(&mut self, mut pane: PaneModel) {
+        if let Some(first) = self.panes.first() {
+            pane.time_scale = first.time_scale;
+        }
+        self.panes.push(pane);
+    }
+
+    /// Removes a pane by index, returning it. Keeps `active_pane` and selection consistent.
+    pub fn remove_pane(&mut self, index: usize) -> Option<PaneModel> {
+        if index >= self.panes.len() {
+            return None;
+        }
+        let removed = self.panes.remove(index);
+        if self.panes.is_empty() {
+            self.active_pane = 0;
+        } else if self.active_pane >= self.panes.len() {
+            self.active_pane = self.panes.len() - 1;
+        } else if index < self.active_pane {
+            self.active_pane -= 1;
+        }
+        self.crosshair = None;
+        self.drag = None;
+        Some(removed)
+    }
+
+    /// Primary pane (index 0).
+    pub fn pane(&self, index: usize) -> Option<&PaneModel> {
+        self.panes.get(index)
+    }
+
+    /// Mutable access to a pane.
+    pub fn pane_mut(&mut self, index: usize) -> Option<&mut PaneModel> {
+        self.panes.get_mut(index)
+    }
+
+    /// Active pane clamped to the pane list.
+    pub fn active_pane_index(&self) -> Option<usize> {
+        if self.panes.is_empty() {
+            None
+        } else {
+            Some(self.active_pane.min(self.panes.len() - 1))
+        }
+    }
+
+    /// Moves the active pane by `delta` panes (clamped).
+    pub fn cycle_active_pane(&mut self, delta: i32) {
+        if self.panes.is_empty() {
+            self.active_pane = 0;
+            return;
+        }
+        let last = (self.panes.len() - 1) as i32;
+        let next = (self.active_pane as i32 + delta).clamp(0, last);
+        self.active_pane = next as usize;
+    }
+
+    /// Computes the current pane/plot/axis/splitter layout for the chart area.
+    pub fn layout(&self) -> ChartLayout {
+        compute_layout(self)
+    }
+
+    /// Pane whose full bounds contain `pixel`.
+    pub fn pane_at(&self, pixel: Point) -> Option<usize> {
+        compute_layout(self).pane_at(pixel)
+    }
+
+    /// Splitter index under `pixel` (tolerance 3 px by default).
+    pub fn splitter_at(&self, pixel: Point) -> Option<usize> {
+        compute_layout(self).splitter_at(pixel, 3.0)
+    }
+
+    /// Main plot rectangle of a pane.
+    pub fn plot_rect(&self, pane_index: usize) -> Option<Rect> {
+        compute_layout(self).plot_rect(pane_index)
+    }
+
+    /// Recomputes stored auto price bounds from the currently visible data. Manual scales are
+    /// left untouched.
+    pub fn refresh_scales(&mut self) {
+        let layout = compute_layout(self);
+        for (index, pane_layout) in layout.plots.iter().enumerate() {
+            if let Some(pane) = self.panes.get_mut(index)
+                && pane.price_scale.auto
+            {
+                let fitted = effective_price_scale(pane, pane_layout.main_plot);
+                pane.price_scale.min = fitted.min;
+                pane.price_scale.max = fitted.max;
+            }
+        }
+    }
+
+    /// Builds the pixel/data transform for a pane's main plot using its effective price scale.
+    pub fn transform(&self, pane_index: usize) -> Option<PlotTransform> {
+        let layout = compute_layout(self);
+        let pane = self.panes.get(pane_index)?;
+        let plot = layout.plots.get(pane_index)?.main_plot;
+        let scale = effective_price_scale(pane, plot);
+        Some(PlotTransform::new(
+            plot,
+            pane.time_scale,
+            scale,
+            &pane.series,
+        ))
+    }
+
+    /// Converts a data point in a pane to a pixel position.
+    pub fn data_to_pixel(&self, pane_index: usize, time: i64, price: f64) -> Option<Point> {
+        let tf = self.transform(pane_index)?;
+        Some(tf.anchor_to_point(&DataAnchor::new(time, price)))
+    }
+
+    /// Converts a pixel in a pane's main plot to a data anchor.
+    pub fn pixel_to_data(&self, pane_index: usize, pixel: Point) -> Option<DataAnchor> {
+        let tf = self.transform(pane_index)?;
+        Some(tf.point_to_anchor(pixel))
+    }
+
+    /// Fits every pane's time scale to its full series and restores the default right margin.
+    pub fn fit_time_all(&mut self) {
+        let layout = compute_layout(self);
+        for (index, pane_layout) in layout.plots.iter().enumerate() {
+            if let Some(pane) = self.panes.get_mut(index) {
+                let total = pane.series.total_slots();
+                pane.time_scale.fit_all(pane_layout.main_plot.w, total);
+            }
+        }
+        if self.sync_time
+            && let Some(first) = self.panes.first()
+        {
+            let scale = first.time_scale;
+            for pane in &mut self.panes {
+                pane.time_scale = scale;
+            }
+        }
+    }
+
+    /// Resets time scales to fit all bars and re-enables automatic price scales.
+    pub fn reset_view(&mut self) {
+        self.fit_time_all();
+        for pane in &mut self.panes {
+            pane.price_scale.auto = true;
+        }
+        self.refresh_scales();
+    }
+
+    /// Pans the time axis by a pixel delta (positive = drag content right / older bars).
+    ///
+    /// Applies to every pane when `sync_time` is true, otherwise only to the active pane.
+    pub fn pan_by_pixels(&mut self, delta_x: f32) -> bool {
+        if !delta_x.is_finite() || delta_x == 0.0 || self.panes.is_empty() {
+            return false;
+        }
+        let layout = compute_layout(self);
+        let active = self.active_pane.min(self.panes.len() - 1);
+        let mut changed = false;
+        for (index, pane) in self.panes.iter_mut().enumerate() {
+            if !self.sync_time && index != active {
+                continue;
+            }
+            if let Some(pane_layout) = layout.plots.get(index) {
+                let total = pane.series.total_slots();
+                changed |= pane
+                    .time_scale
+                    .pan_pixels(delta_x, pane_layout.main_plot.w, total);
+            }
+        }
+        changed
+    }
+
+    /// Pans by bar slots: positive `delta_bars` moves forward toward newer bars.
+    pub fn pan_by_bars(&mut self, delta_bars: f32) -> bool {
+        if !delta_bars.is_finite() || delta_bars == 0.0 || self.panes.is_empty() {
+            return false;
+        }
+        let layout = compute_layout(self);
+        let active = self.active_pane.min(self.panes.len() - 1);
+        let mut changed = false;
+        for (index, pane) in self.panes.iter_mut().enumerate() {
+            if !self.sync_time && index != active {
+                continue;
+            }
+            if let Some(pane_layout) = layout.plots.get(index) {
+                let total = pane.series.total_slots();
+                changed |= pane
+                    .time_scale
+                    .pan_bars(delta_bars, pane_layout.main_plot.w, total);
+            }
+        }
+        changed
+    }
+
+    fn zoom_time_at(
+        &mut self,
+        anchor_x: f32,
+        factor: f32,
+        layout: &ChartLayout,
+        pane_index: usize,
+    ) -> bool {
+        let Some(plot) = layout.plots.get(pane_index).map(|plot| plot.main_plot) else {
+            return false;
+        };
+        let clamped_x = anchor_x.clamp(plot.x, plot.right());
+        let active = self.active_pane.min(self.panes.len().saturating_sub(1));
+        let mut changed = false;
+        for (index, pane) in self.panes.iter_mut().enumerate() {
+            if !self.sync_time && index != pane_index && index != active {
+                continue;
+            }
+            if !self.sync_time && index != pane_index {
+                continue;
+            }
+            if let Some(pane_layout) = layout.plots.get(index) {
+                let total = pane.series.total_slots();
+                let plot = pane_layout.main_plot;
+                changed |= pane
+                    .time_scale
+                    .zoom_at(clamped_x, factor, plot.x, plot.w, total);
+            }
+        }
+        changed
+    }
+
+    /// Zooms the time axis around the center of the active pane.
+    ///
+    /// `factor > 1` zooms in (wider bars), `factor < 1` zooms out. Returns `true` when the bar
+    /// width changed.
+    pub fn zoom_by(&mut self, factor: f32) -> bool {
+        if !factor.is_finite() || factor <= 0.0 || self.panes.is_empty() {
+            return false;
+        }
+        let layout = compute_layout(self);
+        let pane_index = self.active_pane.min(self.panes.len() - 1);
+        let Some(plot) = layout.plots.get(pane_index).map(|plot| plot.main_plot) else {
+            return false;
+        };
+        let center = plot.x + plot.w * 0.5;
+        self.zoom_time_at(center, factor, &layout, pane_index)
+    }
+
+    /// Keyboard zoom-in helper (25% wider bars).
+    pub fn zoom_in(&mut self) -> bool {
+        self.zoom_by(1.25)
+    }
+
+    /// Keyboard zoom-out helper (20% narrower bars).
+    pub fn zoom_out(&mut self) -> bool {
+        self.zoom_by(0.8)
+    }
+
+    /// Handles a mouse wheel event at `pixel`.
+    ///
+    /// With no modifiers the time axis zooms around the cursor (`delta_y / 100` notches, 10% per
+    /// notch, clamped to ±5 notches) so the bar under the cursor stays under it. With `ctrl` the
+    /// price axis of the pane under the cursor zooms around the cursor y (switching that pane to
+    /// a manual price scale). Returns [`ChartEvent::ViewChanged`] when something changed.
+    pub fn wheel(
+        &mut self,
+        pixel: Point,
+        delta_y: f32,
+        modifiers: InputModifiers,
+    ) -> Option<ChartEvent> {
+        if !pixel.is_finite() || !delta_y.is_finite() || delta_y == 0.0 || self.panes.is_empty() {
+            return None;
+        }
+        let layout = compute_layout(self);
+        let pane_index = layout.pane_at(pixel)?;
+        let plot = layout.plots.get(pane_index)?.main_plot;
+        let notches = (delta_y / 100.0).clamp(-5.0, 5.0);
+        if notches == 0.0 {
+            return None;
+        }
+        let factor = 1.1f32.powf(notches);
+        if modifiers.ctrl {
+            if pixel.y < plot.y || pixel.y > plot.bottom() {
+                return None;
+            }
+            let mut scale = effective_price_scale(self.panes.get(pane_index)?, plot);
+            if scale.zoom_at(pixel.y, factor, plot.y, plot.h) {
+                scale.auto = false;
+                self.panes[pane_index].price_scale = scale;
+                return Some(ChartEvent::ViewChanged);
+            }
+            return None;
+        }
+        let anchor_x = pixel.x.clamp(plot.x, plot.right());
+        if self.zoom_time_at(anchor_x, factor, &layout, pane_index) {
+            Some(ChartEvent::ViewChanged)
+        } else {
+            None
+        }
+    }
+
+    fn drag_splitter(&mut self, splitter: usize, dy: f32) {
+        if !dy.is_finite() || dy == 0.0 || splitter + 1 >= self.panes.len() {
+            return;
+        }
+        let layout = compute_layout(self);
+        let (Some(upper), Some(lower)) =
+            (layout.plots.get(splitter), layout.plots.get(splitter + 1))
+        else {
+            return;
+        };
+        let upper_height = upper.bounds.h;
+        let lower_height = lower.bounds.h;
+        let total_height = upper_height + lower_height;
+        if total_height <= 0.0 {
+            return;
+        }
+        let minimum = MIN_PANE_HEIGHT.min(total_height * 0.5);
+        let new_upper = (upper_height + dy).clamp(minimum, total_height - minimum);
+        if (new_upper - upper_height).abs() < 1e-4 {
+            return;
+        }
+        let upper_weight = sanitize_weight(self.panes[splitter].height_weight);
+        let lower_weight = sanitize_weight(self.panes[splitter + 1].height_weight);
+        let weight_sum = upper_weight + lower_weight;
+        let new_upper_weight = (new_upper / total_height) * weight_sum;
+        self.panes[splitter].height_weight = new_upper_weight.max(0.001);
+        self.panes[splitter + 1].height_weight = (weight_sum - new_upper_weight).max(0.001);
+    }
+
+    /// Updates crosshair state for a hover pixel.
+    fn hover_update(&mut self, pixel: Point) {
+        if !pixel.is_finite() || self.panes.is_empty() {
+            self.crosshair = None;
+            return;
+        }
+        let layout = compute_layout(self);
+        let Some(pane_index) = layout.main_plot_at(pixel) else {
+            self.crosshair = None;
+            return;
+        };
+        let Some(plot) = layout.plots.get(pane_index).map(|plot| plot.main_plot) else {
+            self.crosshair = None;
+            return;
+        };
+        let pane = &self.panes[pane_index];
+        let scale = effective_price_scale(pane, plot);
+        let tf = PlotTransform::new(plot, pane.time_scale, scale, &pane.series);
+        let total = pane.series.total_slots();
+        let mut bar_index = None;
+        let mut price = tf.y_to_price(pixel.y);
+        let mut snapped = false;
+        if total > 0 && pixel.x.is_finite() {
+            let rounded = tf.x_to_index(pixel.x).round();
+            if rounded.is_finite() && rounded >= 0.0 && (rounded as usize) < total {
+                let index = rounded as usize;
+                bar_index = Some(index);
+                if self.magnet
+                    && let Some(bar) = pane.series.sample_at(index)
+                {
+                    let raw = tf.y_to_price(pixel.y);
+                    if raw.is_finite() {
+                        let nearest = bar.nearest_ohlc(raw);
+                        if nearest.is_finite() {
+                            price = nearest;
+                            snapped = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !price.is_finite() {
+            price = tf.y_to_price(plot.y + plot.h * 0.5);
+        }
+        self.crosshair = Some(CrosshairState {
+            pane: pane_index,
+            x: pixel.x,
+            bar_index,
+            price,
+            snapped,
+        });
+    }
+
+    /// Processes a pointer press at `pixel` (window physical pixels).
+    ///
+    /// The behaviour depends on the active tool:
+    ///
+    /// - `Select`: starts a splitter drag when over a pane splitter; otherwise activates the
+    ///   pane under the cursor, starts resizing a handle of the selected drawing or moving /
+    ///   selecting the topmost drawing under the cursor, or starts a pan drag on empty plot
+    ///   space (clearing the selection).
+    /// - One-click tools (`HorizontalLine`, `VerticalLine`, `Text`): create a drawing anchored
+    ///   at the click in pane 0's main plot.
+    /// - Two-click tools (`Trendline`, `Ray`, `Rectangle`, `Fibonacci`, `Measure`): the first
+    ///   click stores the start anchor, the second click completes the drawing (Shift constrains
+    ///   trendline/ray angles). A click with a different tool restarts the pending drawing.
+    ///
+    /// With `magnet` enabled, anchors snap to the nearest bar and its nearest OHLC price.
+    pub fn pointer_down(&mut self, pixel: Point, modifiers: InputModifiers) -> Option<ChartEvent> {
+        if !pixel.is_finite() || self.panes.is_empty() {
+            return None;
+        }
+        let layout = compute_layout(self);
+        if let Some(splitter) = layout.splitter_at(pixel, 3.0) {
+            self.drag = Some(DragState::Splitter {
+                splitter,
+                last_y: pixel.y,
+            });
+            return None;
+        }
+        let pane_index = layout.pane_at(pixel)?;
+        let mut event: Option<ChartEvent> = None;
+        if pane_index != self.active_pane {
+            self.active_pane = pane_index;
+            event = Some(ChartEvent::ActivePaneChanged(pane_index));
+        }
+        let Some(plot) = layout.plots.get(pane_index).map(|plot| plot.main_plot) else {
+            return event;
+        };
+        let in_main_plot = plot.contains(pixel.x, pixel.y);
+        if self.drawing_tool.is_drawing() {
+            if pane_index != 0 || !in_main_plot {
+                return event;
+            }
+            let Some(tf) = self.transform(0) else {
+                return event;
+            };
+            let anchor = snap_anchor(&self.panes[0].series, &tf, pixel, self.magnet);
+            if !anchor.is_finite() {
+                return event;
+            }
+            let tool = self.drawing_tool;
+            if tool.requires_two_clicks() {
+                let pending_start = self
+                    .pending
+                    .as_ref()
+                    .filter(|pending| pending.tool == tool)
+                    .map(|pending| pending.start);
+                if let Some(start) = pending_start {
+                    let mut end_anchor = anchor;
+                    if modifiers.shift && matches!(tool, DrawingTool::Trendline | DrawingTool::Ray)
+                    {
+                        let origin = tf.anchor_to_point(&start);
+                        let target = tf.anchor_to_point(&end_anchor);
+                        let constrained = constrain_angle(origin, target, ANGLE_SNAP_STEP_DEGREES);
+                        end_anchor = tf.point_to_anchor(constrained);
+                    }
+                    self.pending = None;
+                    if let Some(id) = self.create_drawing(tool, vec![start, end_anchor]) {
+                        return Some(ChartEvent::DrawingCreated(id));
+                    }
+                    return event;
+                }
+                self.pending = Some(PendingCreate {
+                    tool,
+                    start: anchor,
+                    current: anchor,
+                });
+            } else {
+                self.pending = None;
+                if let Some(id) = self.create_drawing(tool, vec![anchor]) {
+                    return Some(ChartEvent::DrawingCreated(id));
+                }
+            }
+            return event;
+        }
+        // Select tool: handles of the selected drawing take priority.
+        if pane_index == 0
+            && let Some(selected) = self.selection
+            && let Some(tf) = self.transform(0)
+            && let Some(drawing) = self.drawing(selected)
+            && let Some(handle) = hit_handle(drawing, &tf, pixel, HANDLE_HIT_TOLERANCE)
+        {
+            self.drag = Some(DragState::ResizeDrawing {
+                id: selected,
+                handle,
+                moved: false,
+            });
+            return event;
+        }
+        // Topmost drawable under the cursor.
+        if pane_index == 0
+            && let Some(tf) = self.transform(0)
+        {
+            let hit = self.drawings.iter().rev().find_map(|drawing| {
+                hit_test(drawing, &tf, pixel, DEFAULT_HIT_TOLERANCE).map(|hit| (drawing.id, hit))
+            });
+            if let Some((id, hit)) = hit {
+                let selection_changed = self.selection != Some(id);
+                self.selection = Some(id);
+                match hit {
+                    DrawingHit::Handle(handle) => {
+                        self.drag = Some(DragState::ResizeDrawing {
+                            id,
+                            handle,
+                            moved: false,
+                        });
+                    }
+                    DrawingHit::Body => {
+                        self.drag = Some(DragState::MoveDrawing {
+                            id,
+                            last: pixel,
+                            moved: false,
+                        });
+                    }
+                }
+                if selection_changed {
+                    return Some(ChartEvent::DrawingSelected(Some(id)));
+                }
+                return event;
+            }
+        }
+        // Empty space: deselect and start panning inside a plot region.
+        let in_plot = layout.in_plot_region(pane_index, pixel);
+        if self.selection.is_some() {
+            self.selection = None;
+            if in_plot {
+                self.drag = Some(DragState::Pan { last_x: pixel.x });
+            }
+            return Some(ChartEvent::DrawingSelected(None));
+        }
+        if in_plot {
+            self.drag = Some(DragState::Pan { last_x: pixel.x });
+        }
+        event
+    }
+
+    /// Processes a pointer move at `pixel`. Returns [`ChartEvent::DrawingModified`],
+    /// [`ChartEvent::ViewChanged`] or the active pane change when the move had an effect.
+    pub fn pointer_move(&mut self, pixel: Point, modifiers: InputModifiers) -> Option<ChartEvent> {
+        if !pixel.is_finite() {
+            return None;
+        }
+        if let Some(drag) = self.drag.take() {
+            match drag {
+                DragState::Pan { last_x } => {
+                    let dx = pixel.x - last_x;
+                    self.drag = Some(DragState::Pan { last_x: pixel.x });
+                    if dx != 0.0 && self.pan_by_pixels(dx) {
+                        return Some(ChartEvent::ViewChanged);
+                    }
+                    None
+                }
+                DragState::Splitter { splitter, last_y } => {
+                    let dy = pixel.y - last_y;
+                    self.drag = Some(DragState::Splitter {
+                        splitter,
+                        last_y: pixel.y,
+                    });
+                    if dy != 0.0 {
+                        self.drag_splitter(splitter, dy);
+                        return Some(ChartEvent::ViewChanged);
+                    }
+                    None
+                }
+                DragState::MoveDrawing {
+                    id,
+                    last,
+                    mut moved,
+                } => {
+                    let dx = pixel.x - last.x;
+                    let dy = pixel.y - last.y;
+                    if dx == 0.0 && dy == 0.0 {
+                        self.drag = Some(DragState::MoveDrawing { id, last, moved });
+                        return None;
+                    }
+                    let mut changed = false;
+                    if let Some(tf) = self.transform(0)
+                        && let Some(drawing) = self.drawings.iter_mut().find(|d| d.id == id)
+                        && !drawing.locked
+                    {
+                        translate_drawing(drawing, &tf, dx, dy);
+                        changed = true;
+                    }
+                    moved |= changed;
+                    self.drag = Some(DragState::MoveDrawing {
+                        id,
+                        last: pixel,
+                        moved,
+                    });
+                    if changed {
+                        Some(ChartEvent::DrawingModified(id))
+                    } else {
+                        None
+                    }
+                }
+                DragState::ResizeDrawing {
+                    id,
+                    handle,
+                    mut moved,
+                } => {
+                    let mut changed = false;
+                    if let Some(tf) = self.transform(0) {
+                        let target = if self.magnet {
+                            let anchor = snap_anchor(&self.panes[0].series, &tf, pixel, true);
+                            tf.anchor_to_point(&anchor)
+                        } else {
+                            pixel
+                        };
+                        if let Some(drawing) = self.drawings.iter_mut().find(|d| d.id == id)
+                            && !drawing.locked
+                        {
+                            changed = resize_drawing_handle(
+                                drawing,
+                                &tf,
+                                handle,
+                                target,
+                                modifiers.shift,
+                            );
+                        }
+                    }
+                    moved |= changed;
+                    self.drag = Some(DragState::ResizeDrawing { id, handle, moved });
+                    if changed {
+                        Some(ChartEvent::DrawingModified(id))
+                    } else {
+                        None
+                    }
+                }
+            }
+        } else if self.pending.is_some() {
+            let tf = self.transform(0)?;
+            let pending_snapshot = self
+                .pending
+                .as_ref()
+                .map(|pending| (pending.tool, pending.start));
+            if let Some((tool, start)) = pending_snapshot {
+                let mut anchor = snap_anchor(&self.panes[0].series, &tf, pixel, self.magnet);
+                if modifiers.shift && matches!(tool, DrawingTool::Trendline | DrawingTool::Ray) {
+                    let origin = tf.anchor_to_point(&start);
+                    let target = tf.anchor_to_point(&anchor);
+                    anchor = tf.point_to_anchor(constrain_angle(
+                        origin,
+                        target,
+                        ANGLE_SNAP_STEP_DEGREES,
+                    ));
+                }
+                if let Some(pending) = self.pending.as_mut() {
+                    pending.current = anchor;
+                }
+            }
+            None
+        } else {
+            self.hover_update(pixel);
+            None
+        }
+    }
+
+    /// Ends an in-progress drag at `pixel` and updates the hover crosshair.
+    ///
+    /// Returns [`ChartEvent::DrawingModified`] when a drawing was actually moved or resized.
+    pub fn pointer_up(&mut self, pixel: Point, modifiers: InputModifiers) -> Option<ChartEvent> {
+        let _ = modifiers;
+        let drag = self.drag.take();
+        let event = match drag {
+            Some(DragState::MoveDrawing { id, moved, .. }) if moved => {
+                Some(ChartEvent::DrawingModified(id))
+            }
+            Some(DragState::ResizeDrawing { id, moved, .. }) if moved => {
+                Some(ChartEvent::DrawingModified(id))
+            }
+            _ => None,
+        };
+        if pixel.is_finite() {
+            self.hover_update(pixel);
+        }
+        event
+    }
+
+    /// Clears the crosshair when the pointer leaves the chart. Active drags keep running so
+    /// pointer capture outside the widget still works; call [`Chart::pointer_up`] when released.
+    pub fn pointer_leave(&mut self) {
+        self.crosshair = None;
+    }
+
+    /// Cancels a pending two-click drawing preview (Escape). Returns `true` if one was pending.
+    pub fn cancel_pending(&mut self) -> bool {
+        self.pending.take().is_some()
+    }
+
+    /// Cancels pending drawing previews, active drags and the crosshair.
+    pub fn cancel_interaction(&mut self) {
+        self.pending = None;
+        self.drag = None;
+        self.crosshair = None;
+    }
+
+    /// Sets the active drawing tool, cancelling any pending preview and drag.
+    pub fn set_drawing_tool(&mut self, tool: DrawingTool) {
+        self.drawing_tool = tool;
+        self.pending = None;
+        self.drag = None;
+    }
+
+    /// Enables or disables OHLC magnet snapping.
+    pub fn set_magnet(&mut self, magnet: bool) {
+        self.magnet = magnet;
+    }
+
+    /// Crosshair readout for the current hover position.
+    pub fn crosshair_info(&self) -> Option<CrosshairInfo> {
+        let crosshair = self.crosshair.as_ref()?;
+        let pane = self.panes.get(crosshair.pane)?;
+        let tf = self.transform(crosshair.pane)?;
+        let bar = crosshair
+            .bar_index
+            .and_then(|index| pane.series.sample_at(index));
+        let time = bar
+            .map(|sample| sample.time)
+            .or_else(|| Some(tf.x_to_time(crosshair.x)));
+        Some(CrosshairInfo {
+            pane: crosshair.pane,
+            bar_index: crosshair.bar_index,
+            time,
+            price: crosshair.price,
+            bar,
+            snapped_to_ohlc: crosshair.snapped,
+        })
+    }
+
+    /// Legend data for a pane: the hovered bar (or last bar) plus study values.
+    pub fn legend_info(&self, pane_index: usize) -> Option<LegendInfo> {
+        let pane = self.panes.get(pane_index)?;
+        let hovered_index = self
+            .crosshair
+            .as_ref()
+            .filter(|crosshair| crosshair.pane == pane_index)
+            .and_then(|crosshair| crosshair.bar_index);
+        let bar = match hovered_index {
+            Some(index) => pane.series.sample_at(index),
+            None => pane.series.last_sample(),
+        };
+        let index = hovered_index.or_else(|| pane.series.total_slots().checked_sub(1));
+        let change = bar.map(|sample| sample.close - sample.open);
+        let change_percent = match (bar, change) {
+            (Some(sample), Some(change)) if sample.open != 0.0 => {
+                Some(change / sample.open * 100.0)
+            }
+            _ => None,
+        };
+        let plots = pane
+            .studies
+            .iter()
+            .filter(|plot| plot.visible)
+            .map(|plot| LegendPlot {
+                study_id: plot.study_id.clone(),
+                plot_id: plot.plot_id.clone(),
+                label: plot.label.clone(),
+                value: index.and_then(|index| plot.value_at(index)),
+                color: plot.color,
+                placement: plot.placement,
+                kind: plot.kind,
+            })
+            .collect();
+        Some(LegendInfo {
+            pane: pane_index,
+            title: pane.title.clone(),
+            key: pane.series.key.clone(),
+            bar,
+            change,
+            change_percent,
+            plots,
+        })
+    }
+
+    // ---- Drawing management -------------------------------------------------------------
+
+    fn allocate_drawing_id(&mut self) -> DrawingId {
+        let raw = self.next_drawing_id.max(1);
+        self.next_drawing_id = raw.saturating_add(1);
+        DrawingId(raw)
+    }
+
+    /// Returns a drawing by id.
+    pub fn drawing(&self, id: DrawingId) -> Option<&Drawing> {
+        self.drawings.iter().find(|drawing| drawing.id == id)
+    }
+
+    /// Returns the index of a drawing in z-order (0 = back, last = front).
+    pub fn drawing_index(&self, id: DrawingId) -> Option<usize> {
+        self.drawings.iter().position(|drawing| drawing.id == id)
+    }
+
+    /// The selected drawing, if any.
+    pub fn selected_drawing(&self) -> Option<&Drawing> {
+        self.selection.and_then(|id| self.drawing(id))
+    }
+
+    /// Selects a drawing (if it exists) or clears the selection with `None`. Returns `false` when
+    /// the id does not exist.
+    pub fn select_drawing(&mut self, id: Option<DrawingId>) -> bool {
+        match id {
+            None => {
+                self.selection = None;
+                true
+            }
+            Some(id) if self.drawing(id).is_some() => {
+                self.selection = Some(id);
+                true
+            }
+            Some(_) => false,
+        }
+    }
+
+    /// Creates a drawing from data anchors, assigns a fresh id, appends it on top and selects it.
+    ///
+    /// Returns `None` for `Select`, when fewer anchors than `tool.anchor_count()` are supplied,
+    /// or when any used anchor has a non-finite price. Extra anchors are ignored.
+    pub fn create_drawing(
+        &mut self,
+        tool: DrawingTool,
+        anchors: Vec<DataAnchor>,
+    ) -> Option<DrawingId> {
+        if !tool.is_drawing() {
+            return None;
+        }
+        let needed = tool.anchor_count();
+        if anchors.len() < needed {
+            return None;
+        }
+        let anchors: Vec<DataAnchor> = anchors.into_iter().take(needed).collect();
+        if anchors.iter().any(|anchor| !anchor.is_finite()) {
+            return None;
+        }
+        let id = self.allocate_drawing_id();
+        self.drawings.push(Drawing::new(id, tool, anchors));
+        self.selection = Some(id);
+        Some(id)
+    }
+
+    /// Adds a prepared drawing (for example restored from storage or a copy), assigning a fresh
+    /// id and selecting it. Returns `None` when the drawing is invalid (wrong anchor count for
+    /// its tool or non-finite prices).
+    pub fn add_drawing(&mut self, mut drawing: Drawing) -> Option<DrawingId> {
+        if !drawing.is_valid() {
+            return None;
+        }
+        let id = self.allocate_drawing_id();
+        drawing.id = id;
+        self.drawings.push(drawing);
+        self.selection = Some(id);
+        Some(id)
+    }
+
+    /// Replaces the whole drawing list (undo/redo snapshot restore).
+    ///
+    /// Invalid drawings (wrong anchor count or non-finite prices) are skipped. The id allocator
+    /// is advanced past every restored id, the selection is cleared when it no longer exists and
+    /// any pending drag is cancelled.
+    pub fn restore_drawings(&mut self, drawings: Vec<Drawing>) {
+        self.drawings = drawings.into_iter().filter(Drawing::is_valid).collect();
+        let max_id = self
+            .drawings
+            .iter()
+            .map(|drawing| drawing.id.raw())
+            .max()
+            .unwrap_or(0);
+        self.next_drawing_id = max_id.saturating_add(1).max(1);
+        if let Some(selected) = self.selection
+            && self.drawing(selected).is_none()
+        {
+            self.selection = None;
+        }
+        self.drag = None;
+        self.pending = None;
+    }
+
+    /// Snapshot of all drawings for undo history (equivalent to cloning `drawings`).
+    pub fn snapshot_drawings(&self) -> Vec<Drawing> {
+        self.drawings.clone()
+    }
+
+    /// Deletes a drawing, returning the removed value for undo. Clears the selection and any
+    /// drag when it referred to the drawing.
+    pub fn delete_drawing(&mut self, id: DrawingId) -> Option<Drawing> {
+        let index = self.drawing_index(id)?;
+        let removed = self.drawings.remove(index);
+        if self.selection == Some(id) {
+            self.selection = None;
+        }
+        self.cancel_drag_for(id);
+        Some(removed)
+    }
+
+    /// Duplicates a drawing with a fresh id, shifted forward by one bar and unlocked, placed on
+    /// top and selected.
+    pub fn duplicate_drawing(&mut self, id: DrawingId) -> Option<DrawingId> {
+        let mut source = self.drawing(id)?.clone();
+        let step = self
+            .panes
+            .first()
+            .map(|pane| series_bar_step_ms(&pane.series))
+            .unwrap_or(60_000)
+            .max(1);
+        let new_id = self.allocate_drawing_id();
+        source.id = new_id;
+        source.locked = false;
+        for anchor in &mut source.anchors {
+            anchor.time = anchor.time.saturating_add(step);
+        }
+        self.drawings.push(source);
+        self.selection = Some(new_id);
+        Some(new_id)
+    }
+
+    /// Locks or unlocks a drawing. Locked drawings render normally but ignore hit-testing.
+    pub fn set_drawing_locked(&mut self, id: DrawingId, locked: bool) -> bool {
+        let Some(drawing) = self.drawings.iter_mut().find(|drawing| drawing.id == id) else {
+            return false;
+        };
+        drawing.locked = locked;
+        if locked {
+            self.cancel_drag_for(id);
+        }
+        true
+    }
+
+    /// Hides or shows a drawing. Hiding the selected drawing clears the selection.
+    pub fn set_drawing_visible(&mut self, id: DrawingId, visible: bool) -> bool {
+        let Some(drawing) = self.drawings.iter_mut().find(|drawing| drawing.id == id) else {
+            return false;
+        };
+        drawing.visible = visible;
+        if !visible {
+            if self.selection == Some(id) {
+                self.selection = None;
+            }
+            self.cancel_drag_for(id);
+        }
+        true
+    }
+
+    /// Replaces the anchors of a drawing. Returns `false` when the drawing is missing, the
+    /// anchor count does not match the tool or a price is non-finite.
+    pub fn set_drawing_anchors(&mut self, id: DrawingId, anchors: Vec<DataAnchor>) -> bool {
+        let Some(drawing) = self.drawings.iter_mut().find(|drawing| drawing.id == id) else {
+            return false;
+        };
+        if anchors.len() != drawing.tool.anchor_count()
+            || anchors.iter().any(|anchor| !anchor.is_finite())
+        {
+            return false;
+        }
+        drawing.anchors = anchors;
+        true
+    }
+
+    /// Replaces the style of a drawing.
+    pub fn set_drawing_style(&mut self, id: DrawingId, style: DrawingStyle) -> bool {
+        let Some(drawing) = self.drawings.iter_mut().find(|drawing| drawing.id == id) else {
+            return false;
+        };
+        drawing.style = style;
+        true
+    }
+
+    /// Sets the text of a drawing (used by the Text tool).
+    pub fn set_drawing_text(&mut self, id: DrawingId, text: impl Into<String>) -> bool {
+        let Some(drawing) = self.drawings.iter_mut().find(|drawing| drawing.id == id) else {
+            return false;
+        };
+        drawing.text = Some(text.into());
+        true
+    }
+
+    /// Moves a drawing to the front of the z-order. Returns `false` when missing.
+    pub fn bring_to_front(&mut self, id: DrawingId) -> bool {
+        let Some(index) = self.drawing_index(id) else {
+            return false;
+        };
+        if index + 1 == self.drawings.len() {
+            return true;
+        }
+        let drawing = self.drawings.remove(index);
+        self.drawings.push(drawing);
+        true
+    }
+
+    /// Moves a drawing to the back of the z-order. Returns `false` when missing.
+    pub fn send_to_back(&mut self, id: DrawingId) -> bool {
+        let Some(index) = self.drawing_index(id) else {
+            return false;
+        };
+        if index == 0 {
+            return true;
+        }
+        let drawing = self.drawings.remove(index);
+        self.drawings.insert(0, drawing);
+        true
+    }
+
+    /// Raises a drawing one step toward the front. Returns `false` when missing or already in
+    /// front.
+    pub fn raise_drawing(&mut self, id: DrawingId) -> bool {
+        let Some(index) = self.drawing_index(id) else {
+            return false;
+        };
+        if index + 1 >= self.drawings.len() {
+            return false;
+        }
+        self.drawings.swap(index, index + 1);
+        true
+    }
+
+    /// Lowers a drawing one step toward the back. Returns `false` when missing or already at the
+    /// back.
+    pub fn lower_drawing(&mut self, id: DrawingId) -> bool {
+        let Some(index) = self.drawing_index(id) else {
+            return false;
+        };
+        if index == 0 {
+            return false;
+        }
+        self.drawings.swap(index, index - 1);
+        true
+    }
+
+    /// Nudges a drawing by a pixel delta (for keyboard arrow movement). Locked or missing
+    /// drawings are ignored.
+    pub fn nudge_drawing(&mut self, id: DrawingId, dx: f32, dy: f32) -> bool {
+        if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
+            return false;
+        }
+        let Some(tf) = self.transform(0) else {
+            return false;
+        };
+        let Some(drawing) = self.drawings.iter_mut().find(|drawing| drawing.id == id) else {
+            return false;
+        };
+        if drawing.locked {
+            return false;
+        }
+        translate_drawing(drawing, &tf, dx, dy);
+        true
+    }
+
+    fn cancel_drag_for(&mut self, id: DrawingId) {
+        let matches = match &self.drag {
+            Some(DragState::MoveDrawing { id: drag_id, .. })
+            | Some(DragState::ResizeDrawing { id: drag_id, .. }) => *drag_id == id,
+            _ => false,
+        };
+        if matches {
+            self.drag = None;
+        }
+    }
+}
+
+fn sanitize_weight(weight: f32) -> f32 {
+    if weight.is_finite() && weight > 0.0 {
+        weight
+    } else {
+        1.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::drawing::{fibonacci_prices, handle_positions};
+    use crate::model::{PlotKind, SeriesKind, StudyPlot};
+    use crate::scale::{PriceScale, TimeScale};
+    use crate::ticks::time_ticks;
+    use ochart_core::ClosedBar;
+    use ochart_render::DisplayItem;
+
+    fn bar(time: i64, open: f64, high: f64, low: f64, close: f64, volume: f64) -> ClosedBar {
+        ClosedBar::new(time, open, high, low, close, volume).expect("valid bar")
+    }
+
+    fn series(count: usize) -> SeriesData {
+        let bars: Vec<ClosedBar> = (0..count)
+            .map(|index| {
+                let base = 100.0 + index as f64 * 1.5;
+                let open = base;
+                let close = if index % 2 == 0 {
+                    base + 1.0
+                } else {
+                    base - 0.5
+                };
+                let high = open.max(close) + 1.0;
+                let low = open.min(close) - 1.0;
+                bar(
+                    index as i64 * 60_000,
+                    open,
+                    high,
+                    low,
+                    close,
+                    10.0 + index as f64,
+                )
+            })
+            .collect();
+        SeriesData::new("DEMO:BTCUSD", SeriesKind::Candles, bars)
+    }
+
+    fn chart() -> Chart {
+        let mut chart = Chart::new(Rect::new(0.0, 0.0, 800.0, 500.0), series(60));
+        chart.panes[0].time_scale = TimeScale::with_bar_width(8.0);
+        chart.refresh_scales();
+        chart
+    }
+
+    fn pointer(x: f32, y: f32) -> Point {
+        Point::new(x, y)
+    }
+
+    #[test]
+    fn new_chart_defaults_and_view_accessors() {
+        let mut chart = chart();
+        assert_eq!(chart.panes.len(), 1);
+        assert_eq!(chart.active_pane, 0);
+        assert_eq!(chart.theme, ChartTheme::dark());
+        assert_eq!(chart.timezone, "UTC");
+        assert!(chart.sync_time);
+        assert!(!chart.magnet);
+        assert_eq!(chart.drawing_tool, DrawingTool::Select);
+        assert!(chart.set_timezone("America/New_York"));
+        assert_eq!(chart.resolved_timezone().format(0, "%z"), "-0500");
+        assert!(!chart.set_timezone("Mars/Olympus"));
+        assert_eq!(chart.timezone, "America/New_York");
+        chart.set_theme_kind(ThemeKind::Light);
+        assert_eq!(chart.theme, ChartTheme::light());
+        assert_eq!(chart.active_pane_index(), Some(0));
+
+        let layout = chart.layout();
+        assert_eq!(layout.plots.len(), 1);
+        let pane_layout = &layout.plots[0];
+        assert_eq!(pane_layout.bounds, Rect::new(0.0, 0.0, 800.0, 476.0));
+        assert_eq!(pane_layout.main_plot.x, 0.0);
+        assert_eq!(pane_layout.main_plot.w, 800.0 - chart.theme.axis_width);
+        assert_eq!(pane_layout.price_axis.x, pane_layout.main_plot.right());
+        assert_eq!(layout.time_axis, Rect::new(0.0, 476.0, 732.0, 24.0));
+        assert_eq!(pane_layout.time_axis, Some(layout.time_axis));
+        assert!(layout.splitters.is_empty());
+        assert_eq!(chart.pane_at(pointer(100.0, 100.0)), Some(0));
+        assert_eq!(chart.pane_at(pointer(900.0, 100.0)), None);
+        assert_eq!(chart.plot_rect(0), Some(pane_layout.main_plot));
+
+        // Auto-fitted price scale covers the visible bars with padding.
+        let scale = &chart.panes[0].price_scale;
+        assert!(scale.auto);
+        assert!(scale.min < 98.0);
+        assert!(scale.max > 191.0);
+        let tf = chart.transform(0).expect("transform");
+        let anchor = DataAnchor::new(10 * 60_000, 120.0);
+        let pixel = chart
+            .data_to_pixel(0, anchor.time, anchor.price)
+            .expect("pixel");
+        assert!((pixel.x - tf.anchor_to_point(&anchor).x).abs() < 1e-3);
+        let back = chart.pixel_to_data(0, pixel).expect("anchor");
+        assert_eq!(back.time, anchor.time);
+        assert!((back.price - anchor.price).abs() < 0.5);
+    }
+
+    #[test]
+    fn multi_pane_layout_splits_heights_and_supports_own_pane_subplots() {
+        let mut chart = Chart::empty(Rect::new(0.0, 0.0, 900.0, 600.0), ChartTheme::dark());
+        let mut pane_a = PaneModel::new(PaneId(1), "A", series(40));
+        pane_a.add_study(StudyPlot::own_pane(
+            "rsi",
+            "rsi",
+            "RSI",
+            PlotKind::Line,
+            chart.theme.series[1],
+            (0..40).map(|index| 40.0 + index as f64).collect(),
+        ));
+        let mut pane_b = PaneModel::new(PaneId(2), "B", series(40));
+        pane_b.height_weight = 2.0;
+        chart.add_pane(pane_a);
+        chart.add_pane(pane_b);
+        let layout = chart.layout();
+        assert_eq!(layout.plots.len(), 2);
+        assert_eq!(layout.splitters.len(), 1);
+        let a = &layout.plots[0];
+        let b = &layout.plots[1];
+        let plot_total = 600.0 - 24.0 - 6.0;
+        let a_height = plot_total / 3.0;
+        let b_height = plot_total * 2.0 / 3.0;
+        assert!((a.bounds.h - a_height).abs() < 0.01);
+        assert!((b.bounds.h - b_height).abs() < 0.01);
+        assert_eq!(a.bounds.bottom() + 6.0, b.bounds.y);
+        assert_eq!(
+            layout.splitters[0],
+            Rect::new(0.0, a.bounds.bottom(), 900.0, 6.0)
+        );
+        assert!(a.time_axis.is_none());
+        assert_eq!(b.time_axis, Some(layout.time_axis));
+        // Pane A has one own-pane study (RSI) taking 35% of the pane below the main plot.
+        assert_eq!(a.sub_plots.len(), 1);
+        assert_eq!(a.sub_plots[0].study_id, "rsi");
+        assert!((a.main_plot.h - a.bounds.h * 0.65).abs() < 0.01);
+        assert!((a.sub_plots[0].rect.y - a.main_plot.bottom()).abs() < 0.01);
+        assert!((a.sub_plots[0].rect.h - a.bounds.h * 0.35).abs() < 0.01);
+        let scale = &a.sub_plots[0].scale;
+        assert!(scale.min < 40.0 && scale.max > 79.0);
+        // Hiding every plot of the own-pane study releases its sub-pane and gives the height back.
+        for plot in &mut chart.panes[0].studies {
+            plot.visible = false;
+        }
+        let collapsed = chart.layout();
+        assert!(collapsed.plots[0].sub_plots.is_empty());
+        assert!((collapsed.plots[0].main_plot.h - collapsed.plots[0].bounds.h).abs() < 0.01);
+        for plot in &mut chart.panes[0].studies {
+            plot.visible = true;
+        }
+        assert_eq!(chart.layout().plots[0].sub_plots.len(), 1);
+        // Time scales are synchronized across panes.
+        assert_eq!(chart.panes[0].time_scale, chart.panes[1].time_scale);
+        // Splitter hit detection.
+        assert_eq!(
+            chart.splitter_at(pointer(400.0, a.bounds.bottom() + 3.0)),
+            Some(0)
+        );
+        assert_eq!(
+            chart.splitter_at(pointer(400.0, a.bounds.bottom() + 30.0)),
+            None
+        );
+        // Active pane selection via pointer down.
+        chart.set_drawing_tool(DrawingTool::Select);
+        let event = chart.pointer_down(pointer(100.0, b.bounds.y + 50.0), InputModifiers::NONE);
+        assert_eq!(event, Some(ChartEvent::ActivePaneChanged(1)));
+        assert_eq!(chart.active_pane, 1);
+        chart.pointer_up(pointer(100.0, b.bounds.y + 50.0), InputModifiers::NONE);
+        // Removing a pane keeps the active index valid.
+        let removed = chart.remove_pane(0).expect("removed pane");
+        assert_eq!(removed.id, PaneId(1));
+        assert_eq!(chart.panes.len(), 1);
+        assert_eq!(chart.active_pane, 0);
+    }
+
+    #[test]
+    fn splitter_drag_redistributes_pane_heights_within_minimums() {
+        let mut chart = Chart::empty(Rect::new(0.0, 0.0, 800.0, 560.0), ChartTheme::dark());
+        chart.add_pane(PaneModel::new(PaneId(1), "A", series(20)));
+        chart.add_pane(PaneModel::new(PaneId(2), "B", series(20)));
+        let before = chart.layout();
+        let splitter_y = before.splitters[0].y + before.splitters[0].h * 0.5;
+        chart.pointer_down(pointer(200.0, splitter_y), InputModifiers::NONE);
+        let moved = chart.pointer_move(pointer(200.0, splitter_y + 60.0), InputModifiers::NONE);
+        assert_eq!(moved, Some(ChartEvent::ViewChanged));
+        let after = chart.layout();
+        assert!((after.plots[0].bounds.h - before.plots[0].bounds.h - 60.0).abs() < 0.5);
+        assert!((after.plots[1].bounds.h - before.plots[1].bounds.h + 60.0).abs() < 0.5);
+        // Dragging beyond the minimum clamps.
+        chart.pointer_move(pointer(200.0, splitter_y + 10_000.0), InputModifiers::NONE);
+        let clamped = chart.layout();
+        assert!(clamped.plots[1].bounds.h >= MIN_PANE_HEIGHT - 0.01);
+        chart.pointer_move(pointer(200.0, splitter_y - 10_000.0), InputModifiers::NONE);
+        let clamped = chart.layout();
+        assert!(clamped.plots[0].bounds.h >= MIN_PANE_HEIGHT - 0.01);
+        chart.pointer_up(pointer(200.0, 0.0), InputModifiers::NONE);
+    }
+
+    #[test]
+    fn wheel_zoom_is_anchored_at_the_cursor_and_drag_pans() {
+        let mut chart = chart();
+        let tf = chart.transform(0).expect("transform");
+        let plot = tf.plot;
+        let cursor = pointer(plot.x + 300.0, plot.y + 150.0);
+        let anchor_index = tf.x_to_index(cursor.x);
+        let event = chart.wheel(cursor, 120.0, InputModifiers::NONE);
+        assert_eq!(event, Some(ChartEvent::ViewChanged));
+        let tf_after = chart.transform(0).expect("transform");
+        assert!(tf_after.time.bar_width > tf.time.bar_width);
+        let index_after = tf_after.x_to_index(cursor.x);
+        assert!(
+            (index_after - anchor_index).abs() < 0.05,
+            "bar under cursor moved: {anchor_index} -> {index_after}"
+        );
+        // Zoom out.
+        let wide_before = tf_after.time.bar_width;
+        assert_eq!(
+            chart.wheel(cursor, -120.0, InputModifiers::NONE),
+            Some(ChartEvent::ViewChanged)
+        );
+        assert!(chart.transform(0).expect("transform").time.bar_width < wide_before);
+        assert_eq!(chart.wheel(cursor, 0.0, InputModifiers::NONE), None);
+        assert_eq!(chart.wheel(cursor, f32::NAN, InputModifiers::NONE), None);
+
+        // Drag pan on empty plot space moves the time offset and does not change selection.
+        let before = chart.panes[0].time_scale.right_offset;
+        chart.pointer_down(cursor, InputModifiers::NONE);
+        let event = chart.pointer_move(pointer(cursor.x + 48.0, cursor.y), InputModifiers::NONE);
+        assert_eq!(event, Some(ChartEvent::ViewChanged));
+        chart.pointer_up(pointer(cursor.x + 48.0, cursor.y), InputModifiers::NONE);
+        let after = chart.panes[0].time_scale.right_offset;
+        // Dragging right by 48 px at 8 px/bar shifts the right offset by 6 bars (minus zoom-out delta).
+        assert!(
+            after < before,
+            "drag right reveals older bars: {before} -> {after}"
+        );
+        // Keyboard helpers.
+        let zoom_before = chart.panes[0].time_scale.bar_width;
+        assert!(chart.zoom_in());
+        assert!(chart.panes[0].time_scale.bar_width > zoom_before);
+        assert!(chart.zoom_out());
+        let offset_before = chart.panes[0].time_scale.right_offset;
+        assert!(chart.pan_by_bars(1.0));
+        assert!((chart.panes[0].time_scale.right_offset - offset_before - 1.0).abs() < 1e-3);
+        assert!(chart.pan_by_bars(-1.0));
+        // Wheel anywhere over the pane (including its price axis) zooms the time scale.
+        assert_eq!(
+            chart.wheel(pointer(790.0, 300.0), 120.0, InputModifiers::NONE),
+            Some(ChartEvent::ViewChanged)
+        );
+        assert_eq!(
+            chart.wheel(pointer(900.0, 300.0), 120.0, InputModifiers::NONE),
+            None
+        );
+    }
+
+    #[test]
+    fn ctrl_wheel_zooms_price_axis_around_cursor_and_switches_to_manual() {
+        let mut chart = chart();
+        let tf = chart.transform(0).expect("transform");
+        let plot = tf.plot;
+        let cursor = pointer(plot.x + 200.0, plot.y + plot.h * 0.3);
+        let price_at_cursor = tf.y_to_price(cursor.y);
+        let range_before = tf.price.max - tf.price.min;
+        assert_eq!(
+            chart.wheel(cursor, 120.0, InputModifiers::ctrl()),
+            Some(ChartEvent::ViewChanged)
+        );
+        let tf_after = chart.transform(0).expect("transform");
+        assert!(!tf_after.price.auto, "price zoom switches to manual");
+        assert!(tf_after.price.max - tf_after.price.min < range_before);
+        let price_after = tf_after.y_to_price(cursor.y);
+        assert!((price_after - price_at_cursor).abs() / price_at_cursor < 1e-4);
+        // Manual price scales are preserved by refresh_scales and time zoom.
+        chart.refresh_scales();
+        let manual_min = chart.panes[0].price_scale.min;
+        chart.wheel(
+            pointer(plot.x + 100.0, cursor.y),
+            120.0,
+            InputModifiers::NONE,
+        );
+        assert_eq!(chart.panes[0].price_scale.min, manual_min);
+        assert!(!chart.panes[0].price_scale.auto);
+        // reset_view restores auto price scale.
+        chart.reset_view();
+        assert!(chart.panes[0].price_scale.auto);
+        // Ctrl+wheel near the time axis is ignored.
+        assert_eq!(
+            chart.wheel(
+                pointer(plot.x + 100.0, 499.0),
+                120.0,
+                InputModifiers::ctrl()
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn auto_price_scale_follows_data_until_manually_scaled() {
+        let mut chart = chart();
+        let before = chart.panes[0].price_scale.max;
+        // Append much higher bars; refresh_scales auto-fits the visible range.
+        let mut bars = chart.panes[0].series.bars.clone();
+        for index in 60..80 {
+            let base = 250.0 + index as f64;
+            bars.push(bar(
+                index as i64 * 60_000,
+                base,
+                base + 2.0,
+                base - 2.0,
+                base + 1.0,
+                5.0,
+            ));
+        }
+        chart.panes[0].series.bars = bars;
+        chart.reset_view();
+        assert!(chart.panes[0].price_scale.max > before + 50.0);
+        // Manual scale is not overwritten by refresh_scales.
+        chart.panes[0].price_scale.set_manual(10.0, 20.0);
+        chart.refresh_scales();
+        assert_eq!(
+            (
+                chart.panes[0].price_scale.min,
+                chart.panes[0].price_scale.max
+            ),
+            (10.0, 20.0)
+        );
+        // Auto-fit excludes bars scrolled out of view.
+        let mut zoomed = self::chart();
+        zoomed.panes[0].time_scale.bar_width = 20.0;
+        zoomed.panes[0].time_scale.right_offset = 0.0;
+        zoomed.panes[0].time_scale.pan_pixels(0.0, 700.0, 60);
+        let visible = zoomed.transform(0).expect("transform").price;
+        let first_visible = zoomed.panes[0]
+            .time_scale
+            .data_range(zoomed.plot_rect(0).expect("plot").w, 60)
+            .map(|(first, _)| first)
+            .unwrap_or(0);
+        assert!(first_visible > 0);
+        let expected_low = zoomed.panes[0].series.bars[first_visible].low();
+        assert!(
+            visible.min <= expected_low,
+            "auto fit starts at the first visible bar"
+        );
+    }
+
+    #[test]
+    fn crosshair_snaps_to_bar_and_ohlc_with_magnet() {
+        let mut chart = chart();
+        let tf = chart.transform(0).expect("transform");
+        // Hover bar 20, slightly off its centre and near bar 20's high.
+        let bar20 = chart.panes[0].series.sample_at(20).expect("bar");
+        let x = tf.index_to_x(20.0) + 2.0;
+        let y = tf.price_to_y(bar20.high) + 0.5;
+        chart.pointer_move(pointer(x, y), InputModifiers::NONE);
+        let info = chart.crosshair_info().expect("crosshair");
+        assert_eq!(info.pane, 0);
+        assert_eq!(info.bar_index, Some(20));
+        assert_eq!(info.bar.map(|sample| sample.time), Some(20 * 60_000));
+        assert!(!info.snapped_to_ohlc);
+        assert!((info.price - tf.y_to_price(y)).abs() < 1e-6);
+        // With magnet on the price snaps to the nearest OHLC.
+        chart.set_magnet(true);
+        chart.pointer_move(pointer(x, y), InputModifiers::NONE);
+        let info = chart.crosshair_info().expect("crosshair");
+        assert!(info.snapped_to_ohlc);
+        assert_eq!(info.price, bar20.high);
+        // Legend follows the hovered bar and includes study values.
+        chart.panes[0].add_study(StudyPlot::overlay(
+            "sma",
+            "sma",
+            "SMA",
+            PlotKind::Line,
+            chart.theme.series[0],
+            (0..60).map(|index| index as f64).collect(),
+        ));
+        let legend = chart.legend_info(0).expect("legend");
+        assert_eq!(legend.bar.map(|sample| sample.time), Some(20 * 60_000));
+        assert_eq!(legend.plots.len(), 1);
+        assert_eq!(legend.plots[0].value, Some(20.0));
+        assert!((legend.change.unwrap() - (bar20.close - bar20.open)).abs() < 1e-9);
+        // Leaving clears the crosshair; hovering the time axis does not set it.
+        chart.pointer_leave();
+        assert!(chart.crosshair_info().is_none());
+        chart.pointer_move(pointer(100.0, 495.0), InputModifiers::NONE);
+        assert!(chart.crosshair_info().is_none());
+        // Hovering empty space to the right of the data keeps a free crosshair.
+        chart.pointer_move(pointer(730.0, 200.0), InputModifiers::NONE);
+        let info = chart.crosshair_info().expect("free crosshair");
+        assert_eq!(info.bar_index, None);
+        assert!(info.time.is_some());
+        // Legend without crosshair falls back to the last bar.
+        let legend = chart.legend_info(0).expect("legend");
+        assert_eq!(legend.bar.map(|sample| sample.time), Some(59 * 60_000));
+        assert_eq!(legend.plots[0].value, Some(59.0));
+        assert!(chart.legend_info(5).is_none());
+    }
+
+    #[test]
+    fn one_click_tools_create_horizontal_vertical_and_text_drawings() {
+        let mut chart = chart();
+        let tf = chart.transform(0).expect("transform");
+        let plot = tf.plot;
+        let click = pointer(plot.x + 200.0, plot.y + 120.0);
+
+        chart.set_drawing_tool(DrawingTool::HorizontalLine);
+        let event = chart.pointer_down(click, InputModifiers::NONE);
+        let id = match event {
+            Some(ChartEvent::DrawingCreated(id)) => id,
+            other => panic!("expected DrawingCreated, got {other:?}"),
+        };
+        assert_eq!(chart.selection, Some(id));
+        let drawing = chart.drawing(id).expect("drawing");
+        assert_eq!(drawing.tool, DrawingTool::HorizontalLine);
+        assert_eq!(drawing.anchors.len(), 1);
+        assert!((drawing.anchors[0].price - tf.y_to_price(click.y)).abs() < 1.0);
+
+        chart.set_drawing_tool(DrawingTool::VerticalLine);
+        let Some(ChartEvent::DrawingCreated(v_id)) =
+            chart.pointer_down(click, InputModifiers::NONE)
+        else {
+            panic!("vertical line created");
+        };
+        assert_eq!(
+            chart.drawing(v_id).expect("drawing").tool,
+            DrawingTool::VerticalLine
+        );
+
+        chart.set_drawing_tool(DrawingTool::Text);
+        let Some(ChartEvent::DrawingCreated(t_id)) =
+            chart.pointer_down(click, InputModifiers::NONE)
+        else {
+            panic!("text created");
+        };
+        assert_eq!(chart.drawing(t_id).expect("text").anchors.len(), 1);
+        assert!(chart.set_drawing_text(t_id, "Note"));
+
+        // Clicking outside the primary pane's main plot creates nothing.
+        chart.set_drawing_tool(DrawingTool::HorizontalLine);
+        assert_eq!(
+            chart.pointer_down(pointer(790.0, 100.0), InputModifiers::NONE),
+            None
+        );
+        assert_eq!(chart.drawings.len(), 3);
+    }
+
+    #[test]
+    fn two_click_tools_create_drawings_and_shift_constrains_trendline_angles() {
+        let mut chart = chart();
+        let tf = chart.transform(0).expect("transform");
+        let plot = tf.plot;
+        let a = pointer(plot.x + 120.0, plot.y + 100.0);
+        let b = pointer(plot.x + 320.0, plot.y + 104.0);
+
+        // Trendline: first click arms the preview, moves update it, second click creates.
+        chart.set_drawing_tool(DrawingTool::Trendline);
+        assert_eq!(chart.pointer_down(a, InputModifiers::NONE), None);
+        assert!(chart.pending.is_some());
+        assert_eq!(chart.pointer_move(b, InputModifiers::shift()), None);
+        let pending = chart.pending.as_ref().expect("pending");
+        let start_px = tf.anchor_to_point(&pending.start);
+        let end_px = tf.anchor_to_point(&pending.current);
+        assert!(
+            (end_px.y - start_px.y).abs() < 0.01,
+            "shift makes preview horizontal"
+        );
+        let event = chart.pointer_down(b, InputModifiers::shift());
+        let Some(ChartEvent::DrawingCreated(id)) = event else {
+            panic!("trendline created, got {event:?}");
+        };
+        assert!(chart.pending.is_none());
+        let drawing = chart.drawing(id).expect("drawing");
+        assert_eq!(drawing.tool, DrawingTool::Trendline);
+        assert_eq!(drawing.anchors.len(), 2);
+        let p0 = tf.anchor_to_point(&drawing.anchors[0]);
+        let p1 = tf.anchor_to_point(&drawing.anchors[1]);
+        assert!((p0.y - p1.y).abs() < 0.01);
+        assert!((p1.x - b.x).abs() < 0.5);
+
+        // Rectangles, Fibonacci and Measure complete on the second click without shift.
+        for tool in [
+            DrawingTool::Rectangle,
+            DrawingTool::Fibonacci,
+            DrawingTool::Measure,
+            DrawingTool::Ray,
+        ] {
+            chart.set_drawing_tool(tool);
+            assert_eq!(chart.pointer_down(a, InputModifiers::NONE), None);
+            let event = chart.pointer_down(b, InputModifiers::NONE);
+            assert!(
+                matches!(event, Some(ChartEvent::DrawingCreated(_))),
+                "{tool:?}"
+            );
+        }
+        assert_eq!(chart.drawings.len(), 5);
+        // Escape cancels a pending preview.
+        chart.set_drawing_tool(DrawingTool::Trendline);
+        chart.pointer_down(a, InputModifiers::NONE);
+        assert!(chart.cancel_pending());
+        assert!(!chart.cancel_pending());
+        // A click outside the plot while armed creates nothing.
+        chart.pointer_down(pointer(790.0, 100.0), InputModifiers::NONE);
+        assert!(!chart.cancel_pending());
+    }
+
+    #[test]
+    fn magnet_snaps_created_anchors_to_ohlc() {
+        let mut chart = chart();
+        chart.set_magnet(true);
+        let tf = chart.transform(0).expect("transform");
+        let bar5 = chart.panes[0].series.sample_at(5).expect("bar");
+        let x = tf.index_to_x(5.0) + 3.0;
+        let y = tf.price_to_y(bar5.low) - 2.0;
+        chart.set_drawing_tool(DrawingTool::HorizontalLine);
+        let Some(ChartEvent::DrawingCreated(id)) =
+            chart.pointer_down(pointer(x, y), InputModifiers::NONE)
+        else {
+            panic!("created");
+        };
+        let anchor = chart.drawing(id).expect("drawing").anchors[0];
+        assert_eq!(anchor.time, bar5.time);
+        assert_eq!(anchor.price, bar5.low);
+    }
+
+    #[test]
+    fn select_tool_hits_moves_resizes_and_respects_shift_constraint() {
+        let mut chart = chart();
+        let tf = chart.transform(0).expect("transform");
+        // Create a trendline directly with known data anchors.
+        let id = chart
+            .create_drawing(
+                DrawingTool::Trendline,
+                vec![
+                    DataAnchor::new(10 * 60_000, 110.0),
+                    DataAnchor::new(30 * 60_000, 130.0),
+                ],
+            )
+            .expect("created");
+        let p0 = tf.anchor_to_point(&chart.drawing(id).expect("drawing").anchors[0]);
+        let p1 = tf.anchor_to_point(&chart.drawing(id).expect("drawing").anchors[1]);
+        let mid = pointer((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
+
+        // Move the whole drawing by dragging its body.
+        chart.pointer_down(mid, InputModifiers::NONE);
+        let moved_event =
+            chart.pointer_move(pointer(mid.x + 20.0, mid.y - 10.0), InputModifiers::NONE);
+        assert_eq!(moved_event, Some(ChartEvent::DrawingModified(id)));
+        chart.pointer_up(pointer(mid.x + 20.0, mid.y - 10.0), InputModifiers::NONE);
+        let new_p0 = tf.anchor_to_point(&chart.drawing(id).expect("drawing").anchors[0]);
+        assert!((new_p0.x - p0.x - 20.0).abs() < 0.05);
+        assert!((new_p0.y - p0.y + 10.0).abs() < 0.05);
+
+        // Deselect by clicking on empty space, which starts a pan instead of modifying.
+        let empty = pointer(700.0, 40.0);
+        let selection_event = chart.pointer_down(empty, InputModifiers::NONE);
+        assert_eq!(selection_event, Some(ChartEvent::DrawingSelected(None)));
+        assert_eq!(chart.selection, None);
+        chart.pointer_up(empty, InputModifiers::NONE);
+
+        // Clicking the body selects it again.
+        let p0 = tf.anchor_to_point(&chart.drawing(id).expect("drawing").anchors[0]);
+        let p1 = tf.anchor_to_point(&chart.drawing(id).expect("drawing").anchors[1]);
+        let mid = pointer((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
+        assert_eq!(
+            chart.pointer_down(mid, InputModifiers::NONE),
+            Some(ChartEvent::DrawingSelected(Some(id)))
+        );
+        chart.pointer_up(mid, InputModifiers::NONE);
+
+        // Resize the end handle to the right of the start at nearly the same height (shift).
+        chart.pointer_down(p1, InputModifiers::NONE);
+        let target = pointer(p1.x + 60.0, p0.y + 4.0);
+        let resize_event = chart.pointer_move(target, InputModifiers::shift());
+        assert_eq!(resize_event, Some(ChartEvent::DrawingModified(id)));
+        assert_eq!(
+            chart.pointer_up(target, InputModifiers::shift()),
+            Some(ChartEvent::DrawingModified(id))
+        );
+        let p1_after = tf.anchor_to_point(&chart.drawing(id).expect("drawing").anchors[1]);
+        assert!(
+            (p1_after.y - p0.y).abs() < 0.05,
+            "shift snaps to horizontal"
+        );
+        assert!((p1_after.x - target.x).abs() < 0.5);
+
+        // A click without movement does not report a modification.
+        chart.pointer_down(mid, InputModifiers::NONE);
+        assert_eq!(chart.pointer_up(mid, InputModifiers::NONE), None);
+    }
+
+    #[test]
+    fn all_eight_tools_are_hit_testable_through_the_chart() {
+        let mut chart = chart();
+        let tf = chart.transform(0).expect("transform");
+        let plot = tf.plot;
+        let a = DataAnchor::new(10 * 60_000, 110.0);
+        let b = DataAnchor::new(25 * 60_000, 140.0);
+        let ids: Vec<DrawingId> = [
+            (DrawingTool::Trendline, vec![a, b]),
+            (DrawingTool::Ray, vec![a, b]),
+            (DrawingTool::HorizontalLine, vec![a]),
+            (DrawingTool::VerticalLine, vec![a]),
+            (DrawingTool::Rectangle, vec![a, b]),
+            (DrawingTool::Fibonacci, vec![a, b]),
+            (DrawingTool::Text, vec![a]),
+            (DrawingTool::Measure, vec![a, b]),
+        ]
+        .into_iter()
+        .map(|(tool, anchors)| chart.create_drawing(tool, anchors).expect("created"))
+        .collect();
+        chart.set_drawing_text(ids[6], "Label");
+        chart.selection = None;
+        // Each tool's unique target pixel for selection.
+        let pa = tf.anchor_to_point(&a);
+        let pb = tf.anchor_to_point(&b);
+        let targets = [
+            pointer((pa.x + pb.x) * 0.5, (pa.y + pb.y) * 0.5), // trendline
+            pointer(pb.x + (pb.x - pa.x), pb.y + (pb.y - pa.y)), // ray extension
+            pointer(plot.x + 50.0, tf.price_to_y(a.price)),    // horizontal
+            pointer(tf.anchor_to_point(&a).x, plot.y + 40.0),  // vertical
+            pointer((pa.x + pb.x) * 0.5, (pa.y + pb.y) * 0.5), // rectangle interior
+            pointer((pa.x + pb.x) * 0.5, (pa.y + pb.y) * 0.5), // fibonacci interior
+            pointer(pa.x + 12.0, pa.y + 8.0),                  // text box
+            pointer((pa.x + pb.x) * 0.5, (pa.y + pb.y) * 0.5), // measure interior
+        ];
+        // Only the topmost drawing at a shared pixel is selected; hiding topmost ones exposes
+        // the drawings underneath.
+        let mut selected_tools = Vec::new();
+        for (index, target) in targets.iter().enumerate() {
+            // Hide everything above so the target drawing is topmost at this pixel.
+            for id in &ids[index + 1..] {
+                chart.set_drawing_visible(*id, false);
+            }
+            if index > 0 {
+                chart.set_drawing_visible(ids[index], true);
+            }
+            chart.selection = None;
+            chart.pointer_down(*target, InputModifiers::NONE);
+            chart.pointer_up(*target, InputModifiers::NONE);
+            if let Some(drawing) = chart.selected_drawing() {
+                selected_tools.push(drawing.tool);
+            }
+            for id in &ids {
+                chart.set_drawing_visible(*id, true);
+            }
+        }
+        assert_eq!(selected_tools, DrawingTool::DRAWING_TOOLS.to_vec());
+    }
+
+    #[test]
+    fn drawing_mutations_lock_hide_duplicate_zorder_and_restore() {
+        let mut chart = chart();
+        let id = chart
+            .create_drawing(
+                DrawingTool::Rectangle,
+                vec![
+                    DataAnchor::new(10 * 60_000, 110.0),
+                    DataAnchor::new(20 * 60_000, 125.0),
+                ],
+            )
+            .expect("created");
+        let snapshot = chart.snapshot_drawings();
+        assert_eq!(snapshot.len(), 1);
+
+        // Duplicate shifts by one bar, gets a new id and becomes selected.
+        let dup = chart.duplicate_drawing(id).expect("duplicated");
+        assert_ne!(dup, id);
+        assert_eq!(chart.selection, Some(dup));
+        let original = chart.drawing(id).expect("original");
+        let copy = chart.drawing(dup).expect("copy");
+        assert_eq!(copy.anchors[0].time, original.anchors[0].time + 60_000);
+        assert_eq!(chart.drawings.len(), 2);
+
+        // Z-order helpers.
+        assert_eq!(chart.drawing_index(dup), Some(1));
+        assert!(chart.send_to_back(dup));
+        assert_eq!(chart.drawing_index(dup), Some(0));
+        assert!(chart.bring_to_front(dup));
+        assert_eq!(chart.drawing_index(dup), Some(1));
+        assert!(chart.lower_drawing(dup));
+        assert_eq!(chart.drawing_index(dup), Some(0));
+        assert!(!chart.lower_drawing(dup));
+        assert!(chart.raise_drawing(dup));
+        assert!(!chart.raise_drawing(dup));
+        assert!(chart.bring_to_front(dup));
+
+        // Lock prevents hit-testing; hide clears the selection.
+        chart.select_drawing(Some(dup));
+        assert!(chart.set_drawing_locked(dup, true));
+        let tf = chart.transform(0).expect("transform");
+        let center = {
+            let drawing = chart.drawing(dup).expect("copy");
+            let a = tf.anchor_to_point(&drawing.anchors[0]);
+            let b = tf.anchor_to_point(&drawing.anchors[1]);
+            pointer((a.x + b.x) * 0.5, (a.y + b.y) * 0.5)
+        };
+        // Topmost is locked, so the click falls through to the unlocked original underneath.
+        let event = chart.pointer_down(center, InputModifiers::NONE);
+        assert_eq!(event, Some(ChartEvent::DrawingSelected(Some(id))));
+        chart.pointer_up(center, InputModifiers::NONE);
+        assert!(chart.set_drawing_locked(dup, false));
+        assert!(chart.set_drawing_visible(dup, false));
+        assert!(!chart.drawing(dup).expect("copy").visible);
+        chart.select_drawing(Some(dup));
+        assert!(chart.set_drawing_visible(dup, true));
+        chart.select_drawing(Some(dup));
+        assert!(chart.set_drawing_visible(dup, false));
+        assert_eq!(
+            chart.selection, None,
+            "hiding the selected drawing clears the selection"
+        );
+
+        // Style, text and anchors.
+        let style = DrawingStyle::new().with_width(3.0).with_fill_alpha(12);
+        assert!(chart.set_drawing_style(id, style.clone()));
+        assert_eq!(chart.drawing(id).expect("original").style, style);
+        assert!(chart.set_drawing_text(id, "Box"));
+        assert_eq!(
+            chart.drawing(id).expect("original").text.as_deref(),
+            Some("Box")
+        );
+        let invalid_anchors = vec![DataAnchor::new(0, 1.0)];
+        assert!(!chart.set_drawing_anchors(id, invalid_anchors));
+        let valid_anchors = vec![
+            DataAnchor::new(5 * 60_000, 100.0),
+            DataAnchor::new(8 * 60_000, 101.0),
+        ];
+        assert!(chart.set_drawing_anchors(id, valid_anchors.clone()));
+        assert_eq!(chart.drawing(id).expect("original").anchors, valid_anchors);
+
+        // Nudge moves the selected drawing in pixel space.
+        let before = tf.anchor_to_point(&chart.drawing(id).expect("original").anchors[0]);
+        assert!(chart.nudge_drawing(id, 8.0, 4.0));
+        let after = tf.anchor_to_point(&chart.drawing(id).expect("original").anchors[0]);
+        assert!((after.x - before.x - 8.0).abs() < 0.05);
+        assert!((after.y - before.y - 4.0).abs() < 0.05);
+
+        // Delete returns the removed drawing and clears the selection.
+        let removed = chart.delete_drawing(id).expect("deleted");
+        assert_eq!(removed.id, id);
+        assert_eq!(chart.drawings.len(), 1);
+        assert_eq!(chart.selection, None);
+        assert!(chart.delete_drawing(id).is_none());
+
+        // Restore the original snapshot (undo): ids and locks come back, allocator advances.
+        chart.restore_drawings(snapshot);
+        assert_eq!(chart.drawings.len(), 1);
+        assert_eq!(chart.drawings[0].id, id);
+        let fresh = chart
+            .create_drawing(DrawingTool::HorizontalLine, vec![DataAnchor::new(0, 100.0)])
+            .expect("created after restore");
+        assert!(fresh.raw() > id.raw());
+        // Invalid drawings are skipped on restore and missing selections cleared.
+        chart.selection = Some(DrawingId(999));
+        chart.restore_drawings(vec![Drawing::new(
+            DrawingId(50),
+            DrawingTool::Rectangle,
+            vec![DataAnchor::new(0, 1.0)],
+        )]);
+        assert!(chart.drawings.is_empty());
+        assert_eq!(chart.selection, None);
+        // Creation validation.
+        assert!(chart.create_drawing(DrawingTool::Select, vec![]).is_none());
+        assert!(
+            chart
+                .create_drawing(DrawingTool::Trendline, vec![DataAnchor::new(0, 1.0)])
+                .is_none()
+        );
+        assert!(
+            chart
+                .create_drawing(
+                    DrawingTool::Trendline,
+                    vec![DataAnchor::new(0, f64::NAN), DataAnchor::new(0, 1.0)]
+                )
+                .is_none()
+        );
+        let added = chart
+            .add_drawing(Drawing::new(
+                DrawingId(77),
+                DrawingTool::HorizontalLine,
+                vec![DataAnchor::new(0, 100.0)],
+            ))
+            .expect("added");
+        assert_eq!(
+            added,
+            DrawingId(1),
+            "fresh ids restart after restoring an empty list"
+        );
+        assert_eq!(chart.drawing(added).expect("added").id, added);
+        assert!(
+            chart
+                .add_drawing(Drawing::new(DrawingId(2), DrawingTool::Select, vec![]))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn fibonacci_and_measure_geometry_flow_through_chart_transforms() {
+        let mut chart = chart();
+        let fib = chart
+            .create_drawing(
+                DrawingTool::Fibonacci,
+                vec![
+                    DataAnchor::new(5 * 60_000, 100.0),
+                    DataAnchor::new(20 * 60_000, 200.0),
+                ],
+            )
+            .expect("fib");
+        let prices = fibonacci_prices(chart.drawing(fib).expect("fib"));
+        assert_eq!(prices.len(), 7);
+        assert_eq!(prices[3], (0.5, 150.0));
+        let measure = chart
+            .create_drawing(
+                DrawingTool::Measure,
+                vec![
+                    DataAnchor::new(5 * 60_000, 100.0),
+                    DataAnchor::new(15 * 60_000, 110.0),
+                ],
+            )
+            .expect("measure");
+        let tf = chart.transform(0).expect("transform");
+        let stats = tf
+            .measure_stats(chart.drawing(measure).expect("measure"))
+            .expect("stats");
+        assert_eq!(stats.bars, 10);
+        assert!((stats.percent - 10.0).abs() < 1e-9);
+        assert!((stats.price_delta - 10.0).abs() < 1e-9);
+        assert_eq!(stats.duration_ms, 10 * 60_000);
+        let handles = handle_positions(chart.drawing(measure).expect("measure"), &tf);
+        assert_eq!(handles.len(), 2);
+    }
+
+    #[test]
+    fn shared_time_axis_uses_upper_pane_when_bottom_pane_is_empty() {
+        let mut chart = Chart::empty(Rect::new(0.0, 0.0, 640.0, 420.0), ChartTheme::dark());
+        let mut upper = PaneModel::new(PaneId(1), "UPPER", series(80));
+        upper.time_scale = TimeScale::with_bar_width(6.0);
+        chart.add_pane(upper);
+        chart.panes[0].time_scale = TimeScale::with_bar_width(6.0);
+        let lower = PaneModel::new(
+            PaneId(2),
+            "EMPTY",
+            SeriesData::new("EMPTY", SeriesKind::Candles, Vec::new()),
+        );
+        chart.add_pane(lower);
+        assert!(chart.panes[1].series.is_empty());
+        let layout = chart.layout();
+        let upper_plot = layout.plots[0].main_plot;
+        let expected_ticks = time_ticks(
+            &chart.panes[0].time_scale,
+            &chart.panes[0].series,
+            upper_plot.x,
+            upper_plot.w,
+            chart.resolved_timezone(),
+            12,
+        );
+        assert!(!expected_ticks.is_empty());
+        let expected_labels: Vec<String> = expected_ticks
+            .iter()
+            .map(|tick| tick.label.clone())
+            .collect();
+        let list = chart.build_display_list();
+        let axis_bottom = layout.time_axis.bottom();
+        let axis_top = layout.time_axis.y;
+        let axis_labels: Vec<String> = list
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Text { text, y, .. } if *y >= axis_top && *y < axis_bottom => {
+                    Some(text.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            axis_labels
+                .iter()
+                .any(|label| expected_labels.contains(label)),
+            "shared time axis labels {axis_labels:?} should include upper-pane ticks {expected_labels:?}"
+        );
+        // Tick marks exist on the shared time axis even though the bottom pane has no bars.
+        let tick_marks = list
+            .items
+            .iter()
+            .filter(|item| match item {
+                DisplayItem::Line { from, to, .. } => {
+                    from.y >= axis_top && to.y <= axis_top + 6.0 && from.x == to.x
+                }
+                _ => false,
+            })
+            .count();
+        assert!(tick_marks >= 2, "expected tick marks, found {tick_marks}");
+    }
+
+    #[test]
+    fn empty_and_degenerate_charts_never_panic() {
+        let empty = SeriesData::new("EMPTY", SeriesKind::Candles, Vec::new());
+        let mut chart = Chart::new(Rect::new(0.0, 0.0, 640.0, 400.0), empty);
+        assert!(chart.transform(0).is_some());
+        assert!(
+            chart
+                .legend_info(0)
+                .is_some_and(|legend| legend.bar.is_none())
+        );
+        chart.pointer_move(pointer(100.0, 100.0), InputModifiers::NONE);
+        let info = chart
+            .crosshair_info()
+            .expect("free crosshair on empty chart");
+        assert!(info.bar.is_none());
+        assert!(info.price.is_finite());
+        chart.pointer_down(pointer(100.0, 100.0), InputModifiers::NONE);
+        chart.pointer_move(pointer(140.0, 100.0), InputModifiers::NONE);
+        chart.pointer_up(pointer(140.0, 100.0), InputModifiers::NONE);
+        assert!(chart.zoom_in());
+        assert!(chart.zoom_out());
+        assert!(
+            chart
+                .wheel(pointer(100.0, 100.0), 120.0, InputModifiers::NONE)
+                .is_some()
+        );
+        chart.reset_view();
+        chart.refresh_scales();
+
+        // Zero panes and zero area.
+        let mut none = Chart::empty(Rect::new(0.0, 0.0, 0.0, 0.0), ChartTheme::light());
+        let layout = none.layout();
+        assert!(layout.plots.is_empty());
+        assert!(none.pane_at(pointer(10.0, 10.0)).is_none());
+        assert!(none.transform(0).is_none());
+        assert_eq!(
+            none.pointer_down(pointer(0.0, 0.0), InputModifiers::NONE),
+            None
+        );
+        assert_eq!(
+            none.wheel(pointer(0.0, 0.0), 100.0, InputModifiers::NONE),
+            None
+        );
+        none.fit_time_all();
+        none.reset_view();
+        none.refresh_scales();
+        none.pointer_leave();
+
+        // NaN area and NaN pointer inputs.
+        let mut nan_chart = Chart::new(Rect::new(f32::NAN, 0.0, f32::NAN, 300.0), series(5));
+        let _ = nan_chart.layout();
+        assert_eq!(
+            nan_chart.pointer_down(pointer(f32::NAN, f32::NAN), InputModifiers::NONE),
+            None
+        );
+        assert_eq!(
+            nan_chart.pointer_move(pointer(f32::INFINITY, 0.0), InputModifiers::NONE),
+            None
+        );
+        assert_eq!(
+            nan_chart.wheel(pointer(10.0, 10.0), f32::NAN, InputModifiers::NONE),
+            None
+        );
+        // A series whose prices are all identical maps cleanly.
+        let flat: Vec<ClosedBar> = (0..10)
+            .map(|index| bar(index as i64 * 60_000, 50.0, 50.0, 50.0, 50.0, 0.0))
+            .collect();
+        let mut flat_chart = Chart::new(
+            Rect::new(0.0, 0.0, 400.0, 300.0),
+            SeriesData::new("FLAT", SeriesKind::Line, flat),
+        );
+        flat_chart.refresh_scales();
+        assert!(flat_chart.panes[0].price_scale.max > flat_chart.panes[0].price_scale.min);
+        let tf = flat_chart.transform(0).expect("transform");
+        assert!(tf.price_to_y(50.0).is_finite());
+    }
+
+    #[test]
+    fn panes_with_independent_time_scales_only_move_the_active_pane() {
+        let mut chart = Chart::empty(Rect::new(0.0, 0.0, 800.0, 560.0), ChartTheme::dark());
+        chart.add_pane(PaneModel::new(PaneId(1), "A", series(80)));
+        chart.add_pane(PaneModel::new(PaneId(2), "B", series(80)));
+        chart.sync_time = false;
+        chart.active_pane = 1;
+        let before_other = chart.panes[0].time_scale;
+        let before_active = chart.panes[1].time_scale;
+        let layout = chart.layout();
+        let plot = layout.plots[1].main_plot;
+        let cursor = pointer(plot.x + 200.0, plot.y + 80.0);
+        assert!(chart.wheel(cursor, 120.0, InputModifiers::NONE).is_some());
+        assert_eq!(chart.panes[0].time_scale, before_other);
+        assert_ne!(chart.panes[1].time_scale, before_active);
+        let active_after = chart.panes[1].time_scale;
+        assert!(chart.pan_by_bars(1.0));
+        assert_eq!(chart.panes[0].time_scale, before_other);
+        assert_ne!(chart.panes[1].time_scale, active_after);
+        // With sync on, both panes zoom together.
+        chart.sync_time = true;
+        chart.panes[0].time_scale = chart.panes[1].time_scale;
+        let both_before = chart.panes[1].time_scale.bar_width;
+        assert!(chart.zoom_in());
+        assert_eq!(chart.panes[0].time_scale, chart.panes[1].time_scale);
+        assert!(chart.panes[0].time_scale.bar_width > both_before);
+        // Price pan on a manual scale.
+        let mut manual = PriceScale::manual(100.0, 200.0).expect("manual");
+        assert!(!manual.auto);
+        chart.panes[1].price_scale = manual.clone();
+        manual.pan_pixels(10.0, 0.0, 100.0);
+        assert!(manual.min > 100.0);
+    }
+}

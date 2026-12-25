@@ -1,0 +1,1367 @@
+//! Data-space drawing tools: geometry, transforms, hit-testing, handles, Fibonacci levels,
+//! measurement statistics and interaction math.
+//!
+//! Every drawing stores its anchors as [`DataAnchor`] pairs (UTC open time in milliseconds and
+//! price). Pixel coordinates are derived through a [`PlotTransform`], so drawings survive pan,
+//! zoom, scale changes and window resizes, and extrapolate cleanly beyond the data range.
+
+use ochart_render::{Point, Rect};
+
+use crate::model::SeriesData;
+use crate::scale::{PriceScale, TimeScale, series_bar_step_ms};
+
+/// Standard Fibonacci retracement levels drawn by the Fibonacci tool.
+pub const FIBONACCI_LEVELS: [f64; 7] = [0.0, 0.236, 0.382, 0.5, 0.618, 0.786, 1.0];
+
+/// Drawn handle radius in pixels (handles are 8x8 squares centred on anchors).
+pub const HANDLE_RADIUS: f32 = 4.0;
+
+/// Pointer distance in pixels within which an anchor handle is hit.
+pub const HANDLE_HIT_TOLERANCE: f32 = 7.0;
+
+/// Default pointer tolerance in pixels for drawing bodies and lines.
+pub const DEFAULT_HIT_TOLERANCE: f32 = 6.0;
+
+/// Angle increment in degrees used by the Shift constraint on trendlines and rays.
+pub const ANGLE_SNAP_STEP_DEGREES: f32 = 45.0;
+
+/// Tools available on the drawing toolbar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum DrawingTool {
+    /// Selection / pan tool (creates nothing).
+    #[default]
+    Select,
+    /// Two-click diagonal line segment.
+    Trendline,
+    /// Two-click ray that starts at the first anchor and extends through the second forever.
+    Ray,
+    /// One-click horizontal price line spanning the plot.
+    HorizontalLine,
+    /// One-click vertical time line spanning the plot.
+    VerticalLine,
+    /// Two-click rectangle between opposite corners.
+    Rectangle,
+    /// Two-click Fibonacci retracement box with seven levels.
+    Fibonacci,
+    /// One-click text label anchored at its top-left corner.
+    Text,
+    /// Two-click price/time measurement box with statistics.
+    Measure,
+}
+
+impl DrawingTool {
+    /// The eight drawing tools (everything except `Select`).
+    pub const DRAWING_TOOLS: [Self; 8] = [
+        Self::Trendline,
+        Self::Ray,
+        Self::HorizontalLine,
+        Self::VerticalLine,
+        Self::Rectangle,
+        Self::Fibonacci,
+        Self::Text,
+        Self::Measure,
+    ];
+
+    /// All toolbar tools starting with `Select`.
+    pub const ALL: [Self; 9] = [
+        Self::Select,
+        Self::Trendline,
+        Self::Ray,
+        Self::HorizontalLine,
+        Self::VerticalLine,
+        Self::Rectangle,
+        Self::Fibonacci,
+        Self::Text,
+        Self::Measure,
+    ];
+
+    /// True for the eight drawing tools; false for `Select`.
+    pub const fn is_drawing(self) -> bool {
+        !matches!(self, Self::Select)
+    }
+
+    /// True when creating the drawing needs two clicks (trendline, ray, rectangle, Fibonacci,
+    /// measure).
+    pub const fn requires_two_clicks(self) -> bool {
+        matches!(
+            self,
+            Self::Trendline | Self::Ray | Self::Rectangle | Self::Fibonacci | Self::Measure
+        )
+    }
+
+    /// True when creating the drawing needs a single click (horizontal line, vertical line,
+    /// text).
+    pub const fn is_one_click(self) -> bool {
+        matches!(self, Self::HorizontalLine | Self::VerticalLine | Self::Text)
+    }
+
+    /// Number of data anchors a finished drawing of this tool stores (0 for `Select`).
+    pub const fn anchor_count(self) -> usize {
+        match self {
+            Self::Select => 0,
+            Self::HorizontalLine | Self::VerticalLine | Self::Text => 1,
+            Self::Trendline | Self::Ray | Self::Rectangle | Self::Fibonacci | Self::Measure => 2,
+        }
+    }
+
+    /// Human-readable tool name.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Select => "Select",
+            Self::Trendline => "Trendline",
+            Self::Ray => "Ray",
+            Self::HorizontalLine => "Horizontal line",
+            Self::VerticalLine => "Vertical line",
+            Self::Rectangle => "Rectangle",
+            Self::Fibonacci => "Fibonacci",
+            Self::Text => "Text",
+            Self::Measure => "Measure",
+        }
+    }
+}
+
+/// Stable identifier of a drawing inside a chart (assigned by [`crate::Chart`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DrawingId(pub u64);
+
+impl DrawingId {
+    /// Creates an id from its raw value.
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    /// Raw numeric value (useful for serialization).
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
+
+/// A data-space point: UTC bar open time in milliseconds and a price.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DataAnchor {
+    /// UTC epoch milliseconds.
+    pub time: i64,
+    /// Price value.
+    pub price: f64,
+}
+
+impl DataAnchor {
+    /// Creates a data anchor.
+    pub const fn new(time: i64, price: f64) -> Self {
+        Self { time, price }
+    }
+
+    /// True when the price is finite.
+    pub fn is_finite(&self) -> bool {
+        self.price.is_finite()
+    }
+}
+
+/// Visual style of a drawing. Colours are optional so drawings can follow the active theme.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrawingStyle {
+    /// Stroke/text colour; `None` uses the theme drawing/text colour, or the selection colour
+    /// for selection outlines.
+    pub color: Option<ochart_render::Color>,
+    /// Stroke width in pixels (sanitized to `0.5..=8.0`, default `1.5`).
+    pub width: f32,
+    /// Fill alpha for rectangles, Fibonacci boxes and measure boxes (`0..=255`).
+    pub fill_alpha: u8,
+    /// Font size for text and measure labels in physical pixels (`8..=48`, default `12`).
+    pub font_size_px: f32,
+}
+
+impl Default for DrawingStyle {
+    fn default() -> Self {
+        Self {
+            color: None,
+            width: 1.5,
+            fill_alpha: 46,
+            font_size_px: 12.0,
+        }
+    }
+}
+
+impl DrawingStyle {
+    /// Creates the default style (theme colour, 1.5 px stroke, alpha 46 fill, 12 px text).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets an explicit colour.
+    pub fn with_color(mut self, color: ochart_render::Color) -> Self {
+        self.color = Some(color);
+        self
+    }
+
+    /// Sets the stroke width.
+    pub fn with_width(mut self, width: f32) -> Self {
+        self.width = width;
+        self
+    }
+
+    /// Sets the fill alpha.
+    pub fn with_fill_alpha(mut self, fill_alpha: u8) -> Self {
+        self.fill_alpha = fill_alpha;
+        self
+    }
+
+    /// Sets the font size in physical pixels.
+    pub fn with_font_size(mut self, font_size_px: f32) -> Self {
+        self.font_size_px = font_size_px;
+        self
+    }
+
+    /// Sanitized stroke width in pixels.
+    pub fn stroke_width(&self) -> f32 {
+        if self.width.is_finite() {
+            self.width.clamp(0.5, 8.0)
+        } else {
+            1.5
+        }
+    }
+
+    /// Sanitized font size in pixels.
+    pub fn text_size(&self) -> f32 {
+        if self.font_size_px.is_finite() {
+            self.font_size_px.clamp(8.0, 48.0)
+        } else {
+            12.0
+        }
+    }
+}
+
+/// One drawing object owned by a chart.
+///
+/// All fields are public and use plain Rust types so the app and storage layers can map
+/// drawings to and from their own serialized DTOs without pulling serde into the engine.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Drawing {
+    /// Identifier assigned by the chart.
+    pub id: DrawingId,
+    /// Tool that defines the geometry.
+    pub tool: DrawingTool,
+    /// Data-space anchors (`anchor_count()` entries for valid drawings).
+    pub anchors: Vec<DataAnchor>,
+    /// Stroke, fill and font style.
+    pub style: DrawingStyle,
+    /// Text content for the Text tool (other tools ignore it).
+    pub text: Option<String>,
+    /// Locked drawings are drawn normally but cannot be hit-tested, moved or resized.
+    pub locked: bool,
+    /// Hidden drawings are not drawn and cannot be hit-tested.
+    pub visible: bool,
+}
+
+impl Drawing {
+    /// Creates a visible, unlocked drawing with the default style.
+    pub fn new(id: DrawingId, tool: DrawingTool, anchors: Vec<DataAnchor>) -> Self {
+        Self {
+            id,
+            tool,
+            anchors,
+            style: DrawingStyle::default(),
+            text: None,
+            locked: false,
+            visible: true,
+        }
+    }
+
+    /// Sets the style.
+    pub fn with_style(mut self, style: DrawingStyle) -> Self {
+        self.style = style;
+        self
+    }
+
+    /// Sets the text content.
+    pub fn with_text(mut self, text: impl Into<String>) -> Self {
+        self.text = Some(text.into());
+        self
+    }
+
+    /// Sets the locked flag.
+    pub fn with_locked(mut self, locked: bool) -> Self {
+        self.locked = locked;
+        self
+    }
+
+    /// Sets the visible flag.
+    pub fn with_visible(mut self, visible: bool) -> Self {
+        self.visible = visible;
+        self
+    }
+
+    /// Returns the anchor at `index`.
+    pub fn anchor(&self, index: usize) -> Option<&DataAnchor> {
+        self.anchors.get(index)
+    }
+
+    /// True when the drawing has the right number of anchors for its tool and all prices are
+    /// finite.
+    pub fn is_valid(&self) -> bool {
+        self.tool.is_drawing()
+            && self.anchors.len() == self.tool.anchor_count()
+            && self.anchors.iter().all(DataAnchor::is_finite)
+    }
+}
+
+/// What was hit by [`hit_test`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrawingHit {
+    /// The anchor handle at this index (resize or move that anchor).
+    Handle(usize),
+    /// The body of the drawing (move the whole drawing or select it).
+    Body,
+}
+
+/// Pixel/data transform for the main plot of a pane, used by drawing geometry and interaction.
+///
+/// `total_bars` is the number of bar slots (closed bars plus an optional forming bar), and
+/// `reference_time` / `bar_step_ms` describe the last bar slot so times outside the data range
+/// extrapolate linearly using the same bar spacing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlotTransform {
+    /// Main plot rectangle in pixels.
+    pub plot: Rect,
+    /// Time scale of the pane.
+    pub time: TimeScale,
+    /// Effective price scale of the pane (auto-fitted when the pane scale is automatic).
+    pub price: PriceScale,
+    /// Number of bar slots in the pane's series.
+    pub total_bars: usize,
+    /// Open time of the last bar slot (0 when the series is empty).
+    pub reference_time: i64,
+    /// Positive bar spacing in milliseconds used for time extrapolation.
+    pub bar_step_ms: i64,
+}
+
+impl PlotTransform {
+    /// Builds a transform for `series` inside `plot` using the given scales.
+    pub fn new(plot: Rect, time: TimeScale, price: PriceScale, series: &SeriesData) -> Self {
+        Self {
+            plot,
+            time,
+            price,
+            total_bars: series.total_slots(),
+            reference_time: series.last_time().unwrap_or(0),
+            bar_step_ms: series_bar_step_ms(series),
+        }
+    }
+
+    /// Fractional index of the last bar slot (`total_bars - 1`, or `-1` for an empty series).
+    pub fn reference_index(&self) -> f32 {
+        self.total_bars as f32 - 1.0
+    }
+
+    /// Pixel x of the centre of bar slot `index`.
+    pub fn index_to_x(&self, index: f32) -> f32 {
+        self.time
+            .index_to_x(index, self.plot.x, self.plot.w, self.total_bars)
+    }
+
+    /// Fractional bar index at pixel `x`.
+    pub fn x_to_index(&self, x: f32) -> f32 {
+        self.time
+            .x_to_index(x, self.plot.x, self.plot.w, self.total_bars)
+    }
+
+    /// Fractional bar index for a UTC time, extrapolating beyond the data.
+    pub fn time_to_index(&self, time: i64) -> f32 {
+        let base = self.total_bars as f64 - 1.0;
+        let delta = (i128::from(time) - i128::from(self.reference_time)) as f64;
+        let relative = delta / self.bar_step_ms.max(1) as f64;
+        let index = base + relative;
+        if index.is_finite() {
+            index.clamp(-1.0e9, 1.0e9) as f32
+        } else {
+            0.0
+        }
+    }
+
+    /// UTC time at a fractional bar index (rounded to the nearest millisecond).
+    pub fn index_to_time(&self, index: f32) -> i64 {
+        if !index.is_finite() {
+            return self.reference_time;
+        }
+        let base = self.total_bars as f64 - 1.0;
+        let offset = (index as f64 - base) * self.bar_step_ms.max(1) as f64;
+        self.reference_time.saturating_add(offset.round() as i64)
+    }
+
+    /// Pixel x for a UTC time.
+    pub fn time_to_x(&self, time: i64) -> f32 {
+        self.index_to_x(self.time_to_index(time))
+    }
+
+    /// UTC time at pixel `x`.
+    pub fn x_to_time(&self, x: f32) -> i64 {
+        if !x.is_finite() {
+            return self.reference_time;
+        }
+        self.index_to_time(self.x_to_index(x))
+    }
+
+    /// Pixel y for a price.
+    pub fn price_to_y(&self, price: f64) -> f32 {
+        self.price.price_to_y(price, self.plot.y, self.plot.h)
+    }
+
+    /// Price at pixel `y`.
+    pub fn y_to_price(&self, y: f32) -> f64 {
+        self.price.y_to_price(y, self.plot.y, self.plot.h)
+    }
+
+    /// Pixel position of a data anchor.
+    pub fn anchor_to_point(&self, anchor: &DataAnchor) -> Point {
+        Point::new(self.time_to_x(anchor.time), self.price_to_y(anchor.price))
+    }
+
+    /// Data anchor at a pixel position.
+    pub fn point_to_anchor(&self, pixel: Point) -> DataAnchor {
+        DataAnchor::new(self.x_to_time(pixel.x), self.y_to_price(pixel.y))
+    }
+
+    /// Measure statistics for a Measure drawing using this transform's bar spacing.
+    pub fn measure_stats(&self, drawing: &Drawing) -> Option<MeasureStats> {
+        measure_stats(drawing, self.bar_step_ms)
+    }
+}
+
+/// Returns the seven Fibonacci retracement levels.
+pub fn fibonacci_levels() -> &'static [f64] {
+    &FIBONACCI_LEVELS
+}
+
+/// Compact label for a Fibonacci level (`"0"`, `"0.236"` … `"1"`).
+pub fn fibonacci_level_label(level: f64) -> String {
+    if !level.is_finite() {
+        return String::from("—");
+    }
+    let formatted = format!("{level:.3}");
+    let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "-0" {
+        String::from("0")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Price of a Fibonacci level between two anchor prices.
+///
+/// Level `0.0` sits at `start_price` and level `1.0` at `end_price`.
+pub fn fibonacci_price(start_price: f64, end_price: f64, level: f64) -> f64 {
+    start_price + (end_price - start_price) * level
+}
+
+/// Price of a Fibonacci `level` for a two-anchor drawing.
+pub fn fibonacci_level_price(drawing: &Drawing, level: f64) -> Option<f64> {
+    let start = drawing.anchors.first()?.price;
+    let end = drawing.anchors.get(1)?.price;
+    if !start.is_finite() || !end.is_finite() || !level.is_finite() {
+        return None;
+    }
+    Some(fibonacci_price(start, end, level))
+}
+
+/// All `(level, price)` pairs for a two-anchor Fibonacci drawing (empty when it lacks anchors).
+pub fn fibonacci_prices(drawing: &Drawing) -> Vec<(f64, f64)> {
+    if drawing.anchors.len() < 2 {
+        return Vec::new();
+    }
+    FIBONACCI_LEVELS
+        .iter()
+        .filter_map(|&level| fibonacci_level_price(drawing, level).map(|price| (level, price)))
+        .collect()
+}
+
+/// Price and time statistics of a Measure drawing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeasureStats {
+    /// Time of the first anchor.
+    pub start_time: i64,
+    /// Time of the second anchor.
+    pub end_time: i64,
+    /// Price of the first anchor.
+    pub start_price: f64,
+    /// Price of the second anchor.
+    pub end_price: f64,
+    /// `end_price - start_price`.
+    pub price_delta: f64,
+    /// Percentage change from the first to the second price (`0.0` when the start price is 0).
+    pub percent: f64,
+    /// Bar count between anchors (rounded from the time difference and bar spacing).
+    pub bars: i64,
+    /// `end_time - start_time` in milliseconds.
+    pub duration_ms: i64,
+    /// True when the price change is non-negative.
+    pub rising: bool,
+}
+
+/// Computes measure statistics for a Measure drawing given the bar spacing in milliseconds.
+///
+/// Returns `None` unless `drawing.tool == Measure`, there are at least two finite anchors and
+/// `bar_step_ms > 0`.
+pub fn measure_stats(drawing: &Drawing, bar_step_ms: i64) -> Option<MeasureStats> {
+    if drawing.tool != DrawingTool::Measure || bar_step_ms <= 0 {
+        return None;
+    }
+    let start = drawing.anchors.first().copied()?;
+    let end = drawing.anchors.get(1).copied()?;
+    if !start.is_finite() || !end.is_finite() {
+        return None;
+    }
+    let price_delta = end.price - start.price;
+    let percent = if start.price != 0.0 {
+        price_delta / start.price * 100.0
+    } else {
+        0.0
+    };
+    let duration_ms = end.time.saturating_sub(start.time);
+    let bars = (duration_ms as f64 / bar_step_ms as f64).round() as i64;
+    Some(MeasureStats {
+        start_time: start.time,
+        end_time: end.time,
+        start_price: start.price,
+        end_price: end.price,
+        price_delta,
+        percent: if percent.is_finite() { percent } else { 0.0 },
+        bars,
+        duration_ms,
+        rising: price_delta >= 0.0,
+    })
+}
+
+/// Pixel positions of the anchor handles of a drawing.
+pub fn handle_positions(drawing: &Drawing, tf: &PlotTransform) -> Vec<Point> {
+    drawing
+        .anchors
+        .iter()
+        .map(|anchor| tf.anchor_to_point(anchor))
+        .collect()
+}
+
+/// Returns the index of the nearest anchor handle within `radius` pixels.
+///
+/// Hidden and locked drawings never report a handle hit.
+pub fn hit_handle(
+    drawing: &Drawing,
+    tf: &PlotTransform,
+    pixel: Point,
+    radius: f32,
+) -> Option<usize> {
+    if !drawing.visible
+        || drawing.locked
+        || !pixel.is_finite()
+        || !radius.is_finite()
+        || radius < 0.0
+    {
+        return None;
+    }
+    let mut best: Option<(usize, f32)> = None;
+    for (index, point) in handle_positions(drawing, tf).into_iter().enumerate() {
+        if !point.is_finite() {
+            continue;
+        }
+        let distance = point_distance(pixel, point);
+        if distance <= radius && best.is_none_or(|(_, best_distance)| distance < best_distance) {
+            best = Some((index, distance));
+        }
+    }
+    best.map(|(index, _)| index)
+}
+
+/// Hit-tests a drawing against a pixel position.
+///
+/// Handles are checked first with a radius of `HANDLE_RADIUS + 2` pixels; if no handle is hit
+/// the body geometry is tested with `tolerance` pixels. Hidden and locked drawings return `None`.
+/// The outer [`crate::Chart`] hit test iterates drawings from front to back and checks handles of
+/// the selected drawing first.
+pub fn hit_test(
+    drawing: &Drawing,
+    tf: &PlotTransform,
+    pixel: Point,
+    tolerance: f32,
+) -> Option<DrawingHit> {
+    if !drawing.visible || drawing.locked || !pixel.is_finite() {
+        return None;
+    }
+    let tolerance = if tolerance.is_finite() {
+        tolerance.max(0.0)
+    } else {
+        DEFAULT_HIT_TOLERANCE
+    };
+    if let Some(handle) = hit_handle(drawing, tf, pixel, HANDLE_HIT_TOLERANCE.max(tolerance)) {
+        return Some(DrawingHit::Handle(handle));
+    }
+    if body_hit(drawing, tf, pixel, tolerance) {
+        Some(DrawingHit::Body)
+    } else {
+        None
+    }
+}
+
+fn body_hit(drawing: &Drawing, tf: &PlotTransform, pixel: Point, tolerance: f32) -> bool {
+    let points: Vec<Point> = drawing
+        .anchors
+        .iter()
+        .map(|anchor| tf.anchor_to_point(anchor))
+        .collect();
+    if points.is_empty() || points.iter().any(|point| !point.is_finite()) {
+        return false;
+    }
+    let plot = tf.plot;
+    match drawing.tool {
+        DrawingTool::Select => false,
+        DrawingTool::Trendline => {
+            points.len() >= 2 && segment_distance(pixel, points[0], points[1]) <= tolerance
+        }
+        DrawingTool::Ray => {
+            if points.len() < 2 {
+                return false;
+            }
+            let far = ray_endpoint(points[0], points[1], plot);
+            segment_distance(pixel, points[0], far) <= tolerance
+        }
+        DrawingTool::HorizontalLine => {
+            let y = points[0].y;
+            pixel.x >= plot.x - tolerance
+                && pixel.x <= plot.right() + tolerance
+                && (pixel.y - y).abs() <= tolerance
+        }
+        DrawingTool::VerticalLine => {
+            let x = points[0].x;
+            pixel.y >= plot.y - tolerance
+                && pixel.y <= plot.bottom() + tolerance
+                && (pixel.x - x).abs() <= tolerance
+        }
+        DrawingTool::Rectangle => {
+            if points.len() < 2 {
+                return false;
+            }
+            let rect = rect_from_points(points[0], points[1]);
+            if rect.is_finite_non_empty() {
+                rect.inset(-tolerance).contains(pixel.x, pixel.y)
+            } else {
+                point_distance(pixel, points[0]) <= tolerance
+            }
+        }
+        DrawingTool::Fibonacci | DrawingTool::Measure => {
+            if points.len() < 2 {
+                return false;
+            }
+            let rect = rect_from_points(points[0], points[1]);
+            let inside = rect.inset(-tolerance).contains(pixel.x, pixel.y);
+            inside || segment_distance(pixel, points[0], points[1]) <= tolerance
+        }
+        DrawingTool::Text => match text_bounds(drawing, tf) {
+            Some(rect) => rect.inset(-tolerance).contains(pixel.x, pixel.y),
+            None => false,
+        },
+    }
+}
+
+/// Approximate pixel bounds of a text drawing's label box (the anchor is its top-left corner).
+pub fn text_bounds(drawing: &Drawing, tf: &PlotTransform) -> Option<Rect> {
+    let anchor = drawing.anchors.first()?;
+    let point = tf.anchor_to_point(anchor);
+    if !point.is_finite() {
+        return None;
+    }
+    let font = drawing.style.text_size();
+    let text = drawing.text.as_deref().unwrap_or("");
+    let mut lines = 0usize;
+    let mut max_chars = 1usize;
+    for line in text.split('\n') {
+        lines += 1;
+        max_chars = max_chars.max(line.chars().count());
+    }
+    let lines = lines.max(1);
+    let width = (max_chars as f32 * font * 0.72 + 10.0).max(28.0);
+    let height = (lines as f32 * font * 1.35 + 6.0).max(font + 8.0);
+    Some(Rect::new(point.x, point.y, width, height))
+}
+
+/// Far endpoint of a ray from `start` through `through`, extended well past `plot`.
+pub fn ray_endpoint(start: Point, through: Point, plot: Rect) -> Point {
+    let dx = through.x - start.x;
+    let dy = through.y - start.y;
+    let length = (dx * dx + dy * dy).sqrt();
+    if !length.is_finite() || length < 0.001 {
+        return through;
+    }
+    let span = plot.w.abs() + plot.h.abs() + 200.0;
+    let scale = (span * 2.0) / length;
+    let far = Point::new(start.x + dx * scale, start.y + dy * scale);
+    if far.is_finite() { far } else { through }
+}
+
+/// Snaps a target pixel around an origin to the nearest multiple of `step_degrees` while keeping
+/// the pixel distance. Used for the Shift angle constraint on trendlines and rays.
+pub fn constrain_angle(origin: Point, target: Point, step_degrees: f32) -> Point {
+    if !origin.is_finite()
+        || !target.is_finite()
+        || !step_degrees.is_finite()
+        || step_degrees <= 0.0
+    {
+        return target;
+    }
+    let dx = target.x - origin.x;
+    let dy = target.y - origin.y;
+    let length = (dx * dx + dy * dy).sqrt();
+    if !length.is_finite() || length <= f32::EPSILON {
+        return target;
+    }
+    let step = step_degrees.to_radians();
+    let snapped = (dy.atan2(dx) / step).round() * step;
+    let result = Point::new(
+        origin.x + length * snapped.cos(),
+        origin.y + length * snapped.sin(),
+    );
+    if result.is_finite() { result } else { target }
+}
+
+/// Converts a pixel to a data anchor, optionally snapping to the nearest bar and its OHLC.
+///
+/// With `magnet = true` the x coordinate snaps to the centre of the nearest bar slot and the
+/// price snaps to whichever of open, high, low or close is nearest to the pointer's price. With
+/// `magnet = false` the pixel is converted directly (time rounded to the nearest millisecond).
+pub fn snap_anchor(
+    series: &SeriesData,
+    tf: &PlotTransform,
+    pixel: Point,
+    magnet: bool,
+) -> DataAnchor {
+    if magnet && tf.total_bars > 0 && pixel.x.is_finite() && pixel.y.is_finite() {
+        let rounded = tf.x_to_index(pixel.x).round();
+        if rounded.is_finite() && rounded >= 0.0 && (rounded as usize) < tf.total_bars {
+            let index = rounded as usize;
+            if let Some(bar) = series.sample_at(index) {
+                let raw_price = tf.y_to_price(pixel.y);
+                let price = if raw_price.is_finite() {
+                    bar.nearest_ohlc(raw_price)
+                } else {
+                    bar.close
+                };
+                return DataAnchor::new(bar.time, price);
+            }
+        }
+    }
+    tf.point_to_anchor(pixel)
+}
+
+/// Translates every anchor of a drawing by a pixel delta (for drag-to-move).
+///
+/// The conversion goes through the plot transform, so a vertical drag on a logarithmic price
+/// scale changes prices proportionally, matching what the user sees on screen.
+pub fn translate_drawing(drawing: &mut Drawing, tf: &PlotTransform, dx: f32, dy: f32) {
+    if !dx.is_finite() || !dy.is_finite() {
+        return;
+    }
+    for anchor in &mut drawing.anchors {
+        let point = tf.anchor_to_point(anchor);
+        if !point.is_finite() {
+            continue;
+        }
+        let moved = Point::new(point.x + dx, point.y + dy);
+        if !moved.is_finite() {
+            continue;
+        }
+        let next = tf.point_to_anchor(moved);
+        anchor.time = next.time;
+        anchor.price = sanitize_price(next.price, anchor.price);
+    }
+}
+
+/// Resizes (or moves) the anchor at `handle` to the given pixel position.
+///
+/// Horizontal lines only update the price, vertical lines only update the time, and text
+/// drawings move their anchor. Trendlines and rays honor `constrain_angle` by snapping the
+/// segment direction to multiples of [`ANGLE_SNAP_STEP_DEGREES`] around the other anchor.
+/// Returns `true` when the anchor changed.
+pub fn resize_drawing_handle(
+    drawing: &mut Drawing,
+    tf: &PlotTransform,
+    handle: usize,
+    target_pixel: Point,
+    constrain_angle_enabled: bool,
+) -> bool {
+    if handle >= drawing.anchors.len() || !target_pixel.is_finite() {
+        return false;
+    }
+    let mut target = target_pixel;
+    if constrain_angle_enabled
+        && matches!(drawing.tool, DrawingTool::Trendline | DrawingTool::Ray)
+        && drawing.anchors.len() >= 2
+    {
+        let other = if handle == 0 { 1 } else { 0 };
+        let origin = tf.anchor_to_point(&drawing.anchors[other]);
+        if origin.is_finite() {
+            target = constrain_angle(origin, target, ANGLE_SNAP_STEP_DEGREES);
+        }
+    }
+    let previous = drawing.anchors[handle];
+    let mut next = previous;
+    match drawing.tool {
+        DrawingTool::HorizontalLine => {
+            next.price = sanitize_price(tf.y_to_price(target.y), previous.price);
+        }
+        DrawingTool::VerticalLine => {
+            next.time = tf.x_to_time(target.x);
+        }
+        _ => {
+            let anchor = tf.point_to_anchor(target);
+            next.time = anchor.time;
+            next.price = sanitize_price(anchor.price, previous.price);
+        }
+    }
+    if next != previous {
+        drawing.anchors[handle] = next;
+        true
+    } else {
+        false
+    }
+}
+
+fn sanitize_price(price: f64, fallback: f64) -> f64 {
+    if price.is_finite() { price } else { fallback }
+}
+
+fn point_distance(a: Point, b: Point) -> f32 {
+    let dx = a.x - b.x;
+    let dy = a.y - b.y;
+    (dx * dx + dy * dy).sqrt()
+}
+
+fn segment_distance(point: Point, a: Point, b: Point) -> f32 {
+    let abx = b.x - a.x;
+    let aby = b.y - a.y;
+    let length_squared = abx * abx + aby * aby;
+    if !length_squared.is_finite() || length_squared <= f32::EPSILON {
+        return point_distance(point, a);
+    }
+    let t = (((point.x - a.x) * abx + (point.y - a.y) * aby) / length_squared).clamp(0.0, 1.0);
+    point_distance(point, Point::new(a.x + abx * t, a.y + aby * t))
+}
+
+fn rect_from_points(a: Point, b: Point) -> Rect {
+    Rect::new(
+        a.x.min(b.x),
+        a.y.min(b.y),
+        (a.x - b.x).abs(),
+        (a.y - b.y).abs(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::SeriesKind;
+    use ochart_core::ClosedBar;
+
+    fn sample_series() -> SeriesData {
+        let bars: Vec<ClosedBar> = (0..20)
+            .map(|index| {
+                let base = 100.0 + index as f64 * 2.0;
+                ClosedBar::new(
+                    index as i64 * 60_000,
+                    base,
+                    base + 5.0,
+                    base - 5.0,
+                    base + 1.0,
+                    10.0,
+                )
+                .expect("valid bar")
+            })
+            .collect();
+        SeriesData::new("TEST", SeriesKind::Candles, bars)
+    }
+
+    fn transform(series: &SeriesData) -> PlotTransform {
+        let plot = Rect::new(10.0, 20.0, 600.0, 400.0);
+        let mut price = PriceScale::new();
+        price.auto_fit(90.0, 160.0);
+        let time = TimeScale::with_bar_width(20.0);
+        PlotTransform::new(plot, time, price, series)
+    }
+
+    fn anchor(tf: &PlotTransform, x: f32, y: f32) -> DataAnchor {
+        tf.point_to_anchor(Point::new(x, y))
+    }
+
+    #[test]
+    fn transform_round_trips_pixels_times_and_extrapolates() {
+        let series = sample_series();
+        let tf = transform(&series);
+        assert_eq!(tf.total_bars, 20);
+        assert_eq!(tf.reference_time, 19 * 60_000);
+        assert_eq!(tf.bar_step_ms, 60_000);
+        assert_eq!(tf.reference_index(), 19.0);
+        let pixel = Point::new(321.0, 123.0);
+        let back = tf.anchor_to_point(&tf.point_to_anchor(pixel));
+        assert!((back.x - pixel.x).abs() < 0.05);
+        assert!((back.y - pixel.y).abs() < 0.05);
+        // Time round trip for a bar-aligned time.
+        let time = 5 * 60_000;
+        let x = tf.time_to_x(time);
+        let index = tf.x_to_index(x);
+        assert!((index - 5.0).abs() < 1e-3);
+        assert_eq!(tf.x_to_time(x), time);
+        // Extrapolation before the first bar and beyond the last bar.
+        let before = tf.time_to_index(-10 * 60_000);
+        assert!((before - (-10.0)).abs() < 1e-3);
+        let after = tf.index_to_time(25.0);
+        assert_eq!(after, 25 * 60_000);
+        let before_time = tf.index_to_time(-5.0);
+        assert_eq!(before_time, -5 * 60_000);
+        // Extreme anchor times beyond the i64 range of the reference difference stay finite.
+        assert_eq!(tf.time_to_index(i64::MIN), -1.0e9);
+        assert_eq!(tf.time_to_index(i64::MAX), 1.0e9);
+        assert!(tf.time_to_x(i64::MIN).is_finite());
+        assert!(tf.time_to_x(i64::MAX).is_finite());
+        assert!(
+            tf.anchor_to_point(&DataAnchor::new(i64::MIN, 100.0))
+                .is_finite()
+        );
+        assert!(
+            tf.anchor_to_point(&DataAnchor::new(i64::MAX, 100.0))
+                .is_finite()
+        );
+        // Degenerate inputs stay finite.
+        assert_eq!(tf.x_to_time(f32::NAN), tf.reference_time);
+        assert!(
+            tf.point_to_anchor(Point::new(f32::NAN, f32::NAN))
+                .is_finite()
+        );
+        assert!(
+            tf.anchor_to_point(&DataAnchor::new(0, f64::NAN))
+                .is_finite()
+        );
+    }
+
+    #[test]
+    fn tool_metadata_describes_click_requirements() {
+        assert_eq!(DrawingTool::ALL.len(), 9);
+        assert_eq!(DrawingTool::DRAWING_TOOLS.len(), 8);
+        assert!(!DrawingTool::Select.is_drawing());
+        assert_eq!(DrawingTool::Select.anchor_count(), 0);
+        for tool in DrawingTool::DRAWING_TOOLS {
+            assert!(tool.is_drawing());
+            assert!(tool.requires_two_clicks() ^ tool.is_one_click());
+            assert!(!tool.label().is_empty());
+            let expected = if tool.requires_two_clicks() { 2 } else { 1 };
+            assert_eq!(tool.anchor_count(), expected, "{tool:?}");
+        }
+        assert!(DrawingTool::Trendline.requires_two_clicks());
+        assert!(DrawingTool::Measure.requires_two_clicks());
+        assert!(DrawingTool::Fibonacci.requires_two_clicks());
+        assert!(DrawingTool::Ray.requires_two_clicks());
+        assert!(DrawingTool::Rectangle.requires_two_clicks());
+        assert!(DrawingTool::HorizontalLine.is_one_click());
+        assert!(DrawingTool::VerticalLine.is_one_click());
+        assert!(DrawingTool::Text.is_one_click());
+        assert_eq!(DrawingId::new(7).raw(), 7);
+        let style = DrawingStyle::new()
+            .with_width(50.0)
+            .with_font_size(1.0)
+            .with_fill_alpha(10);
+        assert_eq!(style.stroke_width(), 8.0);
+        assert_eq!(style.text_size(), 8.0);
+        assert_eq!(DrawingStyle::default().stroke_width(), 1.5);
+        assert_eq!(DrawingStyle::default().text_size(), 12.0);
+    }
+
+    #[test]
+    fn trendline_hit_tests_body_and_handles() {
+        let series = sample_series();
+        let tf = transform(&series);
+        let a = anchor(&tf, 100.0, 100.0);
+        let b = anchor(&tf, 300.0, 200.0);
+        let mut drawing = Drawing::new(DrawingId(1), DrawingTool::Trendline, vec![a, b]);
+        assert!(drawing.is_valid());
+        assert_eq!(
+            hit_test(&drawing, &tf, Point::new(200.0, 150.0), 6.0),
+            Some(DrawingHit::Body)
+        );
+        assert_eq!(
+            hit_test(&drawing, &tf, Point::new(100.0, 100.0), 6.0),
+            Some(DrawingHit::Handle(0))
+        );
+        assert_eq!(
+            hit_test(&drawing, &tf, Point::new(303.0, 203.0), 6.0),
+            Some(DrawingHit::Handle(1))
+        );
+        assert_eq!(hit_test(&drawing, &tf, Point::new(200.0, 170.0), 6.0), None);
+        // Hidden or locked drawings cannot be hit.
+        drawing.visible = false;
+        assert_eq!(hit_test(&drawing, &tf, Point::new(200.0, 150.0), 6.0), None);
+        drawing.visible = true;
+        drawing.locked = true;
+        assert_eq!(hit_test(&drawing, &tf, Point::new(100.0, 100.0), 6.0), None);
+    }
+
+    #[test]
+    fn ray_extends_past_the_second_anchor_and_hits_far_along_the_line() {
+        let series = sample_series();
+        let tf = transform(&series);
+        let a = anchor(&tf, 100.0, 300.0);
+        let b = anchor(&tf, 250.0, 200.0);
+        let drawing = Drawing::new(DrawingId(2), DrawingTool::Ray, vec![a, b]);
+        let far = ray_endpoint(Point::new(100.0, 300.0), Point::new(250.0, 200.0), tf.plot);
+        assert!(far.y < 0.0, "ray extends beyond the plot top: {far:?}");
+        // Midpoint between the anchors.
+        assert_eq!(
+            hit_test(&drawing, &tf, Point::new(175.0, 250.0), 5.0),
+            Some(DrawingHit::Body)
+        );
+        // A point on the extension beyond anchor B.
+        let t = 500.0 / 150.0;
+        let beyond = Point::new(250.0 + 150.0 * t, 200.0 - 100.0 * t);
+        assert_eq!(hit_test(&drawing, &tf, beyond, 5.0), Some(DrawingHit::Body));
+        // A point on the opposite side of the start is not on the ray.
+        let behind = Point::new(100.0 - 75.0, 300.0 + 50.0);
+        assert_eq!(hit_test(&drawing, &tf, behind, 5.0), None);
+        // Degenerate zero-length ray returns the through point.
+        assert_eq!(
+            ray_endpoint(Point::new(1.0, 1.0), Point::new(1.0, 1.0), tf.plot),
+            Point::new(1.0, 1.0)
+        );
+    }
+
+    #[test]
+    fn horizontal_and_vertical_lines_only_depend_on_one_coordinate() {
+        let series = sample_series();
+        let tf = transform(&series);
+        let price = 123.0;
+        let y = tf.price_to_y(price);
+        let horizontal = Drawing::new(
+            DrawingId(3),
+            DrawingTool::HorizontalLine,
+            vec![DataAnchor::new(5 * 60_000, price)],
+        );
+        assert_eq!(
+            hit_test(&horizontal, &tf, Point::new(400.0, y + 2.0), 6.0),
+            Some(DrawingHit::Body)
+        );
+        assert_eq!(
+            hit_test(&horizontal, &tf, Point::new(400.0, y + 20.0), 6.0),
+            None
+        );
+        let anchor_x = tf.time_to_x(5 * 60_000);
+        assert_eq!(
+            hit_test(&horizontal, &tf, Point::new(anchor_x, y), 6.0),
+            Some(DrawingHit::Handle(0))
+        );
+        assert_eq!(
+            hit_test(&horizontal, &tf, Point::new(anchor_x + 20.0, y), 6.0),
+            Some(DrawingHit::Body)
+        );
+
+        let time = 8 * 60_000;
+        let x = tf.time_to_x(time);
+        let vertical = Drawing::new(
+            DrawingId(4),
+            DrawingTool::VerticalLine,
+            vec![DataAnchor::new(time, 100.0)],
+        );
+        assert_eq!(
+            hit_test(&vertical, &tf, Point::new(x - 1.0, 300.0), 6.0),
+            Some(DrawingHit::Body)
+        );
+        assert_eq!(
+            hit_test(&vertical, &tf, Point::new(x + 25.0, 300.0), 6.0),
+            None
+        );
+    }
+
+    #[test]
+    fn rectangle_and_fibonacci_hit_test_inside_and_near_edges() {
+        let series = sample_series();
+        let tf = transform(&series);
+        let a = anchor(&tf, 120.0, 120.0);
+        let b = anchor(&tf, 360.0, 260.0);
+        let rectangle = Drawing::new(DrawingId(5), DrawingTool::Rectangle, vec![a, b]);
+        assert_eq!(
+            hit_test(&rectangle, &tf, Point::new(240.0, 190.0), 6.0),
+            Some(DrawingHit::Body)
+        );
+        assert_eq!(
+            hit_test(&rectangle, &tf, Point::new(361.0, 190.0), 6.0),
+            Some(DrawingHit::Body)
+        );
+        assert_eq!(
+            hit_test(&rectangle, &tf, Point::new(380.0, 190.0), 6.0),
+            None
+        );
+        assert_eq!(
+            hit_test(&rectangle, &tf, Point::new(120.0, 120.0), 6.0),
+            Some(DrawingHit::Handle(0))
+        );
+
+        let fib = Drawing::new(DrawingId(6), DrawingTool::Fibonacci, vec![a, b]);
+        assert_eq!(
+            hit_test(&fib, &tf, Point::new(200.0, 200.0), 6.0),
+            Some(DrawingHit::Body)
+        );
+        assert_eq!(hit_test(&fib, &tf, Point::new(400.0, 200.0), 6.0), None);
+        assert_eq!(
+            hit_test(&fib, &tf, Point::new(360.0, 260.0), 6.0),
+            Some(DrawingHit::Handle(1))
+        );
+    }
+
+    #[test]
+    fn text_and_measure_hit_test_their_bounds() {
+        let series = sample_series();
+        let tf = transform(&series);
+        let a = anchor(&tf, 150.0, 140.0);
+        let text = Drawing::new(DrawingId(7), DrawingTool::Text, vec![a])
+            .with_text("Hello chart")
+            .with_style(DrawingStyle::new().with_font_size(14.0));
+        let bounds = text_bounds(&text, &tf).expect("text bounds");
+        assert_eq!(bounds.x, 150.0);
+        assert_eq!(bounds.y, 140.0);
+        assert!(bounds.w > 60.0 && bounds.h > 14.0);
+        assert_eq!(
+            hit_test(&text, &tf, Point::new(170.0, 148.0), 4.0),
+            Some(DrawingHit::Body)
+        );
+        assert_eq!(
+            hit_test(&text, &tf, Point::new(150.0, 140.0), 4.0),
+            Some(DrawingHit::Handle(0))
+        );
+        assert_eq!(hit_test(&text, &tf, Point::new(500.0, 300.0), 4.0), None);
+
+        let start = DataAnchor::new(2 * 60_000, 100.0);
+        let end = DataAnchor::new(8 * 60_000, 120.0);
+        let measure = Drawing::new(DrawingId(8), DrawingTool::Measure, vec![start, end]);
+        let a = tf.anchor_to_point(&start);
+        let b = tf.anchor_to_point(&end);
+        assert_eq!(
+            hit_test(
+                &measure,
+                &tf,
+                Point::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5),
+                4.0
+            ),
+            Some(DrawingHit::Body)
+        );
+        assert_eq!(
+            hit_test(&measure, &tf, Point::new(a.x, a.y), 4.0),
+            Some(DrawingHit::Handle(0))
+        );
+    }
+
+    #[test]
+    fn fibonacci_levels_and_labels_are_exact() {
+        assert_eq!(fibonacci_levels().len(), 7);
+        assert_eq!(fibonacci_levels()[0], 0.0);
+        assert_eq!(fibonacci_levels()[6], 1.0);
+        let labels: Vec<String> = FIBONACCI_LEVELS
+            .iter()
+            .map(|&level| fibonacci_level_label(level))
+            .collect();
+        assert_eq!(
+            labels,
+            vec!["0", "0.236", "0.382", "0.5", "0.618", "0.786", "1"]
+        );
+        assert_eq!(fibonacci_level_label(f64::NAN), "—");
+        assert_eq!(fibonacci_price(100.0, 200.0, 0.5), 150.0);
+        assert_eq!(fibonacci_price(200.0, 100.0, 0.618), 138.2);
+        let drawing = Drawing::new(
+            DrawingId(9),
+            DrawingTool::Fibonacci,
+            vec![DataAnchor::new(0, 100.0), DataAnchor::new(0, 200.0)],
+        );
+        let prices = fibonacci_prices(&drawing);
+        assert_eq!(prices.len(), 7);
+        assert_eq!(prices[0], (0.0, 100.0));
+        assert!((prices[3].1 - 150.0).abs() < 1e-9);
+        assert_eq!(prices[6], (1.0, 200.0));
+        assert_eq!(fibonacci_level_price(&drawing, 0.382), Some(138.2));
+        let short = Drawing::new(
+            DrawingId(10),
+            DrawingTool::Fibonacci,
+            vec![DataAnchor::new(0, 100.0)],
+        );
+        assert!(fibonacci_prices(&short).is_empty());
+        assert_eq!(fibonacci_level_price(&short, 0.5), None);
+    }
+
+    #[test]
+    fn measure_stats_report_delta_percent_bars_and_duration() {
+        let drawing = Drawing::new(
+            DrawingId(11),
+            DrawingTool::Measure,
+            vec![
+                DataAnchor::new(60_000, 100.0),
+                DataAnchor::new(360_000, 110.0),
+            ],
+        );
+        let stats = measure_stats(&drawing, 60_000).expect("stats");
+        assert_eq!(stats.price_delta, 10.0);
+        assert!((stats.percent - 10.0).abs() < 1e-9);
+        assert_eq!(stats.bars, 5);
+        assert_eq!(stats.duration_ms, 300_000);
+        assert!(stats.rising);
+        assert_eq!(stats.start_time, 60_000);
+        assert_eq!(stats.end_time, 360_000);
+        // Down move and zero denominator.
+        let down = Drawing::new(
+            DrawingId(12),
+            DrawingTool::Measure,
+            vec![DataAnchor::new(0, 0.0), DataAnchor::new(120_000, -5.0)],
+        );
+        let stats = measure_stats(&down, 60_000).expect("stats");
+        assert_eq!(stats.percent, 0.0);
+        assert_eq!(stats.bars, 2);
+        assert!(!stats.rising);
+        // Only Measure drawings produce stats.
+        let line = Drawing::new(
+            DrawingId(13),
+            DrawingTool::Trendline,
+            vec![DataAnchor::new(0, 100.0), DataAnchor::new(60_000, 110.0)],
+        );
+        assert_eq!(measure_stats(&line, 60_000), None);
+        assert_eq!(measure_stats(&drawing, 0), None);
+        let series = sample_series();
+        let tf = transform(&series);
+        assert!(tf.measure_stats(&drawing).is_some());
+    }
+
+    #[test]
+    fn angle_constraint_snaps_to_multiples_of_45_degrees() {
+        let origin = Point::new(100.0, 100.0);
+        let target = Point::new(200.0, 104.0);
+        let snapped = constrain_angle(origin, target, 45.0);
+        assert!((snapped.y - 100.0).abs() < 1e-3);
+        let target_length = 100.0f32.hypot(4.0);
+        assert!(
+            (snapped.x - origin.x - target_length).abs() < 1e-2,
+            "length preserved: {snapped:?}"
+        );
+        let diagonal = constrain_angle(origin, Point::new(150.0, 148.0), 45.0);
+        let length = 50.0f32.hypot(48.0);
+        assert!((diagonal.x - origin.x - length / 2.0f32.sqrt()).abs() < 1e-2);
+        assert!((diagonal.y - origin.y - length / 2.0f32.sqrt()).abs() < 1e-2);
+        let vertical = constrain_angle(origin, Point::new(104.0, 40.0), 45.0);
+        let vertical_length = 4.0f32.hypot(60.0);
+        assert!((vertical.x - 100.0).abs() < 1e-3);
+        assert!((vertical.y - (100.0 - vertical_length)).abs() < 1e-2);
+        // Degenerate input is returned unchanged.
+        assert_eq!(constrain_angle(origin, origin, 45.0), origin);
+        assert_eq!(constrain_angle(origin, target, 0.0), target);
+        let nan_target = Point::new(f32::NAN, 0.0);
+        let nan_result = constrain_angle(origin, nan_target, 45.0);
+        assert!(nan_result.x.is_nan());
+    }
+
+    #[test]
+    fn magnet_snapping_uses_bar_time_and_nearest_ohlc() {
+        let series = sample_series();
+        let tf = transform(&series);
+        // Bar 3: base 106, high 111, low 101, close 107. Pointer near bar 3's high.
+        let x = tf.index_to_x(3.0);
+        let y = tf.price_to_y(110.0);
+        let anchor = snap_anchor(&series, &tf, Point::new(x + 3.0, y), true);
+        assert_eq!(anchor.time, 3 * 60_000);
+        assert_eq!(anchor.price, 111.0);
+        // Nearest is the low.
+        let anchor = snap_anchor(&series, &tf, Point::new(x, tf.price_to_y(101.5)), true);
+        assert_eq!(anchor.price, 101.0);
+        // Without magnet the pixel converts directly.
+        let free = snap_anchor(&series, &tf, Point::new(x, y), false);
+        assert_eq!(free.time, 3 * 60_000);
+        assert!((free.price - 110.0).abs() < 0.5);
+        // Empty series falls back to a free conversion.
+        let empty = SeriesData::new("E", SeriesKind::Line, Vec::new());
+        let tf_empty = PlotTransform::new(tf.plot, tf.time, tf.price.clone(), &empty);
+        let anchor = snap_anchor(&empty, &tf_empty, Point::new(100.0, 100.0), true);
+        assert!(anchor.is_finite());
+    }
+
+    #[test]
+    fn translate_and_resize_handles_update_anchors_in_data_space() {
+        let series = sample_series();
+        let tf = transform(&series);
+        let a = anchor(&tf, 100.0, 100.0);
+        let b = anchor(&tf, 300.0, 200.0);
+        let mut drawing = Drawing::new(DrawingId(14), DrawingTool::Trendline, vec![a, b]);
+        let before = tf.anchor_to_point(&drawing.anchors[0]);
+        translate_drawing(&mut drawing, &tf, 40.0, -20.0);
+        let after = tf.anchor_to_point(&drawing.anchors[0]);
+        assert!((after.x - before.x - 40.0).abs() < 0.05);
+        assert!((after.y - before.y + 20.0).abs() < 0.05);
+        let end_before = tf.anchor_to_point(&drawing.anchors[1]);
+        assert!((end_before.x - 340.0).abs() < 0.05);
+        assert!((end_before.y - 180.0).abs() < 0.05);
+
+        // Resize handle 1 with an angle constraint snaps to horizontal.
+        let changed = resize_drawing_handle(&mut drawing, &tf, 1, Point::new(400.0, 181.0), true);
+        assert!(changed);
+        let start = tf.anchor_to_point(&drawing.anchors[0]);
+        let end = tf.anchor_to_point(&drawing.anchors[1]);
+        assert!(
+            (end.y - start.y).abs() < 0.5,
+            "constrained to horizontal: {start:?} {end:?}"
+        );
+        // Without constraint the target is honoured.
+        assert!(resize_drawing_handle(
+            &mut drawing,
+            &tf,
+            1,
+            Point::new(250.0, 260.0),
+            false
+        ));
+        let end = tf.anchor_to_point(&drawing.anchors[1]);
+        assert!((end.x - 250.0).abs() < 0.05);
+        assert!((end.y - 260.0).abs() < 0.05);
+        // Out-of-range handle is ignored.
+        assert!(!resize_drawing_handle(
+            &mut drawing,
+            &tf,
+            5,
+            Point::new(0.0, 0.0),
+            false
+        ));
+        assert!(!resize_drawing_handle(
+            &mut drawing,
+            &tf,
+            0,
+            Point::new(f32::NAN, 0.0),
+            false
+        ));
+
+        // Horizontal line resize updates only the price.
+        let mut horizontal = Drawing::new(
+            DrawingId(15),
+            DrawingTool::HorizontalLine,
+            vec![DataAnchor::new(5 * 60_000, 120.0)],
+        );
+        let target_y = tf.price_to_y(140.0);
+        assert!(resize_drawing_handle(
+            &mut horizontal,
+            &tf,
+            0,
+            Point::new(500.0, target_y),
+            false
+        ));
+        assert_eq!(horizontal.anchors[0].time, 5 * 60_000);
+        assert!((horizontal.anchors[0].price - 140.0).abs() < 0.5);
+        // Vertical line resize updates only the time.
+        let mut vertical = Drawing::new(
+            DrawingId(16),
+            DrawingTool::VerticalLine,
+            vec![DataAnchor::new(5 * 60_000, 120.0)],
+        );
+        let target_x = tf.index_to_x(9.0);
+        assert!(resize_drawing_handle(
+            &mut vertical,
+            &tf,
+            0,
+            Point::new(target_x, 30.0),
+            false
+        ));
+        assert_eq!(vertical.anchors[0].time, 9 * 60_000);
+        assert_eq!(vertical.anchors[0].price, 120.0);
+    }
+}
