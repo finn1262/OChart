@@ -2,7 +2,7 @@
 
 **Open-source, native, local-first charting workstation for Windows** - fast candlestick charts, indicators, drawings, alerts and leak-free bar replay, built from scratch in Rust. No browser, no WebView, no Electron, no account, no server, no lock-in.
 
-> **Status: M0 (started 2026-12-25) - foundations in progress.** The owner approved plan v2.0: Rust, our own Direct3D 11 renderer, chart engine and UI toolkit, and a from-scratch data stack. The Cargo workspace is scaffolded with crate boundary gates, the **placeholder information fetcher** (deterministic synthetic OHLCV bars as chart-ready CSV) and the **M0 spike A renderer**: `ochart spike-a` opens a native Win32 window with a Direct3D 11 flip-model swap chain, our own HLSL pipeline drawing 100,000 instanced candles with grid and DirectWrite axis labels, mouse-wheel zoom, drag pan, resize and a benchmark mode ([ADR 0002](docs/adr/0002-rendering-and-ui.md)). The owner supplied the keyless public source research (2026-12-25): [ADR 0004](docs/adr/0004-keyless-data-sources.md) records the keyless-first policy and [docs/data-sources.md](docs/data-sources.md) the source catalogue. Real venue adapters arrive in M4; no live network fetching exists yet. Requires Rust 1.100.1 with the `x86_64-pc-windows-gnu` host (pinned in `rust-toolchain.toml`) and a GNU linker (`gcc`/`ld`) on `PATH`. OChart is not affiliated with or endorsed by TradingView.
+> **Status (2026-12-26): M0 complete; M1-M5 foundation slices merged, app integration in progress.** The owner approved plan v2.0: Rust, our own Direct3D 11 renderer, chart engine and UI toolkit, and a from-scratch data stack. All three M0 spikes passed ([ADR 0002](docs/adr/0002-rendering-and-ui.md)): the Direct3D 11 100k-candle renderer (`ochart spike-a`), own UI primitives/text input at 100%/150% DPI, and a TLS WebSocket client over SChannel that received a live keyless venue message. Merged foundation crates cover networking, the data engine, indicators, storage, the 2D renderer/CPU rasterizer, platform/text, the deterministic fixture generator and benchmark harness, and the UI design tokens/wireframes. Engine/replay, wave-1 venue adapters, alerts, the UI toolkit and the native app shell are being completed next. The owner supplied the keyless public source research (2026-12-25): [ADR 0004](docs/adr/0004-keyless-data-sources.md) records the keyless-first policy and [docs/data-sources.md](docs/data-sources.md) the source catalogue. Requires Rust 1.100.1 with the `x86_64-pc-windows-gnu` host (pinned in `rust-toolchain.toml`) and a GNU linker (`gcc`/`ld`) on `PATH`. OChart is not affiliated with or endorsed by TradingView.
 
 ## What works today
 
@@ -46,11 +46,11 @@ cargo run --release -p ochart -- spike-a --benchmark --frames 90 --simulate-devi
 
 | Path | Purpose |
 |---|---|
-| `crates/ochart-core` | Time, timeframe, bar and series types, civil time/timezones and validation invariants (Apache-2.0) |
+| `crates/ochart-core` | Time, timeframe, bar and series types and validation invariants (Apache-2.0) |
 | `crates/ochart-sdk` | Public extension contracts: `DataAdapter` and `IndicatorDefinition`, requests, sink, capability descriptors (Apache-2.0) |
 | `crates/ochart-net` | Own HTTP/1.1 and RFC 6455 WebSocket clients over Windows SChannel TLS, retry/backoff and rate limiting (AGPL-3.0-only) |
 | `crates/ochart-data` | Normalization, UTC timeframe aggregation, revisioned series cache, CSV/JSON import, `.ochb` columnar files, gap recovery, demo data (Apache-2.0) |
-| `crates/ochart-adapters` | Data adapters: deterministic `PlaceholderAdapter`, plus wave-1 keyless venue adapters (Binance, Bybit, OKX, Coinbase, Kraken, Hyperliquid, Deribit) (AGPL-3.0-only) |
+| `crates/ochart-adapters` | Data adapters: deterministic `PlaceholderAdapter`; wave-1 keyless venue adapters (Binance, Bybit, OKX, Coinbase, Kraken, Hyperliquid, Deribit) are in progress (#26/#9) (AGPL-3.0-only) |
 | `crates/ochart-indicators` | 9 built-in studies with incremental/batch runtime parity, golden fixtures and a deterministic compute swarm (Apache-2.0) |
 | `crates/ochart-gfx`, `ochart-render`, `ochart-gfx-d3d11` | GPU HAL contracts, display-list interpreter, CPU reference rasterizer/PNG encoder and the Direct3D 11 2D backend (Apache-2.0 / AGPL-3.0-only) |
 | `crates/ochart-text`, `ochart-text-directwrite` | Text contracts, own layout/caret geometry, deterministic bitmap rasterizer and the DirectWrite backend (Apache-2.0 / AGPL-3.0-only) |
@@ -61,7 +61,7 @@ cargo run --release -p ochart -- spike-a --benchmark --frames 90 --simulate-devi
 | `xtask` | Repository automation and gates: check, build, fixtures, bench, package, verify (AGPL-3.0-only) |
 | `docs/adr` | Decision records: 0001 architecture, 0002 rendering/UI spikes (A/B/C passed), 0002-spike-c-net (net annex), 0003 license, 0004 keyless data sources |
 | `docs/data-sources.md` | Keyless-first source catalogue: classes, endpoints, limits, terms snapshot and delivery waves (2026-12-25) |
-| `docs/design/`, `docs/*.md` | UI tokens/wireframes/accessibility, renderer, platform, storage, data format, studies, engine, adapter, alert and benchmark docs |
+| `docs/design/`, `docs/*.md` | UI tokens/wireframes/accessibility, renderer, platform, storage, data format, studies and benchmark docs (engine, adapter and alert docs land with those slices) |
 | `fixtures/`, `bench/`, `scripts/` | Deterministic synthetic fixtures (`cargo xtask fixtures`), benchmark harness (`cargo xtask bench`), indicator golden fixtures and the independent Python reference script |
 
 ## Planned in v1

@@ -115,18 +115,18 @@ Carry into M1: define the real `ochart-gfx`, `ochart-text` and `ochart-platform`
 **Pass.** The M1 platform/text contracts (merged in PR #35) were exercised through the headless proof test `cargo test -p ochart-text-directwrite --test spike_b_proof -- --nocapture` on the pinned toolchain:
 
 ```text
-dpi=100% style_px=13.0 line_height=17.29 advance=82.16 raster=97x32 ink=315 soft=211 clicked_caret=5 selection_px=1161 split=0.63
-dpi=150% style_px=19.5 line_height=25.94 advance=123.25 raster=144x46 ink=663 soft=465 clicked_caret=5 selection_px=2535 split=0.63
+spike-b proof: dpi=100% style_px=13.0 line_height=17.29 advance=82.16 raster=97x32 ink=315 soft=211 clicked_caret=5 selection_px=1161 split=0.63
+spike-b proof: dpi=150% style_px=19.5 line_height=25.94 advance=123.25 raster=144x46 ink=663 soft=465 clicked_caret=5 selection_px=2535 split=0.63
 ```
 
-What the proof covers:
+The proof is deliberately headless and depends only on the text crates so it runs on every CI runner; it renders into a software canvas and measures pixels. What it covers:
 
-- Text input with our own text layout and DirectWrite rasterization: typing, a blinking caret positioned from UTF-8 byte offsets, mouse click hit-testing to the caret, Shift+selection, selection replacement, Ctrl+A/C/X/V through the clipboard contract, and undo/redo; caret, selection and advance geometry scale exactly x1.50 between 100% and 150% DPI (82.16 -> 123.25 px advance; 97x32 -> 144x46 raster; 465 partially covered antialiased pixels at 150%).
-- A button, a splitter and focus rings with our own hit-testing: Tab/Shift+Tab focus cycle (TextInput -> Button -> Splitter), Enter/Space/mouse activation, splitter drag (0.63 ratio), Escape handling, and focus ring rendering only when focus is keyboard-visible.
-- Ellipsis and wrapping behavior in the text layout, plus the Win32 message pump translation of keys, text input (surrogate pairs, control-character suppression), mouse, wheel, focus, resize and DPI-change events in `ochart-platform-windows` tests.
+- Text input with our own text layout and DirectWrite rasterization: typing, a caret drawn at the byte-offset position, mouse click hit-testing to the caret, Shift+selection, selection replacement, and Ctrl+A/C/X/V handled against an in-proof clipboard buffer. The real OS clipboard round-trip (Win32 `CF_UNICODETEXT`) is covered separately by `ochart-platform-windows` tests. Caret, selection, line-height and advance geometry scale by 1.50 between 100% and 150% DPI (style 13.0 -> 19.5 px, line height 17.29 -> 25.94, advance 82.16 -> 123.25 px, raster 97x32 -> 144x46, antialiased `soft` pixels 211 -> 465, selection pixels 1161 -> 2535).
+- A button, a splitter and focus rings with our own hit-testing: Tab/Shift+Tab focus cycle (TextInput -> Button -> Splitter), Enter/Space/mouse activation, splitter drag (0.63 ratio) and keyboard resize, Escape clearing selection then focus, and a visible focus ring on the focused widget with no ring when nothing is focused.
+- Ellipsis and wrapping behavior in the text layout, plus the Win32 message pump translation of keys, text input (surrogate pairs, control-character suppression), mouse, wheel, focus, resize, DPI-change and Ctrl+punctuation shortcuts in `ochart-platform-windows` tests.
 - Text is crisp at both scales: DirectWrite renders the requested physical pixel size directly (pixels_per_dip = 1.0, 19.5 px at 150%) with grayscale antialiasing instead of stretching a 100% bitmap.
 
-Not covered in M0 (carried to M3/M8): the full widget toolkit, IME composition window placement, GPU-window screenshots, and a Windows UI Automation provider bridge (the semantics tree is built in `ochart-ui`; the UIA bridge is recorded as a gap until implemented). DirectWrite in `windows` 0.101.0 exposes no `DrawTextLayout` binding, so shaping is per-code-point with cached faces/metrics (no kerning/ligatures/complex shaping; documented in `docs/platform.md`).
+Not covered in M0 (carried to M3/M8): the full widget toolkit (including caret blinking, undo/redo, mouse-drag selection and keyboard-only focus-visible ring policy), IME composition window placement, GPU-window screenshots, and a Windows UI Automation provider bridge (the semantics tree is built in `ochart-ui`; the UIA bridge is recorded as a gap until implemented). DirectWrite in `windows` 0.101.0 exposes no `DrawTextLayout` binding, so shaping is per-code-point with cached faces/metrics (no kerning/ligatures/complex shaping; documented in `docs/platform.md`).
 
 ## Spike C - TLS WebSocket connectivity (issue #5; delivered with net workstream #18)
 
