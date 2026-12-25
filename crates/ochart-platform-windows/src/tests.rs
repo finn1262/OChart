@@ -21,6 +21,15 @@ use crate::{
     app_data_dir, ensure_app_data_dir, protect_secret, unprotect_secret,
 };
 
+/// Serializes tests that create real top-level windows. Showing a window activates it and sends
+/// focus messages to other windows in the process, which would corrupt event-sequence assertions
+/// in tests running concurrently on other threads.
+pub(crate) fn window_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn lparam_xy(x: i32, y: i32) -> isize {
     ((((y as u16) as u32) << 16) | ((x as u16) as u32)) as isize
 }
@@ -283,6 +292,7 @@ fn wic_enforces_pixel_limit_before_allocating() {
 
 #[test]
 fn windows_window_pumps_translated_input_events() {
+    let _window_guard = window_test_lock();
     let options = WindowOptions::popup("OChart pump test", 320, 200).with_min_size(200, 120);
     let mut window = WindowsWindow::create(&options).expect("window is created");
     let hwnd = HWND(window.raw_handle() as *mut c_void);
@@ -503,6 +513,7 @@ fn windows_window_pumps_translated_input_events() {
 
 #[test]
 fn native_window_keeps_spike_a_vocabulary() {
+    let _window_guard = window_test_lock();
     let options = WindowOptions::overlapped("OChart legacy", 400, 300);
     let mut window = NativeWindow::create(&options).expect("overlapped window is created");
     let hwnd = HWND(window.raw_handle() as *mut c_void);

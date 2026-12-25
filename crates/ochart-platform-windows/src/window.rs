@@ -34,16 +34,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PeekMessageW, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, SWP_NOACTIVATE,
     SWP_NOZORDER, SetCursor, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
     TranslateMessage, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
-    WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    WM_GETMINMAXINFO, WM_GETOBJECT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS,
+    WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::input;
 
 const CLASS_NAME: PCWSTR = w!("OChartWindow");
+/// Class name text matching CLASS_NAME; the UI Automation bridge checks it before attaching.
+pub(crate) const CLASS_NAME_TEXT: &str = "OChartWindow";
 const MAX_WINDOW_SIDE: u32 = 16_384;
 const LEGACY_VK_ESCAPE: u16 = 0x1B;
 
@@ -772,8 +774,20 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
+        WM_GETOBJECT => {
+            // UI Automation asks for the provider with UiaRootObjectId; an attached UiaBridge
+            // answers with UiaReturnRawElementProvider. Every other object id (for example
+            // MSAA requests) falls back to DefWindowProcW unchanged.
+            if let Some(result) = crate::uia::handle_wm_getobject(hwnd, wparam, lparam) {
+                return result;
+            }
+            // SAFETY: default processing for object requests not handled by the UIA bridge.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_DESTROY => LRESULT(0),
         WM_NCDESTROY => {
+            // Drop any UIA bridge registration before the handle can be reused by Windows.
+            crate::uia::on_window_destroyed(hwnd);
             // SAFETY: Clear the user-data slot before the window is gone.
             unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
             // SAFETY: Default processing for WM_NCDESTROY.

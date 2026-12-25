@@ -1,0 +1,500 @@
+# UI Automation provider bridge (issue #47)
+
+Status: **implemented and verified in the platform crates** (2026-12-26). `ochart-platform` defines the
+OS-agnostic accessibility tree contract and `ochart-platform-windows` projects it to Windows UI
+Automation through a server-side COM provider attached to a `WindowsWindow`. The bridge is **not yet
+wired into `apps/ochart`**: the app workstream still has to flatten its `ochart-ui` semantics tree
+into a `UiaTree`, push it on change and execute returned action requests (section 5).
+
+| Crate / file | Role |
+|---|---|
+| `crates/ochart-platform/src/uia.rs` | Pure contract: `UiaRole`, `UiaRect`, `UiaAction`, `UiaNode`, `UiaTree`, `UiaActionRequest`, `UiaTreeError`. No OS calls, `#![forbid(unsafe_code)]`. |
+| `crates/ochart-platform-windows/src/uia.rs` | `UiaBridge`, window-message hook, hand-written COM provider objects and unit tests. |
+| `crates/ochart-platform-windows/src/window.rs` | Intercepts `WM_GETOBJECT` (only `UiaRootObjectId`) and clears bridge state on `WM_NCDESTROY`; all other messages keep their previous handling. |
+| `crates/ochart-platform-windows/examples/uia_demo.rs` | Demo window that attaches a bridge, shows a sample tree, applies incoming actions and prints its action log. |
+| `crates/ochart-platform-windows/examples/uia_demo_verify.ps1` | External PowerShell (UIAutomationClient) check against the demo window. |
+
+## 1. Architecture and boundaries
+
+`ochart-ui` stays OS-free: it already produces a nested `SemanticsNode` tree (roles, names, values,
+state flags, actions, physical-pixel client bounds). The composition root flattens that tree into a
+flat `UiaTree` of `UiaNode`s (parent links by id, document order preserved) and hands it to
+`ochart-platform-windows`. The backend turns the tree into server-side UI Automation providers and
+turns UIA pattern calls into a thread-safe queue of `UiaActionRequest` values that the app polls on
+the UI thread. Nothing in `ochart-platform` mentions Win32, COM or UIA control-type ids.
+
+**No new dependencies and no Cargo.lock change.** `ochart-platform-windows/Cargo.toml` only enables
+two already-locked `windows 0.101.0` features: `Win32_UI_Accessibility` and `Win32_System_Variant`
+(the latter is required by the generated `IRawElementProviderSimple_Vtbl::GetPropertyValue` field
+and by `SafeArrayCreateVector`). The `windows` proc-macro feature (`windows-core/proc-macros`) is
+**deliberately left disabled**: `windows-implement`/`windows-interface` require `syn 2.0`, while
+`serde_derive` already locks `syn 3.0.10`, and `deny.toml` sets `multiple-versions = "deny"`. The
+COM objects are therefore hand-written against the `*_Vtbl` layout structs and `Interface::IID`
+constants exported by the `windows` crate; the crate's `Interface` trait is used to construct typed
+wrappers for `UiaReturnRawElementProvider`, `UiaHostProviderFromHwnd` and the event functions.
+
+## 2. Contract: `ochart_platform::uia`
+
+All types are re-exported from the crate root as well.
+
+### 2.1 `UiaRole`
+
+`Window, Group, Button, TextInput, Tab, TabList, List, ListItem, CheckBox, Slider, ComboBox, Dialog,
+Heading, Text, RadioButton, ToolBar, StatusBar, ProgressBar, Splitter, Menu, MenuItem, Pane,
+ToolTip`. `UiaRole::as_str` returns the stable role name for diagnostics and docs.
+
+### 2.2 `UiaRect`
+
+`{ x, y, width, height }` in **physical pixels relative to the window's client area** (the same
+space as `ochart-ui` bounds). `is_valid()` requires finite values and non-negative width/height;
+`is_empty()` means zero (or, for unvalidated input, negative) area; `contains(x, y)` uses the
+half-open rectangle `[x, x + width) x [y, y + height)` and is always false for empty bounds.
+Fully clipped items should be reported with a zero-width or zero-height rect.
+
+### 2.3 `UiaAction` and pattern support
+
+`UiaAction { Invoke, Toggle, Select, SetValue, Focus }`. An entry in `UiaNode::actions` advertises
+a pattern; helper methods on `UiaNode` define the rules shared by tests, docs and the backend:
+
+| Helper | Rule | UIA pattern exposed |
+|---|---|---|
+| `supports_invoke()` | `actions` contains `Invoke` | `IInvokeProvider` |
+| `supports_toggle()` | `actions` contains `Toggle` | `IToggleProvider` |
+| `supports_value()` | role is `TextInput` or `ComboBox`, **or** `actions` contains `SetValue` | `IValueProvider` |
+| `value_is_read_only()` | `!(enabled && actions contains SetValue)` | `IValueProvider::IsReadOnly` |
+| `supports_selection_item()` | `actions` contains `Select` | `ISelectionItemProvider` |
+
+`Focus` is never a pattern: it is the request emitted by `IRawElementProviderFragment::SetFocus` for
+any enabled, focusable node, and listing it in `actions` has no effect. `UiaNode::value_text()`
+returns `value` or `""`.
+
+### 2.4 `UiaNode`
+
+`{ id, parent, role, name, value, description, bounds, enabled, focusable, focused, checked,
+selected, actions }`.
+
+* `UiaNode::new(id, parent, role, name, bounds)` creates an enabled, non-focusable node with no
+  value/description/actions, `checked = None`, `selected = None`.
+* Fluent builders: `with_value`, `with_description`, `with_bounds`, `with_enabled`,
+  `with_focusable`, `with_focused`, `with_checked`, `with_selected`, `with_action`,
+  `with_actions(&[...])`.
+* `id` is any stable `u64` unique within the tree (for the toolkit, `Id::raw()`). `checked` and
+  `selected` are tri-state: `Some(true)`, `Some(false)` or `None` (indeterminate / not applicable).
+
+### 2.5 `UiaTree` and validation
+
+`UiaTree { nodes: Vec<UiaNode>, focused: Option<u64> }`. The children of a node are the nodes whose
+`parent` is that node, in the order they appear in `nodes` (document order).
+
+* `UiaTree::new(nodes)` derives `focused` from the node flags; more than one flagged node fails
+  with `FocusMismatch`.
+* `UiaTree::with_focused(nodes, focused)` sets every node's `focused` flag to match `focused`
+  (only that node ends up flagged) and fails with `MissingFocused` for an unknown id.
+* `validate()` enforces: non-empty; unique ids; finite, non-negative bounds; parents exist; no
+  self-parent; exactly one root (parent `None`); every node reachable from the root (no detached
+  parent cycles); `focused` references an existing node and agrees with the nodes' `focused` flags.
+  Errors: `Empty`, `DuplicateId`, `InvalidBounds`, `SelfParent`, `MissingParent { node, parent }`,
+  `RootCount`, `Unreachable`, `MissingFocused`, `FocusMismatch` (all implement `Display`/`Error`).
+* Query helpers (used by the backend and tests): `root()`, `node(id)`, `parent(id)`,
+  `children(id)` (iterator), `first_child(id)`, `last_child(id)`, `next_sibling(id)`,
+  `previous_sibling(id)`, `focused_node()`.
+* `hit_test(x, y)` returns the deepest node whose bounds contain the client-space point; ties at
+  equal depth go to the later node in document order; nodes with empty bounds never match;
+  non-finite coordinates return `None`.
+
+### 2.6 `UiaActionRequest`
+
+`{ node_id: u64, action: UiaAction, value: Option<String> }`. `value` is `Some` only for
+`SetValue`. Constructors: `new(node_id, action)`, `set_value(node_id, text)`,
+`focus(node_id)`.
+
+## 3. Windows bridge: `ochart_platform_windows::UiaBridge`
+
+### 3.1 API
+
+```rust
+pub struct UiaBridge { /* runtime + hwnd */ }
+
+impl UiaBridge {
+    pub fn attach(hwnd: isize) -> Result<Self, PlatformError>;
+    pub fn hwnd(&self) -> isize;
+    pub fn update_tree(&self, tree: UiaTree) -> Result<(), PlatformError>;
+    pub fn set_tree(&self, tree: UiaTree) -> Result<(), PlatformError>; // alias
+    pub fn tree(&self) -> Option<UiaTree>;
+    pub fn poll_actions(&self) -> Vec<UiaActionRequest>;
+    pub fn detach(self);
+}
+```
+
+* `attach` checks the handle is a live window (`NotFound` otherwise) and that its class is
+  `OChartWindow` (`Unsupported` for foreign windows, whose window procedure would not route
+  `WM_GETOBJECT` to the bridge). A second bridge on the same window is rejected with
+  `InvalidArgument` until the first one is dropped or detached. Dropping the bridge (or calling
+  `detach`) detaches it. The handle is registered in a process-wide registry keyed by `HWND`;
+  `WM_NCDESTROY` removes the entry so a reused handle can never resolve to a stale bridge.
+* `update_tree` / `set_tree` validate the tree first (`InvalidArgument` with the validation message
+  on failure, leaving the previous tree untouched) and then replace it.
+* `poll_actions` drains queued requests in arrival order. Requests are produced on whichever thread
+  UIA calls the provider from; the queue is a `Mutex<VecDeque<_>>`.
+* `tree()` returns a snapshot clone of the current tree.
+* `UiaBridge` is `Send + Sync`; all COM state lives behind atomic reference counts and locks.
+
+### 3.2 Window message handling
+
+`window_proc` in `crates/ochart-platform-windows/src/window.rs` handles `WM_GETOBJECT` before the
+default arm:
+
+* `lParam == UiaRootObjectId` (-25) on a window with an attached bridge that has a tree: a fresh
+  root provider is created and passed to `UiaReturnRawElementProvider(hwnd, wParam, lParam, &provider)`;
+  its `LRESULT` is returned to Windows.
+* Every other `WM_GETOBJECT` (`OBJID_CLIENT` and other MSAA object ids), windows without a bridge
+  or bridges without a tree fall through to `DefWindowProcW` unchanged.
+* The interception runs inside `catch_unwind` and returns `None` on panic, so the window procedure
+  falls back to `DefWindowProcW` instead of unwinding across FFI.
+* `WM_NCDESTROY` calls `uia::on_window_destroyed(hwnd)` before clearing `GWLP_USERDATA`.
+* No window subclassing is used and no other window message changes behaviour; `WindowsWindow` and
+  `NativeWindow` APIs are unchanged.
+
+### 3.3 COM provider objects
+
+Each node is represented by a reference-counted `ProviderObject` that holds the shared runtime and
+the node id. It exposes seven interface heads (each head is a pointer to its own vtable; the
+canonical `IUnknown` pointer is the first head). Every vtable entry point wraps its body in
+`catch_unwind` and returns `E_FAIL` on panic.
+
+| Interface | Handed out when | Notes |
+|---|---|---|
+| `IRawElementProviderSimple` | always | `ProviderOptions = ProviderOptions_ServerSideProvider`; `GetPatternProvider`; `GetPropertyValue`; `HostRawElementProvider` (root only, via `UiaHostProviderFromHwnd`). |
+| `IRawElementProviderFragment` | always | `Navigate`, `GetRuntimeId`, `BoundingRectangle`, `GetEmbeddedFragmentRoots` (empty), `SetFocus`, `FragmentRoot`. |
+| `IRawElementProviderFragmentRoot` | root node only | `ElementProviderFromPoint`, `GetFocus`. |
+| `IInvokeProvider` | `supports_invoke()` | `Invoke` queues `UiaAction::Invoke`. |
+| `IToggleProvider` | `supports_toggle()` | `Toggle` queues `UiaAction::Toggle`; `ToggleState` from `checked` (On / Off / Indeterminate). |
+| `ISelectionItemProvider` | `supports_selection_item()` | `Select` queues `UiaAction::Select`; `IsSelected` from `selected`; `SelectionContainer` returns the parent node; `AddToSelection` / `RemoveFromSelection` return `UIA_E_INVALIDOPERATION` (single selection). |
+| `IValueProvider` | `supports_value()` | `Value` returns the node's value text; `IsReadOnly` from `value_is_read_only()`; `SetValue` queues `UiaActionRequest::set_value`. |
+
+`QueryInterface` serves `IUnknown` (canonical head), `IRawElementProviderSimple`,
+`IRawElementProviderFragment`, `IRawElementProviderFragmentRoot` (root only), and the four pattern
+interfaces when the node currently supports them. Unknown IIDs, pattern interfaces on unsupported
+or removed nodes, and everything on a destroyed window return `E_NOINTERFACE`. `AddRef`/`Release`
+use an `AtomicU32`; the object is freed when the count reaches zero.
+
+**Live reads, no snapshots.** Providers read the runtime's current tree on every call. A provider
+obtained before `update_tree` sees the new tree; a node removed from the tree yields
+`UIA_E_ELEMENTNOTAVAILABLE` from property reads, `GetPatternProvider` and pattern calls; a node
+that loses an action returns `UIA_E_NOTSUPPORTED` from the existing pattern interface.
+
+**Threading.** UIA may call providers from any thread. The tree is behind `RwLock<Option<UiaTree>>`
+and the action queue behind `Mutex<VecDeque<_>>`; both locks are released before any UIA or Win32
+call, so UIA re-entry cannot deadlock. Poisoned locks are recovered via `into_inner()`.
+
+### 3.4 Properties served by `GetPropertyValue`
+
+| UIA property | Value |
+|---|---|
+| `UIA_ControlTypePropertyId` | control type id from the role table below |
+| `UIA_NamePropertyId` | `node.name` (BSTR) |
+| `UIA_HelpTextPropertyId`, `UIA_FullDescriptionPropertyId` | `node.description` when present |
+| `UIA_IsEnabledPropertyId` | `node.enabled` |
+| `UIA_IsKeyboardFocusablePropertyId` | `node.focusable` |
+| `UIA_HasKeyboardFocusPropertyId` | `node.focused` |
+| `UIA_IsOffscreenPropertyId` | true when bounds are empty/invalid, the window is hidden, or the window is gone |
+| `UIA_BoundingRectanglePropertyId` | `VT_ARRAY \| VT_R8` of four doubles: client bounds converted to physical **screen** pixels with `ClientToScreen`; zeros when offscreen |
+| `UIA_IsControlElementPropertyId`, `UIA_IsContentElementPropertyId` | true |
+| `UIA_ValueValuePropertyId` | `node.value` when present |
+| `UIA_ValueIsReadOnlyPropertyId` | `value_is_read_only()` |
+| `UIA_IsInvokePatternAvailablePropertyId`, `UIA_IsValuePatternAvailablePropertyId`, `UIA_IsTogglePatternAvailablePropertyId`, `UIA_IsSelectionItemPatternAvailablePropertyId` | pattern support booleans |
+| `UIA_ToggleToggleStatePropertyId` | 1 On / 0 Off / 2 Indeterminate from `checked` |
+| `UIA_SelectionItemIsSelectedPropertyId` | `selected.unwrap_or(false)` |
+| `UIA_IsDialogPropertyId` | true only for `UiaRole::Dialog` |
+| anything else | `UiaGetReservedNotSupportedValue()` wrapped as `VT_UNKNOWN` |
+
+`ProviderOptions` writes `ProviderOptions_ServerSideProvider` (2).
+
+**Role to control type:**
+
+| `UiaRole` | UIA control type | id |
+|---|---|---|
+| `Window`, `Dialog` | `UIA_WindowControlTypeId` | 50032 |
+| `Group` | `UIA_GroupControlTypeId` | 50026 |
+| `Button` | `UIA_ButtonControlTypeId` | 50000 |
+| `TextInput` | `UIA_EditControlTypeId` | 50004 |
+| `TabList` | `UIA_TabControlTypeId` | 50018 |
+| `Tab` | `UIA_TabItemControlTypeId` | 50019 |
+| `List` | `UIA_ListControlTypeId` | 50008 |
+| `ListItem` | `UIA_ListItemControlTypeId` | 50007 |
+| `CheckBox` | `UIA_CheckBoxControlTypeId` | 50002 |
+| `Slider` | `UIA_SliderControlTypeId` | 50015 |
+| `ComboBox` | `UIA_ComboBoxControlTypeId` | 50003 |
+| `Heading`, `Text` | `UIA_TextControlTypeId` | 50020 |
+| `RadioButton` | `UIA_RadioButtonControlTypeId` | 50013 |
+| `ToolBar` | `UIA_ToolBarControlTypeId` | 50021 |
+| `StatusBar` | `UIA_StatusBarControlTypeId` | 50017 |
+| `ProgressBar` | `UIA_ProgressBarControlTypeId` | 50012 |
+| `Splitter` | `UIA_ThumbControlTypeId` | 50027 |
+| `Menu` | `UIA_MenuControlTypeId` | 50009 |
+| `MenuItem` | `UIA_MenuItemControlTypeId` | 50011 |
+| `Pane` | `UIA_PaneControlTypeId` | 50033 |
+| `ToolTip` | `UIA_ToolTipControlTypeId` | 50022 |
+
+### 3.5 Navigation and fragment root
+
+* `Navigate`: `Parent` (null for the root), `FirstChild` / `LastChild`, `NextSibling` /
+  `PreviousSibling` follow `UiaTree` document order. No relative element returns `S_OK` with a
+  null out pointer; an invalid direction returns `E_INVALIDARG`; a removed node returns
+  `UIA_E_ELEMENTNOTAVAILABLE`. Navigation results are handed out as `IRawElementProviderFragment`.
+* `GetRuntimeId` returns a `VT_I4` SAFEARRAY `[UiaAppendRuntimeId (3), high 32 bits, low 32 bits]`
+  of the `u64` node id, stable across calls and unique per node.
+* `FragmentRoot` returns the current root provider (as `IRawElementProviderFragmentRoot`); the
+  root's own `Parent` is null.
+* `GetFocus` returns the provider of `UiaTree::focused` (null when nothing is focused).
+* `ElementProviderFromPoint(x, y)` converts the screen point with `ScreenToClient` and runs
+  `UiaTree::hit_test`; a point outside every node returns the root provider; non-finite or
+  out-of-range coordinates saturate in the float-to-int cast and fall back to the root.
+* `SetFocus`: enabled and focusable nodes queue `UiaActionRequest::focus(node_id)`; disabled nodes
+  return `UIA_E_ELEMENTNOTENABLED`; enabled non-focusable nodes return `UIA_E_NOTSUPPORTED`.
+
+### 3.6 Events
+
+After a successful `update_tree` (only when `UiaClientsAreListening()` is true and the window is
+alive, wrapped in `catch_unwind`, failures ignored):
+
+* If the focused node changed, `UiaRaiseAutomationEvent(focused_provider,
+  UIA_AutomationFocusChangedEventId)` is raised.
+* If node ids, parents or document order changed (including the first tree), the root raises
+  `UiaRaiseStructureChangedEvent(..., StructureChangeType_ChildrenInvalidated, null, 0)`.
+
+No other events are raised (see limitations).
+
+## 4. Demo example and external verification
+
+The demo window (`examples/uia_demo.rs`) is a real `WindowsWindow` (820x560) with a sample tree:
+
+`Window "OChart UIA Demo" > Button "Save" (focused, Invoke, HelpText "Ctrl+S"), TextInput "Symbol"
+(value BTCUSD, SetValue), Text "Ready", CheckBox "Show grid" (On, Toggle), TabList "Settings
+sections" > Tab General / Appearance / Alerts (Select, selected state), List "Watchlist" > ListItem
+BTCUSDT / ETHUSDT / SOLUSDT (Select, value), ComboBox "Timeframe" (1m, SetValue), disabled Button
+"Disabled action" (Invoke).`
+
+It prints `READY HWND=<decimal>`, then one `ACTION node=<id> action=<Invoke|Toggle|Select|SetValue|Focus> value=<text|->`
+line per polled request, applies the request to its state, pushes the updated tree and exits on
+`WM_CLOSE` or after `--seconds N` (default 20). `cargo run -p ochart-platform-windows --example
+uia_demo -- --seconds 60` keeps the window open for manual Inspect / Accessibility Insights /
+Narrator checks.
+
+Build and run the external check (from the repository root):
+
+```powershell
+cargo build -p ochart-platform-windows --example uia_demo --locked
+powershell -NoProfile -ExecutionPolicy Bypass -File crates\ochart-platform-windows\examples\uia_demo_verify.ps1
+```
+
+The script starts the demo, obtains the root with `[System.Windows.Automation.AutomationElement]::FromHandle($hwnd)`
+from the .NET `UIAutomationClient` assembly, enumerates all descendants with `FindAll(TreeScope.Descendants, TrueCondition)`,
+exercises Invoke (`Save`), Value (`Symbol`, `Timeframe`), Toggle (`Show grid`), SelectionItem
+(`Appearance` tab, `SOLUSDT` row) and `SetFocus` (`Symbol`), waits for the demo to apply the
+requests, re-queries state, checks 23 conditions and closes the window.
+
+Real output recorded on 2026-12-26 (Windows 10 Pro 22H2, Rust 1.100.1 x86_64-pc-windows-gnu):
+
+```text
+ROOT Name=[OChart UIA Demo] Type=[ControlType.Window] Rect=[550,274,820,560] Offscreen=False
+PASS: root exposes Window control type and title
+DESCENDANTS: 14
+  Name=[Save] Type=[ControlType.Button] Enabled=True Focusable=True Focused=True Offscreen=False
+  Name=[Symbol] Type=[ControlType.Edit] Enabled=True Focusable=True Focused=False Offscreen=False
+  Name=[Ready] Type=[ControlType.Text] Enabled=True Focusable=False Focused=False Offscreen=False
+  Name=[Show grid] Type=[ControlType.CheckBox] Enabled=True Focusable=True Focused=False Offscreen=False
+  Name=[Settings sections] Type=[ControlType.Tab] Enabled=True Focusable=False Focused=False Offscreen=False
+  Name=[General] Type=[ControlType.TabItem] Enabled=True Focusable=True Focused=False Offscreen=False
+  Name=[Appearance] Type=[ControlType.TabItem] Enabled=True Focusable=True Focused=False Offscreen=False
+  Name=[Alerts] Type=[ControlType.TabItem] Enabled=True Focusable=True Focused=False Offscreen=False
+  Name=[Watchlist] Type=[ControlType.List] Enabled=True Focusable=False Focused=False Offscreen=False
+  Name=[BTCUSDT] Type=[ControlType.ListItem] Enabled=True Focusable=True Focused=False Offscreen=False
+  Name=[ETHUSDT] Type=[ControlType.ListItem] Enabled=True Focusable=True Focused=False Offscreen=False
+  Name=[SOLUSDT] Type=[ControlType.ListItem] Enabled=True Focusable=True Focused=False Offscreen=False
+  Name=[Timeframe] Type=[ControlType.ComboBox] Enabled=True Focusable=True Focused=False Offscreen=False
+  Name=[Disabled action] Type=[ControlType.Button] Enabled=False Focusable=False Focused=False Offscreen=False
+PASS: 14 descendant nodes are reachable
+PASS: Save button found with Button control type
+PASS: Save exposes InvokePattern
+PASS: Symbol text input found with Edit control type
+PASS: Symbol exposes ValuePattern
+PASS: Symbol initial value is BTCUSD
+PASS: Show grid found with CheckBox control type
+PASS: Show grid starts On
+PASS: Appearance tab found with TabItem control type
+PASS: Appearance tab exposes SelectionItemPattern
+PASS: Appearance tab starts unselected
+PASS: SOLUSDT row found with ListItem control type
+PASS: SOLUSDT row starts unselected
+PASS: Timeframe found with ComboBox control type
+PASS: Disabled button reports IsEnabled = false
+PASS: SetValue delivered to the app and re-read as ETHUSDT
+PASS: SetFocus delivered to the app (Symbol reports focus)
+PASS: Toggle delivered (Show grid is Off)
+PASS: Tab Select delivered (Appearance selected)
+PASS: List Select delivered (SOLUSDT selected)
+PASS: ComboBox SetValue delivered (5m)
+PASS: Invoke delivered (status text is now Saved 1 time(s))
+--- DEMO STDOUT ---
+ACTION node=2 action=Focus value=-
+ACTION node=2 action=Invoke value=-
+ACTION node=3 action=Focus value=-
+ACTION node=3 action=SetValue value=ETHUSDT
+ACTION node=5 action=Focus value=-
+ACTION node=5 action=Toggle value=-
+ACTION node=8 action=Focus value=-
+ACTION node=8 action=Select value=-
+ACTION node=13 action=Focus value=-
+ACTION node=13 action=Select value=-
+ACTION node=14 action=Focus value=-
+ACTION node=14 action=SetValue value=5m
+ACTION node=3 action=Focus value=-
+EXIT actions=13 saves=1
+EXITCODE: 0
+FAILURES: 0
+```
+
+(The demo node ids: 2 Save, 3 Symbol, 5 Show grid, 8 Appearance tab, 13 SOLUSDT row, 14 Timeframe.
+UIA's managed clients call `SetFocus` before Invoke / Value.SetValue / Toggle / Select, which is why
+`Focus` requests appear next to each pattern call; the final `Focus` on node 3 comes from the
+explicit `SetFocus()`.)
+
+The focus, structure-changed and property-changed events are raised best-effort behind
+`UiaClientsAreListening()`; the managed client test exercises the read/pattern path and does not
+assert on event delivery.
+
+## 5. Wiring the bridge into the app (Phase B checklist)
+
+1. **Flatten the semantics tree.** Recursively walk `UiOutput::semantics` (`SemanticsNode`) and
+   emit one `UiaNode` per semantics node in depth-first pre-order:
+
+   | `ochart_ui::semantics` | `UiaNode` |
+   |---|---|
+   | `id` (`Id`) | `id = id.raw()` |
+   | parent node | `parent = Some(parent_id)` (`None` for the root) |
+   | `role` | `UiaRole` of the same name (`Group`, `Window`, `Dialog`, `Button`, `CheckBox`, `RadioButton`, `TabList`, `Tab`, `TextInput`, `ComboBox`, `List`, `ListItem`, `ToolTip`, `Text`, `Heading`, `Slider`, `ProgressBar`, `ToolBar`, `StatusBar`, `Splitter`, `Menu`, `MenuItem`, `Pane`) |
+   | `name` | `name` |
+   | `value` | `value` |
+   | `description` | `description` |
+   | `bounds` (physical client px) | `UiaRect { x: bounds.x, y: bounds.y, width: bounds.w, height: bounds.h }` |
+   | `state` `DISABLED` | `enabled = !state.contains(DISABLED)` |
+   | `state` `FOCUSABLE` / `FOCUSED` | `focusable` / `focused` |
+   | `state` `SELECTED` | `selected = Some(state.contains(SELECTED))` |
+   | `state` `CHECKED` / `MIXED` | `checked = Some(true)` / `None` when `MIXED`, else `Some(false)` |
+   | `actions` `Invoke` / `Toggle` / `Select` / `SetValue` | the matching `UiaAction` (`Focus` is implicit) |
+   | root node | `focused = Some(focused_id)` via `UiaTree::with_focused` (or let the node flags derive it in `UiaTree::new`) |
+
+   Other toolkit state flags (`EXPANDED`, `PRESSED`, `READONLY`, `REQUIRED`, `INVALID`, `BUSY`,
+   `MODAL`, live-region flags) and other actions (`Expand`, `Collapse`, `Increment`, `Decrement`,
+   `Scroll`, `ShowContextMenu`, `Realize`) are not projected yet; the existing vocabulary is
+   forward-compatible. A disabled node should keep its advertised actions; invoking them returns
+   `UIA_E_ELEMENTNOTENABLED` so screen readers can explain why nothing happened.
+2. **Attach once** after creating the window: `let bridge = UiaBridge::attach(window.raw_handle())?;`.
+   Keep the bridge alive as long as the window's UI loop runs; drop it before dropping the window
+   (or let `WM_NCDESTROY` clean the registry).
+3. **Push the tree when it changes** (after layout, scroll, splitter drag, DPI change, dialog
+   open/close, focus/selection/toggle/value changes). Projecting every frame is allowed but
+   wasteful; compare the flattened `UiaTree` with the previous one (or the semantics revision) and
+   call `bridge.update_tree(tree)` only when it differs. A validation error is a bug in the
+   projection, not something to ignore.
+4. **Poll actions on the UI thread** after `window.pump_events()` (and before rendering the next
+   frame). Each request names a semantics node id and an action; map it to the same command the
+   pointer/keyboard path uses, then let the normal state update recompute the semantics tree and
+   push it back:
+
+   | `UiaActionRequest` | App behaviour |
+   |---|---|
+   | `Invoke` | activate the control (button click, menu item, default action) |
+   | `Toggle` | flip checkbox / switch / toggle button |
+   | `Select` | select tab or list row (single selection) |
+   | `SetValue { value }` | replace the field text (validate and commit as if typed); the provider's `Value` already returns the new text after the next `update_tree` |
+   | `Focus` | move keyboard focus to that widget (restore/focus-trap rules still apply) |
+
+   Ignore requests whose node id is no longer present in the current tree (stale client action).
+
+```rust
+// Sketch of the app-side loop (apps/ochart owns the real widget lookup and command routing).
+let mut last_tree: Option<UiaTree> = None;
+// once, after WindowsWindow::create:
+let uia = UiaBridge::attach(window.raw_handle())?;
+loop {
+    let _events = window.pump_events();
+    // ... run commands, update UI state, rebuild the semantics tree ...
+    let projected = project_semantics(&ui.output().semantics); // UiaTree, validated by the bridge
+    if last_tree.as_ref() != Some(&projected) {
+        uia.update_tree(projected.clone())?;
+        last_tree = Some(projected);
+    }
+    for request in uia.poll_actions() {
+        if let Some(widget) = lookup_widget(request.node_id) {
+            dispatch_accessible_action(widget, request.action, request.value.as_deref());
+        }
+    }
+    // ... render ...
+}
+```
+
+## 6. Tests
+
+* `crates/ochart-platform/src/uia.rs`: 10 unit tests for rect validation/containment, role and
+  action names, builders, pattern-support rules, tree construction and focus normalisation,
+  validation errors (empty, duplicates, invalid bounds, missing parent, self parent, root count,
+  unreachable cycle, focus mismatches), navigation helpers, hit testing and action requests.
+* `crates/ochart-platform-windows/src/uia.rs`: 13 unit tests covering attach validation (zero,
+  bogus, duplicate, re-attach, window destroyed), tree replacement and rejection, every property
+  and control type, provider options and host provider, Invoke / Value / Toggle / SelectionItem
+  pattern calls and error codes (disabled, read-only, null input, overlong input capping, removed
+  action, removed node, destroyed window), QI/AddRef/Release edge cases, navigation in every
+  direction, FragmentRoot, GetFocus, ElementProviderFromPoint (node, nested tab, fallback), SetFocus,
+  RuntimeId stability and full 64-bit encoding, live provider reads after `update_tree`, and the
+  `WM_GETOBJECT` routing decision. Tests that create real windows share
+  `tests::window_test_lock()` so focus messages from one test's window cannot corrupt another
+  test's event-sequence assertions (existing window tests take the same lock).
+* External check: `examples/uia_demo_verify.ps1` (section 4).
+
+Recorded results (2026-12-26):
+
+```text
+cargo test -p ochart-platform -p ochart-platform-windows --locked
+  ochart-platform:         15 passed; 0 failed
+  ochart-platform-windows: 30 passed; 0 failed; 1 ignored (desktop notification, pre-existing)
+  doc-tests:               0 passed; 0 failed each
+```
+
+## 7. Limitations and follow-ups
+
+* **Patterns not implemented:** `IRangeValueProvider` (sliders, splitters, progress),
+  `IExpandCollapseProvider` (combo boxes, menus), `ISelectionProvider` on list/tab containers,
+  `IScrollProvider` / `IVirtualizedItemProvider`, `ITextProvider`, `IWindowProvider` (modal state,
+  transforms), `IValueProvider` on legacy spreadsheets, and MSAA (`IAccessible`). Sliders expose
+  only role and value text today; combo boxes expose a read-only or editable value, not a list of
+  options.
+* **No `AutomationId`, `ClassName`, `FrameworkId`, `LocalizedControlType`, `ProcessId`,
+  `AcceleratorKey`, `AccessKey` or `HeadingLevel` properties.** They return the reserved
+  "not supported" value; UIA falls back to its own defaults (for example a generic localized
+  control type). The test clients identify elements by Name and ControlType.
+* **No property-changed events, no live regions.** Only focus-changed and whole-subtree
+  structure-invalidated events are raised. Value/name/toggle/selection changes are visible to a
+  client that re-queries or uses cached accessors that fetch on demand; Narrator announcements
+  for live regions and value changes need `UiaRaiseAutomationPropertyChangedEvent` /
+  `UiaRaiseNotificationEvent` in a follow-up.
+* **Virtualization:** the app must include the realized rows/items in `UiaTree`; the bridge does
+  not realize virtualized items on demand. The Phase A watchlist already emits visible rows only.
+* **Single selection only:** `AddToSelection` and `RemoveFromSelection` return
+  `UIA_E_INVALIDOPERATION`. `SelectionContainer` returns the parent provider from the tree.
+* **Window support:** `UiaBridge::attach` works only with windows created by `WindowsWindow` /
+  `NativeWindow` (class `OChartWindow`), one bridge per window. It does not provide MSAA for
+  non-WindowsWindow handles.
+* **Bounds:** client bounds are converted to screen pixels with `ClientToScreen` at query time;
+  offscreen elements (empty bounds, hidden window, destroyed window) report a zero rectangle and
+  `IsOffscreen = true`. The bridge does not clip against monitor bounds or occluding windows.
+  The root node rectangle is whatever the app puts in the tree (normally the client area); the
+  non-client window frame/caption is not included.
+* **Input hardening:** `SetValue` reads at most 16,384 UTF-16 code units and converts lossily;
+  a null string returns `E_INVALIDARG`. All external strings are copied before returning to the
+  app; `UiaTree` validation rejects non-finite/negative bounds.
+* **Events depend on `UiaClientsAreListening()`** and are best-effort; failures are ignored.
+* **Docs elsewhere:** `docs/accessibility.md` (status section) and `docs/platform.md` still say the
+  UIA provider is not implemented; the lead should update them when this lands. `apps/ochart`
+  wiring is the remaining Phase B task (section 5).
