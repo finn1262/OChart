@@ -62,6 +62,7 @@ version = "0.0.0"
 name = "ochart-gfx-d3d11"
 version = "0.0.0"
 dependencies = [
+ "ochart-gfx",
  "windows",
 ]
 
@@ -87,6 +88,9 @@ dependencies = [
 [[package]]
 name = "ochart-render"
 version = "0.0.0"
+dependencies = [
+ "ochart-gfx",
+]
 
 [[package]]
 name = "ochart-replay"

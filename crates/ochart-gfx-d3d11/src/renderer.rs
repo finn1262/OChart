@@ -1,42 +1,32 @@
 //! Direct3D 11 spike renderer: instanced candles, grid, textured axis strips and recovery.
 
-use std::ffi::c_void;
 use std::fmt;
 use std::mem::size_of;
 
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
-    D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, D3D11_PRIMITIVE_TOPOLOGY_LINELIST,
-    D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+    D3D11_PRIMITIVE_TOPOLOGY_LINELIST, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_VERTEX_BUFFER,
-    D3D11_BUFFER_DESC, D3D11_COMPARISON_ALWAYS, D3D11_CPU_ACCESS_WRITE,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CULL_NONE, D3D11_FILL_SOLID,
-    D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_INPUT_ELEMENT_DESC, D3D11_INPUT_PER_INSTANCE_DATA,
-    D3D11_INPUT_PER_VERTEX_DATA, D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_QUERY_DESC, D3D11_QUERY_EVENT, D3D11_RASTERIZER_DESC, D3D11_SAMPLER_DESC,
-    D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_USAGE_IMMUTABLE, D3D11_VIEWPORT,
-    D3D11CreateDeviceAndSwapChain, ID3D11Buffer, ID3D11DepthStencilView, ID3D11Device,
-    ID3D11DeviceContext, ID3D11InputLayout, ID3D11PixelShader, ID3D11Query, ID3D11RasterizerState,
-    ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
-    ID3D11VertexShader,
+    D3D11_BUFFER_DESC, D3D11_COMPARISON_ALWAYS, D3D11_CPU_ACCESS_WRITE, D3D11_CULL_NONE,
+    D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_INPUT_ELEMENT_DESC,
+    D3D11_INPUT_PER_INSTANCE_DATA, D3D11_INPUT_PER_VERTEX_DATA, D3D11_MAP_WRITE_DISCARD,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_QUERY_DESC, D3D11_QUERY_EVENT, D3D11_RASTERIZER_DESC,
+    D3D11_SAMPLER_DESC, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_USAGE_IMMUTABLE, D3D11_VIEWPORT, ID3D11Buffer,
+    ID3D11DepthStencilView, ID3D11Device, ID3D11DeviceContext, ID3D11InputLayout,
+    ID3D11PixelShader, ID3D11Query, ID3D11RasterizerState, ID3D11RenderTargetView,
+    ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32_FLOAT,
-    DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_UNKNOWN, DXGI_MODE_DESC,
-    DXGI_MODE_SCALING_UNSPECIFIED, DXGI_MODE_SCANLINE_ORDER_UNSPECIFIED, DXGI_RATIONAL,
-    DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
-use windows::Win32::Graphics::Dxgi::{
-    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT, DXGI_SWAP_CHAIN_DESC,
-    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
-    IDXGIDevice, IDXGISwapChain,
-};
-use windows::core::{BOOL, HRESULT, Interface, PCSTR};
+use windows::Win32::Graphics::Dxgi::{DXGI_PRESENT, DXGI_SWAP_CHAIN_FLAG, IDXGISwapChain};
+use windows::core::{BOOL, HRESULT, PCSTR};
 
+use crate::device::{self, DeviceError};
 use crate::shader::{ShaderError, ShaderSet, compile_all};
 
 const BACKGROUND_COLOR: [f32; 4] = [0.070_588_24, 0.094_117_65, 0.125_490_2, 1.0];
@@ -316,17 +306,23 @@ impl Renderer {
         }
         validate_candles(&candles)?;
 
-        let (device, context, swap_chain, feature_level) =
-            create_device_and_swapchain(hwnd, width, height)?;
-        let render_target = Some(create_render_target(&device, &swap_chain)?);
+        let bundle =
+            device::create_device_and_swapchain(hwnd, width, height).map_err(map_device_error)?;
+        let device = bundle.device;
+        let context = bundle.context;
+        let swap_chain = bundle.swap_chain;
+        let feature_level = bundle.feature_level;
+        let render_target =
+            Some(device::create_render_target(&device, &swap_chain).map_err(map_device_error)?);
         let rasterizer = create_rasterizer(&device)?;
         let sampler = create_sampler(&device)?;
         let frame_query = create_event_query(&device)?;
 
         let shaders = compile_all()?;
         let backend = BackendInfo {
-            adapter: query_adapter_name(&device).unwrap_or_else(|_| "unknown adapter".to_owned()),
-            feature_level: feature_level_name(feature_level),
+            adapter: device::query_adapter_name(&device)
+                .unwrap_or_else(|_| "unknown adapter".to_owned()),
+            feature_level: device::feature_level_name(feature_level),
             shader_bytes: shaders.total_bytes(),
         };
         let candle_pipeline = create_candle_pipeline(&device, &shaders)?;
@@ -487,7 +483,8 @@ impl Renderer {
         if let Err(error) = result {
             return Err(self.map_dxgi_error(error));
         }
-        let render_target = create_render_target(&self.device, &self.swap_chain)?;
+        let render_target = device::create_render_target(&self.device, &self.swap_chain)
+            .map_err(map_device_error)?;
         self.render_target = Some(render_target);
         self.width = width;
         self.height = height;
@@ -665,7 +662,7 @@ impl Renderer {
             self.swap_chain
                 .Present(frame.sync_interval, DXGI_PRESENT(0))
         };
-        if present == DXGI_ERROR_DEVICE_REMOVED || present == DXGI_ERROR_DEVICE_RESET {
+        if device::is_device_lost_hresult(present) {
             return Err(self.device_lost_error(present));
         }
         if let Err(error) = present.ok() {
@@ -695,7 +692,7 @@ impl Renderer {
 
     fn map_dxgi_error(&self, error: windows::core::Error) -> GfxError {
         let code = error.code();
-        if code == DXGI_ERROR_DEVICE_REMOVED || code == DXGI_ERROR_DEVICE_RESET {
+        if device::is_device_lost_hresult(code) {
             self.device_lost_error(code)
         } else {
             GfxError::Windows(error)
@@ -703,16 +700,17 @@ impl Renderer {
     }
 
     fn device_lost_error(&self, operation: HRESULT) -> GfxError {
-        // SAFETY: GetDeviceRemovedReason is valid on any live device object and returns the
-        // reason HRESULT when the device has been removed.
-        let removed_reason = unsafe { self.device.GetDeviceRemovedReason() }
-            .err()
-            .map(|error| error.code().0)
-            .unwrap_or(0);
         GfxError::DeviceLost {
             operation_hresult: operation.0 as u32,
-            removed_reason,
+            removed_reason: device::device_removed_reason(&self.device),
         }
+    }
+}
+
+fn map_device_error(error: DeviceError) -> GfxError {
+    match error {
+        DeviceError::Windows(error) => GfxError::Windows(error),
+        DeviceError::Missing(what) => GfxError::MissingObject(what),
     }
 }
 
@@ -755,85 +753,6 @@ fn validate_ranges(frame: &FrameRequest<'_>) -> Result<(), GfxError> {
         ));
     }
     Ok(())
-}
-
-fn create_device_and_swapchain(
-    hwnd: isize,
-    width: u32,
-    height: u32,
-) -> Result<
-    (
-        ID3D11Device,
-        ID3D11DeviceContext,
-        IDXGISwapChain,
-        D3D_FEATURE_LEVEL,
-    ),
-    GfxError,
-> {
-    let swap_desc = DXGI_SWAP_CHAIN_DESC {
-        BufferDesc: DXGI_MODE_DESC {
-            Width: width,
-            Height: height,
-            RefreshRate: DXGI_RATIONAL {
-                Numerator: 60,
-                Denominator: 1,
-            },
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            ScanlineOrdering: DXGI_MODE_SCANLINE_ORDER_UNSPECIFIED,
-            Scaling: DXGI_MODE_SCALING_UNSPECIFIED,
-        },
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-        BufferCount: 2,
-        OutputWindow: HWND(hwnd as *mut c_void),
-        Windowed: true.into(),
-        SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-        Flags: 0,
-    };
-    let mut device: Option<ID3D11Device> = None;
-    let mut context: Option<ID3D11DeviceContext> = None;
-    let mut swap_chain: Option<IDXGISwapChain> = None;
-    let mut feature_level = D3D_FEATURE_LEVEL::default();
-
-    // SAFETY: The swap-chain description references the valid window handle; all out-pointers
-    // reference stack Options/D3D_FEATURE_LEVEL that are written synchronously on success.
-    unsafe {
-        D3D11CreateDeviceAndSwapChain(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
-            Default::default(),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
-            D3D11_SDK_VERSION,
-            Some(&swap_desc),
-            Some(&mut swap_chain),
-            Some(&mut device),
-            Some(&mut feature_level),
-            Some(&mut context),
-        )
-    }?;
-
-    Ok((
-        device.ok_or(GfxError::MissingObject("D3D11 device"))?,
-        context.ok_or(GfxError::MissingObject("D3D11 immediate context"))?,
-        swap_chain.ok_or(GfxError::MissingObject("DXGI swap chain"))?,
-        feature_level,
-    ))
-}
-
-fn create_render_target(
-    device: &ID3D11Device,
-    swap_chain: &IDXGISwapChain,
-) -> Result<ID3D11RenderTargetView, GfxError> {
-    // SAFETY: Buffer 0 of a render-target swap chain is a valid ID3D11Texture2D.
-    let back_buffer: ID3D11Texture2D = unsafe { swap_chain.GetBuffer(0) }?;
-    let mut view: Option<ID3D11RenderTargetView> = None;
-    // SAFETY: The back buffer is valid for the device and the out-pointer references a stack Option.
-    unsafe { device.CreateRenderTargetView(&back_buffer, None, Some(&mut view)) }?;
-    view.ok_or(GfxError::MissingObject("render target view"))
 }
 
 fn create_rasterizer(device: &ID3D11Device) -> Result<ID3D11RasterizerState, GfxError> {
@@ -1308,34 +1227,4 @@ fn draw_axis_texture(
         context.Draw(6, 0);
     }
     Ok(())
-}
-
-fn query_adapter_name(device: &ID3D11Device) -> Result<String, windows::core::Error> {
-    // SAFETY: Casting the device to its DXGI interface and querying the adapter is valid on a
-    // live D3D11 device; all returned COM objects are owned by this function.
-    unsafe {
-        let dxgi: IDXGIDevice = device.cast()?;
-        let adapter = dxgi.GetAdapter()?;
-        let desc = adapter.GetDesc()?;
-        let end = desc
-            .Description
-            .iter()
-            .position(|&code| code == 0)
-            .unwrap_or(desc.Description.len());
-        Ok(String::from_utf16_lossy(&desc.Description[..end]))
-    }
-}
-
-fn feature_level_name(feature_level: D3D_FEATURE_LEVEL) -> &'static str {
-    if feature_level == D3D_FEATURE_LEVEL_11_1 {
-        "11.1"
-    } else if feature_level == D3D_FEATURE_LEVEL_11_0 {
-        "11.0"
-    } else if feature_level == D3D_FEATURE_LEVEL_10_1 {
-        "10.1"
-    } else if feature_level == D3D_FEATURE_LEVEL_10_0 {
-        "10.0"
-    } else {
-        "unknown"
-    }
 }
