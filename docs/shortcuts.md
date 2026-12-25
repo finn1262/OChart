@@ -1,9 +1,10 @@
-# OChart keyboard shortcuts (Phase B1 app shell, studies, drawings, exports)
+# OChart keyboard shortcuts (Phase B2 app: shell, studies, drawings, exports, alerts, replay, live feeds)
 
-> Status: matches the Phase B1 desktop app (issue #23 part 2a). This file separates what the
+> Status: matches the Phase B2 desktop app (issue #23 part 2b). This file separates what the
 > `ochart-ui` toolkit implements for every widget from the commands the app registers in the
 > command registry (`ochart::commands::command_specs`), which are the commands shown in the
-> command palette (`Ctrl+K`). Update this file whenever a command spec changes.
+> command palette (`Ctrl+K`), and the context-sensitive replay keys handled by the app while
+> replay is active. Update this file whenever a command spec changes.
 
 ## Built into the UI toolkit (`ochart-ui`)
 
@@ -32,6 +33,7 @@ Every row below is a `CommandSpec` registered by the app and appears in the pale
 |---|---|---|
 | `Ctrl+O` | `app.import` | Open the Import data dialog. |
 | `Ctrl+Shift+E` | `app.export` | Open the Export and import dialog (PNG, CSV, workspace export/import). |
+| `Ctrl+Shift+A` | `app.alerts` | Open the Alerts dialog on the Rules tab (rule list, enable/edit/delete, re-arm). |
 | `Ctrl+,` | `app.settings` | Open Settings. |
 | `F1` | `app.about` | Open About OChart (version, licences, adapter notices, copy diagnostics). |
 | `Ctrl+S` | `app.save_snapshot` | Enqueue a workspace snapshot on the background persistence worker; the status strip shows `Autosave: Saving...` and **Workspace saved** appears when acknowledged. |
@@ -51,8 +53,41 @@ Other global commands without default shortcuts (reachable from the palette and 
 - `app.theme_dark`, `app.theme_light`, `app.theme_high_contrast`.
 - `app.layout_single`, `app.layout_vertical`, `app.layout_horizontal`, `app.layout_grid`
   (shortcuts in the table below).
-- `app.alerts` and `app.replay`: placeholders that open the Alerts notice or a Replay toast
-  (alert delivery and replay UI arrive in the Phase B2 update).
+- `app.notifications` **Notification center** (Alerts dialog, Notifications tab; marks entries
+  read); `alert.new` **Alerts: new rule...** (rule editor).
+- `app.replay` **Replay: start or play/pause** (opens the replay start dialog when inactive,
+  toggles play/pause when active); `replay.exit` **Replay: exit replay**;
+  `replay.toggle` **Replay: play/pause**; `replay.step` **Replay: step forward one bar**.
+
+## Alerts dialog keys
+
+| Key / widget | Action |
+|---|---|
+| `Ctrl+Shift+A` | Open Alerts (Rules tab). |
+| Tabs (`Rules`, `History`, `Notifications`) | Click a tab, or focus the tab strip and use `Left`/`Right`/`Home`/`End` + `Enter`/`Space` (toolkit tabs). Opening Notifications marks entries read. |
+| **New rule** | Open the rule editor modal (traps focus; `Esc` or **Cancel** closes and wipes the secret draft). |
+| Rule enable switch | `Space`/`Enter` toggles evaluation on/off; the baseline stays warm and crossings are logged as disabled, never triggered. |
+| **Edit** / **Delete** | Open the editor for that rule / delete the rule and prune its DPAPI secret blob when unused. |
+| **Re-arm** | Clear the `Once` exhaustion flag so the next crossing triggers again. |
+| **Clear history** / **Mark all read** / **Clear** | Empty the History log (rules and dedupe keys stay) / mark notification entries read / clear the in-app notification list. |
+| Alert toast **View** | Opens the Alerts dialog on the Notifications tab. |
+
+## Replay keys and controls
+
+| Key | Action |
+|---|---|
+| Top-bar **Replay** / `app.replay` | Inactive: open **Start replay** (pane active at start). Active: toggle play/pause. |
+| Start dialog | Mode dropdown (`First bar`, `Current last bar`, `Date, Unix ms or bar #`), date/bar input, **Start replay** (`Enter` in the input), **Cancel** (`Esc`). Invalid input shows an inline error and keeps the dialog open. |
+| Replay bar **Play/Pause** button / `Space` | Play or pause the elapsed-time scheduler. `Space` applies when no text field, dropdown, tab, slider, list or focused button consumes it (a focused button is activated by the toolkit instead). |
+| **Step forward** / `Right` | Reveal exactly one more bar (unless a text field, dropdown, tab, slider or list has focus). |
+| **Step back** / `Left` | Hide the cursor bar (never below the first bar). |
+| Speed dropdown / `Up` / `Down` | `1x`, `2x`, `5x`, `10x`, `50x` presets; one bar per second at 1x. Speed changes reveal due bars first and never skip or duplicate. |
+| **Jump** input + **Jump** | `YYYY-MM-DD` (UTC midnight), Unix epoch ms (10+ digits) or a 1-based bar number; clamped to the loaded series; invalid input shows a notice and leaves the cursor unchanged. `Enter` in the input jumps. |
+| **Exit replay** / `replay.exit` | Return to the live view, apply buffered live updates and clear the `REPLAY` chrome. |
+| Auto-pause / buffering | Playback pauses itself at the last bar. `BUFFERING` is shown (and the cursor held) whenever the cursor catches up with the currently available bars. |
+
+Replay keys only act while replay is active, no modal/palette/popup is open, and a drawing tool
+other than Select is not armed (an armed drawing tool keeps `Left`/`Right` etc. for the chart).
 
 ### Layout shortcuts
 
@@ -141,11 +176,16 @@ app.
 ## Text fields
 
 Text fields appear in: top-bar symbol search, Import dialog (file path, dataset name, six
-optional column-mapping fields), Export and import dialog (PNG/CSV/workspace paths), and the
-drawing text dialog. Their editing keys are the toolkit keys listed at the top. In the Import
-dialog the file path is the first focus stop, so the first `Esc` reverts that field and a
-second `Esc` closes the dialog. `Enter` in the top symbol search opens the first matching demo
-symbol; `Enter` in the import file path or dataset name runs the import.
+optional column-mapping fields), Export and import dialog (PNG/CSV/workspace paths), the
+drawing text dialog, the alert rule editor (trigger level, webhook URL, webhook signing
+secret), the replay start dialog (date/bar input) and the replay bar (jump input). Their
+editing keys are the toolkit keys listed at the top. In the Import dialog the file path is the
+first focus stop, so the first `Esc` reverts that field and a second `Esc` closes the dialog.
+`Enter` in the top symbol search opens the first matching symbol for the active venue; `Enter`
+in the import file path or dataset name runs the import; `Enter` in the replay start/jump
+inputs starts/jumps; `Enter` in the webhook URL or secret field does not save the rule
+(`Tab` to **Save rule** and press `Enter`/`Space`). The webhook secret never appears in
+semantics/history after saving; the draft is cleared when the editor closes.
 
 ## Numeric inputs
 
@@ -185,21 +225,23 @@ saved drawing or study records are skipped with a visible recovery notice and De
 
 ## Tab order and visible focus
 
-- `Tab` / `Shift+Tab` traverse the shell in build order: top bar (search, symbol, timeframe,
-  Indicator menu, Layout menu, Replay, Alerts, Studies, Export and import, command palette,
-  Settings), watchlist (candidate dropdown, Add, Remove, virtual list), the right tool rail
-  (9 tool buttons, MAG/HIDE/LOCK toggles, Undo, Redo, Delete), status strip (timezone dropdown,
-  Recovered button when present), and the open modal.
+- `Tab` / `Shift+Tab` traverse the shell in build order: top bar (search, Venue, Symbol,
+  Timeframe, Indicator menu, Layout menu, Replay, Alerts, Notification center, Studies, Export
+  and import, command palette, Settings), watchlist (candidate dropdown, Add, Remove, virtual
+  list), the right tool rail (9 tool buttons, MAG/HIDE/LOCK toggles, Undo, Redo, Delete), the
+  replay bar controls when replay is active (play/pause, step back, step forward, speed, jump
+  input, Jump, Exit replay), status strip (timezone dropdown, Recovered button when present),
+  and the open modal.
 - Keyboard focus draws the toolkit's dual focus ring; pointer focus shows the caret/selection in
   text fields. All core flows (import, export, workspace transfer, studies, drawings, layouts,
-  themes, snapshots) are reachable from the keyboard.
-- Top-bar **Replay**, **Alerts**, **Studies** and **Export and import** are icon buttons with
-  tooltips and accessible names (the top bar was compacted so it fits the minimum 1024 px window
-  width). `Ctrl+K` is shown in the palette tooltip instead of a permanent text hint.
+  themes, snapshots, alerts, replay, venue/symbol selection) are reachable from the keyboard.
+- Top-bar **Replay**, **Alerts**, **Notification center**, **Studies** and **Export and import**
+  are icon buttons with tooltips and accessible names. `Ctrl+K` is shown in the palette tooltip
+  instead of a permanent text hint.
+- Live venue selection is keyboard operable through the Venue dropdown (options: `DEMO` and the
+  seven wave-1 venue codes) and the Symbol dropdown filtered by the top-bar search field.
 
-## Reserved for Phase B2
+## Not yet implemented
 
-Not active in this build: `Ctrl+Shift+A` new alert, `Ctrl+Shift+R` replay entry, replay
-transport keys (`Space`, arrows, `Home`/`End`), live venue feed selection, keyboard chart
-crosshair navigation, and an in-app shortcuts screen. The Replay and Alerts controls remain
-explicit placeholders until the Phase B2 update.
+Keyboard chart crosshair navigation (arrow-key crosshair movement and re-anchoring) and an
+in-app shortcuts screen remain follow-ups; see [docs/accessibility.md](accessibility.md).

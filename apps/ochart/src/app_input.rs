@@ -44,6 +44,37 @@ impl App {
             match event {
                 InputEvent::KeyDown { key, modifiers, .. } => {
                     self.modifiers = *modifiers;
+                    if self.replay.is_active()
+                        && !overlay_open
+                        && !focus_uses_key(out, *key)
+                        && !drawing_tool_busy(&self.data.panes[self.data.active_index()])
+                    {
+                        match key {
+                            Key::Space => {
+                                self.replay_toggle();
+                                continue;
+                            }
+                            Key::Right => {
+                                self.replay_step_forward();
+                                continue;
+                            }
+                            Key::Left => {
+                                self.replay_step_back();
+                                continue;
+                            }
+                            Key::Up => {
+                                let next = self.replay.speed().next();
+                                self.replay_set_speed(next);
+                                continue;
+                            }
+                            Key::Down => {
+                                let previous = self.replay.speed().previous();
+                                self.replay_set_speed(previous);
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
                     if *key == Key::Escape && !overlay_open {
                         self.drawing_drag = None;
                         self.interaction_pane = None;
@@ -331,6 +362,14 @@ impl App {
             let mut list = pane.chart.build_display_list();
             let decimals = pane_decimals(pane);
             crate::studies::append_legend_to_list(&mut list, pane, catalog, decimals, &theme);
+            crate::alerts_ui::append_alert_lines(
+                &mut list,
+                &pane.config,
+                self.alerts.engine.rules(),
+                pane.chart.transform(0).as_ref(),
+                &theme,
+                decimals,
+            );
             lists[index] = Some(list);
         }
         let old_items = std::mem::take(&mut out.display_list.items);
@@ -380,6 +419,41 @@ fn drawing_drag_start(
         hit_test(drawing, &tf, point, DEFAULT_HIT_TOLERANCE)
             .map(|_| (drawing.id, false, multi_before.to_vec()))
     })
+}
+
+/// True when the focused toolkit widget consumes `key` itself (typing, dropdown/tab/list
+/// navigation, or Space/Enter activating the focused button/toggle). Replay shortcuts only
+/// apply to keys the focused widget leaves unconsumed.
+fn focus_uses_key(out: &UiOutput, key: Key) -> bool {
+    let Some(focused) = out.focused else {
+        return false;
+    };
+    let Some(root) = out.semantics_root() else {
+        return false;
+    };
+    let Some(node) = root.find(focused) else {
+        return false;
+    };
+    match node.role {
+        ochart_ui::Role::TextInput
+        | ochart_ui::Role::ComboBox
+        | ochart_ui::Role::TabList
+        | ochart_ui::Role::Tab
+        | ochart_ui::Role::Slider
+        | ochart_ui::Role::List
+        | ochart_ui::Role::ListItem
+        | ochart_ui::Role::Menu
+        | ochart_ui::Role::MenuItem => true,
+        ochart_ui::Role::Button | ochart_ui::Role::CheckBox | ochart_ui::Role::RadioButton => {
+            key == Key::Space || key == Key::Enter
+        }
+        _ => false,
+    }
+}
+
+/// True while a non-Select drawing tool is armed on the pane (so replay keys yield to it).
+fn drawing_tool_busy(pane: &PaneRuntime) -> bool {
+    pane.chart.drawing_tool != DrawingTool::Select
 }
 
 fn pane_decimals(pane: &PaneRuntime) -> u32 {

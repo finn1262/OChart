@@ -1,27 +1,45 @@
 # OChart user guide
 
 > **Status (2026-12-26, `0.1.0-beta.1` development branch):** this guide describes the native app
-> after **Phase B1** (issue #23 part 2a) on top of the merged engine, data, indicator, storage,
-> alert and replay crates. **Implemented and usable in this build:** the native Windows window
-> and Direct3D 11 shell, the offline demo workspace and chart, watchlist, 1/2/4-pane layouts,
-> timeframes, **studies** (add/remove/reorder any of the nine built-ins on the active pane,
-> descriptor-driven settings editor, overlay and own-pane plots, crosshair-aware legend,
-> background computation, optional deterministic compute swarm with diagnostics and a swarm vs
-> single comparison), **drawings** (all eight tools plus Select, data-space anchors persisted in
-> the workspace, move/resize handles, Ctrl multi-select, multi-drag, duplicate, copy/cut/paste,
-> lock/unlock, hide/show, z-order, text editing, magnet snapping, Shift 45° constraint, measure
-> stats, Fibonacci levels, 100+ step undo/redo), **imports** (CSV/JSON dialog with optional
-> column mapping, timestamp-unit override, duplicate policy, first-valid-rows preview and
-> validation report, saved `.ochb` datasets, and opening a dataset in the active pane as an
-> explicit offline `DATASET` source), **exports** (PNG of the active pane at 1x/2x with or
-> without drawings via the WIC `ImageCodec`, CSV of bars + study values, workspace JSON export
-> and Replace/Merge import with a confirmation modal), background persistence/autosave on a
-> worker thread, hidden-pane persistence, lossless high-contrast theme round trip, local-only
-> crash/error logs, Settings (including swarm and export defaults), command palette, About,
-> headless tests, CPU goldens and `ochart --smoke`. **Pending Phase B2:** alert delivery UI and
-> the app-side DPAPI-backed `SecretStore`, replay UI, live venue feeds, the Windows UI Automation
-> provider, keyboard chart crosshair navigation, an in-app shortcuts screen, per-drawing style
-> editing beyond the default colour/width, and arbitrary saved layouts beyond the four presets.
+> after **Phase B2** (issue #23 part 2b) on top of the merged engine, data, indicator, storage,
+> alert, replay, net and adapter crates. **Implemented and usable in this build:** the native
+> Windows window and Direct3D 11 shell; the offline demo workspace and chart; watchlist;
+> 1/2/4-pane layouts; timeframes; **studies** (add/remove/reorder any of the nine built-ins on
+> the active pane, descriptor-driven settings editor, overlay and own-pane plots,
+> crosshair-aware legend, background computation, optional deterministic compute swarm with
+> diagnostics and a swarm vs single comparison); **drawings** (all eight tools plus Select,
+> data-space anchors persisted in the workspace, move/resize handles, Ctrl multi-select,
+> multi-drag, duplicate, copy/cut/paste, lock/unlock, hide/show, z-order, text editing, magnet
+> snapping, Shift 45° constraint, measure stats, Fibonacci levels, 100+ step undo/redo);
+> **alerts** (rule editor with series picker, level, direction, once/every, missed-bar policy,
+> sound toggle, masked optional webhook URL + DPAPI-encrypted signing secret stored only under
+> `secrets/<id>.bin`; closed-bar-only evaluation across loaded panes; persisted dedupe state in
+> `workspace/alert-state.json` surviving restarts; Once exhaustion with Re-arm; redacted History
+> with webhook delivery attempts; session-only notification center, toast, native notification
+> and optional beep; alert level lines on charts; replay uses an ephemeral alert preview
+> sandbox only); **replay** (start at first/last bar, a date, Unix ms or bar number; play/pause,
+> step forward/back, 1x/2x/5x/10x/50x speeds, jump-to-date, buffering indicator, auto-pause at
+> end, explicit `REPLAY` chrome on the replayed pane only; charts, studies and sandbox alerts
+> only ever see bars up to the cursor; the replayed pane's source is locked until exit; live
+> updates buffer separately and apply on exit); **live feeds**
+> (DEMO plus the seven wave-1 keyless venues - Binance, Bybit, OKX, Coinbase, Kraken,
+> Hyperliquid, Deribit - with canonical symbols, background history fetch, WebSocket forming and
+> closed updates validated through `ochart-data`'s `SeriesStore`, reconnect with backoff and
+> resubscribe, and explicit per-pane `DEMO`/`CONNECTING`/`LIVE`/`RECONNECTING`/`STALE`/
+> `DELAYED`/`OFFLINE`/`ERROR` states, header **Retry** after `OFFLINE` reconnect exhaustion
+> (and same-source re-selection retries), with attribution/terms/rate-limit metadata in the
+> venue picker and About); **imports** (CSV/JSON dialog with optional column mapping, timestamp-unit
+> override, duplicate policy, first-valid-rows preview and validation report, saved `.ochb`
+> datasets, opening a dataset in the active pane as an explicit offline `DATASET` source);
+> **exports** (PNG of the active pane at 1x/2x with or without drawings via the WIC
+> `ImageCodec`, CSV of bars + study values, workspace JSON export and Replace/Merge import with
+> a confirmation modal); **Windows UI Automation** for the shell semantics tree (roles, names,
+> values, bounds, states, Invoke/Toggle/Select/SetValue/Focus dispatch); background
+> persistence/autosave on a worker thread; hidden-pane persistence; lossless high-contrast theme
+> round trip; local-only crash/error logs; Settings; command palette; About; headless tests, CPU
+> goldens and `ochart --smoke`. **Still open:** keyboard chart crosshair navigation, an in-app
+> shortcuts screen, per-drawing style editing beyond the default colour/width, arbitrary saved
+> layouts beyond the four presets and a manual 1-hour live soak ([docs/testing.md](testing.md)).
 > The implemented keyboard map lives in [docs/shortcuts.md](shortcuts.md).
 >
 > OChart is a local-first native charting workstation for Windows 10 and Windows 11 (x64). It
@@ -123,16 +141,21 @@ A clean open shows no recovery notice. Everything in the demo path works offline
 
 ### Top bar
 
-- **OChart** brand, **Symbol search** field, **Symbol** dropdown (filtered demo symbols) and
-  **Timeframe** dropdown (`1m`, `5m`, `15m`, `30m`, `1h`, `4h`, `1d`, `1w`) for the active
-  pane.
+- **OChart** brand, **Symbol search** field, **Venue** dropdown (`DEMO` or one of the seven
+  wave-1 keyless venues), **Symbol** dropdown (filtered demo symbols for `DEMO`, or the venue's
+  canonical default symbols for a live venue) and **Timeframe** dropdown (`1m`, `5m`, `15m`,
+  `30m`, `1h`, `4h`, `1d`, `1w`) for the active pane. The Venue tooltip shows the current
+  venue's attribution, terms, rate-limit summary and docs URL.
 - **Indicator** menu: lists the nine built-in studies with their placement (Overlay / Own pane);
   choosing one adds it to the active pane immediately.
 - **Layout** menu: single, 2 vertical, 2 horizontal, 4 grid with checkmarks and shortcut hints.
-- Icon buttons (with tooltips and accessible names): **Replay** and **Alerts** (placeholders for
-  the Phase B2 update), **Studies** (opens the Studies panel), **Export and import** (opens the
-  Export and import dialog), **Command palette** (`Ctrl+K`) and **Settings** (`Ctrl+,`). The top
-  bar is compacted so it fits the 1024 px minimum window width.
+- Icon buttons (with tooltips and accessible names): **Replay** (opens the replay start dialog,
+  or toggles play/pause while replay is active), **Alerts** (opens the Alerts dialog on the
+  Rules tab; its tooltip shows the rule count), **Notification center** (opens the Alerts dialog
+  on the Notifications tab; tooltip shows the unread count), **Studies** (opens the Studies
+  panel), **Export and import** (opens the Export and import dialog), **Command palette**
+  (`Ctrl+K`) and **Settings** (`Ctrl+,`). The top bar is compacted so it fits the 1366 px
+  window width; at the 1024 px minimum the search box and longest tooltips clip gracefully.
 
 ### Watchlist
 
@@ -146,9 +169,12 @@ A clean open shows no recovery notice. Everything in the demo path works offline
 ### Chart panes
 
 Each pane renders the engine display list: candles, volume lane, grid, price and time axes,
-last-price line and tag, study overlays/own-pane sub-plots, drawings, crosshair and selection
-handles. The pane header shows symbol, venue + timeframe, the OHLC + percent readout for the
-hovered bar (or last bar) and, when not `LIVE`, the feed state chip. The chart body also shows
+last-price line and tag, study overlays/own-pane sub-plots, drawings, alert level lines,
+crosshair and selection handles. The pane header shows symbol, venue + timeframe, the OHLC +
+percent readout for the hovered bar (or last bar), and the feed state chip: live-venue panes
+always show their own chip (`CONNECTING`, `LIVE`, `RECONNECTING`, `STALE`, `DELAYED`,
+`OFFLINE` or `ERROR`), demo/dataset panes show the status-strip state when it is not `LIVE`
+(for example `OFFLINE` for a dataset or `REPLAY` on the replayed pane). The chart body also shows
 a crosshair-aware **study legend** (top-left): one line per study with its plot values at the
 hovered bar, `--` during warmup/NaN, `calculating...` while computing and `error` if a study
 failed - stale values are never shown.
@@ -160,8 +186,11 @@ status strip chip shows `OFFLINE` (local cached bars, never live).
 
 Interactions: pointer move for the crosshair; wheel zooms time; `Ctrl`+wheel zooms the price
 axis; left-drag on empty plot pans with the Select tool; clicking a pane header or body
-activates it. `Ctrl+=` / `Ctrl+-` zoom and `Ctrl+0` resets the active pane. Chart panes are
-not UI Automation widgets in this build (pane headers, legend text and dialogs are).
+activates it. `Ctrl+=` / `Ctrl+-` zoom and `Ctrl+0` resets the active pane. The chart canvas
+itself is not a UI Automation element in this build; the shell semantics tree (top bar, venue
+and symbol dropdowns, watchlist rows, tool rail, status strip, dialogs, alerts tabs and rule
+controls) is projected to Windows UI Automation by the app window loop (see
+[docs/uia.md](uia.md)).
 
 ### Right tool rail
 
@@ -175,9 +204,11 @@ not UI Automation widgets in this build (pane headers, legend text and dialogs a
 ### Bottom status strip
 
 - **Feed chip:** six explicit states (`LIVE`, `RECONNECTING`, `STALE`, `DELAYED`, `OFFLINE`,
-  `REPLAY`), each with a distinct glyph, label, colour and description. The demo feed reports
-  `LIVE`; a pane showing a local dataset reports `OFFLINE`; the other states are wired in the
-  shell for the Phase B2 live feeds and replay.
+  `REPLAY`), each with a distinct glyph, label, colour and description, reflecting the active
+  pane's feed state. The demo feed reports `LIVE`; a local dataset pane reports `OFFLINE`; a
+  live venue pane reports `RECONNECTING`/`STALE`/`DELAYED`/`OFFLINE` from its own state
+  machine; replay forces `REPLAY` (with the cursor bar time in the delay slot) until it exits.
+  Degraded states are never shown as `LIVE`.
 - Active pane `VENUE SYMBOL TF` (or `DATASET name 1m`), study count, timezone dropdown (bundled
   IANA zones; view-only - stored timestamps always stay UTC epoch milliseconds), delay/last-bar
   text, clock, `Swarm: on/off`, autosave state (`Autosave: Saved` / `Saving...` / `Failed`),
@@ -186,18 +217,25 @@ not UI Automation widgets in this build (pane headers, legend text and dialogs a
 
 ## 4. Symbols, watchlists and timeframes
 
-- **Symbols:** the demo universe is the eight demo symbols above; picking one opens it in the
-  active pane and loads deterministic history on the background worker. Switching symbol,
+- **Symbols:** the demo universe is the eight demo symbols above; each live venue offers its
+  canonical default symbols (for example Binance `BTCUSDT`, `ETHUSDT`, `SOLUSDT`, ...; OKX
+  `BTC-USDT`, ...). Picking a symbol opens it in the active pane and loads its history on a
+  background worker (demo generator or live venue history fetch). Switching venue, symbol,
   timeframe, layout or watchlist membership is undoable (`Ctrl+Z`/`Ctrl+Y`; 200 edits
-  retained) and autosaved.
+  retained) and autosaved. Picking a demo symbol (search, symbol dropdown or watchlist row)
+  while a live venue is selected switches the pane back to `DEMO`.
 - **Timeframes:** `1m`, `5m`, `15m`, `30m`, `1h`, `4h`, `1d`, `1w` from the top-bar
-  dropdown. Stored timestamps are UTC epoch milliseconds. In this build the demo feed serves
-  closed history only (the demo generator has no continuous forming bar); a provisional forming
-  bar arrives with the Phase B2 live venue feeds.
-- **Venues (Phase B2):** wave-1 keyless venues (Binance, Bybit, OKX, Coinbase, Kraken,
-  Hyperliquid, Deribit) are merged in `ochart-adapters` and listed in About with terms class and
-  snapshot date, but are **not connected** in this build. See [docs/adapters.md](adapters.md) and
-  [docs/data-sources.md](data-sources.md).
+  dropdown. Stored timestamps are UTC epoch milliseconds. The demo feed serves closed history
+  only; live venue panes also render the venue's provisional forming bar until the closed bar
+  finalizes it exactly once.
+- **Venues:** the **Venue** dropdown selects `DEMO` (default, no network) or any of the seven
+  wave-1 keyless venues: **BINANCE**, **BYBIT**, **OKX**, **COINBASE**, **KRAKEN**,
+  **HYPERLIQUID**, **DERIBIT**. Switching venue picks that venue's first canonical symbol unless
+  the current symbol is already one of its defaults, fetches history on a background worker and
+  opens a live WebSocket stream. A timeframe a venue does not support is refused with a notice.
+  About lists each venue's terms class, terms snapshot date, attribution, rate-limit metadata
+  and docs URL; the Venue dropdown tooltip shows the same for the active venue. See section 10,
+  [docs/adapters.md](adapters.md) and [docs/data-sources.md](data-sources.md).
 
 ## 5. Navigating charts
 
@@ -325,22 +363,195 @@ The right-hand tool rail offers Select plus eight drawing tools: **Trend line**,
 - Drawings belong to the pane slot they were created on; multi-pane layouts show each pane's own
   drawing set. Per-drawing colour/width/style editors are a later addition.
 
-## 9. Alerts and webhooks (Phase B2)
+## 9. Alerts and webhooks
 
-The **Alerts** icon button still opens a placeholder dialog explaining that alert delivery
-arrives in the next Phase B2 update. The merged `ochart-alerts` engine, SSRF rules, signing,
-retries, redacted delivery log and the alert/webhook architecture are documented in
-[docs/alerts.md](alerts.md); the app-side rule editor, automatic closed-bar evaluation,
-notifications/beep and DPAPI-backed secret store wiring are **not implemented yet**. The
-Settings "Alert sound" and "Allow local/private webhook endpoints" switches are persisted but do
-not drive delivery in this build.
+The **Alerts** icon (or `Ctrl+Shift+A`, or palette **Alerts...**) opens the **Alerts** dialog
+with three tabs; **Notification center** (or the info icon) opens the Notifications tab
+directly. Everything works on closed bars only: a provisional forming bar can never trigger a
+rule.
 
-## 10. Replay (Phase B2)
+### Rules tab
 
-The Replay icon button shows an informational toast; replay playback, the replay bar,
-play/pause/step, speeds (1x/2x/5x/10x/50x), jump-to-date, buffering state and the `REPLAY`
-chrome are **not wired** in this build. The leak-free replay core is merged in `ochart-replay`
-([docs/engine.md](engine.md) section 9).
+- **New rule** opens the rule editor. Fields:
+  - **Series**: picker over the loaded pane series (active pane series is preselected).
+  - **Trigger level**: finite price number (defaults to the active pane's last close).
+  - **Direction**: `Crosses above`, `Crosses below` or `Crosses either way`. A bar that
+    closes exactly at the level is not a cross; starting at the level and closing beyond it is.
+  - **Trigger mode**: `Every crossing` or `Once`. A `Once` rule sets an exhausted flag after
+    its first trigger; the list then shows **Once triggered - re-arm to use again** and a
+    **Re-arm** button (re-arming keeps the baseline and dedupe history).
+  - **Missed bars**: `Ignore missed bars` (a gap of more than one timeframe interval skips the
+    crossing and logs "Missed bars skipped") or `Evaluate across missed bars` (the last known
+    close is compared with the new bar's close across the gap).
+  - **Play sound on trigger**: per-rule sound switch. The beep sounds only when this switch
+    **and** Settings > **Alert sound** are both on.
+  - **Webhook (optional)**: URL (http/https) and signing secret. The secret input is **masked**
+    while typing (the field only ever shows `•` mask bullets; the plaintext draft is never
+    placed in the text field, semantics/UIA `Value`, display list or `Debug` output - the
+    editor draft's `Debug` prints `<redacted>`). The secret is encrypted with Windows DPAPI
+    (current user) and written only as a blob under `%LOCALAPPDATA%\OChart\secrets\<id>.bin`;
+    it is never stored in the workspace, `alert-state.json` (only the opaque secret id is),
+    logs, notifications, toasts or error messages. Editing in the masked field (typing,
+    backspace, paste, select-all replace, UIA `SetValue`) updates the real draft; the draft is
+    cleared when the editor closes. When editing a rule, leave the secret blank to keep the
+    stored one. The URL is validated with the SSRF policy; loopback/private targets are accepted
+    only while Settings > **Allow local/private webhook endpoints** is on.
+- Each rule row has an enable switch, **Edit**, **Delete** and a status line: `Armed - waiting
+  for a closed-bar crossing`, `Armed - triggered N time(s)`, `Once triggered - re-arm to use
+  again` or `Disabled - baseline stays warm; crossings are logged, not triggered`.
+- **Evaluation:** every newly closed live bar of a pane series (live feeds, live demo updates,
+  buffered live bars applied on replay exit, or injected test updates) is evaluated against all
+  rules for that series in rule order. Rules do not evaluate historical bars on startup (when a
+  pane's history loads and *no* rule for its series has a baseline yet, the last closed bar is
+  evaluated once purely to warm the baseline; the first closed bar never triggers), so a restart
+  never re-fires old bars. Dedupe keys `(rule id, bar open time, condition)` are persisted, so a
+  duplicate closed bar after a restart is suppressed (logged as "Duplicate suppressed") and no
+  webhook is re-sent. Changing series, level or direction resets the baseline.
+- **Replay preview sandbox:** while replay is active, revealed bars are evaluated only in an
+  ephemeral sandbox copy of the rules (fresh baselines). The replay bar readout shows
+  `alerts preview only` and the Alerts dialog shows a replay notice. Sandbox previews never
+  mutate the real engine baselines, dedupe keys, History log or `alert-state.json`, and never
+  raise toasts, notifications, beeps or webhook deliveries. On **Exit replay**, live updates
+  that arrived while replaying (buffered closed bars) are applied and evaluated normally by the
+  production engine.
+- **Trigger effects:** an in-app toast with a **View** action, an entry in the notification
+  center, a native Windows notification (balloon/toast via `show_notification` on a helper
+  thread), the optional beep, and - when a webhook URL is configured - a signed POST queued to
+  the background `ochart-alert-webhook` worker. The UI thread never waits on network I/O.
+- **Chart level lines:** active-series rules draw a horizontal alert line in the main price pane
+  with an `ALERT <rule id> <price>` tag (muted line/tag colour, never the alert colour, when
+  disabled). Lines are drawn on every pane whose series matches a rule - including the replaying
+  pane (over the revealed slice) and other matching panes while replay runs elsewhere. The line
+  is display-only; change the level in the rule editor.
+
+### History tab
+
+Newest first: timestamp, rule id, series, crossing condition, outcome (`Triggered`,
+`Duplicate suppressed`, `Would have triggered (disabled)`, `Missed bars skipped`), bar close
+time, price, level and the **redacted** webhook delivery summary, for example
+`attempt 1: HTTP 500; attempt 2: delivered (HTTP 200)` or `blocked: ...`. Attempts never
+contain the URL, the secret or response bodies; **Clear history** empties the log only.
+
+### Notifications tab (notification center)
+
+Newest first entries with `Read`/`Unread` marker, title, time and message; opening the
+Notifications tab marks everything read (the unread count is shown in the top-bar tooltip).
+**Mark all read** and **Clear** act on the in-app list only (bounded to 200 entries). The
+notification center is **session-only** (in memory): entries are not persisted and are cleared
+when OChart exits. The persisted alert audit trail is the **History** tab.
+
+### Webhook delivery
+
+Requests are HTTP/1.1 `POST` with `Content-Type: application/json`, `X-OChart-Timestamp`
+(UTC epoch ms) and `X-OChart-Signature: sha256=<lowercase hex HMAC-SHA-256>` over the timestamp
+string bytes immediately followed by the raw body. Response: 2xx succeeds; 5xx/transport errors
+are retried up to 3 attempts with 500 ms exponential backoff (capped at 8 s); 3xx redirects are
+refused; 4xx and SSRF/secret blocks are final. Delivery runs on the background worker and is
+recorded back into the History log as it completes. See [docs/alerts.md](alerts.md) for the full
+signing and verification reference. Delivery is at-most-once across crashes and bounded-retry
+in-process.
+
+## 10. Replay and live feeds
+
+### Replay
+
+Click the **Replay** icon (or run **Replay: start or play/pause**) to open **Start replay** for
+the active pane:
+
+- **Start at**: `First bar` (first bar as cursor), `Current last bar` (paused at the end) or
+  `Date, Unix ms or bar #`. Starting replay requires the active pane to be loaded; if the pane
+  is still loading, empty or failed, **Start replay** is refused with an inline error and the
+  dialog stays open until the pane has bars.
+- The date/bar input accepts `YYYY-MM-DD` (UTC midnight; the first bar at or after that
+  instant), values of 10,000,000,000 or more as Unix epoch milliseconds, or smaller integers as
+  1-based bar numbers. Out-of-range values are clamped. Invalid text and **impossible calendar
+  dates** (for example `2026-02-31`, `2026-02-29` or `2026-04-31`) are rejected with an error;
+  leap days such as `2024-02-29` are accepted.
+
+While replay is active a **REPLAY bar** appears above the chart column:
+
+- **Play/Pause** button (or `Space`), **Step back** / **Step forward** buttons (`Left` /
+  `Right` arrows reveal/hide one bar), **speed** dropdown `1x`/`2x`/`5x`/`10x`/`50x`
+  (`Up`/`Down` arrows step the presets; one bar per second at 1x), a **jump** text input with
+  the same formats as above and **Jump**, the readout
+  `Bar <revealed> / <total> | <cursor time> | alerts preview only` and **Exit replay**.
+  **BUFFERING** appears next to `REPLAY` while the cursor has caught up with the currently
+  available bars. Impossible calendar dates in the jump input are rejected with a notice and
+  leave the cursor unchanged.
+- The scheduler is elapsed-time based: playback reveals bars from wall-clock time, so stalls
+  never skip or duplicate a bar, pausing stops immediately, and speed changes reveal due bars
+  first and continue from the same cursor. Reaching the last bar auto-pauses.
+- The replayed pane's chart and studies only ever see bars `..=cursor`; the cursor bar is
+  treated as closed and no forming bar is shown. Studies recompute for the revealed slice and
+  never display stale values. Alerts are evaluated only in the ephemeral preview sandbox
+  (see section 9): no notifications, beeps, webhooks or saved state changes. The status strip
+  shows `REPLAY` with the cursor time; the `REPLAY` chip appears only on the pane actually
+  replaying (never on other panes).
+- **Source changes are locked while replaying.** While the active pane is the one replaying,
+  the **Venue**, **Symbol** and **Timeframe** pickers are disabled, and the equivalent actions
+  (venue/symbol/timeframe change, watchlist row selection, opening an imported dataset) are
+  refused by the app with an **Exit replay first** notice. **Undo/Redo** and **workspace
+  import** end replay cleanly first (restoring the live series and applying any buffered live
+  updates), then apply their change. Late history/live results for a replaying pane are dropped,
+  so a replaying pane's chart can never receive the full live series mid-replay.
+- Live updates for the replayed pane (live feed bars or injected updates) are **buffered**
+  separately and never enter the replay view. **Exit replay** restores the full live series,
+  applies the buffered closed/forming updates in order (evaluating them with the production
+  alert engine), recomputes studies and returns the status strip to the pane's live feed state.
+- Drawings stay visible and unchanged during replay and after exit. Replay runs on one pane
+  (the active pane at start); selecting another pane during replay is allowed (its source
+  pickers remain usable) and the replay bar keeps controlling the original pane.
+
+### Live venue feeds
+
+Choose a venue in the top bar (or a venue's symbol in the Symbol dropdown) to switch the active
+pane from `DEMO` to that venue:
+
+- **History:** the pane shows a loading state while a named worker thread (`ochart-live-hist-<pane>`)
+  fetches bounded history from the venue's public REST endpoint and normalizes it through
+  `ochart-data`'s `SeriesStore`. History size is the demo bar count capped by the venue's
+  documented depth.
+- **Live stream:** once history is loaded a dedicated I/O thread (`ochart-live-ws-<pane>`)
+  opens the venue's public WebSocket candle stream, sends any subscribe frames, decodes each
+  text message with the adapter and posts validated bar updates to the UI thread. Forming
+  updates render as a provisional bar; a closed update for the same bucket replaces it exactly
+  once, duplicate/out-of-order/non-finite updates are rejected by `SeriesStore`, and each newly
+  closed bar updates studies and alerts. Malformed messages are ignored, counted and recorded as
+  the pane's last feed error (visible in the pane header tooltip) without breaking the stream.
+- **Reconnect and Retry:** when the socket drops or the venue closes it, the pane switches to
+  `RECONNECTING` and the thread reconnects with exponential backoff (base 250 ms, cap 5 s),
+  re-sending the subscription each time. After 5 consecutive failed attempts it reports
+  `OFFLINE` and stops; cached bars stay on the chart and are never shown as live. An `OFFLINE`
+  pane shows a **Retry** button in its header: Retry cancels any old feed work, resets the pane,
+  fetches history again, moves the chip to `CONNECTING` and resumes `LIVE` streaming once the
+  new WebSocket handshake succeeds. Re-selecting the same live venue (Venue dropdown), symbol
+  or timeframe on an `OFFLINE`/`ERROR` pane also retries it. All retries reload from history,
+  so recovered bars are normalized without duplicates or gaps.
+- **Explicit states:** each live pane has a state chip in its header and the active pane's state
+  drives the status strip:
+
+  | Chip | Meaning |
+  |---|---|
+  | `CONNECTING` | History loading or first WebSocket handshake in progress. |
+  | `LIVE` | Streaming; the latest bar is not significantly behind the app clock. |
+  | `RECONNECTING` | Connection lost or refused; backing off before the next attempt. |
+  | `STALE` | Connected but no valid live data for 30 seconds. A new message clears it. |
+  | `DELAYED` | Streaming, but the latest bar is more than 5 seconds behind the expected bucket end. |
+  | `OFFLINE` / `ERROR` | History fetch failed, reconnect attempts exhausted or the adapter is unavailable (for example a venue removed from the build). Press the pane body **Retry** (history/adapter failure) or the header **Retry** button (`OFFLINE` after reconnect exhaustion), re-select the same venue/symbol/timeframe, or pick another source. |
+
+- **Isolation and cancellation:** a failing venue affects only its own pane; other panes keep
+  streaming. Changing venue, symbol, timeframe or layout cancels that pane's history fetch and
+  WebSocket thread (cooperative cancel token checked during connect/read/backoff) and ignores
+  any late messages from the previous connection. Choosing `DEMO` cancels all live threads for
+  the pane and restores deterministic synthetic data.
+- **Terms and attribution:** live data comes directly from the venue's public keyless endpoints
+  with no API key and no OChart server. It is for your private local instance only; venue terms,
+  attribution and rate limits apply (About shows the attribution, terms class, terms snapshot
+  date and rate-limit summary per venue; the Venue picker tooltip shows them for the active
+  venue). Respect each venue's terms and do not redistribute the data.
+- **Limitations:** a 1-hour live soak test is a manual release check; the client does not send
+  venue-specific keepalive text (venue pings are answered by the WebSocket client), and live
+  feeds require network access, so the demo workspace and `--smoke` stay completely offline.
 
 ## 11. Importing data
 
@@ -434,7 +645,8 @@ background persistence worker, and **Done** or `Esc` closes the dialog:
 | Display timezone | Same list as the status-strip dropdown; applies to axes, legend/readouts and clock immediately (view-only). |
 | Magnet snap | Snaps drawing anchors and crosshair price to OHLC values (same as the rail `MAG` toggle). |
 | Reduce motion | Stops the toolkit's rotating busy spinner and disables motion. |
-| Alert sound / local/private webhook endpoints | Persisted toggles reserved for the Phase B2 alert delivery wiring. |
+| Alert sound | Master switch for the alert beep: a triggering rule beeps only when both its own **Play sound on trigger** switch and this setting are on. Native notifications always fire. |
+| Allow local/private webhook endpoints | Explicit opt-in for the webhook SSRF policy: when on, rule webhook URLs may target loopback/private/link-local addresses (for example a local test receiver); when off they are rejected in the editor and again before every delivery attempt. |
 | Compute swarm: concurrency (1-16 workers) and work budget (100-1,000,000 units) | Passed to `SwarmConfig` whenever studies run through the compute swarm or a comparison runs. |
 | Run studies with the compute swarm | Off: incremental `IndicatorRuntime` on the study worker. On: `ComputeSwarm` for study batches. Toggling immediately recomputes studies on loaded panes through the newly selected path. |
 | Export defaults: PNG at 2x resolution, PNG includes drawings | Initial values used by the Export and import dialog and the `export.png` command. |
@@ -448,6 +660,7 @@ The complete, verified map is in **[docs/shortcuts.md](shortcuts.md)**. Most use
 | `Ctrl+K` | Command palette (toolkit built-in; type to filter commands, `Up/Down`, `Enter` to run, `Esc` to close) |
 | `Ctrl+O` | Import data... |
 | `Ctrl+Shift+E` | Export and import dialog |
+| `Ctrl+Shift+A` | Open the Alerts dialog (rules tab) |
 | `Ctrl+,` | Open Settings |
 | `F1` | About OChart (version, licences, adapter notices, **Copy diagnostics**) |
 | `Ctrl+S` | Enqueue workspace snapshot (background worker; status strip shows Saving... then **Workspace saved**) |
@@ -460,11 +673,16 @@ The complete, verified map is in **[docs/shortcuts.md](shortcuts.md)**. Most use
 | `Delete` / `F2` / `Ctrl+L` | Delete drawing(s) / edit text drawing / lock-unlock selection |
 | `Ctrl+Shift+]` / `Ctrl+Shift+[` | Bring drawings to front / send to back |
 | `Esc` | Toolkit built-in: close palette/dropdown/menu/modal, revert a focused field first, or cancel a pending chart drawing preview and return to Select; never exits the app |
+| `Space` (replay active) | Play/pause replay (when focus is not on a control that consumes Space; a focused button is activated instead) |
+| `Left` / `Right` (replay active) | Step back / reveal one more bar (when no text field, dropdown, tab, slider or list has focus) |
+| `Up` / `Down` (replay active) | Next faster / slower replay speed (1x, 2x, 5x, 10x, 50x) |
 | `Alt+F4` / window close | Exit (pending changes flushed to a snapshot by the persistence worker) |
 
 Single-key character shortcuts are suppressed while a text or numeric field is focused; a modal
-suppresses global app shortcuts while open. Alerts/replay shortcuts remain reserved for Phase
-B2.
+suppresses global app shortcuts while open. Replay keys apply only while replay is active, no
+overlay is open and a drawing tool is not armed. Alerts commands are also in the command palette
+(**Alerts...**, **Notification center**, **Alerts: new rule...**). The UI Automation keyboard
+equivalent is described in [docs/accessibility.md](accessibility.md).
 
 ## 15. Where your data lives
 
@@ -474,6 +692,9 @@ B2.
 | `workspace\workspace.json.bak` | Previous good snapshot, rotated on every snapshot |
 | `workspace\journal.jsonl` | Append-only journal of saved documents since the snapshot; replayed on start |
 | `workspace\app-prefs.conf` | UI sidecar written atomically (temp file, `sync_all`, rename) by the persistence worker: `theme` (`dark`/`light`/`high_contrast`), reduced motion, alert sound, local webhook opt-in, swarm workers/budget, `study_swarm`, `export_scale_2x`, `export_include_drawings` and watchlist visibility |
+| `workspace\alert-state.json` | Authoritative alert state written atomically by the persistence worker beside the workspace: full rule definitions (including webhook URL and opaque secret id), per-rule baselines, `once_triggered` flags, persisted dedupe keys and the redacted History log (with delivery attempts). Never contains secret values. The workspace document `alerts` array holds a lossy mirror for schema compatibility |
+| `workspace\alert-state.json.corrupt` | Quarantined invalid alert state file; the app starts with no rules and shows a recovery warning |
+| `secrets\<id>.bin` | DPAPI-encrypted (current Windows user) webhook signing secret blobs referenced by `webhook_secret_id`. Remove a blob by deleting the rule that uses it; they are never written to the workspace, logs or exports |
 | `workspace\workspace.corrupt.<n>.json` | Quarantined corrupt files, preserved and never deleted |
 | `workspace\*.tmp` | Temporary files left by a crash; removed with a warning on next start |
 | `datasets\<name>.ochb` + `<name>.meta.json` | Imported datasets (checksummed columnar bars + metadata) |
@@ -481,14 +702,18 @@ B2.
 | `logs\errors.log` | Local non-fatal error lines (for example a GUI startup failure), sanitized |
 
 - **Saved:** theme, display timezone, magnet snap, watchlist symbols, active layout mode, active
-  pane, all four pane symbols/timeframes/dataset sources, studies with scalar settings, drawings
-  (time/price anchors, tool, colour/width, text, lock/visibility, z-order) and the sidecar
-  values listed above.
-- **Background persistence:** workspace saves (`save_document`), snapshots (`snapshot`) and
-  sidecar writes run on the dedicated `ochart-persist` worker thread through a channel; the UI
-  thread only enqueues requests and drains acknowledgements. Edits are autosaved after a 250 ms
-  debounce and snapshotted every 30 seconds while editing, on `Ctrl+S`, and on exit. The undo
-  stack retains 200 edits.
+  pane, all four pane symbols/venues/timeframes/dataset sources, studies with scalar settings,
+  drawings (time/price anchors, tool, colour/width, text, lock/visibility, z-order), alert rules
+  (workspace mirror) with the full alert state, dedupe keys, log and delivery attempts in
+  `alert-state.json`, and the sidecar values listed above. Webhook secrets live only in DPAPI
+  blobs under `secrets`.
+- **Background persistence:** workspace saves (`save_document`), snapshots (`snapshot`), the
+  alert-state sidecar and prefs writes run on the dedicated `ochart-persist` worker thread
+  through a channel; the UI thread only enqueues requests and drains acknowledgements. Edits and
+  alert state changes are autosaved after a 250 ms debounce and snapshotted every 30 seconds
+  while editing, on `Ctrl+S`, and on exit. Alert webhook deliveries run on the separate
+  `ochart-alert-webhook` worker; live history fetches on `ochart-live-hist-<pane>` and live
+  WebSocket streams on `ochart-live-ws-<pane>`. The undo stack retains 200 edits.
 - **Theme mapping:** Dark is stored as `dark` and Light as `light` in both the workspace
   document and the sidecar. High contrast is stored as `theme=high_contrast` in the sidecar and
   as `system` in the workspace document's `preferences.theme` (the remaining schema value,
@@ -519,16 +744,27 @@ B2.
 
 ## 16. Data sources, privacy and your responsibilities
 
-- **This build is offline:** the demo workspace and CSV/JSON import use only local synthetic
-  data; no network connection is made. Wave-1 keyless venue adapters (Binance, Bybit, OKX,
-  Coinbase, Kraken, Hyperliquid, Deribit) are merged in `ochart-adapters` and listed in About,
-  but are not connected in the shell yet; live feeds arrive with Phase B2.
-- **Keyless public feeds (Phase B2):** no API key, account or OChart server; connections will go
-  directly from your PC to public endpoints. Keyless does not mean licence-free: data is for
-  your private local use only, provider terms and attribution apply, and OChart does not
-  redistribute market data. Re-check [docs/data-sources.md](data-sources.md).
-- **Offline and explicit states:** the demo source, local datasets and CSV/JSON import work with
-  no network. A pane showing a local dataset is explicitly labelled `DATASET` and `OFFLINE`.
+- **Offline by default:** the demo workspace, CSV/JSON import, replay and `ochart --smoke` use
+  only local synthetic data and make **no network connection**. Network access happens only when
+  you explicitly (a) select one of the seven wave-1 keyless venues (Binance, Bybit, OKX,
+  Coinbase, Kraken, Hyperliquid, Deribit) for a pane, which opens a direct connection from your
+  PC to that venue's public REST and WebSocket endpoints, or (b) save an alert rule with a
+  webhook URL, which POSTs to that endpoint when the rule triggers.
+- **Keyless public feeds:** no API key, account or OChart server is involved; connections go
+  directly from your PC to the venue's public market-data endpoints. Keyless does not mean
+  licence-free: data is for your private local instance only, provider terms, attribution and
+  rate limits apply, and OChart does not redistribute market data or display it publicly. The
+  venue descriptor in About and the Venue picker records the attribution, terms class, terms
+  snapshot date (2026-12-25), docs URL and rate-limit summary; re-check
+  [docs/data-sources.md](data-sources.md) before relying on a venue.
+- **Webhooks:** outbound signed POSTs go only to URLs you configure on a rule and only when that
+  rule triggers. Loopback/private targets are blocked unless you enable Settings > **Allow
+  local/private webhook endpoints**; redirects are never followed; secrets come from DPAPI
+  blobs and are never logged or persisted in plaintext.
+- **Offline and explicit states:** the demo source, local datasets, CSV/JSON import, replay
+  setup and alert evaluation work with no network. A pane showing a local dataset is explicitly
+  labelled `DATASET` and `OFFLINE`; a live venue pane that loses its feed is labelled
+  `RECONNECTING`, `STALE`, `DELAYED` or `OFFLINE` and is never shown as `LIVE`.
 - **Privacy:** no telemetry, analytics, trackers, ads or automatic uploads. Crash and error logs
   stay on your PC under `%LOCALAPPDATA%\OChart\logs` and are never uploaded automatically.
   Exported workspace JSON files contain preference, study, drawing and rule definitions only -
@@ -542,7 +778,16 @@ B2.
 | Symptom | What to do |
 |---|---|
 | A study shows `error` in the legend | Open **Studies** > the row's status tooltip or **Diagnostics...** for the message. The compute swarm reports "work budget exhausted" when Settings' work budget is too small for the active pane's bars and study count; raise the budget or turn the compute swarm off. Invalid settings are rejected in the editor before they can be applied. |
-| Clicking **Replay** or **Alerts** shows a placeholder / notice | Expected in this build: alert delivery and replay UI are Phase B2. Their engine crates are merged and tested at crate level. |
+| An alert rule never triggers | Rules evaluate **closed** bars only; verify the rule is enabled, the series picker matches the pane (venue/symbol/timeframe), and remember the first closed bar after creating/restarting only sets the baseline. Check the **History** tab for "Missed bars skipped", "Duplicate suppressed" or disabled crossings, and check the rule status line (a `Once` rule needs **Re-arm** after triggering). |
+| Webhook delivery says `blocked` | The URL failed SSRF validation (for example loopback without the opt-in, a redirect, a non-http scheme) or no secret is stored for the rule. Enable Settings > **Allow local/private webhook endpoints** for local receivers, or edit the rule and re-enter the secret. `HTTP 5xx` and transport errors are retried up to 3 attempts and shown in History. |
+| No alert beep | The beep needs both the rule's **Play sound on trigger** switch and Settings > **Alert sound**. Native notifications, toasts and the notification center do not depend on either switch. |
+| A live pane shows `OFFLINE` / `ERROR` | The history fetch failed, five reconnect attempts were exhausted or the venue adapter is unavailable. For an `OFFLINE` pane after reconnect exhaustion, press the **Retry** button in the pane header (or re-select the same venue/symbol/timeframe) to refetch history and reconnect; for history/adapter errors read the detail under **Couldn't load <symbol>** and press the pane **Retry**, pick another venue/symbol, or switch back to `DEMO` (which works offline). |
+| A live pane shows `STALE` or `DELAYED` | `STALE`: no valid live data arrived for 30 s (it clears on the next message). `DELAYED`: the latest bar is more than 5 s behind the expected bucket end. Check your connection and the venue's status; cached bars stay visible and are not shown as live. |
+| Replay shows `BUFFERING` | Playback reached the currently available bars while more remain in the series. Resume once more data is available; nothing is skipped. |
+| Replay jump/start says the date is invalid | Use `YYYY-MM-DD` (UTC midnight), Unix epoch milliseconds (10+ digits) or a 1-based bar number. Out-of-range values clamp to the first/last bar; impossible calendar dates such as `2026-02-31` are rejected. |
+| A venue/symbol/timeframe/watchlist/dataset change is refused during replay | Exit replay first: the replayed pane's source is locked until replay ends so the cursor view cannot be corrupted. Undo/redo and workspace import end replay automatically before applying. |
+| Alerts do not fire notifications or webhooks while replaying | Expected: replay evaluates alerts only in a sandbox preview (`alerts preview only` in the replay bar; notice in the Alerts dialog). Exit replay and let live closed bars arrive (or buffered bars apply on exit) for real delivery and persisted history. |
+| Webhook secret is lost after copying the workspace folder | Secrets are DPAPI-encrypted per Windows user and stored separately under `%LOCALAPPDATA%\OChart\secrets`. Re-enter the secret on the rule to store a new protected blob. |
 | An exported PNG looks different from the window | PNG export uses the deterministic CPU reference rasterizer with the built-in bitmap font on the export worker, not DirectWrite; chart geometry, drawings and study plots match the active pane at the chosen scale. |
 | PNG/CSV export fails with "Enter an output ... path first" | Type a full path in the Export and import dialog (or use **Browse...** in the desktop window), then run the export again. |
 | Workspace import fails | The Export dialog shows `Failed: ...` with the validation/migration/size error; nothing was applied. Check that the file is a JSON workspace export (not a checksummed snapshot envelope). |
@@ -554,22 +799,34 @@ B2.
 | `Esc` does not close the window | By design: the toolkit uses `Esc` to close the palette/popup/modal or revert a focused field first, and the chart uses it to cancel a pending drawing. Close the window or press `Alt+F4`. |
 | OChart crashed | A local crash log is in `%LOCALAPPDATA%\OChart\logs\crash-*.log` (never uploaded automatically). Restart OChart; the workspace recovers from the last good snapshot/journal, and any quarantined corrupt file stays beside it. |
 
-## 18. Pending Phase B2 and follow-ups
+## 18. Follow-ups and known limitations
 
-- **Alerts and webhooks:** rule editor/panel, automatic closed-bar evaluation in the app, native
-  notifications/sound, webhook delivery with the DPAPI-backed `SecretStore`, redacted delivery
-  history, and an alert level line on charts.
-- **Replay UI:** replay bar, play/pause/step, speeds 1x/2x/5x/10x/50x, jump to date, buffering
-  state, `REPLAY` chrome, cursor-bounded bars for charts/studies/alerts.
-- **Live feeds:** connect the wave-1 keyless adapters, live/forming updates with closed-bar
-  replacement, backfill, explicit `RECONNECTING`/`STALE`/`DELAYED` states and per-pane errors;
-  wire append-closed-bar updates into studies (the incremental path is already in place).
-- **Studies/drawings follow-ups:** per-drawing colour/width/fill/text style editor UI, own-pane
-  title formatting (currently the engine renders the study instance id as the sub-plot title),
-  storing the full storage drawing style DTO fields, study visibility toggles in the panel.
+- **Alerts:** alert rules/state are app-local (`alert-state.json` + DPAPI secrets) and are
+  **not** transferred by **Export workspace** / workspace import; the workspace document keeps a
+  lossy alert mirror only. Alert level lines are display-only (edit the level in the rule
+  editor). Webhook delivery is at-most-once across crashes: a crash after a trigger but before
+  the background worker finishes loses that delivery; there is no persisted retry queue.
+- **Replay:** replay runs on the active pane only; the replay bar has no drag scrubber (use
+  jump/step/speed). Starting replay on a pane that is still loading is refused with an inline
+  error until the pane has bars. While replay is active the replayed pane's source is locked
+  (see section 10); replay alerts are sandbox previews only and are never persisted or
+  delivered.
+- **Live feeds:** a 1-hour live soak across venues is a manual release check (not automated in
+  CI); the client does not send venue keepalive text (venue pings are answered by the WebSocket
+  client); rate-limit budgets follow each adapter's descriptor. Live feeds were verified against
+  local mock HTTP/WebSocket servers in the automated suite; real-endpoint smoke runs are opt-in
+  and outside the gate.
+- **Studies/drawings follow-ups:** per-drawing colour/width/fill/text style editor UI,
+  own-pane title formatting (currently the engine renders the study instance id as the sub-plot
+  title), storing the full storage drawing style DTO fields, study visibility toggles in the
+  panel.
 - **Import/export follow-ups:** dataset metadata records in the exported workspace document,
   100k-row import progress reporting, and native DirectWrite text in exported PNGs.
-- **Accessibility:** Windows UI Automation provider bridge, keyboard chart crosshair navigation,
-  in-app shortcuts screen ([docs/accessibility.md](accessibility.md)).
-- **Verification:** clean Windows 10/11 VM installer/uninstall checks, UIA/Narrator checks,
-  release benchmark re-run ([docs/testing.md](testing.md)).
+- **Accessibility:** Windows UI Automation now covers the shell semantics tree (buttons, text
+  inputs, dropdowns, tabs, list items, toggles, dialogs, status text) with Invoke/Toggle/
+  Select/SetValue/Focus dispatch; the chart canvas itself, keyboard chart crosshair navigation
+  and an in-app shortcuts screen remain follow-ups ([docs/accessibility.md](accessibility.md)).
+- **Verification:** clean Windows 10/11 VM installer/uninstall checks, Narrator/UIA inspection
+  of the full app, a manual 1-hour live soak and the release benchmark re-run
+  ([docs/testing.md](testing.md)). Crash logs remain local-only under
+  `%LOCALAPPDATA%\OChart\logs` and are never uploaded automatically.

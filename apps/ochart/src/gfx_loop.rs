@@ -122,17 +122,17 @@ impl PlatformHooks for WindowsPlatformHooks {
 }
 
 fn open_app(workspace_dir: PathBuf, datasets_dir: PathBuf, clipboard: bool) -> Result<App, String> {
-    let mut options = AppOptions {
-        dirs: crate::state::AppDirs {
-            workspace_dir,
-            datasets_dir,
-        },
-        demo_bars: crate::state::DEFAULT_DEMO_BARS,
-        end_time_ms: crate::state::DEMO_END_TIME_MS,
-        work_hook: None,
-        platform: None,
-        clipboard: None,
+    let app_root = workspace_dir
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| workspace_dir.clone());
+    let mut options = AppOptions::headless(app_root);
+    options.dirs = crate::state::AppDirs {
+        workspace_dir,
+        datasets_dir,
     };
+    options.demo_bars = crate::state::DEFAULT_DEMO_BARS;
+    options.end_time_ms = crate::state::DEMO_END_TIME_MS;
     if clipboard {
         options = options.with_clipboard(Box::new(WindowsClipboard::new()));
     }
@@ -192,6 +192,15 @@ pub fn run_gui() -> Result<(), String> {
     let mut dpi = window.dpi_scale();
     let mut backend = D3d11Backend::new(window.raw_handle(), width.max(1), height.max(1), true)
         .map_err(|error| format!("Direct3D 11 initialization failed: {error}"))?;
+    // UI Automation provider bridge: declared after `window` so it is dropped before the window
+    // (docs/uia.md section 5 lifetime order).
+    let uia_bridge = match ochart_platform_windows::UiaBridge::attach(window.raw_handle()) {
+        Ok(bridge) => Some(bridge),
+        Err(error) => {
+            crate::crashlog::record_error_default("uia", &format!("attach failed: {error}"));
+            None
+        }
+    };
     let mut text = AppTextRasterizer::new();
     let mut renderer = Renderer::new();
     app.set_viewport(width.max(1), height.max(1), dpi);
@@ -199,6 +208,11 @@ pub fn run_gui() -> Result<(), String> {
     let mut last_dpi = dpi;
     let result = loop {
         let events: Vec<InputEvent> = window.pump_events();
+        if let Some(bridge) = &uia_bridge {
+            for request in bridge.poll_actions() {
+                app.dispatch_uia_request(request);
+            }
+        }
         let quit = events
             .iter()
             .any(|event| matches!(event, InputEvent::CloseRequested));
@@ -230,6 +244,11 @@ pub fn run_gui() -> Result<(), String> {
         }
         let now = clock.now_ms();
         let output = app.frame(&events, now, &mut text);
+        if let Some(tree) = app.take_uia_update()
+            && let Some(bridge) = &uia_bridge
+        {
+            let _ = bridge.update_tree(tree);
+        }
         let draw = {
             let mut bridge = RenderTextBridge::new(BorrowedTextRasterizer::new(&mut text));
             renderer.build_frame(
@@ -360,6 +379,8 @@ fn run_smoke_inner(
     let mut backend =
         D3d11Backend::new(window.raw_handle(), actual_w.max(1), actual_h.max(1), true)
             .map_err(|error| format!("Direct3D 11 initialization failed: {error}"))?;
+    // Attached for the window lifetime; dropped before `window` (reverse declaration order).
+    let uia_bridge = ochart_platform_windows::UiaBridge::attach(window.raw_handle()).ok();
     let mut text = AppTextRasterizer::new();
     let mut renderer = Renderer::new();
     app.set_viewport(actual_w.max(1), actual_h.max(1), window.dpi_scale());
@@ -368,6 +389,11 @@ fn run_smoke_inner(
     let mut loaded_frames = 0usize;
     loop {
         let events = window.pump_events();
+        if let Some(bridge) = &uia_bridge {
+            for request in bridge.poll_actions() {
+                app.dispatch_uia_request(request);
+            }
+        }
         if events
             .iter()
             .any(|event| matches!(event, InputEvent::CloseRequested))
@@ -400,6 +426,11 @@ fn run_smoke_inner(
         }
         let now = clock.now_ms();
         let output = app.frame(&events, now, &mut text);
+        if let Some(tree) = app.take_uia_update()
+            && let Some(bridge) = &uia_bridge
+        {
+            let _ = bridge.update_tree(tree);
+        }
         let frame_w = output.size.0.max(1);
         let frame_h = output.size.1.max(1);
         let draw = {
@@ -451,6 +482,7 @@ fn run_smoke_inner(
             std::thread::sleep(Duration::from_millis(3));
         }
     }
+    drop(uia_bridge);
     app.shutdown();
     Ok(SmokeReport {
         frames: target,

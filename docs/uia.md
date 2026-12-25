@@ -1,10 +1,12 @@
 # UI Automation provider bridge (issue #47)
 
-Status: **implemented and verified in the platform crates** (2026-12-26). `ochart-platform` defines the
-OS-agnostic accessibility tree contract and `ochart-platform-windows` projects it to Windows UI
-Automation through a server-side COM provider attached to a `WindowsWindow`. The bridge is **not yet
-wired into `apps/ochart`**: the app workstream still has to flatten its `ochart-ui` semantics tree
-into a `UiaTree`, push it on change and execute returned action requests (section 5).
+Status: **implemented end to end** (2026-12-26). `ochart-platform` defines the OS-agnostic
+accessibility tree contract, `ochart-platform-windows` projects it to Windows UI Automation
+through a server-side COM provider attached to a `WindowsWindow`, and `apps/ochart` now wires
+it into the real window loop: the shell semantics tree is flattened into a `UiaTree`
+(`apps/ochart/src/uia_app.rs`), pushed on change, and polled `UiaActionRequest` values are
+dispatched to the same handlers as pointer/keyboard input (`App::dispatch_uia_request`), with the
+bridge attached in `apps/ochart/src/gfx_loop.rs` (section 5).
 
 | Crate / file | Role |
 |---|---|
@@ -424,7 +426,7 @@ The focus, structure-changed and property-changed events are raised best-effort 
 `UiaClientsAreListening()`; the managed client test exercises the read/pattern path and does not
 assert on event delivery.
 
-## 5. Wiring the bridge into the app (Phase B checklist)
+## 5. Wiring the bridge into the app (implemented in `apps/ochart`)
 
 1. **Flatten the semantics tree.** Recursively walk `UiOutput::semantics` (`SemanticsNode`) and
    emit one `UiaNode` per semantics node in depth-first pre-order:
@@ -473,27 +475,44 @@ assert on event delivery.
 
    Ignore requests whose node id is no longer present in the current tree (stale client action).
 
+### 5.1 App implementation (2026-12-26)
+
+| Piece | Where | Behaviour |
+|---|---|---|
+| Projection | `apps/ochart/src/uia_app.rs` (`project_semantics`, `project_output`) | Depth-first pre-order flatten of `UiOutput::semantics` into one `UiaNode` per `SemanticsNode` with `id = Id::raw()`, parent ids, role map, name, value, description, sanitized physical-client bounds, `enabled = !DISABLED`, `focusable`, `focused`, `selected = Some(SELECTED)`, tri-state `checked` on checkbox/radio roles (`MIXED` -> indeterminate), and actions mapped from `Invoke/Toggle/Select/SetValue`. The tree is validated with `UiaTree::validate`; multiple roots would be wrapped in a synthetic Window root. The webhook secret field is a masked input: its `value`/`SemanticsNode.value` contains only `•` mask bullets while editing (the plaintext draft never reaches the display list, semantics or UIA `Value`; `AlertEditorState`'s `Debug` redacts it). |
+| Per-frame refresh | `App::frame_inner` | Projects the rendered frame into `App::last_uia_tree`. `App::take_uia_update()` returns the tree only when it differs from the last one handed to the bridge, so the window loop pushes on change (focus, selection, dialogs, text, layout, DPI). |
+| Attach and lifetime | `apps/ochart/src/gfx_loop.rs` (`run_gui`, `run_smoke_inner`) | `UiaBridge::attach(window.raw_handle())` right after window creation; the bridge is declared after `window` so it is dropped before the window (and explicitly dropped before `app.shutdown()` in smoke). An attach failure is recorded in the local error log and the app keeps running without UIA. |
+| Poll and dispatch | `gfx_loop.rs` loop + `App::dispatch_uia_request` | Each iteration polls `bridge.poll_actions()` after `pump_events()` and dispatches into the app before the next frame: `Invoke` -> `UiAction::Clicked`; `Toggle` -> `UiAction::Toggled` with the inverted `checked` state; `SetValue` -> `UiAction::TextChanged` (rejected on disabled/read-only nodes); `Select` -> `UiAction::TabSelected` for the Alerts tab strip (parent `TabList`, index in document order) or `UiAction::ListSelected` for watchlist list rows (virtual-list row index resolved from the `item#N` child id by an allocation-free FNV-1a scan capped at the watchlist length and stopping at the first match, so rows beyond 5000 still resolve and no per-row strings are allocated); other lists return `false`. `Focus` -> queued focus request. Stale/unknown/disabled/unsupported requests return `false` without side effects. |
+| Focus requests | `App::run_pending_uia_focus` | The toolkit has no public focus setter, so a `Focus` request from UIA is fulfilled at the start of the next `App::frame` by cycling the toolkit's own focus order with synthetic `Tab` keys (bounded to 256 steps) until the target widget holds focus; modal focus traps apply automatically. If the target is unreachable the cycle stops on the first repeated focus. |
+| Headless testability | `apps/ochart/tests/uia_flows.rs` | Projects frames headlessly, dispatches requests through `App::dispatch_uia_request` and asserts state + re-projected semantics (no window required). |
+
 ```rust
-// Sketch of the app-side loop (apps/ochart owns the real widget lookup and command routing).
-let mut last_tree: Option<UiaTree> = None;
-// once, after WindowsWindow::create:
-let uia = UiaBridge::attach(window.raw_handle())?;
+// Equivalent of the window loop now implemented in gfx_loop.rs.
+let uia = UiaBridge::attach(window.raw_handle()); // declared after `window` (dropped first)
 loop {
-    let _events = window.pump_events();
-    // ... run commands, update UI state, rebuild the semantics tree ...
-    let projected = project_semantics(&ui.output().semantics); // UiaTree, validated by the bridge
-    if last_tree.as_ref() != Some(&projected) {
-        uia.update_tree(projected.clone())?;
-        last_tree = Some(projected);
-    }
-    for request in uia.poll_actions() {
-        if let Some(widget) = lookup_widget(request.node_id) {
-            dispatch_accessible_action(widget, request.action, request.value.as_deref());
+    let events = window.pump_events();
+    if let Some(bridge) = &uia {
+        for request in bridge.poll_actions() {
+            app.dispatch_uia_request(request); // Invoke/Toggle/Select/SetValue/Focus
         }
     }
-    // ... render ...
+    let output = app.frame(&events, now, &mut text);
+    if let Some(tree) = app.take_uia_update()
+        && let Some(bridge) = &uia
+    {
+        bridge.update_tree(tree)?;
+    }
+    render(&output);
 }
 ```
+
+**Opt-in manual check:** the provider itself is verified externally by the platform crate demo
+(section 4). For the full app, run `cargo run --release -p ochart` and inspect the window with
+Accessibility Insights for Windows or Narrator (names/roles of the top bar, watchlist rows,
+Settings and Alerts controls; Invoke a button, toggle Alert sound, SetValue on the symbol
+search, Select a watchlist row or the Alerts History tab, Focus a control). This manual pass is
+also part of the release checklist in [docs/testing.md](testing.md); the headless dispatch tests
+cover the same code paths in CI.
 
 ## 6. Tests
 
@@ -519,6 +538,14 @@ loop {
   `tests::window_test_lock()` so focus messages from one test's window cannot corrupt another
   test's event-sequence assertions (existing window tests take the same lock).
 * External check: `examples/uia_demo_verify.ps1` (section 4).
+* App wiring (`apps/ochart/tests/uia_flows.rs`, 5 tests): semantics -> `UiaTree` projection
+  (roles, names, values, bounds in physical pixels, states, actions, one node per semantics node,
+  `take_uia_update` dedupe, disabled buttons keep actions), `Invoke` on top-bar and dialog
+  buttons (Settings, Alerts, New rule, Save), `SetValue` on the symbol search and alert level
+  draft, `Toggle` on Settings switches (magnet, sound), `Select` on the Alerts tab strip
+  (Rules/History/Notifications) and a watchlist row (switches the active pane's symbol),
+  `Focus` on shell and modal widgets, and rejection of stale/disabled/unsupported requests.
+  Run with `cargo test -p ochart --test uia_flows --locked`.
 
 Recorded results (2026-12-26):
 
@@ -563,7 +590,12 @@ cargo test -p ochart-platform -p ochart-platform-windows --locked
   a null string returns `E_INVALIDARG`. All external strings are copied before returning to the
   app; `UiaTree` validation rejects non-finite/negative bounds.
 * **Events depend on `UiaClientsAreListening()`** and are best-effort; failures are ignored.
-* **Docs:** `docs/accessibility.md` and `docs/platform.md` were updated in this change to describe
-  the bridge as implemented in the platform crates and to point here; wiring `apps/ochart`'s
-  semantics tree into the bridge remains the Phase B task (#23, section 5). The workspace-root
-  `index.md` registry rows for the new files are local-only and maintained by the lead at landing.
+* **Docs:** `docs/accessibility.md` and `docs/platform.md` describe the bridge as implemented in
+  the platform crates and point here; `docs/user-guide.md`, `docs/accessibility.md` and
+  `docs/testing.md` record the app-side wiring (section 5.1). The workspace-root `index.md`
+  registry rows for the new files are local-only and maintained by the lead at landing.
+* **App-side projection gaps:** the toolkit semantics tree is projected per frame, so the UIA
+  tree only contains controls that are currently realized (virtualized watchlist rows that are
+  scrolled out do not exist as nodes; virtual-list selection resolves `item#N` ids). The chart
+  canvas, crosshair and drawings are still not UI Automation elements, and keyboard chart
+  crosshair navigation remains a follow-up.

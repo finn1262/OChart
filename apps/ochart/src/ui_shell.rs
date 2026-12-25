@@ -2,6 +2,7 @@
 //! banner, status strip and toasts. Built entirely from `ochart-ui` widgets plus small custom
 //! vector icons.
 
+use ochart_alerts::AlertEngine;
 use ochart_core::Timeframe;
 use ochart_core::civil::TimeZone;
 use ochart_core::format::{decimals_for_range, format_price, format_time_short};
@@ -14,10 +15,15 @@ use ochart_ui::{
 };
 
 use crate::ids;
+use crate::replay_ui::ReplayController;
 use crate::state::{
-    APP_NAME, AppData, BUILTIN_STUDIES, DEMO_SYMBOLS, FeedState, LayoutMode, NOTICE_BANNER_HEIGHT,
-    PANE_HEADER_HEIGHT, PaneLoadState, PaneRuntime, STATUS_STRIP_HEIGHT, TOP_BAR_HEIGHT,
+    APP_NAME, AppData, BUILTIN_STUDIES, DEMO_SYMBOLS, DEMO_VENUE, FeedState, LayoutMode,
+    NOTICE_BANNER_HEIGHT, PANE_HEADER_HEIGHT, PaneFeedState, PaneLoadState, PaneRuntime,
+    STATUS_STRIP_HEIGHT, TOP_BAR_HEIGHT, VenueInfo,
 };
+
+/// Height of the replay control bar shown below the top bar while replay is active.
+pub(crate) const REPLAY_BAR_HEIGHT: f32 = 36.0;
 
 /// Marker fill color identifying the chart body placeholder of pane `index`.
 pub(crate) fn marker_color(index: usize) -> Color {
@@ -41,6 +47,59 @@ pub(crate) fn filtered_symbols(query: &str) -> Vec<&'static str> {
         .copied()
         .filter(|symbol| needle.is_empty() || symbol.to_ascii_lowercase().contains(&needle))
         .collect()
+}
+
+/// Symbols offered by the symbol dropdown for `venue` (`DEMO` symbols or the venue's canonical
+/// default symbols), filtered by a case-insensitive substring of `query`.
+pub(crate) fn filter_symbols_for_venue(
+    catalog: &[VenueInfo],
+    venue: &str,
+    query: &str,
+) -> Vec<String> {
+    let needle = query.trim().to_ascii_lowercase();
+    let _ = DEMO_SYMBOLS;
+    if venue.eq_ignore_ascii_case(DEMO_VENUE)
+        || venue.eq_ignore_ascii_case(crate::state::DATASET_VENUE)
+    {
+        return filtered_symbols(query)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+    }
+    match crate::live_feed::venue_for(catalog, venue) {
+        Some(info) => info
+            .symbols
+            .iter()
+            .filter(|symbol| needle.is_empty() || symbol.to_ascii_lowercase().contains(&needle))
+            .cloned()
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+/// Symbol matches for the active pane's venue and the current search text.
+pub(crate) fn filtered_symbols_for(data: &AppData, query: &str) -> Vec<String> {
+    let venue = &data.panes[data.active_index()].config.venue;
+    filter_symbols_for_venue(&data.venue_catalog, venue, query)
+}
+
+/// Tooltip text summarizing venue attribution, terms and rate limits for the picker.
+fn venue_tooltip(catalog: &[VenueInfo], venue: &str) -> String {
+    if venue.eq_ignore_ascii_case(DEMO_VENUE) {
+        return String::from("DEMO: deterministic synthetic bars, no network access");
+    }
+    match crate::live_feed::venue_for(catalog, venue) {
+        Some(info) => format!(
+            "{}: {} | terms {} (snapshot {}) | rate limit {} | {}",
+            info.display_name,
+            info.attribution,
+            info.terms_class,
+            info.terms_snapshot,
+            info.rate_limit,
+            info.docs_url
+        ),
+        None => format!("{venue}: no metadata"),
+    }
 }
 
 /// Formats a possibly negative zero percent with an explicit sign.
@@ -134,12 +193,11 @@ fn format_clock(now_ms: i64, timezone: &str) -> String {
     tz.format(now_ms, "%H:%M:%S")
 }
 
-fn delay_text(data: &AppData) -> String {
+fn delay_text(data: &AppData, replay: &ReplayController) -> String {
     let tz = TimeZone::bundled(&data.settings.timezone).unwrap_or_else(TimeZone::utc);
-    let last_bar = data.panes[data.active_index()]
-        .bars
-        .last()
-        .map(|bar| bar.time());
+    let active = data.active_index();
+    let pane_bars = &data.panes[active].bars;
+    let last_bar = pane_bars.last().map(|bar| bar.time());
     match data.feed_state {
         FeedState::Live => String::from("Delay 0.0s"),
         FeedState::Delayed => String::from("Delay 0.8s"),
@@ -148,10 +206,21 @@ fn delay_text(data: &AppData) -> String {
             Some(time) => format!("Last bar {}", format_time_short(time, tz)),
             None => String::from("No cached bars"),
         },
-        FeedState::Replay => match last_bar {
-            Some(time) => format!("Cursor {}", format_time_short(time, tz)),
-            None => String::from("Replay"),
-        },
+        FeedState::Replay => {
+            let cursor = if replay.is_active() && replay.pane() == active {
+                replay
+                    .revealed()
+                    .checked_sub(1)
+                    .and_then(|index| pane_bars.get(index))
+                    .map(|bar| bar.time())
+            } else {
+                None
+            };
+            match cursor.or(last_bar) {
+                Some(time) => format!("Cursor {}", format_time_short(time, tz)),
+                None => String::from("Replay"),
+            }
+        }
     }
 }
 
@@ -204,70 +273,109 @@ fn tool_hint(tool: DrawingTool) -> &'static str {
 }
 
 /// Renders the complete shell for one frame into `ui`.
-pub(crate) fn build(ui: &mut UiFrame<'_>, data: &AppData) {
+pub(crate) fn build(
+    ui: &mut UiFrame<'_>,
+    data: &AppData,
+    alerts: &AlertEngine,
+    replay: &ReplayController,
+) {
     ui.stack(id("root"), |ui| {
         ui.page(
             id("shell"),
             0.0,
-            |ui| top_bar(ui, data),
-            |ui| body(ui, data),
-            |ui| status_strip(ui, data),
+            |ui| top_bar(ui, data, alerts, replay),
+            |ui| body(ui, data, replay),
+            |ui| status_strip(ui, data, replay),
         );
         // Toasts float above the shell; while a modal dialog is open they are suppressed so
         // their overlay can never cover or intercept modal footer buttons.
         if data.dialog.is_none() {
             toasts(ui, data);
         }
-        crate::dialogs::build(ui, data);
+        crate::dialogs::build(ui, data, alerts, replay);
     });
 }
 
-fn top_bar(ui: &mut UiFrame<'_>, data: &AppData) {
+fn top_bar(ui: &mut UiFrame<'_>, data: &AppData, alerts: &AlertEngine, replay: &ReplayController) {
     let theme = ui.theme().clone();
     let active = &data.panes[data.active_index()].config;
+    // While the active pane is replaying its source pickers are disabled; the replayed pane's
+    // series must stay intact until replay exits (App methods refuse those resets as well).
+    let source_locked = replay.is_active() && replay.pane() == data.active_index();
+    let venue_codes = crate::live_feed::venue_codes(&data.venue_catalog);
+    let venue_selected = venue_codes
+        .iter()
+        .position(|code| code.eq_ignore_ascii_case(&active.venue))
+        .unwrap_or(0);
+    let venue_tip = venue_tooltip(&data.venue_catalog, &active.venue);
+    let unread = data
+        .notifications
+        .iter()
+        .filter(|entry| !entry.read)
+        .count();
+    let rule_count = alerts.rules().len();
     ui.toolbar(id("topbar"), |ui| {
         ui.styled_text(APP_NAME, TypeToken::TitleSm, theme.accent.text);
         ui.tooltip(
-            "Filter the demo symbol dropdown by typing part of a symbol",
+            "Filter symbols of the active venue by typing part of a symbol",
             |ui| {
                 ui.text_input_with(
                     ids::top_search(),
                     TextInputOptions::new("Search symbol")
                         .label("Search symbols")
-                        .width(172.0),
+                        .width(158.0),
                 );
             },
         );
-        let matches = filtered_symbols(&data.search_text);
+        let venue_tip = if source_locked {
+            format!("{venue_tip} | exit replay to change the venue")
+        } else {
+            venue_tip
+        };
+        ui.with_enabled(!source_locked, |ui| {
+            ui.tooltip(&venue_tip, |ui| {
+                ui.dropdown_with(
+                    ids::top_venue(),
+                    &venue_codes,
+                    venue_selected,
+                    DropdownOptions::new().width(104.0).label("Venue"),
+                );
+            });
+        });
+        let matches = filtered_symbols_for(data, &data.search_text);
         let options: Vec<&str> = if matches.is_empty() {
             vec!["No matches"]
         } else {
-            matches.clone()
+            matches.iter().map(String::as_str).collect()
         };
         let selected = matches
             .iter()
-            .position(|symbol| *symbol == active.symbol.as_str())
+            .position(|symbol| symbol == &active.symbol)
             .unwrap_or(0);
-        ui.tooltip("Open a matching demo symbol in the active pane", |ui| {
-            ui.dropdown_with(
-                ids::top_symbol(),
-                &options,
-                selected,
-                DropdownOptions::new().width(110.0).label("Symbol"),
-            );
+        ui.with_enabled(!source_locked, |ui| {
+            ui.tooltip("Open a matching symbol on the active pane's venue", |ui| {
+                ui.dropdown_with(
+                    ids::top_symbol(),
+                    &options,
+                    selected,
+                    DropdownOptions::new().width(112.0).label("Symbol"),
+                );
+            });
         });
         let tf_labels: Vec<&str> = Timeframe::ALL.iter().map(|tf| tf.code()).collect();
         let tf_selected = Timeframe::ALL
             .iter()
             .position(|tf| *tf == active.timeframe)
             .unwrap_or(0);
-        ui.tooltip("Timeframe of the active pane", |ui| {
-            ui.dropdown_with(
-                ids::top_timeframe(),
-                &tf_labels,
-                tf_selected,
-                DropdownOptions::new().width(62.0).label("Timeframe"),
-            );
+        ui.with_enabled(!source_locked, |ui| {
+            ui.tooltip("Timeframe of the active pane", |ui| {
+                ui.dropdown_with(
+                    ids::top_timeframe(),
+                    &tf_labels,
+                    tf_selected,
+                    DropdownOptions::new().width(62.0).label("Timeframe"),
+                );
+            });
         });
         ui.menu_button(ids::top_indicator(), "Indicator", |ui| {
             for (key, label, placement) in BUILTIN_STUDIES {
@@ -300,11 +408,24 @@ fn top_bar(ui: &mut UiFrame<'_>, data: &AppData) {
                 );
             }
         });
-        ui.tooltip("Replay (arrives in the next update)", |ui| {
+        ui.tooltip("Replay: start at a date or bar, or play/pause", |ui| {
             ui.icon_button(ids::top_replay(), BuiltinIcon::Play, "Replay");
         });
-        ui.tooltip("Alerts (arrives in the next update)", |ui| {
+        let alerts_tip = format!("Alerts ({rule_count} rules)");
+        ui.tooltip(&alerts_tip, |ui| {
             ui.icon_button(ids::top_alerts(), BuiltinIcon::Bell, "Alerts");
+        });
+        let notify_tip = if unread > 0 {
+            format!("Notification center ({unread} unread)")
+        } else {
+            String::from("Notification center")
+        };
+        ui.tooltip(&notify_tip, |ui| {
+            ui.icon_button(
+                ids::top_notifications(),
+                BuiltinIcon::Info,
+                "Notification center",
+            );
         });
         ui.tooltip("Studies panel (active pane)", |ui| {
             ui.icon_button(ids::top_studies(), BuiltinIcon::List, "Studies");
@@ -322,7 +443,7 @@ fn top_bar(ui: &mut UiFrame<'_>, data: &AppData) {
     });
 }
 
-fn body(ui: &mut UiFrame<'_>, data: &AppData) {
+fn body(ui: &mut UiFrame<'_>, data: &AppData, replay: &ReplayController) {
     let theme = ui.theme().clone();
     let dpi = data.viewport.dpi_scale.max(0.5);
     let logical_w = data.viewport.width_px as f32 / dpi;
@@ -338,16 +459,17 @@ fn body(ui: &mut UiFrame<'_>, data: &AppData) {
             160.0,
             420.0,
             |ui| watchlist_panel(ui, data),
-            |ui| chart_rail_split(ui, data, rest_w, logical_h, handle, rail_w),
+            |ui| chart_rail_split(ui, data, replay, rest_w, logical_h, handle, rail_w),
         );
     } else {
-        chart_rail_split(ui, data, logical_w, logical_h, handle, rail_w);
+        chart_rail_split(ui, data, replay, logical_w, logical_h, handle, rail_w);
     }
 }
 
 fn chart_rail_split(
     ui: &mut UiFrame<'_>,
     data: &AppData,
+    replay: &ReplayController,
     avail_w: f32,
     logical_h: f32,
     handle: f32,
@@ -359,23 +481,40 @@ fn chart_rail_split(
         chart_w,
         220.0,
         chart_w,
-        |ui| chart_column(ui, data, chart_w, logical_h, handle),
+        |ui| chart_column(ui, data, replay, chart_w, logical_h, handle),
         |ui| rail(ui, data),
     );
 }
 
-fn chart_column(ui: &mut UiFrame<'_>, data: &AppData, chart_w: f32, logical_h: f32, handle: f32) {
+fn chart_column(
+    ui: &mut UiFrame<'_>,
+    data: &AppData,
+    replay: &ReplayController,
+    chart_w: f32,
+    logical_h: f32,
+    handle: f32,
+) {
     let banner = data.recovery_notice.is_some();
+    let replay_active = replay.is_active();
     ui.column_fill(id("chart.column"), 0.0, |ui| {
         if let Some(notice) = &data.recovery_notice {
             notice_banner(ui, notice);
         }
+        if replay_active {
+            replay_bar(ui, data, replay);
+        }
         let banner_h = if banner { NOTICE_BANNER_HEIGHT } else { 0.0 };
-        let grid_h = (logical_h - TOP_BAR_HEIGHT - STATUS_STRIP_HEIGHT - banner_h).max(120.0);
+        let replay_h = if replay_active {
+            REPLAY_BAR_HEIGHT
+        } else {
+            0.0
+        };
+        let grid_h =
+            (logical_h - TOP_BAR_HEIGHT - STATUS_STRIP_HEIGHT - banner_h - replay_h).max(120.0);
         let body_h_top = (grid_h - PANE_HEADER_HEIGHT).max(10.0);
         match data.layout_mode {
             LayoutMode::Single => {
-                pane(ui, data, 0, body_h_top);
+                pane(ui, data, replay, 0, body_h_top);
             }
             LayoutMode::TwoVertical => {
                 let part_h = ((grid_h - handle) * 0.5).max(80.0);
@@ -385,8 +524,16 @@ fn chart_column(ui: &mut UiFrame<'_>, data: &AppData, chart_w: f32, logical_h: f
                     part_h,
                     80.0,
                     (grid_h - handle - 80.0).max(80.0),
-                    |ui| pane(ui, data, 0, (part_h - PANE_HEADER_HEIGHT).max(10.0)),
-                    |ui| pane(ui, data, 1, (second_h - PANE_HEADER_HEIGHT).max(10.0)),
+                    |ui| pane(ui, data, replay, 0, (part_h - PANE_HEADER_HEIGHT).max(10.0)),
+                    |ui| {
+                        pane(
+                            ui,
+                            data,
+                            replay,
+                            1,
+                            (second_h - PANE_HEADER_HEIGHT).max(10.0),
+                        )
+                    },
                 );
             }
             LayoutMode::TwoHorizontal => {
@@ -396,8 +543,8 @@ fn chart_column(ui: &mut UiFrame<'_>, data: &AppData, chart_w: f32, logical_h: f
                     part_w,
                     140.0,
                     (chart_w - handle - 140.0).max(140.0),
-                    |ui| pane(ui, data, 0, body_h_top),
-                    |ui| pane(ui, data, 1, body_h_top),
+                    |ui| pane(ui, data, replay, 0, body_h_top),
+                    |ui| pane(ui, data, replay, 1, body_h_top),
                 );
             }
             LayoutMode::FourGrid => {
@@ -415,8 +562,8 @@ fn chart_column(ui: &mut UiFrame<'_>, data: &AppData, chart_w: f32, logical_h: f
                             cell_w,
                             140.0,
                             (chart_w - handle - 140.0).max(140.0),
-                            |ui| pane(ui, data, 0, row_body_h),
-                            |ui| pane(ui, data, 1, row_body_h),
+                            |ui| pane(ui, data, replay, 0, row_body_h),
+                            |ui| pane(ui, data, replay, 1, row_body_h),
                         );
                     },
                     |ui| {
@@ -425,14 +572,120 @@ fn chart_column(ui: &mut UiFrame<'_>, data: &AppData, chart_w: f32, logical_h: f
                             cell_w,
                             140.0,
                             (chart_w - handle - 140.0).max(140.0),
-                            |ui| pane(ui, data, 2, row_body_h),
-                            |ui| pane(ui, data, 3, row_body_h),
+                            |ui| pane(ui, data, replay, 2, row_body_h),
+                            |ui| pane(ui, data, replay, 3, row_body_h),
                         );
                     },
                 );
             }
         }
     });
+}
+
+fn replay_bar(ui: &mut UiFrame<'_>, data: &AppData, replay: &ReplayController) {
+    let theme = ui.theme().clone();
+    let cursor = replay.cursor();
+    let speed = replay.speed();
+    let speed_labels: Vec<&str> = ochart_replay::Speed::ALL
+        .iter()
+        .map(|s| s.label())
+        .collect();
+    let speed_index = ochart_replay::Speed::ALL
+        .iter()
+        .position(|item| *item == speed)
+        .unwrap_or(0);
+    let pane_index = replay.pane();
+    let cursor_time = if cursor.revealed == 0 {
+        None
+    } else {
+        data.panes
+            .get(pane_index)
+            .and_then(|pane| pane.bars.get(cursor.revealed - 1))
+            .map(|bar| bar.time())
+    };
+    let info = match cursor_time {
+        Some(time) => format!(
+            "Bar {} / {} | {} | alerts preview only",
+            cursor.revealed,
+            cursor.total,
+            crate::replay_ui::format_cursor_time(time, &data.settings.timezone)
+        ),
+        None => format!(
+            "Bar {} / {} | alerts preview only",
+            cursor.revealed, cursor.total
+        ),
+    };
+    ui.frame_box(
+        ids::replay_bar(),
+        FrameStyle::new()
+            .fill(theme.feed.replay_subtle)
+            .border(1.0, theme.feed.replay)
+            .padding(Insets::symmetric(10.0, 3.0))
+            .gap(0.0),
+        |ui| {
+            ui.row_centered(ids::replay_bar().child("row"), 8.0, |ui| {
+                ui.custom(14.0, 14.0, |p| {
+                    paint_icon(
+                        p,
+                        FeedState::Replay.icon(),
+                        0.0,
+                        0.0,
+                        14.0,
+                        theme.feed.replay,
+                    );
+                });
+                ui.styled_text("REPLAY", TypeToken::SmallStrong, theme.feed.replay);
+                if replay.buffering() {
+                    ui.styled_text("BUFFERING", TypeToken::SmallStrong, theme.status.warning);
+                }
+                ui.tooltip("Play or pause replay (Space)", |ui| {
+                    ui.icon_button(
+                        ids::replay_play_pause(),
+                        if cursor.playing {
+                            BuiltinIcon::Pause
+                        } else {
+                            BuiltinIcon::Play
+                        },
+                        if cursor.playing {
+                            "Pause replay"
+                        } else {
+                            "Play replay"
+                        },
+                    );
+                });
+                ui.tooltip("Step back one bar (Left arrow)", |ui| {
+                    ui.icon_button(
+                        ids::replay_step_back(),
+                        BuiltinIcon::ChevronLeft,
+                        "Step back",
+                    );
+                });
+                ui.tooltip("Step forward one bar (Right arrow)", |ui| {
+                    ui.icon_button(
+                        ids::replay_step(),
+                        BuiltinIcon::ChevronRight,
+                        "Step forward",
+                    );
+                });
+                ui.dropdown_with(
+                    ids::replay_speed(),
+                    &speed_labels,
+                    speed_index,
+                    DropdownOptions::new().width(62.0).label("Replay speed"),
+                );
+                ui.text_input_with(
+                    ids::replay_jump_input(),
+                    TextInputOptions::new("YYYY-MM-DD or unix ms")
+                        .label("Jump to date, Unix ms or bar #")
+                        .width(168.0),
+                );
+                ui.button(ids::replay_jump_go(), "Jump");
+                ui.caption(&info);
+                ui.spacer();
+                ui.button_with_icon(ids::replay_exit(), BuiltinIcon::Close, "Exit replay");
+            });
+        },
+    );
 }
 
 fn notice_banner(ui: &mut UiFrame<'_>, notice: &crate::state::RecoveryNotice) {
@@ -636,7 +889,7 @@ fn rail(ui: &mut UiFrame<'_>, data: &AppData) {
     );
 }
 
-fn status_strip(ui: &mut UiFrame<'_>, data: &AppData) {
+fn status_strip(ui: &mut UiFrame<'_>, data: &AppData, replay: &ReplayController) {
     let theme = ui.theme().clone();
     let active = &data.panes[data.active_index()].config;
     let feed = data.feed_state;
@@ -646,7 +899,7 @@ fn status_strip(ui: &mut UiFrame<'_>, data: &AppData) {
         .iter()
         .position(|zone| *zone == data.settings.timezone)
         .unwrap_or(0);
-    let delay = delay_text(data);
+    let delay = delay_text(data, replay);
     let clock = format_clock(data.now_ms, &data.settings.timezone);
     let autosave = autosave_text(data);
     let active_studies = data.panes[data.active_index()].studies.len();
@@ -735,7 +988,41 @@ fn toasts(ui: &mut UiFrame<'_>, data: &AppData) {
     }
 }
 
-fn pane(ui: &mut UiFrame<'_>, data: &AppData, index: usize, body_h: f32) {
+fn pane_feed_chip(
+    data: &AppData,
+    pane: &PaneRuntime,
+    index: usize,
+    replay: &ReplayController,
+    theme: &Theme,
+) -> Option<(String, BuiltinIcon, Color)> {
+    if replay.is_active() && replay.pane() == index {
+        let state = FeedState::Replay;
+        return Some((state.label().to_owned(), state.icon(), state.color(theme)));
+    }
+    match &pane.feed_state {
+        PaneFeedState::Demo => {
+            // The global REPLAY state belongs only to the replayed pane (handled above); other
+            // demo panes must never show a REPLAY chip.
+            if data.feed_state == FeedState::Replay && replay.is_active() {
+                None
+            } else if data.feed_state != FeedState::Live {
+                let state = data.feed_state;
+                Some((state.label().to_owned(), state.icon(), state.color(theme)))
+            } else {
+                None
+            }
+        }
+        state => Some((state.label().to_owned(), state.icon(), state.color(theme))),
+    }
+}
+
+fn pane(
+    ui: &mut UiFrame<'_>,
+    data: &AppData,
+    replay: &ReplayController,
+    index: usize,
+    body_h: f32,
+) {
     let Some(pane) = data.panes.get(index) else {
         return;
     };
@@ -743,7 +1030,7 @@ fn pane(ui: &mut UiFrame<'_>, data: &AppData, index: usize, body_h: f32) {
     ui.page(
         ids::pane(index),
         0.0,
-        |ui| pane_header(ui, data, pane, index, active),
+        |ui| pane_header(ui, data, replay, pane, index, active),
         |ui| pane_body(ui, data, pane, index, body_h),
         |_ui| {},
     );
@@ -752,6 +1039,7 @@ fn pane(ui: &mut UiFrame<'_>, data: &AppData, index: usize, body_h: f32) {
 fn pane_header(
     ui: &mut UiFrame<'_>,
     data: &AppData,
+    replay: &ReplayController,
     pane: &PaneRuntime,
     index: usize,
     active: bool,
@@ -763,6 +1051,7 @@ fn pane_header(
         theme.surfaces.panel
     };
     let readout = pane_readout(pane);
+    let chip = pane_feed_chip(data, pane, index, replay, &theme);
     ui.frame_box(
         ids::pane_header(index),
         FrameStyle::new()
@@ -790,12 +1079,24 @@ fn pane_header(
                     pane.config.timeframe.code()
                 ));
                 ui.spacer();
-                if data.feed_state != FeedState::Live {
-                    let color = data.feed_state.color(&theme);
-                    ui.custom(12.0, 12.0, |p| {
-                        paint_icon(p, data.feed_state.icon(), 0.0, 0.0, 12.0, color);
-                    });
-                    ui.styled_text(data.feed_state.label(), TypeToken::Caption, color);
+                if let Some((label, icon, color)) = &chip {
+                    if let Some(detail) = pane.feed_state.detail() {
+                        ui.tooltip(detail, |ui| {
+                            ui.custom(12.0, 12.0, |p| {
+                                paint_icon(p, *icon, 0.0, 0.0, 12.0, *color);
+                            });
+                        });
+                    } else {
+                        ui.custom(12.0, 12.0, |p| {
+                            paint_icon(p, *icon, 0.0, 0.0, 12.0, *color);
+                        });
+                    }
+                    ui.styled_text(label, TypeToken::Caption, *color);
+                    if matches!(pane.feed_state, PaneFeedState::Offline(_))
+                        && !(replay.is_active() && replay.pane() == index)
+                    {
+                        ui.button(ids::pane_feed_retry(index), "Retry");
+                    }
                 }
                 match &pane.load {
                     PaneLoadState::Loaded => {
@@ -810,7 +1111,9 @@ fn pane_header(
                         ui.caption("No data");
                     }
                     PaneLoadState::Error(_) => {
-                        ui.styled_text("ERROR", TypeToken::Caption, theme.status.danger);
+                        if chip.is_none() {
+                            ui.styled_text("ERROR", TypeToken::Caption, theme.status.danger);
+                        }
                     }
                 }
             });
@@ -840,10 +1143,16 @@ fn pane_body(ui: &mut UiFrame<'_>, data: &AppData, pane: &PaneRuntime, index: us
                         Some(dataset) => format!(
                             "Loading dataset '{dataset}' from the local datasets folder on a background worker."
                         ),
-                        None => format!(
+                        None if pane.config.venue.eq_ignore_ascii_case(DEMO_VENUE) => format!(
                             "Generating {} deterministic demo bars for {} on a background worker.",
                             data.demo_bars,
                             pane.config.display_key()
+                        ),
+                        None => format!(
+                            "Fetching {} {} {} history on a background worker; live updates follow over WebSocket.",
+                            pane.config.venue,
+                            pane.config.symbol,
+                            pane.config.timeframe.code()
                         ),
                     };
                     ui.empty_state(

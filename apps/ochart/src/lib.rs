@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod alerts_ui;
 pub mod app;
 pub mod cli;
 pub mod commands;
@@ -17,14 +18,17 @@ pub mod feed;
 pub mod fetch;
 pub mod gfx_loop;
 pub mod ids;
+pub mod live_feed;
 pub mod persist;
 pub mod prefs;
 pub mod probe;
+pub mod replay_ui;
 pub mod spike_a;
 pub mod state;
 pub mod studies;
 pub mod testkit;
 mod ui_shell;
+pub mod uia_app;
 
 pub use app::{App, AppError};
 pub use state::{AppOptions, AppThemeKind, Dialog, FeedState, LayoutMode};

@@ -29,6 +29,10 @@ pub enum WorkKind {
     Studies,
     /// PNG frame rendering, encoding and export file writes.
     Export,
+    /// Venue history fetch on a live-feed history worker thread.
+    LiveHistory,
+    /// Signed webhook delivery attempt on the alert delivery worker thread.
+    AlertDelivery,
 }
 
 impl WorkKind {
@@ -43,6 +47,8 @@ impl WorkKind {
             Self::Persistence => "persistence",
             Self::Studies => "studies",
             Self::Export => "export",
+            Self::LiveHistory => "live_history",
+            Self::AlertDelivery => "alert_delivery",
         }
     }
 }
@@ -81,6 +87,8 @@ pub struct BlockingProbe {
     persistence: AtomicUsize,
     studies: AtomicUsize,
     export: AtomicUsize,
+    live_history: AtomicUsize,
+    alert_delivery: AtomicUsize,
 }
 
 impl BlockingProbe {
@@ -98,6 +106,8 @@ impl BlockingProbe {
             persistence: AtomicUsize::new(0),
             studies: AtomicUsize::new(0),
             export: AtomicUsize::new(0),
+            live_history: AtomicUsize::new(0),
+            alert_delivery: AtomicUsize::new(0),
         }
     }
 
@@ -150,6 +160,16 @@ impl BlockingProbe {
     pub fn export_calls(&self) -> usize {
         self.export.load(Ordering::SeqCst)
     }
+
+    /// Number of live venue history fetches observed on worker threads.
+    pub fn live_history_calls(&self) -> usize {
+        self.live_history.load(Ordering::SeqCst)
+    }
+
+    /// Number of webhook delivery attempts observed on worker threads.
+    pub fn alert_delivery_calls(&self) -> usize {
+        self.alert_delivery.load(Ordering::SeqCst)
+    }
 }
 
 impl Default for BlockingProbe {
@@ -174,6 +194,8 @@ impl WorkHook for BlockingProbe {
             WorkKind::Persistence => &self.persistence,
             WorkKind::Studies => &self.studies,
             WorkKind::Export => &self.export,
+            WorkKind::LiveHistory => &self.live_history,
+            WorkKind::AlertDelivery => &self.alert_delivery,
         }
         .fetch_add(1, Ordering::SeqCst);
     }

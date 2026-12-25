@@ -2,6 +2,8 @@
 //! deterministic frame timing and CPU image rendering.
 #![allow(dead_code)]
 
+pub mod mocks;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};

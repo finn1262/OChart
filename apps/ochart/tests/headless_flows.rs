@@ -355,20 +355,19 @@ fn dialogs_command_palette_and_theme_and_settings_persist() {
     t.key(Key::Escape);
     assert_eq!(t.app.dialog(), None);
 
-    // Alerts placeholder and Replay toast.
+    // Alerts dialog (rules tab) and replay start dialog.
     t.click_id(ids::top_alerts());
     assert_eq!(t.app.dialog(), Some(Dialog::Alerts));
-    assert!(
-        t.semantics_text()
-            .contains("Alerts arrive in the next update")
-    );
+    let text = t.semantics_text();
+    assert!(text.contains("No alert rules yet"), "{text}");
+    assert!(text.contains("New rule"), "{text}");
     t.click_id(ids::alerts_close());
     assert_eq!(t.app.dialog(), None);
     t.click_id(ids::top_replay());
-    assert!(
-        t.semantics_text()
-            .contains("Replay mode arrives in the next update")
-    );
+    assert_eq!(t.app.dialog(), Some(Dialog::ReplayStart));
+    assert!(t.semantics_text().contains("Start replay"));
+    t.click_id(ids::replay_start_cancel());
+    assert_eq!(t.app.dialog(), None);
 
     // Command palette: Ctrl+K, filter "about", Enter opens About.
     t.key_mods(Key::Char('k'), ctrl());

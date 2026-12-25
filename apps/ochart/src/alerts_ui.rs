@@ -1,0 +1,915 @@
+//! Alerts feature wiring: DPAPI-backed secret store, signed-webhook delivery worker, native
+//! notifications, rule-editor draft state, log formatting helpers and chart level lines.
+//!
+//! Secret values are stored only as DPAPI-protected blobs under `<app data>/secrets/<id>.bin`;
+//! rule definitions, state JSON, workspace files, toasts and logs never contain the plaintext.
+
+use std::fmt;
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::{self, JoinHandle};
+
+use ochart_alerts::{
+    AlertClock, AlertDirection, AlertEngine, AlertEvent, AlertLogEntry, AlertLogKind, AlertMode,
+    AlertRule, AlertSeriesKey, DeliveryAttempt, DeliveryOutcome, MissedPolicy, SecretStore,
+    SystemAlertClock, WebhookConfig, WebhookSender,
+};
+use ochart_core::SeriesKey;
+use ochart_core::civil::TimeZone;
+use ochart_core::format::format_price;
+use ochart_engine::{ChartTheme, PlotTransform};
+use ochart_net::CancelToken as NetCancelToken;
+use ochart_platform_windows::{beep, protect_secret, show_notification, unprotect_secret};
+use ochart_render::{Color, DisplayList, Point, Rect, TextStyle};
+use ochart_storage::{AlertCondition as StoredAlertCondition, AlertRecord, SeriesRef};
+
+use crate::probe::{WorkHook, WorkKind};
+use crate::state::{DEMO_VENUE, PaneConfig};
+
+/// File name of the alert engine state sidecar stored inside the workspace directory.
+pub const ALERT_STATE_FILE: &str = "alert-state.json";
+/// Directory name (under the app data root) holding DPAPI-protected webhook secret blobs.
+pub const SECRETS_DIR_NAME: &str = "secrets";
+/// Title prefix of alert notifications and toast entries.
+pub const ALERT_NOTIFICATION_PREFIX: &str = "Alert";
+
+/// Maximum notifications kept in the in-app notification center.
+pub const MAX_NOTIFICATIONS: usize = 200;
+/// Maximum size of `alert-state.json` that will be read at startup (larger files are
+/// quarantined as corrupt without being loaded into memory).
+pub const MAX_ALERT_STATE_BYTES: u64 = 8 * 1024 * 1024;
+/// Maximum length of a webhook signing secret draft in characters.
+pub const MAX_SECRET_CHARS: usize = 512;
+/// Character used to mask the webhook secret while it is being typed.
+pub const SECRET_MASK_CHAR: char = '•';
+/// Maximum number of sandbox replay alert events retained for the replay preview.
+pub const MAX_REPLAY_PREVIEW_EVENTS: usize = 64;
+
+/// Returns the masked display text for a secret of `secret` characters (`•` repeated).
+pub fn masked_secret(secret: &str) -> String {
+    std::iter::repeat_n(SECRET_MASK_CHAR, secret.chars().count()).collect()
+}
+
+/// Applies one edit made to a masked (all-`•`) text field to the real secret draft.
+///
+/// `old_masked` is the masked text that was shown before the edit and `new_text` is the
+/// text the toolkit emitted after the user's edit. The common prefix/suffix are matched
+/// against the old mask, the replaced middle region is applied to `secret`, and any literal
+/// mask characters in the inserted text are ignored so the mask can never masquerade as data.
+pub fn apply_masked_secret_edit(secret: &mut String, old_masked: &str, new_text: &str) {
+    let old: Vec<char> = old_masked.chars().collect();
+    let new: Vec<char> = new_text.chars().collect();
+    let mut prefix = 0usize;
+    while prefix < old.len() && prefix < new.len() && old[prefix] == new[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < old.len() - prefix
+        && suffix < new.len() - prefix
+        && old[old.len() - 1 - suffix] == new[new.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let removed = old.len() - prefix - suffix;
+    let inserted: Vec<char> = new[prefix..new.len() - suffix]
+        .iter()
+        .copied()
+        .filter(|character| *character != SECRET_MASK_CHAR && !character.is_control())
+        .collect();
+    let mut chars: Vec<char> = secret.chars().collect();
+    let start = prefix.min(chars.len());
+    let end = (prefix + removed).min(chars.len());
+    chars.splice(start..end, inserted);
+    if chars.len() > MAX_SECRET_CHARS {
+        chars.truncate(MAX_SECRET_CHARS);
+    }
+    *secret = chars.into_iter().collect();
+}
+
+/// Ephemeral alert evaluation used while replay is active.
+///
+/// The sandbox is a fresh `AlertEngine` holding clones of the configured rules with empty
+/// baselines. Revealed replay bars are evaluated only here: no production engine state,
+/// dedupe keys, log entries, notification center entries, toasts, beeps, webhooks or persisted
+/// sidecar data are touched. Events are kept for an in-UI preview count and discarded when
+/// replay exits.
+pub struct ReplayAlertSandbox {
+    engine: AlertEngine,
+    events: Vec<AlertEvent>,
+}
+
+impl ReplayAlertSandbox {
+    /// Builds a sandbox holding copies of `rules` (fresh baselines, no persisted dedupe/log).
+    pub fn new(rules: &[AlertRule]) -> Self {
+        let mut engine = AlertEngine::new();
+        for rule in rules {
+            let _ = engine.add_rule(rule.clone());
+        }
+        Self {
+            engine,
+            events: Vec::new(),
+        }
+    }
+
+    /// Evaluates all sandbox rules for one revealed closed bar; never triggers delivery.
+    pub fn evaluate(&mut self, series: &SeriesKey, bar: &ochart_core::ClosedBar, now_ms: i64) {
+        let events = self.engine.evaluate_closed(series, bar, now_ms);
+        if !events.is_empty() {
+            self.events.extend(events);
+            if self.events.len() > MAX_REPLAY_PREVIEW_EVENTS {
+                let overflow = self.events.len() - MAX_REPLAY_PREVIEW_EVENTS;
+                self.events.drain(0..overflow);
+            }
+        }
+    }
+
+    /// Sandbox events produced so far (newest last, bounded).
+    pub fn events(&self) -> &[AlertEvent] {
+        &self.events
+    }
+
+    /// Sandbox baseline bar time for `rule_id` (never persisted).
+    pub fn last_bar_time(&self, rule_id: &str) -> Option<i64> {
+        self.engine
+            .status(rule_id)
+            .and_then(|status| status.last_bar_time)
+    }
+
+    /// Sandbox trigger count for `rule_id` (never persisted).
+    pub fn trigger_count(&self, rule_id: &str) -> u64 {
+        self.engine
+            .status(rule_id)
+            .map_or(0, |status| status.trigger_count)
+    }
+}
+
+/// Webhook retry/timing options passed to the delivery worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AlertWebhookOptions {
+    /// Base backoff delay in milliseconds (default 500, matching `ochart-alerts`).
+    pub backoff_base_ms: u64,
+    /// Maximum attempts per delivery (1..=3).
+    pub max_attempts: u32,
+    /// Per-attempt timeout in milliseconds.
+    pub timeout_ms: u64,
+}
+
+impl Default for AlertWebhookOptions {
+    fn default() -> Self {
+        Self {
+            backoff_base_ms: 500,
+            max_attempts: 3,
+            timeout_ms: 10_000,
+        }
+    }
+}
+
+/// Returns true when `id` is safe to use as a secret file name (no path separators, bounded).
+pub fn is_valid_secret_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 120
+        && !id.starts_with('.')
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+/// DPAPI-backed secret store storing one protected blob per secret id under `dir`.
+///
+/// Writes go through `protect_secret` (current-user DPAPI, no UI prompt) and land atomically
+/// via a temp file + rename. Reads decrypt with `unprotect_secret`. Nothing is cached in memory
+/// beyond the single call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DpapiSecretStore {
+    dir: PathBuf,
+}
+
+impl DpapiSecretStore {
+    /// Creates a store rooted at `dir` (the directory is created on first write).
+    pub fn new(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+
+    /// Directory holding the `.bin` secret blobs.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Path of the blob for `id`, or None when `id` is not a safe file name.
+    pub fn blob_path(&self, id: &str) -> Option<PathBuf> {
+        if !is_valid_secret_id(id) {
+            return None;
+        }
+        Some(self.dir.join(format!("{id}.bin")))
+    }
+
+    /// True when a blob exists for `id`.
+    pub fn contains(&self, id: &str) -> bool {
+        self.blob_path(id).is_some_and(|path| path.is_file())
+    }
+
+    /// Encrypts `plaintext` with DPAPI and writes the blob atomically for `id`.
+    pub fn store(&self, id: &str, plaintext: &str) -> Result<(), String> {
+        if plaintext.is_empty() {
+            return Err(String::from("webhook secret must not be empty"));
+        }
+        let path = self
+            .blob_path(id)
+            .ok_or_else(|| String::from("webhook secret id is not a valid file name"))?;
+        let protected = protect_secret(plaintext.as_bytes())
+            .map_err(|error| format!("DPAPI protection failed: {error}"))?;
+        fs::create_dir_all(&self.dir)
+            .map_err(|error| format!("cannot create secrets directory: {error}"))?;
+        let temp = self.dir.join(format!("{id}.bin.tmp"));
+        let mut file = fs::File::create(&temp)
+            .map_err(|error| format!("cannot write secret blob: {error}"))?;
+        file.write_all(&protected)
+            .map_err(|error| format!("cannot write secret blob: {error}"))?;
+        file.sync_all()
+            .map_err(|error| format!("cannot flush secret blob: {error}"))?;
+        drop(file);
+        fs::rename(&temp, &path).map_err(|error| format!("cannot store secret blob: {error}"))
+    }
+
+    /// Removes the blob for `id` when present. Returns true when a file was removed.
+    pub fn remove(&self, id: &str) -> bool {
+        let Some(path) = self.blob_path(id) else {
+            return false;
+        };
+        match fs::remove_file(path) {
+            Ok(()) => true,
+            Err(_) => false,
+        }
+    }
+}
+
+impl SecretStore for DpapiSecretStore {
+    fn get_secret(&self, id: &str) -> Option<String> {
+        let path = self.blob_path(id)?;
+        let protected = fs::read(path).ok()?;
+        let plain = unprotect_secret(&protected).ok()?;
+        String::from_utf8(plain).ok()
+    }
+}
+
+/// Sink for native alert notifications and the optional sound beep.
+pub trait AlertNotifier: Send {
+    /// Shows a native notification (title + body).
+    fn notify(&mut self, title: &str, body: &str);
+    /// Plays the system notification sound.
+    fn beep(&mut self);
+}
+
+/// Production notifier: native shell toast/balloon on a helper thread plus `MessageBeep`.
+#[derive(Debug, Default)]
+pub struct SystemAlertNotifier;
+
+impl AlertNotifier for SystemAlertNotifier {
+    fn notify(&mut self, title: &str, body: &str) {
+        let title = title.to_owned();
+        let body = body.to_owned();
+        let _ = thread::Builder::new()
+            .name(String::from("ochart-notify"))
+            .spawn(move || {
+                let _ = show_notification(&title, &body);
+            });
+    }
+
+    fn beep(&mut self) {
+        let _ = beep();
+    }
+}
+
+/// Request sent to the alert delivery worker.
+enum DeliveryRequest {
+    Deliver {
+        event: Box<AlertEvent>,
+        allow_local: bool,
+        options: AlertWebhookOptions,
+    },
+    Shutdown,
+}
+
+/// Result of one background webhook delivery.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeliveryDone {
+    /// Triggered event the attempts belong to.
+    pub event: AlertEvent,
+    /// Redacted delivery attempts in order.
+    pub attempts: Vec<DeliveryAttempt>,
+}
+
+/// Background worker that runs blocking `WebhookSender::deliver` calls off the UI thread.
+pub struct AlertDeliveryManager {
+    sender: Sender<DeliveryRequest>,
+    receiver: Receiver<DeliveryDone>,
+    cancel: NetCancelToken,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl AlertDeliveryManager {
+    /// Spawns the named `ochart-alert-webhook` delivery worker.
+    pub fn spawn(hook: Arc<dyn WorkHook>, secrets: Arc<DpapiSecretStore>) -> Result<Self, String> {
+        let (request_tx, request_rx) = mpsc::channel::<DeliveryRequest>();
+        let (result_tx, result_rx) = mpsc::channel::<DeliveryDone>();
+        let cancel = NetCancelToken::new();
+        let worker_cancel = cancel.clone();
+        let handle = thread::Builder::new()
+            .name(String::from("ochart-alert-webhook"))
+            .spawn(move || delivery_loop(request_rx, result_tx, hook, secrets, worker_cancel))
+            .map_err(|error| format!("failed to spawn alert delivery worker: {error}"))?;
+        Ok(Self {
+            sender: request_tx,
+            receiver: result_rx,
+            cancel,
+            handle: Some(handle),
+        })
+    }
+
+    /// Queues one triggered event carrying a webhook endpoint for background delivery.
+    pub fn submit(
+        &self,
+        event: AlertEvent,
+        allow_local: bool,
+        options: AlertWebhookOptions,
+    ) -> bool {
+        self.sender
+            .send(DeliveryRequest::Deliver {
+                event: Box::new(event),
+                allow_local,
+                options,
+            })
+            .is_ok()
+    }
+
+    /// Drains finished deliveries without blocking.
+    pub fn poll(&self) -> Vec<DeliveryDone> {
+        self.receiver.try_iter().collect()
+    }
+
+    /// Cancels in-flight deliveries, stops the worker and waits for it to exit.
+    pub fn shutdown_and_join(&mut self) {
+        self.cancel.cancel();
+        let _ = self.sender.send(DeliveryRequest::Shutdown);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for AlertDeliveryManager {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        let _ = self.sender.send(DeliveryRequest::Shutdown);
+        let _ = self.handle.take();
+    }
+}
+
+fn delivery_loop(
+    receiver: Receiver<DeliveryRequest>,
+    sender: Sender<DeliveryDone>,
+    hook: Arc<dyn WorkHook>,
+    secrets: Arc<DpapiSecretStore>,
+    cancel: NetCancelToken,
+) {
+    while let Ok(request) = receiver.recv() {
+        match request {
+            DeliveryRequest::Deliver {
+                event,
+                allow_local,
+                options,
+            } => {
+                hook.on_work(WorkKind::AlertDelivery);
+                let config = WebhookConfig {
+                    timeout_ms: options
+                        .timeout_ms
+                        .clamp(1, ochart_alerts::WEBHOOK_MAX_TIMEOUT_MS),
+                    max_attempts: options
+                        .max_attempts
+                        .clamp(1, ochart_alerts::WEBHOOK_MAX_ATTEMPTS),
+                    backoff_base_ms: options.backoff_base_ms,
+                    allow_local,
+                    max_response_bytes: ochart_alerts::WEBHOOK_MAX_RESPONSE_BYTES,
+                };
+                let attempts = match WebhookSender::with_config(config) {
+                    Ok(webhook) => webhook.deliver(
+                        event.as_ref(),
+                        secrets.as_ref(),
+                        &SystemAlertClock,
+                        &cancel,
+                    ),
+                    Err(error) => vec![DeliveryAttempt::new(
+                        1,
+                        SystemAlertClock.now_unix_ms(),
+                        DeliveryOutcome::Blocked(format!(
+                            "webhook configuration rejected: {error}"
+                        )),
+                    )],
+                };
+                if sender
+                    .send(DeliveryDone {
+                        event: *event,
+                        attempts,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            DeliveryRequest::Shutdown => break,
+        }
+    }
+}
+
+/// Owns the alert engine, secret store and delivery worker.
+pub struct AlertManager {
+    /// The bar-close alert engine (state persisted as `alert-state.json`).
+    pub engine: AlertEngine,
+    /// DPAPI-backed secret store used by the delivery worker.
+    pub secrets: Arc<DpapiSecretStore>,
+    delivery: AlertDeliveryManager,
+    /// Webhook attempt configuration for this app instance.
+    pub webhook_options: AlertWebhookOptions,
+}
+
+impl AlertManager {
+    /// Loads the persisted alert state from `workspace_dir/alert-state.json` and spawns the
+    /// delivery worker. A corrupt state file is quarantined and reported as a warning.
+    pub fn load(
+        workspace_dir: &Path,
+        secrets_dir: PathBuf,
+        hook: Arc<dyn WorkHook>,
+        webhook_options: AlertWebhookOptions,
+    ) -> Result<(Self, Option<String>), String> {
+        let secrets = Arc::new(DpapiSecretStore::new(secrets_dir));
+        let delivery = AlertDeliveryManager::spawn(hook, Arc::clone(&secrets))?;
+        let path = workspace_dir.join(ALERT_STATE_FILE);
+        let quarantine = |workspace_dir: &Path, path: &Path| {
+            let target = workspace_dir.join(format!("{ALERT_STATE_FILE}.corrupt"));
+            let _ = fs::remove_file(&target);
+            let _ = fs::rename(path, &target);
+        };
+        let (engine, warning) = match fs::metadata(&path) {
+            Ok(meta) if meta.len() > MAX_ALERT_STATE_BYTES => {
+                quarantine(workspace_dir, &path);
+                (
+                    AlertEngine::new(),
+                    Some(format!(
+                        "Saved alert state was too large ({} bytes, limit {MAX_ALERT_STATE_BYTES}); the file was preserved as {ALERT_STATE_FILE}.corrupt and alerts start empty.",
+                        meta.len()
+                    )),
+                )
+            }
+            _ => match fs::read_to_string(&path) {
+                Ok(text) => match AlertEngine::from_json(&text) {
+                    Ok(engine) => (engine, None),
+                    Err(error) => {
+                        quarantine(workspace_dir, &path);
+                        (
+                            AlertEngine::new(),
+                            Some(format!(
+                                "Saved alert state was invalid ({error}); the file was preserved as {ALERT_STATE_FILE}.corrupt and alerts start empty."
+                            )),
+                        )
+                    }
+                },
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    (AlertEngine::new(), None)
+                }
+                Err(error) => (
+                    AlertEngine::new(),
+                    Some(format!(
+                        "Saved alert state could not be read ({error}); alerts start empty."
+                    )),
+                ),
+            },
+        };
+        Ok((
+            Self {
+                engine,
+                secrets,
+                delivery,
+                webhook_options,
+            },
+            warning,
+        ))
+    }
+
+    /// Serializes the full engine state for the persistence worker sidecar write.
+    pub fn state_json(&self) -> Option<String> {
+        self.engine.to_json_pretty().ok()
+    }
+
+    /// Returns true when the rule is configured with a webhook endpoint.
+    pub fn has_webhook(&self, rule_id: &str) -> bool {
+        self.engine
+            .rule(rule_id)
+            .is_some_and(|rule| rule.webhook_url.is_some())
+    }
+
+    /// Removes the DPAPI blob for `secret_id` when no remaining rule references it.
+    pub fn prune_secret(&self, secret_id: &str) {
+        let still_used = self
+            .engine
+            .rules()
+            .iter()
+            .any(|rule| rule.webhook_secret_id.as_deref() == Some(secret_id));
+        if !still_used {
+            self.secrets.remove(secret_id);
+        }
+    }
+
+    /// Queues one triggered event for background webhook delivery.
+    pub fn submit_delivery(&self, event: AlertEvent, allow_local: bool) -> bool {
+        self.delivery
+            .submit(event, allow_local, self.webhook_options)
+    }
+
+    /// Drains finished deliveries applying their attempts to the engine log.
+    /// Returns true when the log changed.
+    pub fn apply_finished_deliveries(&mut self) -> bool {
+        let done = self.delivery.poll();
+        let mut changed = false;
+        for item in done {
+            changed |= self.engine.apply_delivery(&item.event, item.attempts);
+        }
+        changed
+    }
+
+    /// Stops the delivery worker (cancelling in-flight deliveries) and joins it.
+    pub fn shutdown_and_join(&mut self) {
+        self.delivery.shutdown_and_join();
+    }
+}
+
+/// One entry of the in-app notification center.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NotificationEntry {
+    /// Monotonic notification id.
+    pub id: u64,
+    /// Rule that triggered.
+    pub rule_id: String,
+    /// Short title.
+    pub title: String,
+    /// Human-readable message (never contains secrets or webhook URLs).
+    pub message: String,
+    /// Wall-clock timestamp supplied by the app tick.
+    pub timestamp_ms: i64,
+    /// True once the notifications center has shown it.
+    pub read: bool,
+}
+
+/// Draft state of the alert rule editor modal.
+///
+/// `Debug` is implemented manually and never prints the webhook secret draft.
+#[derive(Clone, PartialEq)]
+pub struct AlertEditorState {
+    /// Rule id being edited, or None for a new rule.
+    pub editing_id: Option<String>,
+    /// Series choices offered by the series picker.
+    pub series_choices: Vec<AlertSeriesKey>,
+    /// Selected index into `series_choices`.
+    pub series_index: usize,
+    /// Trigger level draft text.
+    pub level_text: String,
+    /// Crossing direction.
+    pub direction: AlertDirection,
+    /// Once or every crossing.
+    pub mode: AlertMode,
+    /// Gap policy.
+    pub missed: MissedPolicy,
+    /// Play sound when this rule triggers.
+    pub sound: bool,
+    /// Optional webhook URL draft.
+    pub webhook_url: String,
+    /// Webhook secret draft (never persisted in plaintext; moved to DPAPI on save).
+    pub webhook_secret: String,
+    /// Validation error shown under the form.
+    pub error: Option<String>,
+}
+
+impl fmt::Debug for AlertEditorState {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AlertEditorState")
+            .field("editing_id", &self.editing_id)
+            .field("series_choices", &self.series_choices)
+            .field("series_index", &self.series_index)
+            .field("level_text", &self.level_text)
+            .field("direction", &self.direction)
+            .field("mode", &self.mode)
+            .field("missed", &self.missed)
+            .field("sound", &self.sound)
+            .field("webhook_url", &self.webhook_url)
+            .field(
+                "webhook_secret",
+                &if self.webhook_secret.is_empty() {
+                    "<empty>"
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("error", &self.error)
+            .finish()
+    }
+}
+
+/// Alerts dialog tab indices.
+pub const TAB_RULES: usize = 0;
+/// History tab index.
+pub const TAB_HISTORY: usize = 1;
+/// Notifications tab index.
+pub const TAB_NOTIFICATIONS: usize = 2;
+/// Tab labels shown by the Alerts dialog.
+pub const ALERT_TABS: [&str; 3] = ["Rules", "History", "Notifications"];
+
+/// UI-only alert state kept in `AppData`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AlertUiState {
+    /// Open rule editor draft.
+    pub editor: Option<AlertEditorState>,
+    /// Selected tab of the Alerts dialog.
+    pub tab: usize,
+    /// Sequence used to generate unique rule ids.
+    pub next_rule_seq: u64,
+}
+
+impl Default for AlertUiState {
+    fn default() -> Self {
+        Self {
+            editor: None,
+            tab: TAB_RULES,
+            next_rule_seq: 1,
+        }
+    }
+}
+
+/// Label of a rule series `VENUE:SYMBOL TF`.
+pub fn series_label(series: &AlertSeriesKey) -> String {
+    format!("{}:{} {}", series.venue, series.symbol, series.timeframe)
+}
+
+/// Human label of a crossing direction.
+pub const fn direction_label(direction: AlertDirection) -> &'static str {
+    match direction {
+        AlertDirection::Above => "Crosses above",
+        AlertDirection::Below => "Crosses below",
+        AlertDirection::Both => "Crosses either way",
+    }
+}
+
+/// Human label of a trigger mode.
+pub const fn mode_label(mode: AlertMode) -> &'static str {
+    match mode {
+        AlertMode::Once => "Once",
+        AlertMode::EveryCrossing => "Every crossing",
+    }
+}
+
+/// Human label of a missed-bar policy.
+pub const fn missed_label(policy: MissedPolicy) -> &'static str {
+    match policy {
+        MissedPolicy::IgnoreMissed => "Ignore missed bars",
+        MissedPolicy::EvaluateMissed => "Evaluate across missed bars",
+    }
+}
+
+/// Formats one log entry's timestamp in the display timezone.
+pub fn format_log_time(timestamp_ms: i64, timezone: &str) -> String {
+    let tz = TimeZone::bundled(timezone).unwrap_or_else(TimeZone::utc);
+    tz.format(timestamp_ms, "%Y-%m-%d %H:%M:%S")
+}
+
+/// Formats one delivery attempt without URLs, secrets or response bodies.
+pub fn format_attempt(attempt: &DeliveryAttempt) -> String {
+    let outcome = match &attempt.outcome {
+        DeliveryOutcome::Success { status } => format!("delivered (HTTP {status})"),
+        DeliveryOutcome::HttpStatus(status) => format!("HTTP {status}"),
+        DeliveryOutcome::TransportError(detail) => format!("transport error: {detail}"),
+        DeliveryOutcome::Blocked(reason) => format!("blocked: {reason}"),
+    };
+    format!("attempt {}: {outcome}", attempt.attempt)
+}
+
+/// Formats the delivery summary of a triggered log entry.
+pub fn delivery_summary(entry: &AlertLogEntry) -> String {
+    if entry.delivery.is_empty() {
+        return String::from("no webhook configured or delivery not recorded");
+    }
+    entry
+        .delivery
+        .iter()
+        .map(format_attempt)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Formats the one-line outcome of a log entry.
+pub fn log_outcome_label(entry: &AlertLogEntry) -> &'static str {
+    match entry.kind {
+        AlertLogKind::Triggered => "Triggered",
+        AlertLogKind::SuppressedDuplicate => "Duplicate suppressed",
+        AlertLogKind::Disabled => "Would have triggered (disabled)",
+        AlertLogKind::MissedOffline => "Missed bars skipped",
+    }
+}
+
+/// One-line rule summary used in toasts and the notification center.
+pub fn rule_summary(rule: &AlertRule) -> String {
+    let action = match rule.direction {
+        AlertDirection::Above => "crosses above",
+        AlertDirection::Below => "crosses below",
+        AlertDirection::Both => "crosses",
+    };
+    format!(
+        "{} {} {}",
+        series_label(&rule.series),
+        action,
+        format_price(rule.level, 2)
+    )
+}
+
+/// Parses the editor's level draft.
+pub fn parse_level(text: &str) -> Result<f64, String> {
+    let value: f64 = text
+        .trim()
+        .parse()
+        .map_err(|_| String::from("Trigger level must be a number."))?;
+    if !value.is_finite() {
+        return Err(String::from("Trigger level must be finite."));
+    }
+    Ok(value)
+}
+
+/// All pane series offered by the alert series picker (active pane first, then other panes),
+/// plus `extra` (the series of the rule being edited, when it is not loaded in a pane).
+pub fn series_choices(
+    active: &AlertSeriesKey,
+    panes: &[&AlertSeriesKey],
+    extra: Option<AlertSeriesKey>,
+) -> Vec<AlertSeriesKey> {
+    let mut out: Vec<AlertSeriesKey> = Vec::new();
+    let mut push = |key: AlertSeriesKey| {
+        if !out.contains(&key) {
+            out.push(key);
+        }
+    };
+    push(active.clone());
+    for key in panes {
+        push((*key).clone());
+    }
+    if let Some(key) = extra {
+        push(key);
+    }
+    out
+}
+
+/// Converts a pane configuration into an alert series key.
+pub fn pane_series_key(config: &PaneConfig) -> Option<AlertSeriesKey> {
+    let key = config.series_key()?;
+    Some(AlertSeriesKey::from_series_key(&key))
+}
+
+/// Maps an alert rule to the lossy workspace `AlertRecord` mirror; the full rule lives in the
+/// alert state sidecar.
+pub fn rule_to_record(rule: &AlertRule) -> AlertRecord {
+    let parsed = rule
+        .series
+        .parsed_timeframe()
+        .unwrap_or(ochart_core::Timeframe::M1);
+    let price = rule.level;
+    let condition = match rule.direction {
+        AlertDirection::Below => StoredAlertCondition::PriceCrossBelow { price },
+        AlertDirection::Above | AlertDirection::Both => {
+            StoredAlertCondition::PriceCrossAbove { price }
+        }
+    };
+    AlertRecord {
+        id: rule.id.clone(),
+        name: rule.id.clone(),
+        series: SeriesRef {
+            symbol: rule.series.symbol.clone(),
+            venue: Some(rule.series.venue.clone()),
+            timeframe: parsed.code().to_owned(),
+            dataset_id: None,
+        },
+        condition,
+        enabled: rule.enabled,
+        once: rule.mode == AlertMode::Once,
+        note: None,
+        created_at_ms: rule.created_ms,
+    }
+}
+
+/// Appends horizontal alert level lines and small tags for every rule bound to the pane's
+/// series onto `list`. Drawn in the main price pane using its plot transform.
+pub fn append_alert_lines(
+    list: &mut DisplayList,
+    config: &PaneConfig,
+    rules: &[AlertRule],
+    transform: Option<&PlotTransform>,
+    theme: &ChartTheme,
+    decimals: u32,
+) {
+    let Some(transform) = transform else {
+        return;
+    };
+    let Some(series) = config.series_key() else {
+        return;
+    };
+    let plot = transform.plot;
+    if plot.w < 12.0 || plot.h < 12.0 {
+        return;
+    }
+    let font = (theme.axis_font_px * 0.92).clamp(9.0, 16.0);
+    let style = TextStyle::new("Segoe UI", font, 600, false);
+    for rule in rules {
+        if !rule.series.matches_series(&series) || !rule.level.is_finite() {
+            continue;
+        }
+        let y = transform.price_to_y(rule.level);
+        if !y.is_finite() || y < plot.y - 2.0 || y > plot.bottom() + 2.0 {
+            continue;
+        }
+        let color = if rule.enabled {
+            theme.alert
+        } else {
+            theme.axis_text
+        };
+        list.line(
+            Point::new(plot.x, y),
+            Point::new(plot.right(), y),
+            color.with_alpha(if rule.enabled { 230 } else { 130 }),
+            theme.stroke_width.max(1.0),
+        );
+        let label = format!("ALERT {} {}", rule.id, format_price(rule.level, decimals));
+        let tag_w = ((label.chars().count() as f32) * font * 0.72 + 12.0)
+            .min(plot.w * 0.6)
+            .max(48.0);
+        let tag_h = font + 6.0;
+        let tag_x = (plot.right() - tag_w - 2.0).max(plot.x);
+        let tag_y = (y - tag_h - 1.0).clamp(
+            plot.y + 1.0,
+            (plot.bottom() - tag_h - 1.0).max(plot.y + 1.0),
+        );
+        let tag = Rect::new(tag_x, tag_y, tag_w, tag_h);
+        let fill = if rule.enabled {
+            theme.alert
+        } else {
+            theme.axis_background
+        };
+        let text_color = if rule.enabled {
+            theme.alert_label
+        } else {
+            theme.axis_text
+        };
+        list.rounded_rect(tag, 2.0, Some(fill), None);
+        list.text_with(
+            tag.x + 6.0,
+            tag.y + 3.0,
+            Some((tag.w - 12.0).max(10.0)),
+            label,
+            style.clone(),
+            text_color,
+            ochart_render::TextAlign::Left,
+            false,
+            true,
+        );
+    }
+}
+
+/// Returns true when the direction selects downward crossings as well.
+pub fn direction_options() -> [AlertDirection; 3] {
+    [
+        AlertDirection::Above,
+        AlertDirection::Below,
+        AlertDirection::Both,
+    ]
+}
+
+/// Trigger mode options in menu order.
+pub fn mode_options() -> [AlertMode; 2] {
+    [AlertMode::Once, AlertMode::EveryCrossing]
+}
+
+/// Missed policy options in menu order.
+pub fn missed_options() -> [MissedPolicy; 2] {
+    [MissedPolicy::IgnoreMissed, MissedPolicy::EvaluateMissed]
+}
+
+/// Default alert series key for the demo active pane placeholder, used before panes load.
+pub fn demo_alert_series(
+    symbol: &str,
+    timeframe: ochart_core::Timeframe,
+) -> Option<AlertSeriesKey> {
+    let key = ochart_core::SeriesKey::new(DEMO_VENUE, symbol, timeframe).ok()?;
+    Some(AlertSeriesKey::from_series_key(&key))
+}
+
+/// Helper color for disabled notification entries (exported for dialog rendering).
+pub fn muted_color(theme: &ochart_ui::Theme) -> Color {
+    theme.text.muted
+}

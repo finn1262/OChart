@@ -422,6 +422,14 @@ pub struct PaneRuntime {
     pub last_study_incremental: Option<bool>,
     /// Worker elapsed milliseconds of the last completed study batch.
     pub last_study_elapsed_ms: Option<u64>,
+    /// Explicit live-feed state of this pane (`Demo` for demo panes).
+    pub feed_state: PaneFeedState,
+    /// App tick timestamp of the last valid live message for this pane.
+    pub feed_last_message_ms: Option<i64>,
+    /// Last protocol/delivery issue recorded for this pane (plain text, no secrets).
+    pub feed_error: Option<String>,
+    /// Number of malformed WebSocket messages ignored for this pane.
+    pub feed_malformed: u64,
 }
 
 impl PaneRuntime {
@@ -440,6 +448,10 @@ impl PaneRuntime {
             study_job_id: 0,
             last_study_incremental: None,
             last_study_elapsed_ms: None,
+            feed_state: PaneFeedState::Demo,
+            feed_last_message_ms: None,
+            feed_error: None,
+            feed_malformed: 0,
         }
     }
 
@@ -501,6 +513,10 @@ pub enum Dialog {
     DrawingText,
     /// Confirmation modal for applying an imported workspace.
     WorkspaceImportConfirm,
+    /// Alert rule editor (create or edit a bar-close alert rule).
+    AlertEditor,
+    /// Replay start modal (start position choice).
+    ReplayStart,
 }
 
 impl Dialog {
@@ -518,6 +534,8 @@ impl Dialog {
             Self::Export => id("dlg.export"),
             Self::DrawingText => id("dlg.drawing_text"),
             Self::WorkspaceImportConfirm => id("dlg.ws_import"),
+            Self::AlertEditor => id("dlg.alert_editor"),
+            Self::ReplayStart => id("dlg.replay_start"),
         }
     }
 
@@ -535,8 +553,124 @@ impl Dialog {
             Self::Export => "Export and import",
             Self::DrawingText => "Drawing text",
             Self::WorkspaceImportConfirm => "Import workspace",
+            Self::AlertEditor => "Alert rule",
+            Self::ReplayStart => "Start replay",
         }
     }
+}
+
+/// Explicit per-pane live-feed state. Demo panes report `Demo`; live venue panes move through
+/// `Connecting`, `Live`, `Reconnecting`, `Stale`, `Delayed` and `Offline`/`Error`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PaneFeedState {
+    /// Deterministic synthetic demo feed (no network).
+    Demo,
+    /// Initial history fetch or first WebSocket connection in progress.
+    Connecting,
+    /// Streaming normally.
+    Live,
+    /// Connection lost; backing off before reconnect attempt `attempt` (1-based).
+    Reconnecting {
+        /// Current reconnect attempt number.
+        attempt: u32,
+    },
+    /// Connected but no valid live data within the stale threshold.
+    Stale,
+    /// Streaming but behind the expected venue time.
+    Delayed,
+    /// Feed gave up or history failed; cached bars may remain.
+    Offline(String),
+    /// Configuration/adapter error (unsupported symbol, missing adapter, ...).
+    Error(String),
+}
+
+impl PaneFeedState {
+    /// Uppercase label shown in the pane header chip.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Demo => "DEMO",
+            Self::Connecting => "CONNECTING",
+            Self::Live => "LIVE",
+            Self::Reconnecting { .. } => "RECONNECTING",
+            Self::Stale => "STALE",
+            Self::Delayed => "DELAYED",
+            Self::Offline(_) => "OFFLINE",
+            Self::Error(_) => "ERROR",
+        }
+    }
+
+    /// Distinct icon paired with the label.
+    pub fn icon(&self) -> BuiltinIcon {
+        match self {
+            Self::Demo => BuiltinIcon::Chart,
+            Self::Connecting | Self::Reconnecting { .. } => BuiltinIcon::Refresh,
+            Self::Live => BuiltinIcon::Success,
+            Self::Stale => BuiltinIcon::Warning,
+            Self::Delayed => BuiltinIcon::Info,
+            Self::Offline(_) => BuiltinIcon::Error,
+            Self::Error(_) => BuiltinIcon::Close,
+        }
+    }
+
+    /// Distinct color token paired with the label and icon.
+    pub fn color(&self, theme: &Theme) -> Color {
+        match self {
+            Self::Demo => theme.text.muted,
+            Self::Live => theme.feed.live,
+            Self::Connecting | Self::Reconnecting { .. } => theme.feed.reconnecting,
+            Self::Stale => theme.feed.stale,
+            Self::Delayed => theme.feed.delayed,
+            Self::Offline(_) | Self::Error(_) => theme.feed.offline,
+        }
+    }
+
+    /// Maps to the status-strip chip vocabulary.
+    pub fn to_feed_state(&self) -> FeedState {
+        match self {
+            Self::Demo | Self::Live => FeedState::Live,
+            Self::Connecting | Self::Reconnecting { .. } => FeedState::Reconnecting,
+            Self::Stale => FeedState::Stale,
+            Self::Delayed => FeedState::Delayed,
+            Self::Offline(_) | Self::Error(_) => FeedState::Offline,
+        }
+    }
+
+    /// Plain-language detail for offline/error states.
+    pub fn detail(&self) -> Option<&str> {
+        match self {
+            Self::Offline(detail) | Self::Error(detail) => Some(detail),
+            _ => None,
+        }
+    }
+}
+
+/// Venue metadata shown by the venue picker tooltip and About dialog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VenueInfo {
+    /// Venue code such as `BINANCE`.
+    pub code: String,
+    /// Human display name.
+    pub display_name: String,
+    /// Attribution text from the venue descriptor.
+    pub attribution: String,
+    /// Terms class description.
+    pub terms_class: String,
+    /// Date the terms snapshot was recorded.
+    pub terms_snapshot: String,
+    /// Documentation URL.
+    pub docs_url: String,
+    /// Keyless local-use notice.
+    pub local_use_notice: String,
+    /// History depth/cap note.
+    pub history_note: String,
+    /// One-line rate-limit summary.
+    pub rate_limit: String,
+    /// Canonical default symbols.
+    pub symbols: Vec<String>,
+    /// Whether the adapter supports REST history.
+    pub supports_history: bool,
+    /// Whether the adapter supports live updates.
+    pub supports_live: bool,
 }
 
 /// Import format override selected in the Import dialog.
@@ -889,6 +1023,16 @@ pub struct AppOptions {
     pub platform: Option<Box<dyn PlatformHooks>>,
     /// Clipboard implementation; defaults to an in-memory clipboard.
     pub clipboard: Option<Box<dyn Clipboard>>,
+    /// Adapter provider used for live venue validation and feeds (wave-1 by default).
+    pub adapter_provider: Option<Arc<dyn crate::live_feed::AdapterProvider>>,
+    /// Live-feed timing (stale/delayed thresholds, reconnect backoff and attempts).
+    pub live_feed: crate::live_feed::LiveFeedOptions,
+    /// Native notification/beep sink for triggered alerts.
+    pub notifier: Option<Box<dyn crate::alerts_ui::AlertNotifier>>,
+    /// Webhook retry/timing configuration.
+    pub webhook: crate::alerts_ui::AlertWebhookOptions,
+    /// Replay pace: milliseconds between reveals at 1x.
+    pub replay_base_interval_ms: u64,
 }
 
 impl AppOptions {
@@ -905,6 +1049,11 @@ impl AppOptions {
             work_hook: None,
             platform: None,
             clipboard: None,
+            adapter_provider: None,
+            live_feed: crate::live_feed::LiveFeedOptions::default(),
+            notifier: None,
+            webhook: crate::alerts_ui::AlertWebhookOptions::default(),
+            replay_base_interval_ms: ochart_replay::DEFAULT_BASE_INTERVAL_MS,
         }
     }
 
@@ -935,6 +1084,39 @@ impl AppOptions {
     /// Installs a clipboard implementation.
     pub fn with_clipboard(mut self, clipboard: Box<dyn Clipboard>) -> Self {
         self.clipboard = Some(clipboard);
+        self
+    }
+
+    /// Installs a venue adapter provider (tests point adapters at local mock servers).
+    pub fn with_adapter_provider(
+        mut self,
+        provider: Arc<dyn crate::live_feed::AdapterProvider>,
+    ) -> Self {
+        self.adapter_provider = Some(provider);
+        self
+    }
+
+    /// Overrides live-feed timing options.
+    pub fn with_live_feed_options(mut self, options: crate::live_feed::LiveFeedOptions) -> Self {
+        self.live_feed = options;
+        self
+    }
+
+    /// Installs a native notification/beep sink for triggered alerts.
+    pub fn with_notifier(mut self, notifier: Box<dyn crate::alerts_ui::AlertNotifier>) -> Self {
+        self.notifier = Some(notifier);
+        self
+    }
+
+    /// Overrides webhook retry/timing options.
+    pub fn with_webhook_options(mut self, options: crate::alerts_ui::AlertWebhookOptions) -> Self {
+        self.webhook = options;
+        self
+    }
+
+    /// Overrides the replay pace (milliseconds per bar at 1x).
+    pub fn with_replay_base_interval_ms(mut self, interval_ms: u64) -> Self {
+        self.replay_base_interval_ms = interval_ms.max(1);
         self
     }
 }
@@ -1064,6 +1246,17 @@ pub(crate) struct AppData {
     pub persist_unsnapshotted: bool,
     pub study_job_counter: u64,
     pub export_request_ids: BTreeMap<u64, ExportRequestKind>,
+    /// UI-only alert dialog/editor state.
+    pub alert_ui: crate::alerts_ui::AlertUiState,
+    /// In-app notification center entries, newest last.
+    pub notifications: Vec<crate::alerts_ui::NotificationEntry>,
+    pub next_notification_id: u64,
+    /// Replay start dialog and jump-to-date drafts.
+    pub replay_ui: crate::replay_ui::ReplayUiState,
+    /// Venue metadata catalog (wave-1 adapters) for the picker and About dialog.
+    pub venue_catalog: Vec<VenueInfo>,
+    /// Recent per-pane feed state transitions (diagnostics and tests; bounded to 256 entries).
+    pub feed_transitions: Vec<(usize, PaneFeedState)>,
 }
 
 /// Which export entry a background request id belongs to.
@@ -1142,6 +1335,12 @@ impl AppData {
             persist_unsnapshotted: false,
             study_job_counter: 1,
             export_request_ids: BTreeMap::new(),
+            alert_ui: crate::alerts_ui::AlertUiState::default(),
+            notifications: Vec::new(),
+            next_notification_id: 1,
+            replay_ui: crate::replay_ui::ReplayUiState::default(),
+            venue_catalog: crate::live_feed::venue_catalog(),
+            feed_transitions: Vec::new(),
         }
     }
 

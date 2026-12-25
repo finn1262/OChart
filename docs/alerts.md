@@ -402,11 +402,14 @@ for an exhausted 5xx/transport delivery).
 
 ### Secret handling and redaction
 
-- `SecretStore::get_secret(id) -> Option<String>` is the contract the application will implement;
-  `ochart-platform-windows` already exposes the DPAPI `protect_secret`/`unprotect_secret`
-  helpers, while the app-side DPAPI-backed `SecretStore` wiring is delivered with the app
-  feature work tracked in issue #23. `MemorySecretStore` exists for tests/headless harnesses
-  and its `Debug` output lists ids only.
+- `SecretStore::get_secret(id) -> Option<String>` is the contract the application implements;
+  `ochart-platform-windows` exposes the DPAPI `protect_secret`/`unprotect_secret` helpers and
+  the app-side DPAPI-backed `SecretStore` (`DpapiSecretStore` in
+  `apps/ochart/src/alerts_ui.rs`) stores protected blobs under `<app data>/secrets/<id>.bin`
+  and resolves them on the delivery worker thread (wired in issue #23 part 2b; the alert state
+  sidecar `workspace/alert-state.json` holds only the opaque secret id).
+  `MemorySecretStore` exists for tests/headless harnesses and its `Debug` output lists ids
+  only.
 - Rules and `AlertState` store only `webhook_secret_id`; the secret value never enters the
   persisted state, events, log entries or error messages.
 - Attempt details are sanitized before being stored: any occurrence of the secret is replaced
