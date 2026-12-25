@@ -11,6 +11,7 @@ publish = false
 workspace = true
 
 [dependencies]
+ochart-text = { path = "../ochart-text" }
 # Default features include windows-core proc-macro helpers we do not use; keeping std only
 # avoids pulling syn 2 / unicode-ident (Unicode-3.0, outside the D8 license allowlist).
 windows = { version = "0.101.0", default-features = false, features = [

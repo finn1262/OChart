@@ -81,6 +81,7 @@ version = "0.0.0"
 name = "ochart-platform-windows"
 version = "0.0.0"
 dependencies = [
+ "ochart-platform",
  "windows",
 ]
 
@@ -111,6 +112,7 @@ version = "0.0.0"
 name = "ochart-text-directwrite"
 version = "0.0.0"
 dependencies = [
+ "ochart-text",
  "windows",
 ]
 
