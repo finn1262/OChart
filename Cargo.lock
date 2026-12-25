@@ -55,6 +55,10 @@ dependencies = [
 [[package]]
 name = "ochart-engine"
 version = "0.0.0"
+dependencies = [
+ "ochart-core",
+ "ochart-render",
+]
 
 [[package]]
 name = "ochart-gfx"

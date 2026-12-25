@@ -9,3 +9,7 @@ publish = false
 
 [lints]
 workspace = true
+
+[dependencies]
+ochart-core = { path = "../ochart-core" }
+ochart-render = { path = "../ochart-render" }
