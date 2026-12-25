@@ -1093,11 +1093,12 @@ impl App {
                     pane,
                     state,
                 } => {
-                    if self.live_feed.active_conn(pane) == Some(conn_id)
-                        && let Some(pane_rt) = self.data.panes.get_mut(pane)
-                    {
-                        pane_rt.feed_state = state;
-                        self.refresh_status_if_pane(pane);
+                    if self.live_feed.active_conn(pane) == Some(conn_id) {
+                        self.record_feed_transition(pane, state.clone());
+                        if let Some(pane_rt) = self.data.panes.get_mut(pane) {
+                            pane_rt.feed_state = state;
+                            self.refresh_status_if_pane(pane);
+                        }
                     }
                 }
                 LiveMessage::Updates {
@@ -1127,6 +1128,7 @@ impl App {
                     detail,
                 } => {
                     if self.live_feed.active_conn(pane) == Some(conn_id) {
+                        self.record_feed_transition(pane, PaneFeedState::Offline(detail.clone()));
                         if let Some(pane_rt) = self.data.panes.get_mut(pane) {
                             pane_rt.feed_state = PaneFeedState::Offline(detail.clone());
                             pane_rt.feed_error = Some(detail);
@@ -1373,7 +1375,17 @@ impl App {
             }
         }
         for index in changed {
+            self.record_feed_transition(index, PaneFeedState::Stale);
             self.refresh_status_if_pane(index);
+        }
+    }
+
+    /// Records a bounded per-pane feed state transition for diagnostics and tests.
+    fn record_feed_transition(&mut self, pane: usize, state: PaneFeedState) {
+        self.data.feed_transitions.push((pane, state));
+        if self.data.feed_transitions.len() > 256 {
+            let overflow = self.data.feed_transitions.len() - 256;
+            self.data.feed_transitions.drain(0..overflow);
         }
     }
 
@@ -3145,6 +3157,16 @@ impl App {
             .panes
             .get(index)
             .and_then(|pane| pane.feed_error.as_deref())
+    }
+
+    /// Recent feed state transitions of pane `index` in arrival order (bounded log).
+    pub fn pane_feed_transitions(&self, index: usize) -> Vec<&PaneFeedState> {
+        self.data
+            .feed_transitions
+            .iter()
+            .filter(|(pane, _)| *pane == index)
+            .map(|(_, state)| state)
+            .collect()
     }
 
     /// Forming bar currently attached to pane `index`.

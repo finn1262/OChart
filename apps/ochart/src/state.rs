@@ -1255,6 +1255,8 @@ pub(crate) struct AppData {
     pub replay_ui: crate::replay_ui::ReplayUiState,
     /// Venue metadata catalog (wave-1 adapters) for the picker and About dialog.
     pub venue_catalog: Vec<VenueInfo>,
+    /// Recent per-pane feed state transitions (diagnostics and tests; bounded to 256 entries).
+    pub feed_transitions: Vec<(usize, PaneFeedState)>,
 }
 
 /// Which export entry a background request id belongs to.
@@ -1338,6 +1340,7 @@ impl AppData {
             next_notification_id: 1,
             replay_ui: crate::replay_ui::ReplayUiState::default(),
             venue_catalog: crate::live_feed::venue_catalog(),
+            feed_transitions: Vec::new(),
         }
     }
 
