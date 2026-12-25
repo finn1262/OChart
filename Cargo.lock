@@ -137,6 +137,11 @@ dependencies = [
 [[package]]
 name = "ochart-ui"
 version = "0.0.0"
+dependencies = [
+ "ochart-platform",
+ "ochart-render",
+ "ochart-text",
+]
 
 [[package]]
 name = "proc-macro2"
