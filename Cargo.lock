@@ -68,10 +68,17 @@ dependencies = [
 [[package]]
 name = "ochart-indicators"
 version = "0.0.0"
+dependencies = [
+ "ochart-core",
+ "ochart-sdk",
+]
 
 [[package]]
 name = "ochart-net"
 version = "0.0.0"
+dependencies = [
+ "windows",
+]
 
 [[package]]
 name = "ochart-platform"
