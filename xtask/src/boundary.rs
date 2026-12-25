@@ -37,6 +37,7 @@ const BACKEND_CRATES: &[&str] = &[
     "ochart-gfx-d3d11",
     "ochart-text-directwrite",
     "ochart-platform-windows",
+    "ochart-net",
 ];
 const PLATFORM_SOURCE_TOKENS: &[&str] = &[
     "windows::",

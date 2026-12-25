@@ -23,7 +23,7 @@ Dependencies point inward from `apps/ochart` and internal crates toward `ochart-
 |---|---|---|
 | `ochart-core` | Time, bar, series and timeframe types; invariants; errors | none |
 | `ochart-sdk` | Public extension contracts: `DataAdapter`, versioned metadata | `ochart-core` |
-| `ochart-net` | Own HTTP/1.1 + RFC 6455 WebSocket clients over TLS | `ochart-core` |
+| `ochart-net` | Own HTTP/1.1 + RFC 6455 WebSocket clients over TLS (SChannel via `windows`) | `ochart-core` (+ `windows`) |
 | `ochart-data` | Normalization, validation, UTC aggregation, gap recovery, CSV/JSON import, `.ochb`, demo generator | `ochart-core`, `ochart-net` |
 | `ochart-adapters` | Venue adapters implementing `DataAdapter`, capability descriptors, fixtures | `ochart-core`, `ochart-sdk`, `ochart-data`, `ochart-net` |
 | `ochart-indicators` | Incremental/batch indicator runtime and built-in studies | `ochart-core`, `ochart-sdk` |
@@ -42,14 +42,14 @@ Dependencies point inward from `apps/ochart` and internal crates toward `ochart-
 | `apps/ochart` | Composition root, commands, wiring, jobs | all product crates |
 | `xtask` | Repository automation and gates (not shipped) | repo code only |
 
-Only `ochart-gfx-d3d11`, `ochart-text-directwrite`, `ochart-platform-windows` (and, only if unavoidable, `ochart-net` for FFI) may ever use `unsafe`, each confined to small modules with `// SAFETY:` comments. Every other crate starts with `#![forbid(unsafe_code)]`.
+Only `ochart-gfx-d3d11`, `ochart-text-directwrite`, `ochart-platform-windows` and `ochart-net` (SChannel/CNG FFI) may use `unsafe`, each confined to small modules with `// SAFETY:` comments; `ochart-net` uses it only in `src/tls.rs` and `src/random.rs` and was added to `BACKEND_CRATES` in `xtask/src/boundary.rs`. Every other crate starts with `#![forbid(unsafe_code)]`.
 
 ### Approved foundation crates (D8)
 
 Only permissive-licensed foundation crates are allowed, and only for the primitive listed:
 
 - `windows` - Win32/WinRT, DXGI, Direct3D 11, DirectWrite, COM, UI Automation bindings (MIT or Apache-2.0).
-- TLS: `rustls` + platform certificate store, or Windows SChannel via `windows`.
+- TLS: `rustls` + platform certificate store, or Windows SChannel via `windows`. **Chosen path (M0 spike C, issues #5/#18): Windows SChannel via `windows` 0.101.0 in `ochart-net`; `rustls` is not added** (see ADR 0002-spike-c-net.md).
 - JSON: `serde` + `serde_json`.
 - SHA-256/HMAC: RustCrypto `sha2` + `hmac`, or Windows CNG.
 - Dev-only: `proptest`, `criterion`, `tempfile`.
@@ -58,7 +58,7 @@ Never: charting, UI, windowing, async-runtime, webview or scripting crates. Any 
 
 ### Per-crate foundation allowlist (enforced)
 
-- `ochart-net`: `rustls`, `windows` (SChannel path only).
+- `ochart-net`: `rustls`, `windows` (SChannel path only; the implementation uses `windows` 0.101.0 with `default-features = false` and the `Win32_Foundation`, `Win32_Security_Authentication_Identity`, `Win32_Security_Credentials` and `Win32_Security_Cryptography` features for SChannel and `BCryptGenRandom`).
 - `ochart-data`: `serde`, `serde_json`, `sha2`, `hmac`.
 - `ochart-adapters`: `serde`, `serde_json`.
 - `ochart-gfx-d3d11`, `ochart-text-directwrite`, `ochart-platform-windows`: `windows`.
@@ -68,7 +68,11 @@ Never: charting, UI, windowing, async-runtime, webview or scripting crates. Any 
 - Every other crate: no external foundation dependency.
 - Dev-dependencies in any crate: `proptest`, `criterion`, `tempfile` only.
 
-**Current slice (2026-12-25):** `ochart-gfx-d3d11`, `ochart-text-directwrite` and `ochart-platform-windows` use `windows` 0.101.0 (MIT OR Apache-2.0) with `default-features = false` and the `std` feature only for M0 spike A (issue #3, ADR 0002). Disabling the default `windows-core` proc-macro helpers avoids `windows-implement`/`windows-interface` -> `syn 2` -> `unicode-ident` (Unicode-3.0, outside the D8 license allowlist) without losing any API these crates use. `ochart-gfx-d3d11` consumes the Direct3D 11, DXGI, Fxc and Hlsl features; `ochart-text-directwrite` consumes DirectWrite and GDI; `ochart-platform-windows` consumes Win32 windowing, input, GDI, HiDpi and library-loader features. Other product crates use the Rust standard library only. `xtask` uses `serde_json` for the metadata-driven boundary check. TLS (rustls/SChannel) enters `ochart-net` in M0 spike C/M4; `serde`/`serde_json` enter remaining data crates in later milestones through ADR updates.
+**Current slice (2026-12-25):** `ochart-gfx-d3d11`, `ochart-text-directwrite`, `ochart-platform-windows` and `ochart-net` use `windows` 0.101.0 (MIT OR Apache-2.0) with `default-features = false` and the `std` feature only. Disabling the default `windows-core` proc-macro helpers avoids `windows-implement`/`windows-interface` -> `syn 2` -> `unicode-ident` (Unicode-3.0, outside the D8 license allowlist) without losing any API these crates use. `ochart-gfx-d3d11` (M0 spike A, issue #3, ADR 0002) consumes the Direct3D 11, DXGI, Fxc and Hlsl features; `ochart-text-directwrite` consumes DirectWrite and GDI; `ochart-platform-windows` consumes Win32 windowing, input, GDI, HiDpi and library-loader features. `ochart-net` (M0 spike C, issues #5/#18) consumes `Win32_Foundation`, `Win32_Security_Authentication_Identity`, `Win32_Security_Credentials` and `Win32_Security_Cryptography` for SChannel TLS and `BCryptGenRandom`. Other product crates use the Rust standard library only. `xtask` uses `serde_json` for the metadata-driven boundary check. `serde`/`serde_json` enter remaining data crates in later milestones through ADR updates.
+
+### TLS foundation decision (M0 spike C)
+
+On 2026-12-25 the M0 spike C / M4 `ochart-net` workstream (issues #5 and #18) proved TLS WebSocket connectivity on the pinned `1.100.1-x86_64-pc-windows-gnu` toolchain by implementing a blocking SChannel client in `ochart-net` directly over the `windows` crate (mandatory `// SAFETY:` comments, unsafe confined to `src/tls.rs` and `src/random.rs`, safe public API). Certificate chain, expiry and host name are validated by SChannel with `SCH_CRED_AUTO_CRED_VALIDATION` against the Windows trust store and the target host passed to `InitializeSecurityContextW`; a live negative smoke test with a mismatched host name is rejected with `SEC_E_WRONG_PRINCIPAL`. No `rustls` dependency or new runtime crate was added. The live smoke command, real output, protocol notes and limitations are recorded in `docs/adr/0002-spike-c-net.md`. Spike C verdict: **pass**; this resolves the TLS choice left open by D8 in favour of the SChannel path.
 
 ## Placeholder information fetcher (first M0 slice)
 
@@ -89,4 +93,4 @@ When real adapters arrive in M4, they implement `DataAdapter`; the contract, nor
 - Product crates compile with the standard library only; `xtask` adds `serde_json` for `cargo metadata` parsing. The toolchain is Rust 1.100.1 for the `x86_64-pc-windows-gnu` host, edition 2024.
 - `ochart-data` cannot depend on `ochart-sdk`; wiring an adapter to normalization happens in the composition root or an allowed crate. This keeps the data layer free of extension contracts.
 - Crate stubs exist for every planned crate so boundary checks and future work start from a compiling workspace. They contain no dead implementation.
-- M0 spikes A/B/C are recorded in ADR 0002. Spike A (Direct3D 11 100k-candle renderer on `windows` 0.101.0, `x86_64-pc-windows-gnu`) passed on 2026-12-25; Spikes B (own UI primitives) and C (TLS WebSocket) are still pending. This ADR records the architecture and foundation allowlist, not their outcome.
+- M0 spikes A/B/C are recorded in ADR 0002. Spike A (Direct3D 11 100k-candle renderer on `windows` 0.101.0, `x86_64-pc-windows-gnu`) passed on 2026-12-25. Spike C (TLS WebSocket over SChannel) passed on 2026-12-25 and is recorded in `docs/adr/0002-spike-c-net.md`. Spike B (own UI primitives) is still pending. This ADR records the architecture and foundation allowlist.
