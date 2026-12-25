@@ -556,14 +556,19 @@ fn reorder_and_undo_studies_and_swarm_execution_with_diagnostics() {
     assert_eq!(t.app.pane_studies(0)[1].indicator_id, "rsi");
     wait_studies(&mut t);
 
-    // Enable the compute swarm and recompute through it.
+    // Enabling the compute swarm immediately clears values and recomputes through it.
     t.app.run_command(CMD_STUDY_TOGGLE_SWARM);
     assert!(t.app.settings().study_swarm_enabled);
-    // Trigger a settings Apply (same values) to run the swarm path.
-    t.click_id(ids::studies_row_settings(0));
-    t.click_id(ids::study_editor_apply());
-    assert_eq!(t.app.dialog(), None);
+    assert!(
+        t.app
+            .pane_studies(0)
+            .iter()
+            .all(|study| study.status == StudyStatus::Loading),
+        "toggling swarm clears previous runtime values"
+    );
+    assert_eq!(t.app.pane_chart(0).unwrap().panes[0].studies.len(), 0);
     wait_studies(&mut t);
+    assert!(!t.app.pane_studies(0).is_empty());
     let info = t.app.swarm_last().expect("swarm run recorded").clone();
     assert_eq!(info.items, 2);
     assert_eq!(info.workers, t.app.settings().swarm_workers as usize);
@@ -622,6 +627,26 @@ fn reorder_and_undo_studies_and_swarm_execution_with_diagnostics() {
     t.frame();
     // Toasts suppressed during the modal are visible again after it closes.
     assert!(t.semantics_text().contains("Study added"));
+
+    // Turning the swarm off recomputes through the incremental runtime again so the status
+    // strip never labels runtime results as swarm output.
+    t.app.run_command(CMD_STUDY_TOGGLE_SWARM);
+    assert!(!t.app.settings().study_swarm_enabled);
+    assert!(
+        t.app
+            .pane_studies(0)
+            .iter()
+            .all(|study| study.status == StudyStatus::Loading)
+    );
+    wait_studies(&mut t);
+    assert!(
+        t.app
+            .pane_studies(0)
+            .iter()
+            .all(|study| study.status == StudyStatus::Ready)
+    );
+    t.frame();
+    assert!(t.semantics_text().contains("Swarm: off"));
 }
 
 #[test]

@@ -962,7 +962,7 @@ fn drawing_text_dialog(ui: &mut UiFrame<'_>, data: &AppData) {
                     .label("Drawing text")
                     .fill(),
             );
-            ui.caption("Applied as an undoable edit. Up to 512 characters; empty text renders the placeholder (text).");
+            ui.caption("Applied as an undoable edit. Up to 512 bytes (UTF-8); empty text renders the placeholder (text).");
             ui.space(0.0, 4.0);
             ui.row_centered(id("drawing.text.footer"), 8.0, |ui| {
                 ui.button(ids::drawing_text_cancel(), "Cancel");

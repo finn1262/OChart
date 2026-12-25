@@ -254,10 +254,14 @@ changes are undoable and persisted per pane slot in the workspace document.
 - **Computation:** studies compute on the dedicated `ochart-studies` worker thread via the
   incremental `IndicatorRuntime`, or - when **Run studies with the compute swarm** is enabled in
   Settings (or the toggle in Compute diagnostics) - through `ochart_indicators::ComputeSwarm`
-  with the configured worker count (1-16) and work-unit budget. Switching series, timeframe,
-  settings or reordering clears computed values first and marks studies `calculating...`; the
-  legend and chart never display stale plots. A newer request cancels/supersedes older ones.
-  Studies on a dataset pane compute on that dataset's bars.
+  with the configured worker count (1-16) and work-unit budget. Switching series or timeframe
+  or changing settings clears computed values first and marks studies `calculating...`;
+  reordering keeps the already computed values (still valid for the same bars and settings) and
+  only changes plot order. Toggling the compute swarm immediately re-runs every study on loaded
+  panes through the newly selected path (clearing values first), so the status strip never
+  labels values computed by the other path. The legend and chart never display stale plots. A
+  newer request cancels/supersedes older ones. Studies on a dataset pane compute on that
+  dataset's bars.
 - **Incremental updates:** appending a newly closed bar to a loaded pane updates studies through
   the runtime's incremental path (the API used by the upcoming live feeds; covered by tests
   asserting incremental output equals a full batch).
@@ -289,7 +293,7 @@ The right-hand tool rail offers Select plus eight drawing tools: **Trend line**,
   horizontal/vertical line and Text, or two points for the two-click tools (trend line, ray,
   rectangle, Fibonacci, measure). Two-click tools arm a pending preview; `Shift` constrains
   trend line/ray angles to 45° steps; magnet snap (rail **MAG** or Settings) snaps anchors and
-  the crosshair to the nearest bar OHLC values. Text opens a text dialog (up to 512 characters;
+  the crosshair to the nearest bar OHLC values. Text opens a text dialog (up to 512 bytes of UTF-8;
   empty text renders a placeholder). After placing a drawing the tool returns to Select; `Esc`
   cancels a pending preview and returns to Select.
 - **Select:** click a drawing (or its handle) with Select; its anchor handles (8×8 squares) are
@@ -382,9 +386,11 @@ chrome are **not wired** in this build. The leak-free replay core is merged in `
 ## 12. Exporting and workspace transfer
 
 The top-bar **Export and import** icon button, `Ctrl+Shift+E` or palette commands open the
-**Export and import** dialog. All rendering, encoding and file writes run on background workers
-(`ochart-export` and `ochart-persist`) so the UI thread never blocks; each section shows its
-status (Not exported yet / Working / Done / Failed):
+**Export and import** dialog. Rasterization, PNG encoding, CSV/workspace file writes and
+workspace import parsing run on background workers (`ochart-export` and `ochart-persist`);
+the CSV text assembly and the PNG display-list build happen in the app before the job is handed
+to the export worker, and each section shows its status (Not exported yet / Working / Done /
+Failed):
 
 - **PNG image (active pane):** type an output path (or **Browse...**), choose **2x resolution**
   (doubles the pixel dimensions and re-scales the chart vectors/text) and **Include drawings**
@@ -430,7 +436,7 @@ background persistence worker, and **Done** or `Esc` closes the dialog:
 | Reduce motion | Stops the toolkit's rotating busy spinner and disables motion. |
 | Alert sound / local/private webhook endpoints | Persisted toggles reserved for the Phase B2 alert delivery wiring. |
 | Compute swarm: concurrency (1-16 workers) and work budget (100-1,000,000 units) | Passed to `SwarmConfig` whenever studies run through the compute swarm or a comparison runs. |
-| Run studies with the compute swarm | Off: incremental `IndicatorRuntime` on the study worker. On: `ComputeSwarm` for study batches. |
+| Run studies with the compute swarm | Off: incremental `IndicatorRuntime` on the study worker. On: `ComputeSwarm` for study batches. Toggling immediately recomputes studies on loaded panes through the newly selected path. |
 | Export defaults: PNG at 2x resolution, PNG includes drawings | Initial values used by the Export and import dialog and the `export.png` command. |
 
 ## 14. Keyboard shortcuts
@@ -498,10 +504,14 @@ B2.
 - **Crash and error logs:** written **only** under the `logs` folder in the app data directory. The panic hook
   records timestamp, version, thread name, panic location and a sanitized panic message; it
   never records environment variables, command-line arguments, file contents, market data or
-  credentials, and credential-looking `keyword=value` fragments (`secret`, `token`,
-  `password`, `api_key`, `authorization`, `webhook`, ...) are replaced with `[redacted]`.
-  Logs are **never uploaded**; there is no telemetry. Multiple crashes in the same millisecond
-  get distinct files.
+  credentials. Credential-looking fragments (`secret`, `token`, `password`, `api_key`,
+  `authorization`, `webhook`, ...) in unquoted (`token=abc`), quoted (`token="abc"`),
+  spaced (`password = "abc"`) and JSON key/value (`"api_key": "sk-..."`) forms are replaced with
+  `[redacted]`, and absolute Windows paths (drive-letter or UNC roots, such as the workspace
+  path) are replaced with `[path]`; relative source locations are kept. Logs are **never
+  uploaded**; there is no telemetry. Multiple crashes in the same millisecond get distinct
+  files. On exit (and when the window closes) the export and study workers are joined after an
+  in-flight job so a PNG/CSV write or study computation is not cut off.
 - **Backups:** copy the `%LOCALAPPDATA%\OChart\workspace` folder while OChart is closed, or use
   **Export workspace**. Only one running OChart process should own a workspace folder.
 - **Uninstall** keeps `%LOCALAPPDATA%\OChart` unless you confirm removal in the interactive

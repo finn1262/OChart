@@ -438,11 +438,19 @@ impl ExportManager {
     pub fn poll(&self) -> Vec<ExportMessage> {
         self.receiver.try_iter().collect()
     }
+
+    /// Sends shutdown and waits for an in-flight export job (bounded by the queued jobs) so a
+    /// PNG/CSV write is never cut off when the window closes.
+    pub fn shutdown_and_join(&mut self) {
+        let _ = self.sender.send(ExportRequest::Shutdown);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl Drop for ExportManager {
     fn drop(&mut self) {
-        let _ = self.sender.send(ExportRequest::Shutdown);
-        let _ = self.handle.take();
+        self.shutdown_and_join();
     }
 }

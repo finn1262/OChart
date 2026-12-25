@@ -1710,6 +1710,9 @@ impl App {
         let mut warnings: Vec<String> = Vec::new();
         hydrate_document(&mut self.data, &document, &mut warnings);
         self.data.base_document = document;
+        // An imported workspace (Replace or Merge) starts a fresh undo history: Ctrl+Z must
+        // never restore pre-import panes/drawings/studies or drop imported content.
+        self.data.history.clear();
         self.data.selected_drawings.clear();
         self.data.drawing_clipboard.clear();
         self.data.study_editor = None;

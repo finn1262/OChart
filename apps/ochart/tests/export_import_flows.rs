@@ -704,3 +704,142 @@ badtime;1;2;0.5;1;1\n\
     assert_eq!(t2.app.feed_state(), FeedState::Live);
     assert_eq!(t2.app.pane_bar_count(0), BARS);
 }
+#[test]
+fn workspace_import_clears_undo_history_for_replace_and_merge() {
+    let root = TestRoot::new();
+    let mut t = TestApp::launch(&root, BARS);
+    t.app.set_theme(AppThemeKind::Light);
+    t.frame();
+    t.click_id(ids::top_indicator());
+    t.click_id(ids::indicator_item("sma"));
+    t.wait_until(Duration::from_secs(20), |app| {
+        app.app
+            .pane_studies(0)
+            .first()
+            .is_some_and(|study| study.status == StudyStatus::Ready)
+    });
+    draw_rect(&mut t);
+    let export_path = root.path().join("undo-workspace.json");
+    export_workspace_to(&mut t, &export_path);
+
+    // Pre-import state with plenty of undo history: different symbol, extra study, extra
+    // drawing, extra watchlist symbol and dark theme.
+    assert!(t.app.set_active_pane_symbol("ETHUSD"));
+    t.wait_ready();
+    t.click_id(ids::top_indicator());
+    t.click_id(ids::indicator_item("rsi"));
+    t.wait_until(Duration::from_secs(20), |app| {
+        app.app
+            .pane_studies(0)
+            .iter()
+            .any(|study| study.indicator_id == "rsi" && study.status == StudyStatus::Ready)
+    });
+    let plot = plot_rect(&t);
+    t.click_id(ids::rail_tool(5));
+    t.click_at(plot.x + plot.w * 0.60, plot.y + plot.h * 0.60);
+    t.click_at(plot.x + plot.w * 0.78, plot.y + plot.h * 0.78);
+    assert_eq!(t.app.pane_chart(0).unwrap().drawings.len(), 2);
+    assert!(t.app.add_watchlist_symbol("XRPUSD"));
+    t.app.set_theme(AppThemeKind::Dark);
+    assert_eq!(t.app.watchlist().len(), 4);
+    let pre_depth = t.app.undo_depth();
+    assert!(pre_depth >= 5, "pre-import undo depth {pre_depth}");
+
+    // Replace import: history is cleared and Ctrl+Z / undo is a no-op.
+    t.app.run_command(CMD_EXPORT);
+    t.frame();
+    t.set_text_input(
+        ids::export_import_path(),
+        &export_path.display().to_string(),
+    );
+    t.choose_dropdown(ids::export_import_mode(), 0);
+    t.click_id(ids::export_import_run());
+    t.wait_until(Duration::from_secs(20), |app| {
+        app.app.dialog() == Some(Dialog::WorkspaceImportConfirm)
+    });
+    t.click_id(ids::ws_import_confirm());
+    assert_eq!(t.app.dialog(), None);
+    t.wait_ready();
+    wait_studies_settled(&mut t);
+    assert_eq!(
+        t.app.undo_depth(),
+        0,
+        "Replace clears undo history (was {pre_depth})"
+    );
+    assert_eq!(t.app.redo_depth(), 0);
+    t.key_mods(Key::Char('z'), ctrl());
+    assert!(!t.app.undo(), "undo after import is a no-op");
+    t.frame();
+    assert_eq!(t.app.pane_symbol(0), Some("BTCUSD"));
+    assert_eq!(t.app.settings().theme, AppThemeKind::Light);
+    assert_eq!(t.app.watchlist(), ["BTCUSD", "ETHUSD", "SOLUSD"]);
+    let studies = t.app.pane_studies(0);
+    assert_eq!(studies.len(), 1);
+    assert_eq!(studies[0].indicator_id, "sma");
+    assert_eq!(t.app.pane_chart(0).unwrap().drawings.len(), 1);
+
+    // Merge import: an undoable edit before the merge is discarded too and imported content
+    // stays in place after Ctrl+Z.
+    t.click_id(ids::top_indicator());
+    t.click_id(ids::indicator_item("rsi"));
+    t.wait_until(Duration::from_secs(20), |app| {
+        app.app
+            .pane_studies(0)
+            .iter()
+            .any(|study| study.indicator_id == "rsi" && study.status == StudyStatus::Ready)
+    });
+    assert!(t.app.undo_depth() >= 1);
+    t.app.run_command(CMD_EXPORT);
+    t.frame();
+    t.set_text_input(
+        ids::export_import_path(),
+        &export_path.display().to_string(),
+    );
+    t.choose_dropdown(ids::export_import_mode(), 1);
+    t.click_id(ids::export_import_run());
+    t.wait_until(Duration::from_secs(20), |app| {
+        app.app.dialog() == Some(Dialog::WorkspaceImportConfirm)
+    });
+    t.click_id(ids::ws_import_confirm());
+    assert_eq!(t.app.dialog(), None);
+    t.wait_ready();
+    wait_studies_settled(&mut t);
+    assert_eq!(t.app.undo_depth(), 0, "Merge clears undo history");
+    t.key_mods(Key::Char('z'), ctrl());
+    assert!(!t.app.undo());
+    t.frame();
+    let studies = t.app.pane_studies(0);
+    assert_eq!(
+        studies.len(),
+        2,
+        "merged studies remain after Ctrl+Z: {:?}",
+        studies
+            .iter()
+            .map(|study| study.indicator_id.clone())
+            .collect::<Vec<_>>()
+    );
+    assert!(studies.iter().any(|study| study.indicator_id == "rsi"));
+    assert!(studies.iter().any(|study| study.indicator_id == "sma"));
+    assert_eq!(t.app.pane_chart(0).unwrap().drawings.len(), 1);
+}
+
+#[test]
+fn in_flight_png_export_finishes_before_drop_returns() {
+    let root = TestRoot::new();
+    let mut t = TestApp::launch(&root, BARS);
+    draw_rect(&mut t);
+    t.app.run_command(CMD_EXPORT);
+    t.frame();
+    let path = root.path().join("drop-export.png");
+    t.set_text_input(ids::export_png_path(), &path.display().to_string());
+    t.click_id(ids::export_png_run());
+    // Drop immediately while the export worker may still be rendering/encoding: shutdown joins
+    // the export worker so the PNG write completes before drop(t) returns.
+    drop(t);
+    assert!(path.exists(), "in-flight PNG export was cut off on drop");
+    let bytes = fs::read(&path).expect("png bytes");
+    assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G']));
+    let mut codec = WicCodec::new();
+    let image = codec.decode_png(&bytes).expect("valid PNG after drop");
+    assert!(image.width > 0 && image.height > 0);
+}

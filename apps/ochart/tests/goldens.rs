@@ -236,6 +236,12 @@ fn golden_study_settings_modal() {
     t.click_id(ids::studies_row_settings(0));
     assert_eq!(t.app.dialog(), Some(Dialog::StudySettings));
     assert!(t.semantics_text().contains("Simple Moving Average"));
+    finish(&mut t);
+    assert_eq!(
+        t.app.autosave_state(),
+        &ochart::state::AutosaveState::Saved,
+        "finish() persists the workspace so the status strip shows Saved"
+    );
     assert_golden("study_settings_modal", &t.render());
 }
 

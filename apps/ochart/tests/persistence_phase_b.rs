@@ -8,11 +8,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{TestApp, TestRoot};
+use ochart::commands::{CMD_EXPORT, study_add_command};
+use ochart::export::ExportJobState;
 use ochart::ids;
 use ochart::probe::BlockingProbe;
-use ochart::state::{AppOptions, AppThemeKind, Dialog, ImportPhase, LayoutMode};
+use ochart::state::{
+    AppOptions, AppThemeKind, Dialog, ImportPhase, ImportPreviewState, LayoutMode, PaneLoadState,
+};
+use ochart::studies::StudyStatus;
 use ochart_core::Timeframe;
-use ochart_platform::{Key, Modifiers};
+use ochart_platform::{InputEvent, Key, Modifiers};
 
 fn ctrl() -> Modifiers {
     Modifiers::NONE.with_ctrl()
@@ -43,12 +48,12 @@ fn autosave_and_snapshot_run_on_persistence_worker_not_ui_thread() {
 
     // Ctrl+S enqueues a snapshot on the worker and reports status when it is acknowledged.
     let before_snapshot = probe.persistence_calls();
-    t.events.push(ochart_platform::InputEvent::KeyDown {
+    t.events.push(InputEvent::KeyDown {
         key: Key::Char('s'),
         modifiers: ctrl(),
         repeat: false,
     });
-    t.events.push(ochart_platform::InputEvent::KeyUp {
+    t.events.push(InputEvent::KeyUp {
         key: Key::Char('s'),
         modifiers: ctrl(),
     });
@@ -75,6 +80,83 @@ fn autosave_and_snapshot_run_on_persistence_worker_not_ui_thread() {
     t.frame();
     assert_eq!(probe.persistence_calls(), idle_before);
     assert_eq!(probe.violations(), 0);
+}
+
+#[test]
+fn all_worker_paths_report_through_blocking_probe_off_ui_thread() {
+    let root = TestRoot::new();
+    let probe = Arc::new(BlockingProbe::new());
+    let options = AppOptions::headless(root.path())
+        .with_demo_bars(120)
+        .with_work_hook(probe.clone());
+    let mut t = TestApp::launch_with(&root, options);
+    assert!(probe.history_calls() > 0);
+    assert!(probe.quotes_calls() > 0);
+    assert_eq!(probe.violations(), 0);
+
+    // Studies compute on the study worker.
+    assert!(t.app.run_command(&study_add_command("sma")));
+    t.wait_until(Duration::from_secs(20), |app| {
+        app.app
+            .pane_studies(0)
+            .first()
+            .is_some_and(|study| study.status == StudyStatus::Ready)
+    });
+    assert!(
+        probe.studies_calls() > 0,
+        "study compute reached the worker"
+    );
+
+    // Import preview, import and dataset load each run on the data worker.
+    let csv = root.path().join("probe_flow.csv");
+    fs::write(
+        &csv,
+        "time,open,high,low,close,volume\n1767225480000,100,102,99,101,10\n1767225540000,101,103,100,102,12\n1767225600000,102,104,101,103,14\n",
+    )
+    .expect("write csv");
+    t.key_mods(Key::Char('o'), ctrl());
+    t.set_text_input(ids::import_path(), &csv.display().to_string());
+    t.set_text_input(ids::import_dataset(), "probe_ds");
+    t.click_id(ids::import_preview());
+    t.wait_until(Duration::from_secs(15), |app| {
+        matches!(app.app.import_dialog().preview, ImportPreviewState::Done(_))
+    });
+    assert!(probe.import_preview_calls() > 0);
+    t.click_id(ids::import_run());
+    t.wait_until(Duration::from_secs(15), |app| {
+        matches!(app.app.import_phase(), ImportPhase::Done(_))
+    });
+    assert!(probe.import_calls() > 0);
+    t.click_id(ids::import_open());
+    t.wait_until(Duration::from_secs(15), |app| {
+        app.app.pane_dataset(0) == Some("probe_ds")
+            && app.app.pending_jobs() == 0
+            && app
+                .app
+                .pane_load_state(0)
+                .is_some_and(|state| *state == PaneLoadState::Loaded)
+    });
+    assert!(probe.dataset_calls() > 0, "dataset load reached the worker");
+
+    // CSV export runs on the export worker; snapshot on the persistence worker.
+    t.app.run_command(CMD_EXPORT);
+    t.frame();
+    let csv_out = root.path().join("probe_out.csv");
+    t.set_text_input(ids::export_csv_path(), &csv_out.display().to_string());
+    t.click_id(ids::export_csv_run());
+    t.wait_until(Duration::from_secs(20), |app| {
+        matches!(app.app.export_dialog().csv, ExportJobState::Done(_))
+    });
+    assert!(csv_out.exists());
+    assert!(probe.export_calls() > 0, "export reached the worker");
+    t.app.save_snapshot().expect("snapshot");
+    t.wait_saved();
+    assert!(probe.persistence_calls() > 0);
+    assert_eq!(
+        probe.violations(),
+        0,
+        "background work ran on the UI thread"
+    );
 }
 
 #[test]

@@ -853,6 +853,8 @@ impl App {
             );
         }
         self.persist.shutdown_and_join();
+        self.study_mgr.shutdown_and_join();
+        self.export_mgr.shutdown_and_join();
     }
 
     // ----- worker pumps ------------------------------------------------------------------
@@ -1853,10 +1855,25 @@ impl App {
     }
 
     /// Sets whether studies execute through the compute swarm.
+    ///
+    /// Toggling the execution path immediately recomputes every study on loaded panes through the
+    /// newly selected path (clearing values first) so the status strip never claims a mode that
+    /// produced the currently displayed values.
     pub fn set_study_swarm_enabled(&mut self, on: bool) {
         if self.data.settings.study_swarm_enabled != on {
             self.data.settings.study_swarm_enabled = on;
             self.mark_dirty();
+            for pane_index in 0..self.data.panes.len().min(MAX_PANES) {
+                let pane = &self.data.panes[pane_index];
+                if !pane.is_loaded() || pane.studies.is_empty() {
+                    continue;
+                }
+                for study in &mut self.data.panes[pane_index].studies {
+                    study.mark_calculating();
+                }
+                self.rebuild_pane_study_plots(pane_index);
+                self.submit_studies(pane_index);
+            }
         }
     }
 

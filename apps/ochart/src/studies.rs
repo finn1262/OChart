@@ -1162,11 +1162,19 @@ impl StudyManager {
     pub fn poll(&self) -> Vec<StudyMessage> {
         self.receiver.try_iter().collect()
     }
+
+    /// Sends shutdown and joins the study worker so an in-flight compute or comparison (bounded
+    /// by the queued request and the swarm task timeout) completes before exit.
+    pub fn shutdown_and_join(&mut self) {
+        let _ = self.sender.send(StudyRequestMsg::Shutdown);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl Drop for StudyManager {
     fn drop(&mut self) {
-        let _ = self.sender.send(StudyRequestMsg::Shutdown);
-        let _ = self.handle.take();
+        self.shutdown_and_join();
     }
 }

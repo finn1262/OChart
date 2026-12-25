@@ -3,9 +3,13 @@
 //! Crash logs are written **only** to `%LOCALAPPDATA%\OChart\logs\` (the app data folder) and
 //! are never uploaded, sent or shared automatically; OChart has no telemetry. A log entry holds
 //! the UTC timestamp, app version, thread name, panic location and panic message. Environment
-//! variables, command-line arguments, workspace paths, market data and credentials are never
-//! recorded, and key/value-looking fragments (`secret`, `token`, `password`, `api key`,
-//! `authorization`, `webhook`) are replaced with `[redacted]` before writing.
+//! variables, command-line arguments, file contents and market data are never collected.
+//! Before anything is written, the text is sanitized: credential-looking fragments (`secret`,
+//! `token`, `password`, `passwd`, `api_key`/`apikey`, `authorization`, `webhook`) in
+//! unquoted, quoted (`token="..."`), spaced (`password = "..."`) and JSON key/value
+//! (`"api_key": "..."`) forms have their values replaced with `[redacted]`, and absolute
+//! Windows paths (drive-letter or UNC roots) are replaced with `[path]`. Relative source
+//! locations such as `apps/ochart/src/main.rs:10:5` are kept for diagnosis.
 //!
 //! [`install_panic_hook`] installs a `std::panic::set_hook` writer used by the real desktop
 //! binary. [`write_crash_log`] is the pure, testable helper behind it.
@@ -26,6 +30,10 @@ pub const LOGS_DIR_NAME: &str = "logs";
 const MAX_MESSAGE_BYTES: usize = 2_000;
 /// Maximum number of bytes kept from the panic location.
 const MAX_LOCATION_BYTES: usize = 400;
+/// ASCII double-quote byte.
+const DOUBLE_QUOTE: u8 = b'"';
+/// ASCII single-quote (apostrophe) byte.
+const SINGLE_QUOTE: u8 = 39;
 
 static LOGS_DIR: OnceLock<PathBuf> = OnceLock::new();
 
@@ -34,12 +42,61 @@ pub fn logs_dir(app_data_root: &Path) -> PathBuf {
     app_data_root.join(LOGS_DIR_NAME)
 }
 
-/// Redacts credential-looking fragments and strips control characters from log text.
+/// Replaces absolute Windows paths (drive-letter roots such as `C:\Users\...` and UNC roots
+/// such as `\\\\server\\share\`) with `[path]`.
 ///
-/// The rule is intentionally simple and conservative: whenever one of the sensitive keywords
-/// (`secret`, `token`, `password`, `passwd`, `api_key`, `apikey`, `authorization`, `webhook`)
-/// appears, the following value up to the next whitespace, comma, semicolon or closing bracket is
-/// replaced with `[redacted]`. Control characters other than spaces are removed.
+/// Relative paths (for example source locations like `apps/ochart/src/main.rs:10:5`) are kept.
+pub fn redact_absolute_paths(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut output = String::with_capacity(text.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        let previous_ok = index == 0 || !bytes[index - 1].is_ascii_alphanumeric();
+        let drive_root = byte.is_ascii_alphabetic()
+            && index + 2 < bytes.len()
+            && bytes[index + 1] == b':'
+            && (bytes[index + 2] == b'\\' || bytes[index + 2] == b'/')
+            && previous_ok;
+        let unc_root =
+            byte == b'\\' && index + 1 < bytes.len() && bytes[index + 1] == b'\\' && previous_ok;
+        if drive_root || unc_root {
+            let mut end = if drive_root { index + 3 } else { index + 2 };
+            while end < bytes.len() {
+                let current = bytes[end];
+                let terminator = current.is_ascii_whitespace()
+                    || matches!(
+                        current,
+                        b',' | b';' | b')' | b']' | b'}' | b'(' | b'[' | b'{'
+                    )
+                    || current == DOUBLE_QUOTE
+                    || current == SINGLE_QUOTE;
+                if terminator {
+                    break;
+                }
+                end += 1;
+            }
+            output.push_str("[path]");
+            index = end;
+            continue;
+        }
+        let character_len = text[index..].chars().next().map_or(1, char::len_utf8);
+        if let Some(chunk) = text.get(index..index + character_len) {
+            output.push_str(chunk);
+        }
+        index += character_len;
+    }
+    output
+}
+
+/// Redacts credential-looking fragments, absolute Windows paths and control characters.
+///
+/// Whenever one of the sensitive keywords (`secret`, `token`, `password`, `passwd`,
+/// `api_key`, `apikey`, `authorization`, `webhook`) appears as a whole word, the value that
+/// follows it is replaced with `[redacted]`. Separators (`=`, `:`, whitespace), a closing key
+/// quote (JSON keys like `"api_key": "..."`) and single or double quotes around the value are
+/// recognised so unquoted, quoted, spaced and JSON forms are all redacted. Control characters
+/// are replaced with spaces and absolute Windows paths become `[path]`.
 pub fn sanitize_log_text(text: &str) -> String {
     const KEYWORDS: [&str; 8] = [
         "secret",
@@ -62,6 +119,7 @@ pub fn sanitize_log_text(text: &str) -> String {
         })
         .take(MAX_MESSAGE_BYTES)
         .collect();
+    let cleaned = redact_absolute_paths(&cleaned);
     let lower = cleaned.to_ascii_lowercase();
     let bytes = cleaned.as_bytes();
     let mut output = String::with_capacity(cleaned.len());
@@ -88,31 +146,54 @@ pub fn sanitize_log_text(text: &str) -> String {
             output.push_str(&cleaned[cursor..]);
             break;
         };
-        let mut value_start = end;
-        while value_start < bytes.len() && matches!(bytes[value_start], b' ' | b'=' | b':' | b'\t')
+        // Separator region: an optional closing quote of the keyword key (JSON `"api_key"`),
+        // then whitespace, `=` and `:` separators.
+        let mut pos = end;
+        if pos < bytes.len() && (bytes[pos] == DOUBLE_QUOTE || bytes[pos] == SINGLE_QUOTE) {
+            pos += 1;
+        }
+        while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t' | b'=' | b':') {
+            pos += 1;
+        }
+        let mut value_start = pos;
+        let mut quote: Option<u8> = None;
+        if value_start < bytes.len()
+            && (bytes[value_start] == DOUBLE_QUOTE || bytes[value_start] == SINGLE_QUOTE)
         {
+            quote = Some(bytes[value_start]);
             value_start += 1;
         }
-        let has_separator = value_start > end;
         let mut value_end = value_start;
-        if has_separator {
-            while value_end < bytes.len() {
-                let byte = bytes[value_end];
-                if byte.is_ascii_whitespace()
-                    || matches!(
-                        byte,
-                        b',' | b';' | b')' | b']' | b'}' | b'"' | b'(' | b'[' | b'{'
-                    )
-                {
+        while value_end < bytes.len() {
+            let current = bytes[value_end];
+            if let Some(quote_byte) = quote {
+                if current == quote_byte {
                     break;
                 }
-                value_end += 1;
+                if current == b'\\' && value_end + 1 < bytes.len() {
+                    // Skip an escaped character inside a quoted value.
+                    value_end += 2;
+                    continue;
+                }
+            } else if current.is_ascii_whitespace()
+                || matches!(
+                    current,
+                    b',' | b';' | b')' | b']' | b'}' | b'(' | b'[' | b'{'
+                )
+                || current == DOUBLE_QUOTE
+                || current == SINGLE_QUOTE
+            {
+                break;
             }
+            value_end += 1;
         }
-        if has_separator && value_end > value_start {
+        if value_end > value_start {
             output.push_str(&cleaned[cursor..value_start]);
             output.push_str("[redacted]");
             cursor = value_end;
+        } else if pos > end {
+            output.push_str(&cleaned[cursor..pos]);
+            cursor = pos;
         } else {
             output.push_str(&cleaned[cursor..end]);
             cursor = end;
@@ -135,7 +216,7 @@ pub fn format_crash_log(
         .collect::<String>();
     let message = sanitize_log_text(message);
     format!(
-        "OChart crash log\ntimestamp_utc: {timestamp}\nversion: {APP_VERSION}\nthread: {}\nlocation: {location}\nmessage: {message}\nnote: written locally under the OChart app data logs folder; never uploaded automatically; no environment, paths, market data or credentials are recorded.\n",
+        "OChart crash log\ntimestamp_utc: {timestamp}\nversion: {APP_VERSION}\nthread: {}\nlocation: {location}\nmessage: {message}\nnote: written locally under the OChart app data logs folder; never uploaded automatically; no environment, command-line arguments, market data or credentials are recorded; absolute paths are replaced with [path].\n",
         sanitize_log_text(thread_name)
     )
 }
