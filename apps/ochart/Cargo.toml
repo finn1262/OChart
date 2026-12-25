@@ -1,0 +1,21 @@
+[package]
+name = "ochart"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "AGPL-3.0-only"
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "ochart"
+path = "src/main.rs"
+
+[dependencies]
+ochart-core = { path = "../../crates/ochart-core" }
+ochart-sdk = { path = "../../crates/ochart-sdk" }
+ochart-data = { path = "../../crates/ochart-data" }
+ochart-adapters = { path = "../../crates/ochart-adapters" }

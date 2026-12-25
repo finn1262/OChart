@@ -1,41 +1,85 @@
 # OChart
 
-**Open-source, self-hostable charting software for markets** - fast charts, indicators, drawings, alerts and bar replay without lock-in to a broker, data vendor or SaaS account.
+**Open-source, native, local-first charting workstation for Windows** - fast candlestick charts, indicators, drawings, alerts and leak-free bar replay, built from scratch in Rust. No browser, no WebView, no Electron, no account, no server, no lock-in.
 
-> **Status: Planning (2026-12-25).** The product and delivery plan are written and awaiting owner approval. No application code exists yet; this repository is the local `app/` code root and currently contains only this README and `.gitignore`. OChart is not affiliated with or endorsed by TradingView.
+> **Status: M0 (started 2026-12-25) - foundations in progress.** The owner approved plan v2.0: Rust, our own Direct3D 11 renderer, chart engine and UI toolkit, and a from-scratch data stack. The Cargo workspace is scaffolded with crate boundary gates and a **placeholder information fetcher** that emits deterministic synthetic OHLCV bars as chart-ready CSV. Real venue sources are pending owner-provided source details; no live network fetching exists yet. Requires Rust 1.100.1 (pinned in `rust-toolchain.toml`). OChart is not affiliated with or endorsed by TradingView.
+
+## What works today
+
+- **Placeholder information fetcher** - validated bar/series/timeframe types in `ochart-core`, the `DataAdapter` contract in `ochart-sdk`, deterministic normalization in `ochart-data`, and a deterministic synthetic `PlaceholderAdapter` in `ochart-adapters`.
+- **Runnable CLI** - `ochart fetch` prints chart-ready CSV (`time,open,high,low,close,volume,state`) from the placeholder source.
+- **Quality gates** - `cargo xtask check` runs rustfmt, clippy (`-D warnings`), workspace tests, crate boundary check, `cargo deny` and gitleaks. `build`, `test-ui`, `bench`, `package` and `verify` exist, with honest M0 placeholders where later milestones own the work.
+- **Repository hygiene** - CI workflow on Windows, issue and PR templates, CODEOWNERS, ADR 0001 (architecture), ADR 0003 (license) and the DCO contribution workflow.
+
+## Try the placeholder fetcher
+
+```powershell
+cargo xtask check
+cargo run -p ochart -- fetch --symbol BTCUSD --timeframe 1m --bars 5
+cargo run -p ochart -- fetch --help
+```
+
+- Defaults: source `placeholder`, venue `DEMO`, symbol `BTCUSD`, timeframe `1m`, 5 bars, end time `2026-01-01T00:00:00Z` (`--end-time-ms` overrides it).
+- Supported timeframes: `1m`, `5m`, `15m`, `30m`, `1h`, `4h`, `1d`, `1w`.
+- The output is deterministic synthetic demo data, not market data. The final row is the provisional forming bar (`state=forming`); closed history rows are `state=closed`.
+
+## Repository layout
+
+| Path | Purpose |
+|---|---|
+| `crates/ochart-core` | Time, timeframe, bar and series types plus validation invariants (Apache-2.0) |
+| `crates/ochart-sdk` | Public extension contracts: `DataAdapter`, requests, sink, capability descriptor (Apache-2.0) |
+| `crates/ochart-data` | Normalization (sort, dedupe) and later aggregation, gap recovery, import and `.ochb` (Apache-2.0) |
+| `crates/ochart-adapters` | Data adapters; currently the deterministic `PlaceholderAdapter` (AGPL-3.0-only) |
+| `crates/ochart-*` | Remaining planned crates scaffolded as boundary-checked stubs (engine, gfx, text, render, platform, ui, storage, alerts, replay, indicators, net) |
+| `apps/ochart` | Composition root; currently the `ochart fetch` CLI (AGPL-3.0-only) |
+| `xtask` | Repository automation and gates (AGPL-3.0-only) |
+| `docs/adr` | Architecture and license decision records |
+| `fixtures/`, `bench/` | Planned deterministic fixtures and benchmark harness |
 
 ## Planned in v1
 
 | Area | What it does |
 |---|---|
-| Charting core | Candles, line, area and OHLC bars, volume, linear/log scale, crosshair, multi-pane, dark/light theme, PNG export |
-| Local-first workspace | Browser-only mode with IndexedDB, demo data and CSV/JSON import; optional Docker self-host with sync and backup |
-| Live data | Public Binance, Coinbase and Kraken feeds; deterministic UTC timeframe aggregation; visible live/reconnecting/stale states |
-| Studies | 9 built-in indicators (SMA, EMA, VWAP, Bollinger Bands, RSI, MACD, ATR, Stochastic, Volume) on a worker runtime with golden parity tests |
-| Drawings | Trendline, ray, horizontal/vertical line, rectangle, Fibonacci retracement, text and measure; magnet mode; undo/redo |
-| Alerts | Price-cross alerts on bar close; browser notifications locally; signed webhooks from the self-hosted server |
-| Replay and layouts | Leak-free bar replay; 1/2/4 chart layouts; crosshair sync; CSV export |
-| Extensibility and deploy | TypeScript SDK beta for data adapters and indicator definitions; Docker Compose self-host; static local build |
+| Native Windows app | Windows 10 (22H2) and Windows 11 x64 desktop application; per-user installer and portable zip; single small executable; dark/light themes; per-monitor DPI; keyboard-first with UI Automation accessibility for core controls |
+| Charting core | Candles, line, area and OHLC bars, volume, linear/log price scale, crosshair, multi-pane with draggable splitters, PNG export |
+| Local-first workspace | Watchlists, saved layouts, studies, drawings and alerts in versioned local files with crash-safe journal, recovery and forward migrations; CSV/JSON import; synthetic demo data; no account or server required |
+| Live data | Public Binance, Coinbase and Kraken feeds; deterministic UTC timeframe aggregation; gap detection and refetch; visible live/reconnecting/stale/delayed/offline states |
+| Studies | 9 built-in indicators (SMA, EMA, VWAP, Bollinger Bands, RSI, MACD, ATR, Stochastic, Volume) on a parallel incremental runtime with golden parity tests |
+| Drawings | Trendline, ray, horizontal/vertical line, rectangle, Fibonacci retracement, text and measure; magnet mode; undo/redo; data-space anchors |
+| Alerts | Price-cross alerts on bar close; native Windows notifications and sound; signed (HMAC-SHA256) webhooks from the app with retries and a delivery log; dedupe persisted across restarts |
+| Replay, layouts and exports | Leak-free bar replay with play/pause/step/speeds; 1/2/4 chart layouts; crosshair sync; PNG, CSV and workspace export |
+| Extensibility and packaging | Rust SDK beta for data adapters and indicator definitions (compile-in extensions); Inno Setup installer + portable zip + SHA-256 |
 
-## Proposed stack
+## Planned stack (from scratch, Rust)
 
-TypeScript strict, React + Vite, custom Canvas 2D engine, Web Workers, Fastify, PostgreSQL, pnpm + Turborepo workspace, Docker. The final stack and pinned versions are confirmed in M0 (after plan approval).
+- **Language:** Rust 2024 edition, Cargo workspace (`crates/ochart-*`, `apps/ochart`, `xtask`).
+- **Platform:** Win32/WinRT through the official `windows` crate, isolated in `ochart-platform-windows`.
+- **Rendering:** our own 2D GPU renderer on Direct3D 11 + DXGI with our own HLSL shaders behind `ochart-gfx`; our own CPU reference rasterizer for deterministic tests.
+- **Text:** DirectWrite for shaping and glyph rasterization behind `ochart-text`; our own layout, caret and caching logic.
+- **UI:** our own UI toolkit in `ochart-ui` - no third-party UI framework.
+- **Chart engine:** our own engine (scales, axes, panes, series, crosshair, drawing geometry, replay view, display lists).
+- **Data and storage:** our own HTTP/1.1 + WebSocket clients over TLS, venue adapters, normalization, aggregation, gap recovery, CSV/JSON import, columnar `.ochb` bar cache, versioned workspace files with journal. No database and no server.
+- **Foundation crates only:** `windows`, TLS (rustls or Windows SChannel), serde/serde_json, SHA-256/HMAC (RustCrypto or Windows CNG), and dev-only test/bench crates. No charting, UI, windowing, async-runtime or webview libraries.
+- **Portability:** all product logic lives in platform-agnostic crates; Linux/macOS ports later replace only the platform, GPU and text backends.
 
-## Repository scope
+## Roadmap
 
-This GitHub repository tracks **only files inside the local `app/` folder**. Workspace-root planning docs (`overview.md`, `plan.md`, `index.md`, `AGENTS.md`) live outside the repository and are not published yet. Implementation starts with milestone M0 once the plan is approved; code, configs, tests, deploy files and public docs (ADRs, contributing, security, changelog, user guides) will be added inside `app/` as they are created.
-
-## Status and roadmap
-
-- **Now:** planning. Decisions D1-D5 and D7 await owner approval; D6 is resolved (public repo, only `app/` tracked).
-- **Next:** M0 - workspace scaffold, quality gates, benchmark harness and the engine build-vs-adopt spike.
-- **Public beta:** `v0.1.0-beta.1` after M6 (self-host, SDK, docs and security pass).
-- **v1.0.0:** after beta hardening in M7. Rough estimate: 20-25 weeks for 1-2 developers.
+- **Now:** M0 - foundations, toolchain, crate scaffold, gates, ADRs and the placeholder information fetcher. The three M0 feasibility spikes (Direct3D 11 rendering, own UI text/focus primitives, TLS WebSocket connectivity) are the next M0 work.
+- **Then:** M1 platform/GPU/text -> M2 chart engine core -> M3 UI toolkit and app shell -> M4 data engine, live feeds and import -> M5 studies -> M6 drawings and alerts -> M7 replay, layouts and exports -> M8 SDK beta, docs, installer and public beta `v0.1.0-beta.1` -> M9 beta hardening and `v1.0.0`.
 
 ## Contributing
 
-Code contributions are not open yet. Implementation starts after plan approval; `CONTRIBUTING.md` and good-first issues will follow with M0.
+See [CONTRIBUTING.md](CONTRIBUTING.md). Every change in this repository starts as a GitHub Issue, lands through a Pull Request from a topic branch/worktree, needs an independent review approval and green required checks, and merges with squash merge into protected `main`.
+
+## Security
+
+See [SECURITY.md](SECURITY.md). Report vulnerabilities privately through GitHub security advisories.
 
 ## License
 
-Not yet added. The plan proposes `AGPL-3.0-only` for the app/server and `Apache-2.0` for reusable packages (pending owner approval). Until license files are committed, no license is granted.
+- The application as a whole and non-reusable crates: `AGPL-3.0-only` (see [LICENSE](LICENSE)).
+- Reusable crates listed in [docs/adr/0003-license.md](docs/adr/0003-license.md): `Apache-2.0` (see [LICENSE-APACHE](LICENSE-APACHE)).
+- Contributions require DCO sign-off; no CLA.
+
+OChart is not affiliated with or endorsed by TradingView.

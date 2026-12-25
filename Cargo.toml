@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = [
+  "apps/ochart",
+  "crates/ochart-core",
+  "crates/ochart-sdk",
+  "crates/ochart-net",
+  "crates/ochart-data",
+  "crates/ochart-adapters",
+  "crates/ochart-indicators",
+  "crates/ochart-engine",
+  "crates/ochart-gfx",
+  "crates/ochart-gfx-d3d11",
+  "crates/ochart-text",
+  "crates/ochart-text-directwrite",
+  "crates/ochart-render",
+  "crates/ochart-platform",
+  "crates/ochart-platform-windows",
+  "crates/ochart-ui",
+  "crates/ochart-storage",
+  "crates/ochart-alerts",
+  "crates/ochart-replay",
+  "xtask",
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100.1"
+repository = "https://github.com/finn1262/OChart"
+
+[workspace.lints.rust]
+missing_docs = "warn"
+rust_2018_idioms = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
