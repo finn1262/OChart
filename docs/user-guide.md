@@ -1,8 +1,9 @@
 # OChart user guide
 
-> **Status (2026-12-26, `0.1.0-beta.1` development branch):** this guide describes the native app
-> after **Phase B2** (issue #23 part 2b) on top of the merged engine, data, indicator, storage,
-> alert, replay, net and adapter crates. **Implemented and usable in this build:** the native
+> **Status (2026-12-26, final merged M0-M8 tree; workspace version `0.1.0-beta.1`, no tag or
+> GitHub release published yet):** this guide describes the native app after **Phase B2**
+> (issue #23 part 2b, PRs #49/#50) on top of the merged engine, data, indicator, storage, alert,
+> replay, net and adapter crates. **Implemented and usable in this build:** the native
 > Windows window and Direct3D 11 shell; the offline demo workspace and chart; watchlist;
 > 1/2/4-pane layouts; timeframes; **studies** (add/remove/reorder any of the nine built-ins on
 > the active pane, descriptor-driven settings editor, overlay and own-pane plots,
@@ -39,7 +40,9 @@
 > round trip; local-only crash/error logs; Settings; command palette; About; headless tests, CPU
 > goldens and `ochart --smoke`. **Still open:** keyboard chart crosshair navigation, an in-app
 > shortcuts screen, per-drawing style editing beyond the default colour/width, arbitrary saved
-> layouts beyond the four presets and a manual 1-hour live soak ([docs/testing.md](testing.md)).
+> layouts beyond the four presets and a manual 1-hour live soak; the M8/M9 manual checks (clean
+> Windows 10/11 VMs, multi-vendor GPU/DPI matrix, Narrator/Accessibility Insights pass, public
+> beta) are still open ([docs/testing.md](testing.md)).
 > The implemented keyboard map lives in [docs/shortcuts.md](shortcuts.md).
 >
 > OChart is a local-first native charting workstation for Windows 10 and Windows 11 (x64). It
@@ -112,7 +115,8 @@ rasterized on the CPU for goldens and headless tests.
 ## 2. First launch: the demo workspace
 
 On first launch OChart creates a clean workspace store in `%LOCALAPPDATA%\OChart\workspace`
-and opens the shell offline (this build performs **no network access**) with:
+and opens the shell offline (the demo workspace makes **no network connection**; network
+access starts only when you select a live venue or save a webhook URL) with:
 
 - **Active pane:** `DEMO:BTCUSD 1m` with 20,000 deterministic synthetic closed 1m bars ending
   at 2026-01-01T00:00:00Z (synthetic demo data, not market data; the demo feed publishes closed
@@ -138,6 +142,10 @@ and opens the shell offline (this build performs **no network access**) with:
 A clean open shows no recovery notice. Everything in the demo path works offline.
 
 ## 3. Shell tour
+
+![OChart desktop shell (dark theme, demo workspace)](images/app-shell-dark.png)
+
+*CPU golden of the merged desktop shell: top bar with venue/symbol/timeframe pickers, watchlist, chart pane with feed chip and study/tool rails, status strip, and the saved-workspace toast.*
 
 ### Top bar
 
@@ -250,6 +258,10 @@ controls) is projected to Windows UI Automation by the app window loop (see
 
 ## 6. Layouts and panes
 
+![Four-pane OChart layout](images/layout-four-panes.png)
+
+*Four-pane layout (CPU golden): each pane keeps its own symbol, timeframe, studies and drawings; the active pane drives the top bar and status strip.*
+
 - Four presets: single pane, 2 vertical, 2 horizontal and 4 grid, from the **Layout** menu or
   `Ctrl+Shift+1..4`. Multi-pane layouts have draggable splitters; newly visible panes load their
   history on the background worker.
@@ -263,6 +275,10 @@ controls) is projected to Windows UI Automation by the app window loop (see
   a later follow-up (the workspace schema supports up to 64 layouts of up to 32 panes).
 
 ## 7. Studies (indicators)
+
+![SMA overlay and RSI own-pane study with legend](images/studies-legend.png)
+
+*An SMA overlay and RSI own-pane sub-plot with the crosshair-aware study legend (CPU golden).*
 
 The **Indicator** menu, the **Studies** panel (top-bar Studies icon) and the command palette
 (`studies.add.<id>`) add any of the nine built-in studies to the active pane; duplicates are
@@ -300,9 +316,10 @@ changes are undoable and persisted per pane slot in the workspace document.
   labels values computed by the other path. The legend and chart never display stale plots. A
   newer request cancels/supersedes older ones. Studies on a dataset pane compute on that
   dataset's bars.
-- **Incremental updates:** appending a newly closed bar to a loaded pane updates studies through
-  the runtime's incremental path (the API used by the upcoming live feeds; covered by tests
-  asserting incremental output equals a full batch).
+- **Incremental updates:** appending a newly closed bar to a loaded pane (live venue closed
+  updates, buffered replay-exit updates or injected test updates) updates studies through the
+  runtime's incremental path; tests assert incremental output equals a full batch (see
+  [docs/studies.md](studies.md) and `apps/ochart/tests/live_feed_flows.rs`).
 - **Legend:** top-left overlay lines, one per visible study, with plot values at the crosshair
   bar (or the last bar when not hovering), formatted to the pane's price decimals; NaN warmup
   values render as `--`; loading shows `calculating...`, failures show `error`.
@@ -322,6 +339,10 @@ changes are undoable and persisted per pane slot in the workspace document.
   There is no plugin or script loader.
 
 ## 8. Drawings
+
+![Fibonacci retracement and measure drawing with selection handles](images/drawings-fib-measure.png)
+
+*Fibonacci retracement levels and a Measure box with stats, drawn on the demo chart (CPU golden).*
 
 The right-hand tool rail offers Select plus eight drawing tools: **Trend line**, **Ray**,
 **Horizontal line**, **Vertical line**, **Rectangle**, **Fibonacci retracement** (levels 0,
@@ -364,6 +385,10 @@ The right-hand tool rail offers Select plus eight drawing tools: **Trend line**,
   drawing set. Per-drawing colour/width/style editors are a later addition.
 
 ## 9. Alerts and webhooks
+
+![New alert rule editor with webhook URL and masked signing-secret field](images/alerts-editor.png)
+
+*The alert rule editor: series picker, level, direction, trigger mode, missed-bar policy, sound, optional webhook URL (shown clear; not a secret) and masked signing-secret field (empty in this capture) (CPU golden).*
 
 The **Alerts** icon (or `Ctrl+Shift+A`, or palette **Alerts...**) opens the **Alerts** dialog
 with three tabs; **Notification center** (or the info icon) opens the Notifications tab
@@ -426,6 +451,10 @@ rule.
 
 ### History tab
 
+![Alerts history with redacted delivery attempts](images/alerts-history.png)
+
+*The History tab records triggered, duplicate-suppressed, disabled and missed bars plus redacted webhook delivery attempts (CPU golden).*
+
 Newest first: timestamp, rule id, series, crossing condition, outcome (`Triggered`,
 `Duplicate suppressed`, `Would have triggered (disabled)`, `Missed bars skipped`), bar close
 time, price, level and the **redacted** webhook delivery summary, for example
@@ -433,6 +462,10 @@ time, price, level and the **redacted** webhook delivery summary, for example
 contain the URL, the secret or response bodies; **Clear history** empties the log only.
 
 ### Notifications tab (notification center)
+
+![In-app alert notification center](images/notification-center.png)
+
+*The session-only notification center with `Read`/`Unread` markers and `Mark all read` / `Clear` controls (CPU golden).*
 
 Newest first entries with `Read`/`Unread` marker, title, time and message; opening the
 Notifications tab marks everything read (the unread count is shown in the top-bar tooltip).
@@ -452,6 +485,10 @@ signing and verification reference. Delivery is at-most-once across crashes and 
 in-process.
 
 ## 10. Replay and live feeds
+
+![Replay active with the replay bar and REPLAY chip](images/replay-active.png)
+
+*Replay active: transport bar with play/pause, step, speed and jump controls, `REPLAY` chip on the replayed pane only, and sandboxed alerts (`alerts preview only`).*
 
 ### Replay
 
@@ -503,6 +540,10 @@ While replay is active a **REPLAY bar** appears above the chart column:
   pickers remain usable) and the replay bar keeps controlling the original pane.
 
 ### Live venue feeds
+
+![Live feed error state with explicit ERROR/OFFLINE chips and Retry](images/live-feed-error-state.png)
+
+*Explicit failure state: a live venue pane whose adapter is unavailable shows `Couldn't load ...` with **Retry** and the status strip reports `OFFLINE` - never `LIVE`.*
 
 Choose a venue in the top bar (or a venue's symbol in the Symbol dropdown) to switch the active
 pane from `DEMO` to that venue:
@@ -636,6 +677,10 @@ Failed):
 
 ## 13. Settings
 
+![OChart desktop shell in the light theme](images/app-shell-light.png)
+
+*Light theme shell (CPU golden); `Ctrl+Shift+T` toggles dark/light and Settings offers Dark, Light and High contrast.*
+
 `Ctrl+,` or the gear icon opens **Settings**; changes apply immediately, persist through the
 background persistence worker, and **Done** or `Esc` closes the dialog:
 
@@ -652,6 +697,10 @@ background persistence worker, and **Done** or `Esc` closes the dialog:
 | Export defaults: PNG at 2x resolution, PNG includes drawings | Initial values used by the Export and import dialog and the `export.png` command. |
 
 ## 14. Keyboard shortcuts
+
+![Command palette filtering registered commands](images/command-palette.png)
+
+*Command palette (`Ctrl+K`) over the registered command registry (CPU golden).*
 
 The complete, verified map is in **[docs/shortcuts.md](shortcuts.md)**. Most used:
 

@@ -27,6 +27,11 @@ ochart-sdk DataAdapter):
   data-stream.binance.vision.
 - The placeholder adapter stays available as ochart_adapters::PlaceholderAdapter (an
   ochart-sdk DataAdapter). The venue registry is separate.
+- **App wiring (merged):** `apps/ochart/src/live_feed.rs` uses this registry on background
+  history/WebSocket worker threads, normalizing updates through `SeriesStore` and exposing
+  explicit per-pane feed states with reconnect/Retry (see [docs/user-guide.md](user-guide.md)
+  section 10). Automated tests use local mock HTTP/WebSocket servers; the manual 1-hour
+  real-endpoint soak per venue remains an open release check.
 
 ## 2. Public API
 
@@ -385,7 +390,7 @@ small keyless REST fetch (M1 limit 3 plus W1 limit 2) and opens the real WebSock
 validating bar alignment (including OChart epoch-week alignment for W1) and at least one parsed
 live update. They never print prices and never write venue data into the repository.
 
-    $env:CARGO_HOME="E:\cargo-home"; $env:Path="E:\tools\bin;$env:Path"
+    $env:CARGO_HOME="<cargo-home>"; $env:Path="<tools-bin>;$env:Path"
     $env:OCHART_LIVE_SMOKE="1"
     cargo test -p ochart-adapters --test live_smoke -- --ignored --nocapture --test-threads=1
 

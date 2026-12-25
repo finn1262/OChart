@@ -90,9 +90,9 @@ and recovery decode. Inputs are never indexed unchecked and no untrusted file ca
 
 ## On-disk layout
 
-`ochart-storage` is platform-agnostic: the caller picks the workspace directory (for example a
-per-user data folder such as `%LOCALAPPDATA%\OChart\workspace` once the app's platform layer
-provides one). A workspace directory contains:
+`ochart-storage` is platform-agnostic: the caller picks the workspace directory (the app uses
+`%LOCALAPPDATA%\OChart\workspace`, resolved by `ochart-platform-windows::app_data_dir` and
+persisted by the background persistence worker). A workspace directory contains:
 
 | File | Meaning |
 |---|---|

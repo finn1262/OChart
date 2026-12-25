@@ -1,6 +1,6 @@
 # OChart Design Direction (M0 draft)
 
-> **Status:** M0 draft (2026-12-25, issue #7) - the UI direction that `ochart-ui`, the app shell and the visual goldens implement. Text and tables only; no pixel-perfect mockups. Tracked under `app/docs/design/`.
+> **Status:** M0 draft (2026-12-25, issue #7), kept as the design direction reference on the final merged M0-M8 tree (2026-12-26). `ochart-ui` implements the four themes/tokens; the app shell and 18 visual goldens implement the direction with the Phase A/B deviations recorded in [docs/user-guide.md](../user-guide.md), [docs/shortcuts.md](../shortcuts.md), [docs/accessibility.md](../accessibility.md) and [docs/ui-toolkit.md](../ui-toolkit.md). Where this M0 draft differs from the shipped app (for example some shortcut bindings, the command-palette prefix modes, keyboard chart crosshair navigation, live regions and system high-contrast mapping), the implemented docs and code win. Text and tables only; no pixel-perfect mockups. Tracked under `app/docs/design/`.
 
 ## Files
 
@@ -30,7 +30,7 @@
 
 ## Out of scope for this M0 draft
 
-- Pixel-perfect mockups, brand/logo design, marketing assets and screenshots (screenshots arrive with the M8 docs).
+- Pixel-perfect mockups, brand/logo design and marketing assets. Documentation screenshots/captures now live under [`docs/images/`](../images) and are referenced from [`README.md`](../../README.md) and [`docs/user-guide.md`](../user-guide.md); these design files remain the M0 text specification.
 - Chart geometry, tick placement, scale math and drawing interaction math, which are owned by `ochart-engine` (M2, #17); this draft only fixes chrome, tokens and interaction surfaces around the plot.
 - Blur shadows: the M1 display list has no blur primitive, so v1 renders outline-only elevation (see `tokens.md` section 6); blur shadows are post-v1.
 - Windows system contrast-theme color mapping is specified as best effort; the built-in HC themes are the tested target until the M8 accessibility pass verifies system-theme behavior.

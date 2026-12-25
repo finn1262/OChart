@@ -451,7 +451,7 @@ Manual verification steps (if the ignored test cannot run in an environment):
 
 ## 6. Tests and gates
 
-Owned by this workstream (run from `app/` with `CARGO_HOME=E:\cargo-home`):
+Owned by this workstream (run from `app/` with `CARGO_HOME=<cargo-home>`):
 
 | Command | Result |
 |---|---|
@@ -482,7 +482,9 @@ Owned by this workstream (run from `app/` with `CARGO_HOME=E:\cargo-home`):
   bilinear texture sampling only, and per-pixel f32 math; it is a reference, not the performance
   path.
 - **PNG encoder scope:** stored deflate only (no compression), RGBA8 non-interlaced; sufficient for
-  goldens and snapshots, not yet wired to WIC or a compressed exporter.
+  goldens and snapshots. The app's PNG export rasterizes the active pane on the CPU reference
+  rasterizer and encodes through the WIC `ImageCodec`; the stored-deflate encoder is not used for
+  user PNG exports.
 - **D3D11 backend scope:** one render target (the swap-chain back buffer), no offscreen targets,
   layers, instancing or batching beyond prebuilt `DrawFrame` batches; the vertex buffer grows to a
   single batch size (not total frame size across batches) and is rewritten per batch with

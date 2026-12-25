@@ -1,6 +1,7 @@
 # OChart keyboard shortcuts (Phase B2 app: shell, studies, drawings, exports, alerts, replay, live feeds)
 
-> Status: matches the Phase B2 desktop app (issue #23 part 2b). This file separates what the
+> Status: matches the merged M0-M8 desktop app (Phase A shell + Phase B2 integration, issue #23
+> parts 2a/2b, PRs #49/#50). This file separates what the
 > `ochart-ui` toolkit implements for every widget from the commands the app registers in the
 > command registry (`ochart::commands::command_specs`), which are the commands shown in the
 > command palette (`Ctrl+K`), and the context-sensitive replay keys handled by the app while
