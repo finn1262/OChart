@@ -104,6 +104,9 @@ dependencies = [
 [[package]]
 name = "ochart-replay"
 version = "0.0.0"
+dependencies = [
+ "ochart-core",
+]
 
 [[package]]
 name = "ochart-sdk"
