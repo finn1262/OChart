@@ -31,9 +31,9 @@ Tags and GitHub releases are owner-gated and are not part of routine PRs.
 ```powershell
 cargo xtask check      # fmt, clippy -D warnings, tests, cargo metadata + source boundary check, cargo deny, gitleaks
 cargo xtask build      # release build of the workspace
-cargo xtask test-ui    # placeholder until M1
-cargo xtask bench      # release-mode workspace tests (M0 skeleton)
-cargo xtask package    # placeholder until M8
+cargo xtask test-ui    # headless UI/engine/app snapshot + interaction tests on the CPU rasterizer
+cargo xtask bench      # build and run the release benchmark harness (bench/out/report.md, .json)
+cargo xtask package    # release exe, portable zip, Inno Setup installer, SHA-256 sums, packaged smoke test
 cargo xtask verify     # check + build + test-ui + package
 ```
 

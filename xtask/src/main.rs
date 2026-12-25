@@ -44,10 +44,7 @@ fn run(command: &str, args: &[String], root: &Path) -> Result<(), String> {
             "cargo",
             &["build", "--workspace", "--release", "--locked"],
         ),
-        "test-ui" => {
-            println!("xtask test-ui: placeholder - headless UI tests arrive in M1");
-            Ok(())
-        }
+        "test-ui" => test_ui(root),
         "fixtures" => fixtures::run(root, args),
         "bench" => bench::run(root, args),
         "package" => package::run(root, args),
@@ -63,6 +60,53 @@ fn run(command: &str, args: &[String], root: &Path) -> Result<(), String> {
         }
         other => Err(format!("unknown command '{other}'; run 'cargo xtask help'")),
     }
+}
+
+fn test_ui(root: &Path) -> Result<(), String> {
+    println!(
+        "==> headless UI/engine/app snapshot and interaction tests on the CPU reference rasterizer"
+    );
+    run_tool(
+        root,
+        "cargo",
+        &[
+            "test",
+            "--locked",
+            "-p",
+            "ochart-render",
+            "-p",
+            "ochart-ui",
+            "-p",
+            "ochart-engine",
+            "-p",
+            "ochart",
+        ],
+    )?;
+    if env::var("OCHART_GPU_TESTS").ok().as_deref() == Some("1") {
+        println!("==> opt-in GPU snapshot/smoke test (OCHART_GPU_TESTS=1)");
+        run_tool(
+            root,
+            "cargo",
+            &[
+                "test",
+                "--release",
+                "--locked",
+                "-p",
+                "ochart-gfx-d3d11",
+                "--test",
+                "gpu_smoke",
+                "--",
+                "--ignored",
+                "--nocapture",
+            ],
+        )?;
+    } else {
+        println!(
+            "xtask test-ui: GPU snapshot test is opt-in; set OCHART_GPU_TESTS=1 to also run the ochart-gfx-d3d11 gpu_smoke test"
+        );
+    }
+    println!("xtask test-ui: headless suites passed");
+    Ok(())
 }
 
 fn check(root: &Path) -> Result<(), String> {
@@ -129,7 +173,7 @@ fn print_help() {
 Commands:
   check     fmt, clippy -D warnings, tests, cargo metadata + source boundary check, cargo deny, gitleaks
   build     release build of the workspace
-  test-ui   app-level headless UI/engine snapshot tests (placeholder until the app shell merges; ochart-ui headless tests run under cargo test)
+  test-ui   headless UI/renderer/engine/app snapshot + interaction tests on the CPU rasterizer (opt-in GPU smoke with OCHART_GPU_TESTS=1)
   fixtures  write deterministic synthetic fixtures (committed 1k; gitignored 10k/100k/1M) or verify with --check
   bench     build and run the release benchmark harness on deterministic fixtures (bench/out/report.md, .json)
   package   release build, portable zip, Inno Setup installer, SHA-256 sums and packaged-exe smoke test (--skip-smoke skips only the smoke run)
