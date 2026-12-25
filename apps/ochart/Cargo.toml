@@ -19,3 +19,6 @@ ochart-core = { path = "../../crates/ochart-core" }
 ochart-sdk = { path = "../../crates/ochart-sdk" }
 ochart-data = { path = "../../crates/ochart-data" }
 ochart-adapters = { path = "../../crates/ochart-adapters" }
+ochart-platform-windows = { path = "../../crates/ochart-platform-windows" }
+ochart-text-directwrite = { path = "../../crates/ochart-text-directwrite" }
+ochart-gfx-d3d11 = { path = "../../crates/ochart-gfx-d3d11" }

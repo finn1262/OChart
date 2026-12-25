@@ -1,12 +1,13 @@
-//! OChart command-line entry point for the M0 placeholder fetch command.
+//! OChart command-line entry point for the M0 placeholder fetch command and spike A.
 
 #![forbid(unsafe_code)]
 
 use std::ffi::OsString;
 use std::process::ExitCode;
 
-use ochart::cli::{self, Command, FetchArgs};
+use ochart::cli::{self, Command, FetchArgs, SpikeAArgs};
 use ochart::fetch::{fetch_placeholder, render_csv};
+use ochart::spike_a::run_spike_a;
 
 fn main() -> ExitCode {
     match run_os(std::env::args_os().skip(1)) {
@@ -36,6 +37,7 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<(), String> {
             Ok(())
         }
         Command::Fetch(args) => run_fetch(&args),
+        Command::SpikeA(args) => run_spike(&args),
     }
 }
 
@@ -50,4 +52,8 @@ fn run_fetch(args: &FetchArgs) -> Result<(), String> {
         .map_err(|error| format!("fetch failed: {error}"))?;
     print!("{}", render_csv(&outcome));
     Ok(())
+}
+
+fn run_spike(args: &SpikeAArgs) -> Result<(), String> {
+    run_spike_a(args).map_err(|error| format!("spike-a failed: {error}"))
 }
