@@ -99,7 +99,7 @@ cargo run -p example-indicator
 2. Keep the needed workspace dependencies minimal: `ochart-core` and `ochart-sdk` are enough for most indicators and offline adapters. Runtime dependencies must stay inside the approved D8 foundation allowlist (`serde`/`serde_json`, `windows` for backends, `ochart-net` for approved network access); add a `CRATE_RULES` entry in `xtask/src/boundary.rs` if you contribute the crate in-tree.
 3. Give every public item rustdoc; crates in the workspace deny `unsafe` (`#![forbid(unsafe_code)]`) and treat `missing_docs` as an error under `clippy -D warnings`.
 4. Add deterministic tests using synthetic data only. Never commit real venue market data (ADR 0004).
-5. Wire the extension in the composition root. In v1 the application registers adapters and indicators at compile time; the native app shell that lists and runs extensions is being integrated in issue #23 and is not part of `main` as of this branch.
+5. Wire the extension in the composition root. In v1 the application registers adapters and indicators at compile time; the Phase A app shell (PR #44) lists the nine built-in studies in the Indicator menu but shows a placeholder toast when one is picked - study selection/execution and the extension registry UI arrive with Phase B (issue #23 part 2).
 
 ## Status and known gaps
 
@@ -107,4 +107,4 @@ cargo run -p example-indicator
 - Warmup lengths are implicit (the `NaN` prefix), not a descriptor field; adding optional metadata is an additive change.
 - There is no serialized incremental-state format and no SDK-level incremental-study trait (`ochart_indicators::IncrementalStudy` is a public trait of the `ochart-indicators` crate for built-in studies, outside `ochart-sdk`); both are documented follow-ups in [docs/studies.md](../studies.md).
 - The example adapter reads an embedded CSV rather than HTTP; live venue adapters in `ochart-adapters` show the `ochart-net`-backed pattern and are covered by [docs/adapters.md](../adapters.md).
-- The app-side extension registry/UI is not in the executable yet (native app shell pending issue #23); this guide will be updated after the app PR merges.
+- The app-side extension registry/UI is not in the executable yet: the Phase A app shell (PR #44) only lists the nine built-in studies as placeholders in the Indicator menu; the studies UI and extension wiring arrive with Phase B (issue #23 part 2). This guide will be updated then.
