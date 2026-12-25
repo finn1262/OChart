@@ -61,14 +61,11 @@ fn descriptor_builder() -> VenueDescriptorBuilder {
 }
 
 fn build_descriptor() -> Result<VenueDescriptor, AdapterError> {
-    let rate = RateLimitSpec::new(
+    let rate = RateLimitSpec::unpublished(
         "history",
-        8,
-        1_000,
-        20.0,
         1.5,
         3.0,
-        "Only published keyless figure in the 2026-12-25 snapshot: 8 unauthenticated WS messages/s/IP (bursts up to 20). REST limits were not read; OChart self-imposes 1.5 req/s with burst 3.",
+        "Coinbase REST public limits were not read in the 2026-12-25 snapshot; the snapshot publishes only 8 unauthenticated WS messages/s/IP (bursts up to 20). OChart self-imposes 1.5 req/s with burst 3; no REST venue limit is claimed.",
     )?;
     descriptor_builder()
         .interval(Timeframe::M1, "ONE_MINUTE", IntervalMode::Native)
@@ -103,7 +100,7 @@ fn build_descriptor() -> Result<VenueDescriptor, AdapterError> {
         )
         .docs_url("https://docs.cdp.coinbase.com/advanced-trade/reference/products/candles")
         .payload_notes(
-            "REST candles are objects {start (Unix seconds string), low, high, open, close, volume} newest first with no closed flag; fetch_history derives forming from the cutoff. Live bars are built from market_trades trades (price, size, RFC3339 time) into OChart UTC buckets: open = first observed trade, high/low = extrema, close = last trade, volume = summed size. Trades observed from mid-bucket give a provisional forming bar; a closed bar built from trades seen since subscribing can be partial after connecting mid-bucket, so the app may replace it with REST history. Snapshot trades are limited to the newest bucket and at most 500 trades. WebSocket subscriptions acknowledge with a subscriptions channel and carry no closed flag; 5-minute WS candle buckets are not used.",
+            "REST candles are objects {start (Unix seconds string), low, high, open, close, volume} newest first with no closed flag; fetch_history derives forming from the cutoff. Live bars are built from market_trades trades (price, size, RFC3339 time) into OChart UTC buckets: open = first observed trade, high/low = extrema, close = last trade, volume = summed size. Trades observed from mid-bucket give a provisional forming bar; a closed bar built from trades seen since subscribing can be partial after connecting mid-bucket, so the app may replace it with REST history. Snapshot trades are limited to the newest bucket and at most 500 trades. Snapshot events replace that series' trade-built bucket state with trades from the newest bucket only (at most 500 trades per message), and a subscriptions acknowledgement for market_trades on the product resets the series state, so reconnect snapshots never add overlapping trades to an existing bucket; the forming bar after a mid-bucket reconnect still includes only trades observed in the snapshot and subsequent updates. WebSocket subscriptions acknowledge with a subscriptions channel and carry no closed flag; 5-minute WS candle buckets are not used.",
         )
         .build()
 }
@@ -179,11 +176,69 @@ struct TradeBars {
     states: Mutex<HashMap<SeriesKey, BucketState>>,
 }
 
+fn validate_trade_values(price: f64, size: f64) -> Result<(), AdapterError> {
+    if !price.is_finite() || price < 0.0 {
+        return Err(err("trade price must be finite and non-negative"));
+    }
+    if !size.is_finite() || size < 0.0 {
+        return Err(err("trade size must be finite and non-negative"));
+    }
+    Ok(())
+}
+
 impl TradeBars {
     fn new() -> Self {
         Self {
             states: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn reset_symbol(&self, venue: &str, symbol: &str) {
+        let mut guard = self
+            .states
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.retain(|key, _| !(key.venue() == venue && key.symbol() == symbol));
+    }
+
+    fn replace_snapshot(
+        &self,
+        series: &SeriesKey,
+        timeframe: Timeframe,
+        trades: &[ParsedTrade],
+    ) -> Result<Option<BarUpdate>, AdapterError> {
+        let Some(first) = trades.first() else {
+            return Ok(None);
+        };
+        validate_trade_values(first.price, first.size)?;
+        let bucket = timeframe
+            .bucket_start(first.time)
+            .ok_or_else(|| err("trade timestamp is outside the supported bucket range"))?;
+        let mut state = BucketState::new(bucket, first.price, first.size);
+        for trade in &trades[1..] {
+            validate_trade_values(trade.price, trade.size)?;
+            let trade_bucket = timeframe
+                .bucket_start(trade.time)
+                .ok_or_else(|| err("trade timestamp is outside the supported bucket range"))?;
+            if trade_bucket != bucket {
+                return Err(err("snapshot trades span more than one bucket"));
+            }
+            state.high = state.high.max(trade.price);
+            state.low = state.low.min(trade.price);
+            state.close = trade.price;
+            let volume = state.volume + trade.size;
+            if !volume.is_finite() {
+                return Err(err("trade volume overflow"));
+            }
+            state.volume = volume;
+        }
+        let update = state.to_forming_update(series, timeframe)?;
+        let mut guard = self
+            .states
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(series.clone(), state);
+        Ok(Some(update))
     }
 
     fn apply(
@@ -194,12 +249,7 @@ impl TradeBars {
         price: f64,
         size: f64,
     ) -> Result<Vec<BarUpdate>, AdapterError> {
-        if !price.is_finite() || price < 0.0 {
-            return Err(err("trade price must be finite and non-negative"));
-        }
-        if !size.is_finite() || size < 0.0 {
-            return Err(err("trade size must be finite and non-negative"));
-        }
+        validate_trade_values(price, size)?;
         let bucket = timeframe
             .bucket_start(time)
             .ok_or_else(|| err("trade timestamp is outside the supported bucket range"))?;
@@ -474,7 +524,33 @@ impl VenueAdapter for CoinbaseAdapter {
                 .unwrap_or("unknown error");
             return Err(err(format!("Coinbase error frame: {detail}")));
         }
-        match object.get("channel").and_then(Value::as_str) {
+        let expected_product = plan.canonical.venue_symbol();
+        let channel = object.get("channel").and_then(Value::as_str);
+        if channel == Some("subscriptions") {
+            let events = as_array(field(object, "events", ID, "ws")?, ID, "ws events")?;
+            let mut acknowledged = false;
+            for event in events {
+                let event = as_object(event, ID, "ws subscriptions event")?;
+                let Some(subscriptions) = event.get("subscriptions") else {
+                    continue;
+                };
+                let subscriptions = as_object(subscriptions, ID, "ws subscriptions")?;
+                let Some(products) = subscriptions.get("market_trades") else {
+                    continue;
+                };
+                let products = as_array(products, ID, "ws subscriptions market_trades")?;
+                for product in products {
+                    if value_str(product, ID, "ws subscriptions product")? == expected_product {
+                        acknowledged = true;
+                    }
+                }
+            }
+            if acknowledged {
+                self.trades.reset_symbol(VENUE, series.symbol());
+            }
+            return Ok(Vec::new());
+        }
+        match channel {
             Some("market_trades") => {}
             Some(_) => return Ok(Vec::new()),
             None => {
@@ -485,7 +561,6 @@ impl VenueAdapter for CoinbaseAdapter {
             }
         }
         let events = as_array(field(object, "events", ID, "ws")?, ID, "ws events")?;
-        let expected_product = plan.canonical.venue_symbol();
         let mut updates = Vec::new();
         let mut last_forming: Option<BarUpdate> = None;
         for event in events {
@@ -524,6 +599,10 @@ impl VenueAdapter for CoinbaseAdapter {
                     continue;
                 };
                 parsed.retain(|trade| timeframe.bucket_start(trade.time) == Some(newest_bucket));
+                if let Some(update) = self.trades.replace_snapshot(series, timeframe, &parsed)? {
+                    last_forming = Some(update);
+                }
+                continue;
             }
             for trade in parsed {
                 for update in self.trades.apply(
@@ -780,6 +859,101 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_and_subscription_ack_reset_reconnect_state_without_double_counting() {
+        let adapter = adapter();
+        let series = key(Timeframe::M1);
+        let first = adapter
+            .handle_ws_message(&series, ws_kline_fixture())
+            .expect("first");
+        match &first[0] {
+            BarUpdate::Forming(_, bar) => {
+                assert_eq!(bar.time(), T0 + 9 * MINUTE);
+                assert!((bar.volume() - 11.0).abs() < 1e-9);
+                assert_eq!(bar.close(), 107.5);
+            }
+            other => panic!("expected forming, got {other:?}"),
+        }
+
+        // A reconnect snapshot arriving in the same bucket replaces the tracked state
+        // instead of adding overlapping trade sizes to it.
+        let snapshot_text =
+            ws_kline_fixture().replace("\"type\": \"update\"", "\"type\": \"snapshot\"");
+        assert_ne!(snapshot_text, ws_kline_fixture());
+        let snapshot = adapter
+            .handle_ws_message(&series, &snapshot_text)
+            .expect("reconnect snapshot");
+        assert_eq!(snapshot.len(), 1);
+        match &snapshot[0] {
+            BarUpdate::Forming(_, bar) => {
+                assert_eq!(bar.time(), T0 + 9 * MINUTE);
+                assert!((bar.volume() - 11.0).abs() < 1e-9);
+                assert_eq!(bar.open(), 109.0);
+                assert_eq!(bar.low(), 107.5);
+                assert_eq!(bar.high(), 109.75);
+                assert_eq!(bar.close(), 107.5);
+            }
+            other => panic!("expected forming, got {other:?}"),
+        }
+
+        // An acknowledgement for a different product must not reset this series.
+        assert!(adapter
+            .handle_ws_message(
+                &series,
+                r#"{"channel":"subscriptions","events":[{"subscriptions":{"market_trades":["ETH-USD"]}}]}"#
+            )
+            .expect("other product ack")
+            .is_empty());
+        let next_trade = serde_json::json!({
+            "channel": "market_trades",
+            "events": [{
+                "type": "update",
+                "trades": [{
+                    "product_id": "BTC-USD",
+                    "trade_id": "104",
+                    "price": "111.0",
+                    "size": "3.0",
+                    "time": "2026-01-01T00:09:40Z"
+                }]
+            }]
+        })
+        .to_string();
+        let after_ack = adapter
+            .handle_ws_message(&series, &next_trade)
+            .expect("trade after other product ack");
+        match &after_ack[0] {
+            BarUpdate::Forming(_, bar) => {
+                assert_eq!(bar.close(), 111.0);
+                assert!((bar.volume() - 14.0).abs() < 1e-9);
+            }
+            other => panic!("expected forming, got {other:?}"),
+        }
+
+        // A subscriptions acknowledgement for BTC-USD resets the series state (reconnect).
+        assert!(adapter
+            .handle_ws_message(
+                &series,
+                r#"{"channel":"subscriptions","events":[{"subscriptions":{"market_trades":["BTC-USD"]}}]}"#
+            )
+            .expect("product ack")
+            .is_empty());
+        let fresh = adapter
+            .handle_ws_message(&series, ws_trade_fixture())
+            .expect("fresh trade after reset");
+        assert_eq!(fresh.len(), 1);
+        match &fresh[0] {
+            BarUpdate::Forming(_, bar) => {
+                assert_eq!(bar.time(), T0 + 9 * MINUTE);
+                assert_eq!(bar.open(), 110.0);
+                assert_eq!(bar.high(), 110.0);
+                assert_eq!(bar.low(), 110.0);
+                assert_eq!(bar.close(), 110.0);
+                assert!((bar.volume() - 1.0).abs() < 1e-9);
+            }
+            other => panic!("expected fresh forming, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn malformed_payloads_are_rejected() {
         let adapter = adapter();
         let series = key(Timeframe::M1);
@@ -802,6 +976,8 @@ mod tests {
             "not json",
             "{}",
             r#"{"channel":"market_trades"}"#,
+            r#"{"channel":"subscriptions"}"#,
+            r#"{"channel":"subscriptions","events":[{"subscriptions":{"market_trades":"BTC-USD"}}]}"#,
             r#"{"type":"error","message":"bad subscription"}"#,
             r#"{"channel":"market_trades","events":[{"type":"update","trades":[{"product_id":"BTC-USD","price":"x","size":"1","time":"2026-01-01T00:09:10Z"}]}]}"#,
             r#"{"channel":"market_trades","events":[{"type":"update","trades":[{"product_id":"BTC-USD","price":"1","size":"-1","time":"2026-01-01T00:09:10Z"}]}]}"#,

@@ -92,14 +92,11 @@ fn descriptor_builder() -> VenueDescriptorBuilder {
 }
 
 fn build_descriptor() -> Result<VenueDescriptor, AdapterError> {
-    let rate = RateLimitSpec::new(
+    let rate = RateLimitSpec::unpublished(
         "history",
-        60,
-        60_000,
-        10.0,
         1.0,
         3.0,
-        "Deribit credit-based limits are tier-dependent per sub-account and were not published in the 2026-12-25 snapshot. OChart self-imposes a conservative 1 req/s with burst 3.",
+        "Deribit credit-based limits are tier-dependent per sub-account and were not published in the 2026-12-25 snapshot. OChart self-imposes a conservative 1 req/s with burst 3; no venue limit is claimed.",
     )?;
     descriptor_builder()
         .interval(Timeframe::M1, "1", IntervalMode::Native)

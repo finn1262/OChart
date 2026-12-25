@@ -391,6 +391,7 @@ pub fn adapter_for_venue(venue_or_id: &str) -> Option<Arc<dyn VenueAdapter>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::descriptor::RateLimitBasis;
     use crate::placeholder::PlaceholderAdapter;
 
     #[test]
@@ -524,31 +525,50 @@ mod tests {
             assert!(!descriptor.payload_notes().is_empty(), "{id}");
             assert!(!descriptor.rate_limits().is_empty(), "{id}");
             for spec in descriptor.rate_limits() {
-                assert!(spec.within_documented_limits(), "{id} {}", spec.name());
                 assert!(spec.build_limiter().is_ok(), "{id}");
                 assert!(spec.client_rate_per_second() > 0.0, "{id}");
                 assert!(spec.client_burst() >= 1.0, "{id}");
                 assert!(!spec.note().is_empty(), "{id}");
+                match spec.basis() {
+                    RateLimitBasis::Published => {
+                        assert!(spec.is_published(), "{id}");
+                        assert!(spec.within_documented_limits(), "{id} {}", spec.name());
+                        assert!(
+                            spec.documented_requests().is_some_and(|value| value > 0),
+                            "{id}"
+                        );
+                        assert!(
+                            spec.documented_window_ms().is_some_and(|value| value > 0),
+                            "{id}"
+                        );
+                        assert!(
+                            spec.documented_burst().is_some_and(|value| value >= 1.0),
+                            "{id}"
+                        );
+                        assert!(spec.documented_rate_per_second().is_some(), "{id}");
+                    }
+                    RateLimitBasis::UnpublishedFallback => {
+                        assert!(!spec.is_published(), "{id}");
+                        assert!(!spec.within_documented_limits(), "{id}");
+                        assert!(spec.documented_requests().is_none(), "{id}");
+                        assert!(spec.documented_window_ms().is_none(), "{id}");
+                        assert!(spec.documented_burst().is_none(), "{id}");
+                        assert!(spec.documented_rate_per_second().is_none(), "{id}");
+                    }
+                }
             }
-            assert!(
-                descriptor
-                    .primary_rate_limit()
-                    .expect("primary")
-                    .within_documented_limits()
-            );
+            assert!(descriptor.primary_rate_limit().is_ok());
         }
     }
 
     #[test]
-    fn documented_rate_budgets_match_the_snapshot_and_bound_client_rates() {
+    fn rate_budgets_match_the_snapshot_and_mark_unpublished_fallbacks() {
         let expectations: &[(&str, u32, u64, f64)] = &[
             ("binance", 6_000, 60_000, 6_000.0),
             ("bybit", 600, 5_000, 600.0),
             ("okx", 20, 2_000, 20.0),
-            ("coinbase", 8, 1_000, 20.0),
             ("kraken", 1, 3_000, 15.0),
             ("hyperliquid", 1_200, 60_000, 1_200.0),
-            ("deribit", 60, 60_000, 10.0),
         ];
         for (id, requests, window_ms, burst) in expectations {
             let adapter = adapter_for_venue(id).expect("adapter");
@@ -556,17 +576,51 @@ mod tests {
                 .descriptor()
                 .primary_rate_limit()
                 .expect("primary rate limit");
-            assert_eq!(spec.documented_requests(), *requests, "{id}");
-            assert_eq!(spec.documented_window_ms(), *window_ms, "{id}");
-            assert_eq!(spec.documented_burst(), *burst, "{id}");
-            assert!(spec.within_documented_limits(), "{id}");
+            assert_eq!(spec.basis(), RateLimitBasis::Published, "{id}");
+            assert!(spec.is_published(), "{id}");
+            assert_eq!(spec.documented_requests(), Some(*requests), "{id}");
+            assert_eq!(spec.documented_window_ms(), Some(*window_ms), "{id}");
+            assert_eq!(spec.documented_burst(), Some(*burst), "{id}");
+            let documented_rate = f64::from(*requests) * 1_000.0 / *window_ms as f64;
             assert!(
-                spec.client_rate_per_second() <= spec.documented_rate_per_second() + 1e-9,
+                (spec.documented_rate_per_second().expect("documented rate") - documented_rate)
+                    .abs()
+                    < 1e-9,
                 "{id}"
             );
-            assert!(spec.client_burst() <= spec.documented_burst(), "{id}");
+            assert!(spec.within_documented_limits(), "{id}");
+            assert!(
+                spec.client_rate_per_second() <= documented_rate + 1e-9,
+                "{id}"
+            );
+            assert!(spec.client_burst() <= *burst, "{id}");
             assert!(spec.build_limiter().is_ok(), "{id}");
         }
+
+        // Coinbase REST and Deribit credit limits were not published in the snapshot:
+        // their specs are explicit fallbacks with no synthesized documented figures.
+        for (id, rate, burst, note_needle) in [
+            ("coinbase", 1.5, 3.0, "REST public limits were not read"),
+            ("deribit", 1.0, 3.0, "were not published"),
+        ] {
+            let adapter = adapter_for_venue(id).expect("adapter");
+            let spec = adapter
+                .descriptor()
+                .primary_rate_limit()
+                .expect("primary rate limit");
+            assert_eq!(spec.basis(), RateLimitBasis::UnpublishedFallback, "{id}");
+            assert!(!spec.is_published(), "{id}");
+            assert!(!spec.within_documented_limits(), "{id}");
+            assert_eq!(spec.documented_requests(), None, "{id}");
+            assert_eq!(spec.documented_window_ms(), None, "{id}");
+            assert_eq!(spec.documented_burst(), None, "{id}");
+            assert_eq!(spec.documented_rate_per_second(), None, "{id}");
+            assert_eq!(spec.client_rate_per_second(), rate, "{id}");
+            assert_eq!(spec.client_burst(), burst, "{id}");
+            assert!(spec.note().contains(note_needle), "{id}: {}", spec.note());
+            assert!(spec.build_limiter().is_ok(), "{id}");
+        }
+
         let kraken = adapter_for_venue("kraken").expect("kraken");
         let spec = kraken.descriptor().primary_rate_limit().expect("kraken");
         assert!(spec.client_rate_per_second() <= 0.33 + 1e-9);
@@ -578,15 +632,6 @@ mod tests {
                 .expect("okx")
                 .name()
                 .contains("history-candles")
-        );
-        let deribit = adapter_for_venue("deribit").expect("deribit");
-        assert!(
-            deribit
-                .descriptor()
-                .primary_rate_limit()
-                .expect("deribit")
-                .note()
-                .contains("not published")
         );
     }
 

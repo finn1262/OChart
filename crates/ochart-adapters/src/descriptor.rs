@@ -104,29 +104,41 @@ impl IntervalSupport {
     }
 }
 
-/// A venue's documented keyless request budget together with OChart's self-imposed limits.
+/// Source of the request budget recorded in a [RateLimitSpec].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RateLimitBasis {
+    /// Venue-published keyless budget recorded in the 2026-12-25 snapshot.
+    Published,
+    /// No venue-published budget was read in the snapshot. The spec carries only OChart's
+    /// self-imposed client budget and reports no documented venue limits.
+    UnpublishedFallback,
+}
+
+/// A venue's keyless request-budget metadata together with OChart's self-imposed limits.
 ///
-/// The documented figures are the 2026-12-25 snapshot from docs/data-sources.md; the
-/// client figures are the token-bucket configuration OChart uses and are validated to stay
-/// within the documented budget.
+/// A spec built with [RateLimitSpec::new] describes a venue-published budget
+/// ([RateLimitBasis::Published]) and validates that the client rate and burst stay within it.
+/// A spec built with [RateLimitSpec::unpublished] is an explicit fallback for venues whose
+/// limits were not published in the snapshot ([RateLimitBasis::UnpublishedFallback]): every
+/// documented getter returns None and only the conservative self-imposed client budget is
+/// carried. Use [RateLimitSpec::basis] to display which case applies.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RateLimitSpec {
     name: String,
-    documented_requests: u32,
-    documented_window_ms: u64,
-    documented_burst: f64,
+    basis: RateLimitBasis,
+    documented_requests: Option<u32>,
+    documented_window_ms: Option<u64>,
+    documented_burst: Option<f64>,
     client_rate_per_second: f64,
     client_burst: f64,
     note: String,
 }
 
 impl RateLimitSpec {
-    /// Creates and validates a rate-limit description.
+    /// Creates a spec for a venue-published keyless budget.
     ///
     /// The documented request count per window describes the venue budget; the client rate
-    /// and burst must stay within it. For venues whose published limits were not read in the
-    /// snapshot, the note states that the documented budget is the conservative self-imposed
-    /// budget used by OChart.
+    /// and burst must stay within it or construction fails.
     ///
     /// # Errors
     ///
@@ -143,9 +155,39 @@ impl RateLimitSpec {
     ) -> Result<Self, AdapterError> {
         let spec = Self {
             name: name.into(),
-            documented_requests,
-            documented_window_ms,
-            documented_burst,
+            basis: RateLimitBasis::Published,
+            documented_requests: Some(documented_requests),
+            documented_window_ms: Some(documented_window_ms),
+            documented_burst: Some(documented_burst),
+            client_rate_per_second,
+            client_burst,
+            note: note.into(),
+        };
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    /// Creates an explicit fallback spec for a venue without a published budget in the snapshot.
+    ///
+    /// No documented requests, window or burst are synthesized: the documented getters return
+    /// None and [RateLimitSpec::within_documented_limits] is false. Only the self-imposed
+    /// client rate and burst are stored and validated.
+    ///
+    /// # Errors
+    ///
+    /// Returns an adapter error when the name or note is empty or the client budget is invalid.
+    pub fn unpublished(
+        name: impl Into<String>,
+        client_rate_per_second: f64,
+        client_burst: f64,
+        note: impl Into<String>,
+    ) -> Result<Self, AdapterError> {
+        let spec = Self {
+            name: name.into(),
+            basis: RateLimitBasis::UnpublishedFallback,
+            documented_requests: None,
+            documented_window_ms: None,
+            documented_burst: None,
             client_rate_per_second,
             client_burst,
             note: note.into(),
@@ -157,18 +199,6 @@ impl RateLimitSpec {
     fn validate(&self) -> Result<(), AdapterError> {
         if self.name.trim().is_empty() {
             return Err(AdapterError::new("rate limit name must not be empty"));
-        }
-        if self.documented_requests == 0 || self.documented_window_ms == 0 {
-            return Err(AdapterError::new(format!(
-                "rate limit '{}': documented requests and window must be positive",
-                self.name
-            )));
-        }
-        if !self.documented_burst.is_finite() || self.documented_burst < 1.0 {
-            return Err(AdapterError::new(format!(
-                "rate limit '{}': documented burst must be finite and at least 1",
-                self.name
-            )));
         }
         if !self.client_rate_per_second.is_finite()
             || self.client_rate_per_second <= 0.0
@@ -186,15 +216,56 @@ impl RateLimitSpec {
                 self.name
             )));
         }
-        if !self.within_documented_limits() {
-            return Err(AdapterError::new(format!(
-                "rate limit '{}': client budget ({} req/s, burst {}) exceeds documented budget ({} req/s, burst {})",
-                self.name,
-                self.client_rate_per_second,
-                self.client_burst,
-                self.documented_rate_per_second(),
-                self.documented_burst
-            )));
+        match self.basis {
+            RateLimitBasis::Published => {
+                let (Some(documented_requests), Some(documented_window_ms), Some(documented_burst)) = (
+                    self.documented_requests,
+                    self.documented_window_ms,
+                    self.documented_burst,
+                ) else {
+                    return Err(AdapterError::new(format!(
+                        "rate limit '{}': published budget is missing documented figures",
+                        self.name
+                    )));
+                };
+                if documented_requests == 0 || documented_window_ms == 0 {
+                    return Err(AdapterError::new(format!(
+                        "rate limit '{}': documented requests and window must be positive",
+                        self.name
+                    )));
+                }
+                if !documented_burst.is_finite() || documented_burst < 1.0 {
+                    return Err(AdapterError::new(format!(
+                        "rate limit '{}': documented burst must be finite and at least 1",
+                        self.name
+                    )));
+                }
+                let documented_rate =
+                    f64::from(documented_requests) * 1_000.0 / documented_window_ms as f64;
+                if self.client_rate_per_second > documented_rate + 1e-9 {
+                    return Err(AdapterError::new(format!(
+                        "rate limit '{}': client rate {} req/s exceeds documented budget {} req/s",
+                        self.name, self.client_rate_per_second, documented_rate
+                    )));
+                }
+                if self.client_burst > documented_burst + 1e-9 {
+                    return Err(AdapterError::new(format!(
+                        "rate limit '{}': client burst {} exceeds documented budget burst {}",
+                        self.name, self.client_burst, documented_burst
+                    )));
+                }
+            }
+            RateLimitBasis::UnpublishedFallback => {
+                if self.documented_requests.is_some()
+                    || self.documented_window_ms.is_some()
+                    || self.documented_burst.is_some()
+                {
+                    return Err(AdapterError::new(format!(
+                        "rate limit '{}': unpublished fallback must not carry documented figures",
+                        self.name
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -204,24 +275,39 @@ impl RateLimitSpec {
         &self.name
     }
 
-    /// Documented requests granted per documented window.
-    pub const fn documented_requests(&self) -> u32 {
+    /// Whether the budget is a venue-published figure or an explicit unpublished fallback.
+    pub const fn basis(&self) -> RateLimitBasis {
+        self.basis
+    }
+
+    /// Returns true when the budget is a venue-published figure.
+    pub const fn is_published(&self) -> bool {
+        matches!(self.basis, RateLimitBasis::Published)
+    }
+
+    /// Venue-published requests granted per window, or None for an unpublished fallback.
+    pub const fn documented_requests(&self) -> Option<u32> {
         self.documented_requests
     }
 
-    /// Documented window in milliseconds.
-    pub const fn documented_window_ms(&self) -> u64 {
+    /// Venue-published window in milliseconds, or None for an unpublished fallback.
+    pub const fn documented_window_ms(&self) -> Option<u64> {
         self.documented_window_ms
     }
 
-    /// Documented burst capacity.
-    pub const fn documented_burst(&self) -> f64 {
+    /// Venue-published burst capacity, or None for an unpublished fallback.
+    pub const fn documented_burst(&self) -> Option<f64> {
         self.documented_burst
     }
 
-    /// Documented sustained rate in requests per second.
-    pub fn documented_rate_per_second(&self) -> f64 {
-        f64::from(self.documented_requests) * 1_000.0 / self.documented_window_ms as f64
+    /// Venue-published sustained rate in requests per second, or None for an unpublished fallback.
+    pub fn documented_rate_per_second(&self) -> Option<f64> {
+        match (self.documented_requests, self.documented_window_ms) {
+            (Some(requests), Some(window)) if window > 0 => {
+                Some(f64::from(requests) * 1_000.0 / window as f64)
+            }
+            _ => None,
+        }
     }
 
     /// Self-imposed sustained rate in requests per second.
@@ -239,15 +325,24 @@ impl RateLimitSpec {
         &self.note
     }
 
-    /// Returns true when the client configuration stays within the documented budget.
+    /// Returns true only for a published budget whose client configuration stays within it.
+    ///
+    /// Unpublished fallback specs have no documented venue limits and always return false.
     pub fn within_documented_limits(&self) -> bool {
-        let documented_rate = self.documented_rate_per_second();
+        if self.basis != RateLimitBasis::Published {
+            return false;
+        }
+        let (Some(documented_rate), Some(documented_burst)) =
+            (self.documented_rate_per_second(), self.documented_burst)
+        else {
+            return false;
+        };
         self.client_rate_per_second.is_finite()
             && self.client_rate_per_second > 0.0
             && self.client_rate_per_second <= documented_rate + 1e-9
             && self.client_burst.is_finite()
             && self.client_burst >= 1.0
-            && self.client_burst <= self.documented_burst + 1e-9
+            && self.client_burst <= documented_burst + 1e-9
     }
 
     /// Builds the token bucket used by the adapter for this budget.
@@ -837,10 +932,15 @@ mod tests {
     }
 
     #[test]
-    fn rate_limit_spec_enforces_documented_budget() {
+    fn rate_limit_spec_enforces_published_budget_and_marks_unpublished_fallbacks() {
         let spec = spec();
+        assert_eq!(spec.basis(), RateLimitBasis::Published);
+        assert!(spec.is_published());
         assert!(spec.within_documented_limits());
-        assert!((spec.documented_rate_per_second() - 1.0).abs() < 1e-12);
+        assert_eq!(spec.documented_requests(), Some(60));
+        assert_eq!(spec.documented_window_ms(), Some(60_000));
+        assert_eq!(spec.documented_burst(), Some(10.0));
+        assert!((spec.documented_rate_per_second().expect("published rate") - 1.0).abs() < 1e-12);
         assert!(spec.build_limiter().is_ok());
         assert_eq!(spec.note(), "unit test budget");
 
@@ -850,12 +950,37 @@ mod tests {
                 .message()
                 .contains("exceeds documented budget")
         );
-        assert!(RateLimitSpec::new("history", 10, 1_000, 2.0, 1.0, 3.0, "burst").is_err());
+        assert!(
+            RateLimitSpec::new("history", 10, 1_000, 2.0, 1.0, 3.0, "burst")
+                .expect_err("burst above documented")
+                .message()
+                .contains("exceeds documented budget")
+        );
         assert!(RateLimitSpec::new("", 10, 1_000, 2.0, 1.0, 1.0, "x").is_err());
         assert!(RateLimitSpec::new("x", 0, 1_000, 2.0, 1.0, 1.0, "x").is_err());
         assert!(RateLimitSpec::new("x", 10, 1_000, f64::NAN, 1.0, 1.0, "x").is_err());
         assert!(RateLimitSpec::new("x", 10, 1_000, 2.0, 0.0, 1.0, "x").is_err());
         assert!(RateLimitSpec::new("x", 10, 1_000, 2.0, 1.0, 1.0, " ").is_err());
+
+        let fallback = RateLimitSpec::unpublished("history", 1.5, 3.0, "no published REST limit")
+            .expect("valid fallback");
+        assert_eq!(fallback.basis(), RateLimitBasis::UnpublishedFallback);
+        assert!(!fallback.is_published());
+        assert_eq!(fallback.documented_requests(), None);
+        assert_eq!(fallback.documented_window_ms(), None);
+        assert_eq!(fallback.documented_burst(), None);
+        assert_eq!(fallback.documented_rate_per_second(), None);
+        assert!(!fallback.within_documented_limits());
+        assert_eq!(fallback.client_rate_per_second(), 1.5);
+        assert_eq!(fallback.client_burst(), 3.0);
+        assert!(fallback.build_limiter().is_ok());
+        assert_eq!(fallback.name(), "history");
+        assert_eq!(fallback.note(), "no published REST limit");
+        assert!(RateLimitSpec::unpublished("x", 0.0, 1.0, "n").is_err());
+        assert!(RateLimitSpec::unpublished("x", 1.0, 0.5, "n").is_err());
+        assert!(RateLimitSpec::unpublished("x", f64::NAN, 1.0, "n").is_err());
+        assert!(RateLimitSpec::unpublished("x", 1.0, 1.0, " ").is_err());
+        assert!(RateLimitSpec::unpublished("", 1.0, 1.0, "n").is_err());
     }
 
     #[test]
