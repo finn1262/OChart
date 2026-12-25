@@ -14,9 +14,12 @@ use ochart::spike_a::run_spike_a;
 use ochart::state::APP_VERSION;
 
 fn main() -> ExitCode {
+    // Local-only crash logs under %LOCALAPPDATA%\OChart\logs (never uploaded).
+    ochart::crashlog::install_default_panic_hook();
     match run_os(std::env::args_os().skip(1)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
+            ochart::crashlog::record_error_default("startup", &message);
             eprintln!("ochart: {message}");
             ExitCode::FAILURE
         }

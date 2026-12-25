@@ -276,3 +276,225 @@ pub fn toast_dismiss(toast: Id) -> Id {
 pub fn toast(counter: u64) -> Id {
     ochart_ui::id(&format!("toast.{counter}"))
 }
+
+/// Top bar Studies button.
+pub fn top_studies() -> Id {
+    ochart_ui::id("top.studies")
+}
+/// Top bar Export button.
+pub fn top_export() -> Id {
+    ochart_ui::id("top.export")
+}
+
+/// Indicator menu item for built-in study `key`.
+pub fn indicator_item(key: &str) -> Id {
+    ochart_ui::id(&format!("top.indicator.{key}"))
+}
+
+/// Studies panel modal id.
+pub fn dlg_studies() -> Id {
+    ochart_ui::id("dlg.studies")
+}
+/// Studies panel add-study dropdown.
+pub fn studies_add_dropdown() -> Id {
+    ochart_ui::id("studies.add.dropdown")
+}
+/// Studies panel Add study button.
+pub fn studies_add() -> Id {
+    ochart_ui::id("studies.add")
+}
+/// Studies panel Diagnostics button.
+pub fn studies_diag() -> Id {
+    ochart_ui::id("studies.diag")
+}
+/// Studies panel Done button.
+pub fn studies_done() -> Id {
+    ochart_ui::id("studies.done")
+}
+/// Studies panel row move-up button.
+pub fn studies_row_up(index: usize) -> Id {
+    ochart_ui::id(&format!("studies.row.{index}.up"))
+}
+/// Studies panel row move-down button.
+pub fn studies_row_down(index: usize) -> Id {
+    ochart_ui::id(&format!("studies.row.{index}.down"))
+}
+/// Studies panel row settings button.
+pub fn studies_row_settings(index: usize) -> Id {
+    ochart_ui::id(&format!("studies.row.{index}.settings"))
+}
+/// Studies panel row remove button.
+pub fn studies_row_remove(index: usize) -> Id {
+    ochart_ui::id(&format!("studies.row.{index}.remove"))
+}
+
+/// Study settings editor modal id.
+pub fn dlg_study_settings() -> Id {
+    ochart_ui::id("dlg.study_settings")
+}
+/// Study settings editor input/toggle/dropdown id for an input id.
+pub fn study_editor_input(input_id: &str) -> Id {
+    ochart_ui::id(&format!("study.editor.input.{input_id}"))
+}
+/// Study settings editor Apply button.
+pub fn study_editor_apply() -> Id {
+    ochart_ui::id("study.editor.apply")
+}
+/// Study settings editor Reset to defaults button.
+pub fn study_editor_reset() -> Id {
+    ochart_ui::id("study.editor.reset")
+}
+/// Study settings editor Cancel button.
+pub fn study_editor_cancel() -> Id {
+    ochart_ui::id("study.editor.cancel")
+}
+
+/// Compute diagnostics modal id.
+pub fn dlg_diagnostics() -> Id {
+    ochart_ui::id("dlg.diagnostics")
+}
+/// Diagnostics Close button.
+pub fn diagnostics_close() -> Id {
+    ochart_ui::id("diagnostics.close")
+}
+/// Diagnostics Run comparison button.
+pub fn diagnostics_compare() -> Id {
+    ochart_ui::id("diagnostics.compare")
+}
+/// Diagnostics compute-swarm toggle.
+pub fn diagnostics_swarm_toggle() -> Id {
+    ochart_ui::id("diagnostics.swarm")
+}
+
+/// Export and import modal id.
+pub fn dlg_export() -> Id {
+    ochart_ui::id("dlg.export")
+}
+/// Export modal Close button.
+pub fn export_close() -> Id {
+    ochart_ui::id("export.close")
+}
+/// Export PNG path input.
+pub fn export_png_path() -> Id {
+    ochart_ui::id("export.png.path")
+}
+/// Export PNG browse button.
+pub fn export_png_browse() -> Id {
+    ochart_ui::id("export.png.browse")
+}
+/// Export PNG 2x scale toggle.
+pub fn export_png_scale2x() -> Id {
+    ochart_ui::id("export.png.scale2x")
+}
+/// Export PNG include-drawings toggle.
+pub fn export_png_drawings() -> Id {
+    ochart_ui::id("export.png.drawings")
+}
+/// Export PNG run button.
+pub fn export_png_run() -> Id {
+    ochart_ui::id("export.png.run")
+}
+/// Export CSV path input.
+pub fn export_csv_path() -> Id {
+    ochart_ui::id("export.csv.path")
+}
+/// Export CSV browse button.
+pub fn export_csv_browse() -> Id {
+    ochart_ui::id("export.csv.browse")
+}
+/// Export CSV run button.
+pub fn export_csv_run() -> Id {
+    ochart_ui::id("export.csv.run")
+}
+/// Export workspace path input.
+pub fn export_ws_path() -> Id {
+    ochart_ui::id("export.ws.path")
+}
+/// Export workspace browse button.
+pub fn export_ws_browse() -> Id {
+    ochart_ui::id("export.ws.browse")
+}
+/// Export workspace run button.
+pub fn export_ws_run() -> Id {
+    ochart_ui::id("export.ws.run")
+}
+/// Import workspace path input.
+pub fn export_import_path() -> Id {
+    ochart_ui::id("export.import.path")
+}
+/// Import workspace browse button.
+pub fn export_import_browse() -> Id {
+    ochart_ui::id("export.import.browse")
+}
+/// Import workspace mode dropdown.
+pub fn export_import_mode() -> Id {
+    ochart_ui::id("export.import.mode")
+}
+/// Import workspace run/parse button.
+pub fn export_import_run() -> Id {
+    ochart_ui::id("export.import.run")
+}
+
+/// Workspace import confirmation modal id.
+pub fn dlg_ws_import() -> Id {
+    ochart_ui::id("dlg.ws_import")
+}
+/// Workspace import Confirm button.
+pub fn ws_import_confirm() -> Id {
+    ochart_ui::id("ws_import.confirm")
+}
+/// Workspace import Cancel button.
+pub fn ws_import_cancel() -> Id {
+    ochart_ui::id("ws_import.cancel")
+}
+
+/// Import dialog timestamp unit dropdown.
+pub fn import_unit() -> Id {
+    ochart_ui::id("import.unit")
+}
+/// Import dialog duplicate policy dropdown.
+pub fn import_dup_policy() -> Id {
+    ochart_ui::id("import.duplicates")
+}
+/// Import dialog optional column map field (0 = time, 1 = open, 2 = high, 3 = low, 4 = close, 5 = volume).
+pub fn import_map_field(index: usize) -> Id {
+    ochart_ui::id(&format!("import.map.{index}"))
+}
+/// Import dialog Preview button.
+pub fn import_preview() -> Id {
+    ochart_ui::id("import.preview")
+}
+/// Import dialog Open in active pane button.
+pub fn import_open() -> Id {
+    ochart_ui::id("import.open")
+}
+
+/// Drawing text editor modal id.
+pub fn dlg_drawing_text() -> Id {
+    ochart_ui::id("dlg.drawing_text")
+}
+/// Drawing text input.
+pub fn drawing_text_input() -> Id {
+    ochart_ui::id("drawing.text.input")
+}
+/// Drawing text Apply button.
+pub fn drawing_text_apply() -> Id {
+    ochart_ui::id("drawing.text.apply")
+}
+/// Drawing text Cancel button.
+pub fn drawing_text_cancel() -> Id {
+    ochart_ui::id("drawing.text.cancel")
+}
+
+/// Settings compute-swarm execution toggle.
+pub fn settings_study_swarm() -> Id {
+    ochart_ui::id("settings.study_swarm")
+}
+/// Settings 2x PNG export toggle.
+pub fn settings_export_scale() -> Id {
+    ochart_ui::id("settings.export_scale")
+}
+/// Settings include-drawings PNG export toggle.
+pub fn settings_export_drawings() -> Id {
+    ochart_ui::id("settings.export_drawings")
+}

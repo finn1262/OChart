@@ -1,14 +1,16 @@
-//! Undo/redo command stack, view snapshots and the command registry used by shortcuts and the
+//! Undo/redo command stack, edit snapshots and the command registry used by shortcuts and the
 //! command palette.
 
 use std::collections::VecDeque;
 
 use ochart_core::Timeframe;
+use ochart_engine::{Drawing, DrawingTool};
 use ochart_ui::{CommandSpec, Shortcut};
 
-use crate::state::{AppThemeKind, LayoutMode, MAX_PANES, PaneConfig};
+use crate::state::{AppThemeKind, BUILTIN_STUDIES, LayoutMode, MAX_PANES, PaneConfig};
+use crate::studies::StudySnapshot;
 
-/// Default undo capacity; at least 100 steps are guaranteed by the Phase A acceptance tests.
+/// Default undo capacity; at least 100 steps are guaranteed by the acceptance tests.
 pub const DEFAULT_UNDO_CAPACITY: usize = 200;
 
 /// Command id: open the command palette.
@@ -21,9 +23,9 @@ pub const CMD_SETTINGS: &str = "app.settings";
 pub const CMD_ABOUT: &str = "app.about";
 /// Command id: save a workspace snapshot now.
 pub const CMD_SAVE_SNAPSHOT: &str = "app.save_snapshot";
-/// Command id: undo the last view edit.
+/// Command id: undo the last edit.
 pub const CMD_UNDO: &str = "app.undo";
-/// Command id: redo the last undone view edit.
+/// Command id: redo the last undone edit.
 pub const CMD_REDO: &str = "app.redo";
 /// Command id: toggle between dark and light themes.
 pub const CMD_TOGGLE_THEME: &str = "app.toggle_theme";
@@ -53,6 +55,67 @@ pub const CMD_RESET_VIEW: &str = "app.reset_view";
 pub const CMD_ALERTS: &str = "app.alerts";
 /// Command id: Replay placeholder.
 pub const CMD_REPLAY: &str = "app.replay";
+/// Command id: open the Studies panel for the active pane.
+pub const CMD_STUDIES_PANEL: &str = "app.studies";
+/// Command id: open the compute-swarm diagnostics dialog.
+pub const CMD_DIAGNOSTICS: &str = "app.diagnostics";
+/// Command id: open the Export and import dialog.
+pub const CMD_EXPORT: &str = "app.export";
+/// Command id: toggle compute-swarm execution for studies.
+pub const CMD_STUDY_TOGGLE_SWARM: &str = "studies.toggle_swarm";
+/// Command id: run the swarm vs single comparison on the active pane's studies.
+pub const CMD_SWARM_COMPARE: &str = "studies.compare";
+/// Command id: export a PNG of the active pane using the dialog options.
+pub const CMD_EXPORT_PNG: &str = "export.png";
+/// Command id: export CSV of the active pane's bars and study values.
+pub const CMD_EXPORT_CSV: &str = "export.csv";
+/// Command id: export the workspace JSON to the dialog path.
+pub const CMD_EXPORT_WORKSPACE: &str = "export.workspace";
+/// Command id: open the imported dataset shown in the import result in the active pane.
+pub const CMD_IMPORT_OPEN: &str = "import.open_dataset";
+/// Command id: copy the selected drawings.
+pub const CMD_DRAW_COPY: &str = "drawing.copy";
+/// Command id: cut the selected drawings.
+pub const CMD_DRAW_CUT: &str = "drawing.cut";
+/// Command id: paste copied drawings into the active pane.
+pub const CMD_DRAW_PASTE: &str = "drawing.paste";
+/// Command id: duplicate the selected drawings.
+pub const CMD_DRAW_DUPLICATE: &str = "drawing.duplicate";
+/// Command id: delete the selected drawings.
+pub const CMD_DRAW_DELETE: &str = "drawing.delete";
+/// Command id: edit the text of the selected text drawing.
+pub const CMD_DRAW_EDIT_TEXT: &str = "drawing.edit_text";
+/// Command id: lock or unlock the selected drawings.
+pub const CMD_DRAW_LOCK: &str = "drawing.lock";
+/// Command id: unlock every drawing on the active pane.
+pub const CMD_DRAW_UNLOCK_ALL: &str = "drawing.unlock_all";
+/// Command id: hide the selected drawings.
+pub const CMD_DRAW_HIDE: &str = "drawing.hide";
+/// Command id: show every drawing on the active pane.
+pub const CMD_DRAW_SHOW_ALL: &str = "drawing.show_all";
+/// Command id: bring the selected drawings to the front.
+pub const CMD_DRAW_FRONT: &str = "drawing.bring_front";
+/// Command id: send the selected drawings to the back.
+pub const CMD_DRAW_BACK: &str = "drawing.send_back";
+/// Command id: raise the selected drawings one step.
+pub const CMD_DRAW_RAISE: &str = "drawing.raise";
+/// Command id: lower the selected drawings one step.
+pub const CMD_DRAW_LOWER: &str = "drawing.lower";
+/// Command id: activate the Select tool.
+pub const CMD_TOOL_SELECT: &str = "tool.select";
+
+/// Returns the palette command id that adds built-in study `key` to the active pane.
+pub fn study_add_command(key: &str) -> String {
+    format!("studies.add.{key}")
+}
+
+/// Returns the palette command id that selects drawing tool `tool`.
+pub fn tool_command(tool: DrawingTool) -> String {
+    match crate::drawings_ui::tool_storage_id(tool) {
+        Some(id) => format!("tool.{id}"),
+        None => String::from(CMD_TOOL_SELECT),
+    }
+}
 
 /// Snapshot of undoable view configuration (never holds loaded bars).
 #[derive(Clone, Debug, PartialEq)]
@@ -97,6 +160,29 @@ impl ViewSnapshot {
         let visible = self.layout_mode.pane_count().min(self.panes.len()).max(1);
         self.active_pane = self.active_pane.min(visible - 1);
         self
+    }
+}
+
+/// Complete undoable edit state: view configuration, drawings of every pane (data-space
+/// anchors, style, text, lock/visibility, z-order) and study configurations.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EditSnapshot {
+    /// Watchlist, layout, panes and active pane.
+    pub view: ViewSnapshot,
+    /// Drawings per pane slot in z-order (back to front).
+    pub drawings: Vec<Vec<Drawing>>,
+    /// Study configurations per pane slot (never computed values).
+    pub studies: Vec<Vec<StudySnapshot>>,
+}
+
+impl EditSnapshot {
+    /// Empty snapshot with default view configuration.
+    pub fn default_edit() -> Self {
+        Self {
+            view: ViewSnapshot::default_view(),
+            drawings: vec![Vec::new(); MAX_PANES],
+            studies: vec![Vec::new(); MAX_PANES],
+        }
     }
 }
 
@@ -216,9 +302,10 @@ fn spec(id: &str, label: &str, shortcut: Option<&str>) -> CommandSpec {
 ///
 /// Shortcuts are documented in `docs/shortcuts.md`; the command palette lists these labels.
 pub fn command_specs() -> Vec<CommandSpec> {
-    vec![
+    let mut specs = vec![
         spec(CMD_PALETTE, "Command palette", None),
         spec(CMD_IMPORT, "Import data...", Some("Ctrl+O")),
+        spec(CMD_EXPORT, "Export and import...", Some("Ctrl+Shift+E")),
         spec(CMD_SETTINGS, "Open Settings", Some("Ctrl+,")),
         spec(CMD_ABOUT, "About OChart", Some("F1")),
         spec(CMD_SAVE_SNAPSHOT, "Save workspace snapshot", Some("Ctrl+S")),
@@ -258,7 +345,68 @@ pub fn command_specs() -> Vec<CommandSpec> {
         spec(CMD_RESET_VIEW, "Reset active chart view", Some("Ctrl+0")),
         spec(CMD_ALERTS, "Alerts", None),
         spec(CMD_REPLAY, "Replay", None),
-    ]
+        spec(CMD_STUDIES_PANEL, "Studies panel (active pane)", None),
+        spec(CMD_DIAGNOSTICS, "Compute diagnostics...", None),
+        spec(
+            CMD_STUDY_TOGGLE_SWARM,
+            "Studies: toggle compute swarm",
+            None,
+        ),
+        spec(CMD_SWARM_COMPARE, "Studies: compare swarm vs single", None),
+        spec(CMD_EXPORT_PNG, "Export PNG (active pane)", None),
+        spec(
+            CMD_EXPORT_CSV,
+            "Export CSV (active pane bars + studies)",
+            None,
+        ),
+        spec(CMD_EXPORT_WORKSPACE, "Export workspace JSON", None),
+        spec(
+            CMD_IMPORT_OPEN,
+            "Open imported dataset in active pane",
+            None,
+        ),
+        spec(CMD_DRAW_COPY, "Drawing: copy", Some("Ctrl+C")),
+        spec(CMD_DRAW_CUT, "Drawing: cut", Some("Ctrl+X")),
+        spec(CMD_DRAW_PASTE, "Drawing: paste", Some("Ctrl+V")),
+        spec(CMD_DRAW_DUPLICATE, "Drawing: duplicate", Some("Ctrl+D")),
+        spec(CMD_DRAW_DELETE, "Drawing: delete", Some("Delete")),
+        spec(CMD_DRAW_EDIT_TEXT, "Drawing: edit text", Some("F2")),
+        spec(
+            CMD_DRAW_LOCK,
+            "Drawing: lock/unlock selection",
+            Some("Ctrl+L"),
+        ),
+        spec(CMD_DRAW_UNLOCK_ALL, "Drawing: unlock all on pane", None),
+        spec(CMD_DRAW_HIDE, "Drawing: hide selection", None),
+        spec(CMD_DRAW_SHOW_ALL, "Drawing: show all on pane", None),
+        spec(
+            CMD_DRAW_FRONT,
+            "Drawing: bring to front",
+            Some("Ctrl+Shift+]"),
+        ),
+        spec(CMD_DRAW_BACK, "Drawing: send to back", Some("Ctrl+Shift+[")),
+        spec(CMD_DRAW_RAISE, "Drawing: raise one step", None),
+        spec(CMD_DRAW_LOWER, "Drawing: lower one step", None),
+        spec(CMD_TOOL_SELECT, "Tool: Select", None),
+    ];
+    for (key, label, _) in BUILTIN_STUDIES {
+        specs.push(spec(
+            &study_add_command(key),
+            &format!("Add study: {label}"),
+            None,
+        ));
+    }
+    for tool in DrawingTool::ALL {
+        if tool == DrawingTool::Select {
+            continue;
+        }
+        specs.push(spec(
+            &tool_command(tool),
+            &format!("Tool: {}", tool.label()),
+            None,
+        ));
+    }
+    specs
 }
 
 /// Maps a palette theme command to a theme kind, when applicable.

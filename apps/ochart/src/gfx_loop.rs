@@ -11,7 +11,7 @@ use ochart_gfx_d3d11::D3d11Backend;
 use ochart_platform::{Clock, FileDialogOptions, InputEvent};
 use ochart_platform_windows::{
     SystemClock, WindowsClipboard, WindowsWindow, app_data_dir, ensure_app_data_dir,
-    open_file_dialog,
+    open_file_dialog, save_file_dialog,
 };
 use ochart_render::{Renderer, RgbaImage, encode_png};
 use ochart_text::{
@@ -21,7 +21,7 @@ use ochart_text_directwrite::DirectWriteRasterizer;
 use ochart_ui::text_bridge::{BorrowedTextRasterizer, RenderTextBridge};
 
 use crate::app::{App, AppError};
-use crate::state::{AppOptions, AppThemeKind, PlatformHooks};
+use crate::state::{AppOptions, AppThemeKind, PlatformHooks, SaveFileKind};
 
 /// Text rasterizer used by the windowed app: DirectWrite when available, deterministic bitmap
 /// fallback otherwise.
@@ -86,6 +86,38 @@ impl PlatformHooks for WindowsPlatformHooks {
             .with_filter("CSV or JSON", &["*.csv", "*.json", "*.txt"])
             .with_filter("All files", &["*.*"]);
         open_file_dialog(Some(self.owner), &options).map(|path| path.to_string_lossy().into_owned())
+    }
+
+    fn pick_workspace_file(&mut self) -> Option<String> {
+        let options = FileDialogOptions::new("Import OChart workspace")
+            .with_filter("Workspace JSON", &["*.json"])
+            .with_filter("All files", &["*.*"]);
+        open_file_dialog(Some(self.owner), &options).map(|path| path.to_string_lossy().into_owned())
+    }
+
+    fn pick_save_file(&mut self, kind: SaveFileKind, default_name: &str) -> Option<String> {
+        let options = match kind {
+            SaveFileKind::Png => FileDialogOptions {
+                title: String::from("Export PNG image"),
+                default_name: Some(default_name.to_owned()),
+                default_extension: Some(String::from("png")),
+                ..FileDialogOptions::new("Export PNG image").with_filter("PNG image", &["*.png"])
+            },
+            SaveFileKind::Csv => FileDialogOptions {
+                title: String::from("Export CSV data"),
+                default_name: Some(default_name.to_owned()),
+                default_extension: Some(String::from("csv")),
+                ..FileDialogOptions::new("Export CSV data").with_filter("CSV data", &["*.csv"])
+            },
+            SaveFileKind::Workspace => FileDialogOptions {
+                title: String::from("Export OChart workspace"),
+                default_name: Some(default_name.to_owned()),
+                default_extension: Some(String::from("json")),
+                ..FileDialogOptions::new("Export OChart workspace")
+                    .with_filter("Workspace JSON", &["*.json"])
+            },
+        };
+        save_file_dialog(Some(self.owner), &options).map(|path| path.to_string_lossy().into_owned())
     }
 }
 

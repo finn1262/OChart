@@ -531,6 +531,7 @@ fn workspace_recovery_banner_and_corrupt_quarantine() {
     t.app.save_snapshot().expect("second snapshot");
     t.advance_ms(100);
     t.app.save_snapshot().expect("third snapshot");
+    t.wait_saved();
     drop(t);
 
     let workspace = root.workspace_dir();
@@ -724,10 +725,15 @@ badtime,1,2,0.5,1.5,1\n\
     assert!(text.contains("bars imported into imported_test"));
     assert!(text.contains("Saved to"));
     assert!(text.contains("Skipped rows"));
-    assert!(text.contains("Import complete"));
-
-    // Back to configure and run a failing import.
-    t.click_id(ids::import_cancel());
+    // Toasts are suppressed while a modal is open so they cannot cover modal buttons; closing
+    // the dialog reveals the completion toast.
+    assert!(!text.contains("Import complete"));
+    t.click_id(ids::import_close());
+    assert_eq!(t.app.dialog(), None);
+    assert!(t.semantics_text().contains("Import complete"));
+    // Reopen starts in Configure again; run a failing import.
+    t.key_mods(Key::Char('o'), ctrl());
+    assert_eq!(t.app.dialog(), Some(Dialog::Import));
     assert!(matches!(t.app.import_phase(), ImportPhase::Configure));
     t.set_text_input(
         ids::import_path(),
@@ -799,13 +805,18 @@ fn import_browse_uses_injected_platform_and_cancel_stops_running_import() {
     let path_text = t.app.import_phase();
     assert!(matches!(path_text, ImportPhase::Configure));
     t.click_id(ids::import_run());
-    // Immediately cancel while running (or after done if it was very fast).
+    // Immediately cancel while running (or after done if it was very fast). If the worker
+    // finished saving while the cancel was clicked, the preserved report is shown instead.
     if matches!(t.app.import_phase(), ImportPhase::Running { .. }) {
         t.click_id(ids::import_cancel());
-        assert!(matches!(t.app.import_phase(), ImportPhase::Configure));
+        assert!(matches!(
+            t.app.import_phase(),
+            ImportPhase::Configure | ImportPhase::Done(_)
+        ));
     }
     // Waiting for the job to drain keeps the worker idle for teardown.
     t.wait_until(Duration::from_secs(15), |app| app.app.pending_jobs() == 0);
+    assert!(t.app.last_import_summary().is_some());
     assert_eq!(t.app.dialog(), Some(Dialog::Import));
 }
 
@@ -823,8 +834,9 @@ fn keyboard_focus_shortcuts_and_esc_cancels_tool() {
     assert_ne!(t.app.focused_widget(), Some(focused));
     assert!(t.output().focused.is_some());
 
-    // Ctrl+S saves a snapshot and shows the toast.
+    // Ctrl+S enqueues a snapshot on the persistence worker; completion shows a toast and status.
     t.key_mods(Key::Char('s'), ctrl());
+    t.wait_saved();
     assert!(t.semantics_text().contains("Workspace saved"));
     assert!(root.workspace_dir().join("workspace.json").exists());
 

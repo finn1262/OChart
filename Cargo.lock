@@ -40,6 +40,7 @@ dependencies = [
  "ochart-engine",
  "ochart-gfx",
  "ochart-gfx-d3d11",
+ "ochart-indicators",
  "ochart-platform",
  "ochart-platform-windows",
  "ochart-render",
