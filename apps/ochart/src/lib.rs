@@ -1,11 +1,25 @@
-//! Composition root for the OChart executable.
+//! OChart composition root: native app shell, command stack, background data worker, workspace
+//! persistence and graphics loop.
 //!
-//! At M0 this crate exposes the placeholder fetch command and the spike A Direct3D 11 renderer.
-//! It wires adapters, the data layer, the native window, DirectWrite axis labels and the D3D11
-//! backend while the production GUI shell arrives in later milestones.
+//! The crate is deliberately free of foundation dependencies: it links only the internal product
+//! crates and forbids unsafe code. All OS, GPU, storage and text details stay behind those crates.
 
 #![forbid(unsafe_code)]
 
+pub mod app;
 pub mod cli;
+pub mod commands;
+mod dialogs;
+pub mod feed;
 pub mod fetch;
+pub mod gfx_loop;
+pub mod ids;
+pub mod prefs;
+pub mod probe;
 pub mod spike_a;
+pub mod state;
+pub mod testkit;
+mod ui_shell;
+
+pub use app::{App, AppError};
+pub use state::{AppOptions, AppThemeKind, Dialog, FeedState, LayoutMode};

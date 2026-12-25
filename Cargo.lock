@@ -21,10 +21,17 @@ dependencies = [
  "ochart-adapters",
  "ochart-core",
  "ochart-data",
+ "ochart-engine",
+ "ochart-gfx",
  "ochart-gfx-d3d11",
+ "ochart-platform",
  "ochart-platform-windows",
+ "ochart-render",
  "ochart-sdk",
+ "ochart-storage",
+ "ochart-text",
  "ochart-text-directwrite",
+ "ochart-ui",
 ]
 
 [[package]]
