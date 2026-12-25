@@ -138,8 +138,11 @@ impl ReplayScheduler {
     /// end of the series is a no-op; the scheduler stays paused. If the cursor has caught up with
     /// the currently available bars while more bars exist, playback starts in the buffering state.
     pub fn play(&mut self, now_ms: u64) {
-        if self.playing || self.revealed >= self.total {
-            self.playing = false;
+        if self.playing {
+            // Already playing: preserve the anchor, cursor and buffering state.
+            return;
+        }
+        if self.revealed >= self.total {
             self.buffering = false;
             return;
         }
@@ -249,7 +252,10 @@ impl ReplayScheduler {
     /// Jumps to a revealed-bar count (clamped to `total` and currently available bars).
     ///
     /// Seeking does not change whether the scheduler is playing. If `revealed > available` while
-    /// more bars exist the target is clamped to `available` and the scheduler enters buffering.
+    /// more bars exist the target is clamped to `available`. While playing, reaching or passing
+    /// the loaded edge sets `buffering` immediately (before the next timing interval elapses);
+    /// seeking back below `available` clears it again. While paused, `buffering` stays false
+    /// until `play` is called.
     pub fn seek(&mut self, revealed: usize, now_ms: u64) {
         let requested = revealed.min(self.total);
         let limit = self.available.min(self.total);
@@ -260,17 +266,25 @@ impl ReplayScheduler {
             self.playing = false;
             self.buffering = false;
         } else {
-            self.buffering = requested > limit;
+            self.buffering = self.playing && self.revealed >= self.available;
         }
     }
 
     /// Updates the total number of bars in the series at `now_ms`.
     ///
+    /// When the series was fully loaded (`available == total`) before the update, the new bars
+    /// are treated as loaded too: `available` mirrors the new `total`. If only part of the
+    /// previous series was available, `available` is kept (clamped to the new `total`).
     /// Extending the series lets playback resume; shrinking clamps the cursor and auto-pauses
     /// when it lands on the new end.
     pub fn set_total(&mut self, total: usize, now_ms: u64) {
+        let was_fully_available = self.available >= self.total;
         self.total = total;
-        self.available = self.available.min(total);
+        if was_fully_available {
+            self.available = total;
+        } else {
+            self.available = self.available.min(total);
+        }
         if self.revealed > self.available {
             self.revealed = self.available;
         }
@@ -615,6 +629,142 @@ mod tests {
             ReplayScheduler::new(5).base_interval_ms(),
             DEFAULT_BASE_INTERVAL_MS
         );
+    }
+
+    #[test]
+    fn play_while_playing_is_a_noop_that_preserves_anchor_and_buffering_state() {
+        let mut scheduler = ReplayScheduler::new(20);
+        scheduler.play(0);
+        assert_eq!(scheduler.advance(1_500), 1);
+        scheduler.play(1_500);
+        assert!(scheduler.playing(), "second play must not pause");
+        assert!(!scheduler.buffering());
+        assert_eq!(scheduler.revealed(), 1);
+        // The anchor is still t=0: by t=2000 exactly two bars are due in total.
+        assert_eq!(scheduler.advance(2_000), 1);
+        assert_eq!(scheduler.revealed(), 2);
+        scheduler.play(1_000);
+        assert_eq!(scheduler.advance(3_000), 1);
+        assert_eq!(scheduler.revealed(), 3);
+        assert!(scheduler.playing());
+
+        // Play at the end stays paused and never restarts playback.
+        let mut finished = ReplayScheduler::new(2);
+        finished.play(0);
+        assert_eq!(finished.advance(2_000), 2);
+        assert!(!finished.playing());
+        finished.play(10_000);
+        assert!(!finished.playing());
+        assert!(!finished.buffering());
+        assert_eq!(finished.revealed(), 2);
+        assert_eq!(finished.advance(20_000), 0);
+
+        // Play while buffering is a no-op too: buffering and the anchor are preserved.
+        let mut buffered = ReplayScheduler::with_availability(20, 3, 1_000);
+        buffered.play(0);
+        assert_eq!(buffered.advance(5_000), 3);
+        assert!(buffered.playing() && buffered.buffering());
+        buffered.play(5_000);
+        assert!(buffered.playing());
+        assert!(buffered.buffering());
+        assert_eq!(
+            buffered.advance(6_000),
+            0,
+            "anchor was not reset by the second play"
+        );
+        buffered.set_available(6, 6_000);
+        assert!(!buffered.buffering());
+        assert_eq!(buffered.advance(7_000), 1);
+        assert_eq!(buffered.revealed(), 4);
+        assert!(buffered.playing());
+    }
+
+    #[test]
+    fn seek_to_loaded_edge_while_playing_reports_buffering_immediately() {
+        let mut scheduler = ReplayScheduler::with_availability(10, 4, 1_000);
+        scheduler.play(0);
+        scheduler.seek(4, 100);
+        let cursor = scheduler.cursor();
+        assert_eq!(cursor.revealed, 4);
+        assert!(cursor.playing);
+        assert!(
+            cursor.buffering,
+            "cursor at available with more bars buffers at once"
+        );
+        assert_eq!(scheduler.advance(500), 0);
+        assert!(scheduler.buffering());
+        scheduler.set_available(6, 500);
+        assert!(!scheduler.buffering());
+        assert_eq!(scheduler.advance(1_000), 0);
+        assert_eq!(scheduler.advance(1_500), 1);
+        assert_eq!(scheduler.revealed(), 5);
+        // Seeking to the loaded edge buffers at once; seeking below available clears it again.
+        assert_eq!(scheduler.revealed(), 5);
+        scheduler.seek(6, 1_500);
+        assert!(scheduler.playing());
+        assert!(scheduler.buffering());
+        scheduler.seek(5, 1_600);
+        assert!(scheduler.playing());
+        assert!(!scheduler.buffering());
+        // Seeking past available while playing clamps and buffers.
+        scheduler.seek(9, 1_700);
+        assert_eq!(scheduler.revealed(), 6);
+        assert!(scheduler.buffering());
+        assert!(scheduler.playing());
+
+        // While paused, buffering is only entered when playback starts.
+        let mut paused = ReplayScheduler::with_availability(10, 4, 1_000);
+        paused.seek(4, 0);
+        assert_eq!(paused.revealed(), 4);
+        assert!(!paused.buffering());
+        paused.play(0);
+        assert!(paused.playing());
+        assert!(paused.buffering());
+        paused.pause();
+        assert!(!paused.buffering());
+    }
+
+    #[test]
+    fn set_total_mirrors_available_when_the_series_was_fully_loaded() {
+        let mut scheduler = ReplayScheduler::new(3);
+        scheduler.set_total(10, 0);
+        assert_eq!(scheduler.total(), 10);
+        assert_eq!(
+            scheduler.available(),
+            10,
+            "new bars are loaded when the series was complete"
+        );
+        scheduler.play(0);
+        assert_eq!(scheduler.advance(5_000), 5);
+        assert_eq!(scheduler.revealed(), 5);
+        assert!(scheduler.playing());
+        assert!(!scheduler.buffering());
+
+        // Partial availability is preserved when the series grows, and clamped when it shrinks.
+        let mut partial = ReplayScheduler::with_availability(10, 3, 1_000);
+        partial.set_total(20, 0);
+        assert_eq!(partial.total(), 20);
+        assert_eq!(partial.available(), 3);
+        partial.set_total(2, 0);
+        assert_eq!((partial.total(), partial.available()), (2, 2));
+
+        // Extending a fully loaded, auto-paused series keeps the cursor and lets play resume.
+        let mut finished = ReplayScheduler::new(3);
+        finished.play(0);
+        assert_eq!(finished.advance(3_000), 3);
+        assert!(!finished.playing());
+        finished.set_total(10, 3_000);
+        assert_eq!(
+            (finished.revealed(), finished.available(), finished.total()),
+            (3, 10, 10)
+        );
+        assert!(
+            !finished.playing(),
+            "extending the series does not auto-resume"
+        );
+        finished.play(3_000);
+        assert_eq!(finished.advance(5_000), 2);
+        assert_eq!(finished.revealed(), 5);
     }
 
     #[test]
