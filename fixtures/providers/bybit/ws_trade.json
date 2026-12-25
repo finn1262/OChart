@@ -1,0 +1,17 @@
+{
+  "topic": "publicTrade.BTCUSDT",
+  "type": "snapshot",
+  "data": [
+    {
+      "T": 1767226141000,
+      "s": "BTCUSDT",
+      "S": "Buy",
+      "v": "0.1",
+      "p": "109.5",
+      "L": "PlusTick",
+      "i": "trade-1",
+      "BT": false
+    }
+  ],
+  "ts": 1767226141000
+}

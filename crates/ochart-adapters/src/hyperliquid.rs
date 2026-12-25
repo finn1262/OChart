@@ -1,0 +1,585 @@
+//! Hyperliquid keyless public market-data adapter (perpetuals).
+//!
+//! History: POST https://api.hyperliquid.xyz/info with type candleSnapshot. Live:
+//! wss://api.hyperliquid.xyz/ws candle subscription. No API key, account or signature is
+//! used. Only the most recent 5,000 candles per interval are available.
+
+use ochart_core::{BarUpdate, SeriesKey, Time, Timeframe};
+use ochart_net::{CancelToken, HttpClient, HttpRequest, Url};
+use ochart_sdk::AdapterError;
+use serde_json::{Value, json};
+
+use crate::adapter::{VenueAdapter, plan_series};
+use crate::descriptor::{
+    AssetClass, IntervalMode, RateLimitSpec, VenueDescriptor, VenueDescriptorBuilder,
+};
+use crate::history::{
+    HistoryThrottle, endpoint_url, fetch_history as fetch_history_shared, history_post,
+    page_base_count, validate_rest_base, validate_ws_base,
+};
+use crate::live::{RolloverStore, outcome_to_updates};
+use crate::parse::{
+    BarStatus, RawBar, as_array, as_object, field, now_ms, parse_json_text, parse_json_value,
+    raw_bar_from_fields, updates_from_base, value_f64, value_i64, value_str,
+};
+use crate::subscription::LiveSubscription;
+use crate::symbol::{
+    CanonicalSymbol, default_symbols_from_table, find_default_symbol,
+    has_valid_identifier_characters,
+};
+
+const ID: &str = "hyperliquid";
+const VENUE: &str = "HYPERLIQUID";
+const REST_BASE: &str = "https://api.hyperliquid.xyz";
+const WS_BASE: &str = "wss://api.hyperliquid.xyz/ws";
+const DEPTH_CAP: usize = 5_000;
+const KEEPALIVE_MS: u64 = 50_000;
+const KEEPALIVE_TEXT: &str = "{\"method\":\"ping\"}";
+
+const DEFAULT_SYMBOLS: &[(&str, &str, &str, &str, &str)] = &[
+    ("BTC", "BTC", "BTC-PERP", "BTC", "USD"),
+    ("ETH", "ETH", "ETH-PERP", "ETH", "USD"),
+    ("SOL", "SOL", "SOL-PERP", "SOL", "USD"),
+    ("XRP", "XRP", "XRP-PERP", "XRP", "USD"),
+    ("DOGE", "DOGE", "DOGE-PERP", "DOGE", "USD"),
+    ("ADA", "ADA", "ADA-PERP", "ADA", "USD"),
+    ("AVAX", "AVAX", "AVAX-PERP", "AVAX", "USD"),
+    ("LINK", "LINK", "LINK-PERP", "LINK", "USD"),
+];
+
+fn err(message: impl AsRef<str>) -> AdapterError {
+    crate::parse::adapter_error(ID, message)
+}
+
+fn descriptor_builder() -> VenueDescriptorBuilder {
+    VenueDescriptor::builder(ID, VENUE, "Hyperliquid", AssetClass::Crypto)
+}
+
+fn build_descriptor() -> Result<VenueDescriptor, AdapterError> {
+    let rate = RateLimitSpec::new(
+        "history",
+        1_200,
+        60_000,
+        1_200.0,
+        1.0,
+        3.0,
+        "Hyperliquid keyless limit: 1,200 REST weight/min/IP for info requests. OChart self-imposes 1 req/s with burst 3 to stay well inside the weight budget.",
+    )?;
+    descriptor_builder()
+        .interval(Timeframe::M1, "1m", IntervalMode::Native)
+        .interval(Timeframe::M5, "5m", IntervalMode::Native)
+        .interval(Timeframe::M15, "15m", IntervalMode::Native)
+        .interval(Timeframe::M30, "30m", IntervalMode::Native)
+        .interval(Timeframe::H1, "1h", IntervalMode::Native)
+        .interval(Timeframe::H4, "4h", IntervalMode::Native)
+        .interval(Timeframe::D1, "1d", IntervalMode::Native)
+        .interval(Timeframe::W1, "1w", IntervalMode::Native)
+        .history_note(
+            "POST /info candleSnapshot returns at most the most recent 5,000 candles per interval (M1 about 3.5 days, H1 about 208 days). Every timeframe is capped at 5,000 bars per fetch and larger requests are rejected explicitly. All eight OChart timeframes are native; the 1w interval opens Thursday 00:00 UTC and aligns with OChart epoch weekly buckets.",
+        )
+        .rate_limit(rate)
+        .terms_class(
+            "Hyperliquid Terms of Use: no market-data redistribution clause found in the 2026-12-25 snapshot - unverified for public display. Keyless local instance only.",
+        )
+        .attribution_text(
+            "Hyperliquid public market data via api.hyperliquid.xyz. Hyperliquid Terms of Use apply; not affiliated with or endorsed by Hyperliquid.",
+        )
+        .docs_url("https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint")
+        .payload_notes(
+            "REST candleSnapshot returns [{t, T, s, i, o, h, l, c, v, n}] ascending with string OHLCV values; the request window includes the buckets containing startTime and endTime and the response is capped at the latest 5,000 candles. WS candle frames carry the same object plus subscriptionResponse acknowledgements and carry no closed flag: the adapter tracks bucket rollover and emits a closed bar only when the next adjacent bucket starts; updates jumping over a bucket are dropped as a gap rather than closed partially.",
+        )
+        .build()
+}
+
+/// Keyless Hyperliquid perpetuals market-data adapter.
+pub struct HyperliquidAdapter {
+    descriptor: VenueDescriptor,
+    rest_base: String,
+    ws_base: String,
+    throttle: HistoryThrottle,
+    rollover: RolloverStore,
+}
+
+impl HyperliquidAdapter {
+    /// Creates the adapter with Hyperliquid's production keyless endpoints.
+    ///
+    /// # Errors
+    ///
+    /// Returns an adapter error when built-in descriptor metadata fails validation.
+    pub fn new() -> Result<Self, AdapterError> {
+        Self::with_endpoints(REST_BASE, WS_BASE)
+    }
+
+    /// Creates the adapter against custom REST and WebSocket base URLs.
+    ///
+    /// Intended for local mock servers in tests and for diagnostics; production callers use
+    /// [HyperliquidAdapter::new].
+    ///
+    /// # Errors
+    ///
+    /// Returns an adapter error when a base URL is invalid or uses the wrong scheme.
+    pub fn with_endpoints(rest_base: &str, ws_base: &str) -> Result<Self, AdapterError> {
+        let descriptor = build_descriptor()?;
+        let rest_base = validate_rest_base(rest_base, ID)?;
+        let ws_base = validate_ws_base(ws_base, ID)?;
+        let throttle = HistoryThrottle::new(ID, descriptor.primary_rate_limit()?)?;
+        Ok(Self {
+            descriptor,
+            rest_base,
+            ws_base,
+            throttle,
+            rollover: RolloverStore::new(),
+        })
+    }
+
+    fn parse_candle_object(
+        object: &serde_json::Map<String, Value>,
+        expected_coin: &str,
+        expected_interval: &str,
+        context: &str,
+    ) -> Result<RawBar, AdapterError> {
+        let coin = value_str(field(object, "s", ID, context)?, ID, context)?;
+        let interval = value_str(field(object, "i", ID, context)?, ID, context)?;
+        if coin != expected_coin || interval != expected_interval {
+            return Err(err(format!(
+                "{context}: candle for coin '{coin}' interval '{interval}' does not match requested '{expected_coin}'/{expected_interval}"
+            )));
+        }
+        let time = value_i64(field(object, "t", ID, context)?, ID, context)?;
+        let open = value_f64(field(object, "o", ID, context)?, ID, context)?;
+        let high = value_f64(field(object, "h", ID, context)?, ID, context)?;
+        let low = value_f64(field(object, "l", ID, context)?, ID, context)?;
+        let close = value_f64(field(object, "c", ID, context)?, ID, context)?;
+        let volume = value_f64(field(object, "v", ID, context)?, ID, context)?;
+        raw_bar_from_fields(
+            time,
+            [open, high, low, close, volume],
+            BarStatus::Closed,
+            ID,
+            context,
+        )
+    }
+}
+
+impl VenueAdapter for HyperliquidAdapter {
+    fn descriptor(&self) -> &VenueDescriptor {
+        &self.descriptor
+    }
+
+    fn default_symbols(&self) -> Vec<CanonicalSymbol> {
+        default_symbols_from_table(VENUE, DEFAULT_SYMBOLS)
+    }
+
+    fn canonical_symbol(&self, input: &str) -> Option<CanonicalSymbol> {
+        if let Some(found) = find_default_symbol(VENUE, DEFAULT_SYMBOLS, input) {
+            return Some(found);
+        }
+        let trimmed = input.trim();
+        if !has_valid_identifier_characters(trimmed, &['@', '-']) || trimmed.len() > 20 {
+            return None;
+        }
+        Some(CanonicalSymbol::builtin(
+            VENUE, trimmed, trimmed, trimmed, trimmed, "USD",
+        ))
+    }
+
+    fn max_history_bars(&self, _timeframe: Timeframe) -> usize {
+        DEPTH_CAP
+    }
+
+    fn history_request(
+        &self,
+        series: &SeriesKey,
+        limit: usize,
+        end_time: Option<Time>,
+    ) -> Result<HttpRequest, AdapterError> {
+        let plan = plan_series(self, series)?;
+        if limit == 0 {
+            return Err(err("history limit must be at least 1"));
+        }
+        if limit > DEPTH_CAP {
+            return Err(err(format!(
+                "requested {limit} bars for {} but Hyperliquid returns at most the most recent {DEPTH_CAP} candles per interval",
+                series
+            )));
+        }
+        let count = page_base_count(limit, plan.base_timeframe, plan.target_timeframe, DEPTH_CAP);
+        let duration = series.timeframe().duration_ms();
+        let end = end_time.unwrap_or_else(now_ms);
+        let span = i64::try_from(count)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(duration);
+        let start = end.saturating_sub(span).max(0);
+        let body = json!({
+            "type": "candleSnapshot",
+            "req": {
+                "coin": plan.canonical.venue_symbol(),
+                "interval": plan.support.venue_interval(),
+                "startTime": start,
+                "endTime": end
+            }
+        });
+        let body = serde_json::to_vec(&body)
+            .map_err(|error| err(format!("failed to encode request body: {error}")))?;
+        let url: Url = endpoint_url(format!("{}/info", self.rest_base), ID, "info")?;
+        Ok(history_post(url, body, ID))
+    }
+
+    fn parse_history(
+        &self,
+        series: &SeriesKey,
+        body: &[u8],
+    ) -> Result<Vec<BarUpdate>, AdapterError> {
+        let plan = plan_series(self, series)?;
+        let value = parse_json_value(body, ID, "candleSnapshot")?;
+        let rows = as_array(&value, ID, "candleSnapshot")?;
+        let mut bars = Vec::with_capacity(rows.len());
+        for row in rows {
+            let object = as_object(row, ID, "candleSnapshot")?;
+            bars.push(Self::parse_candle_object(
+                object,
+                plan.canonical.venue_symbol(),
+                plan.support.venue_interval(),
+                "candleSnapshot",
+            )?);
+        }
+        updates_from_base(series, plan.base_timeframe, plan.target_timeframe, bars, ID)
+    }
+
+    fn live_subscription(&self, series: &SeriesKey) -> Result<LiveSubscription, AdapterError> {
+        let plan = plan_series(self, series)?;
+        let url = endpoint_url(self.ws_base.clone(), ID, "ws")?;
+        let subscribe = json!({
+            "method": "subscribe",
+            "subscription": {
+                "type": "candle",
+                "coin": plan.canonical.venue_symbol(),
+                "interval": plan.support.venue_interval()
+            }
+        })
+        .to_string();
+        Ok(LiveSubscription::new(
+            url,
+            Vec::new(),
+            vec![subscribe],
+            Some(KEEPALIVE_MS),
+        ))
+    }
+
+    fn handle_ws_message(
+        &self,
+        series: &SeriesKey,
+        message: &str,
+    ) -> Result<Vec<BarUpdate>, AdapterError> {
+        let plan = plan_series(self, series)?;
+        let value = parse_json_text(message, ID, "ws")?;
+        let object = as_object(&value, ID, "ws")?;
+        match object.get("channel").and_then(Value::as_str) {
+            Some("candle") => {}
+            Some("error") => {
+                let detail = object
+                    .get("data")
+                    .map(Value::to_string)
+                    .unwrap_or_else(|| "unknown error".to_owned());
+                return Err(err(format!("Hyperliquid error frame: {detail}")));
+            }
+            Some(_) => return Ok(Vec::new()),
+            None => return Err(err("ws frame is missing a channel")),
+        }
+        let data = field(object, "data", ID, "ws candle")?;
+        let data = as_object(data, ID, "ws candle")?;
+        let coin = value_str(field(data, "s", ID, "ws candle")?, ID, "ws candle coin")?;
+        let interval = value_str(field(data, "i", ID, "ws candle")?, ID, "ws candle interval")?;
+        if coin != plan.canonical.venue_symbol() || interval != plan.support.venue_interval() {
+            return Ok(Vec::new());
+        }
+        let raw = Self::parse_candle_object(
+            data,
+            plan.canonical.venue_symbol(),
+            plan.support.venue_interval(),
+            "ws candle",
+        )?;
+        let outcome = self
+            .rollover
+            .update(series, plan.target_timeframe, raw, ID)?;
+        Ok(outcome_to_updates(series, outcome))
+    }
+
+    fn keepalive_message(&self) -> Option<&'static str> {
+        Some(KEEPALIVE_TEXT)
+    }
+
+    fn throttle_history_request(&self, cancel: &CancelToken) -> Result<(), AdapterError> {
+        self.throttle.acquire(cancel)
+    }
+
+    fn fetch_history(
+        &self,
+        client: &HttpClient,
+        series: &SeriesKey,
+        limit: usize,
+        end_time: Option<Time>,
+        cancel: &CancelToken,
+    ) -> Result<Vec<BarUpdate>, AdapterError> {
+        fetch_history_shared(self, client, series, limit, end_time, cancel)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse::MAX_HISTORY_BODY_BYTES;
+
+    const T0: i64 = 1_767_225_600_000;
+    const MINUTE: i64 = 60_000;
+
+    fn adapter() -> HyperliquidAdapter {
+        HyperliquidAdapter::new().expect("hyperliquid adapter")
+    }
+
+    fn key(timeframe: Timeframe) -> SeriesKey {
+        SeriesKey::new("HYPERLIQUID", "BTC", timeframe).expect("series")
+    }
+
+    fn history_fixture() -> &'static str {
+        include_str!("../../../fixtures/providers/hyperliquid/history.json")
+    }
+
+    fn ws_kline_fixture() -> &'static str {
+        include_str!("../../../fixtures/providers/hyperliquid/ws_kline.json")
+    }
+
+    fn ws_trade_fixture() -> &'static str {
+        include_str!("../../../fixtures/providers/hyperliquid/ws_trade.json")
+    }
+
+    fn candle_message(time: i64, close: &str) -> String {
+        json!({
+            "channel": "candle",
+            "data": {
+                "t": time,
+                "T": time + MINUTE - 1,
+                "s": "BTC",
+                "i": "1m",
+                "o": "109.0",
+                "c": close,
+                "h": "112.0",
+                "l": "107.5",
+                "v": "20.0",
+                "n": 7
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn history_fixture_parses_candle_objects() {
+        let updates = adapter()
+            .parse_history(&key(Timeframe::M1), history_fixture().as_bytes())
+            .expect("parse");
+        assert_eq!(updates.len(), 10);
+        for (index, update) in updates.iter().enumerate() {
+            match update {
+                BarUpdate::Closed(series, bar) => {
+                    assert_eq!(series.venue(), "HYPERLIQUID");
+                    assert_eq!(series.symbol(), "BTC");
+                    assert_eq!(bar.time(), T0 + index as i64 * MINUTE);
+                    assert_eq!(bar.open(), 100.0 + index as f64);
+                    assert_eq!(bar.high(), 102.5 + index as f64);
+                    assert_eq!(bar.low(), 98.5 + index as f64);
+                    assert_eq!(bar.close(), 100.75 + index as f64);
+                    assert_eq!(bar.volume(), 10.0 + index as f64);
+                }
+                other => panic!("expected closed, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn ws_candles_roll_over_and_drop_gaps() {
+        let adapter = adapter();
+        let series = key(Timeframe::M1);
+        let first = adapter
+            .handle_ws_message(&series, ws_kline_fixture())
+            .expect("first");
+        assert_eq!(first.len(), 1);
+        assert!(
+            matches!(&first[0], BarUpdate::Forming(_, bar) if bar.time() == T0 + 9 * MINUTE && bar.close() == 109.75)
+        );
+
+        let same = adapter
+            .handle_ws_message(&series, &candle_message(T0 + 9 * MINUTE, "110.25"))
+            .expect("same bucket");
+        assert_eq!(same.len(), 1);
+        assert!(matches!(&same[0], BarUpdate::Forming(_, bar) if bar.close() == 110.25));
+
+        let next = adapter
+            .handle_ws_message(&series, &candle_message(T0 + 10 * MINUTE, "111.0"))
+            .expect("next bucket");
+        assert_eq!(next.len(), 2);
+        match &next[0] {
+            BarUpdate::Closed(_, bar) => {
+                assert_eq!(bar.time(), T0 + 9 * MINUTE);
+                assert_eq!(bar.close(), 110.25);
+                assert_eq!(bar.high(), 112.0);
+            }
+            other => panic!("expected closed, got {other:?}"),
+        }
+        assert!(matches!(&next[1], BarUpdate::Forming(_, bar) if bar.time() == T0 + 10 * MINUTE));
+
+        // Jumping two buckets drops the previous partially observed bucket.
+        let gap = adapter
+            .handle_ws_message(&series, &candle_message(T0 + 12 * MINUTE, "111.5"))
+            .expect("gap");
+        assert_eq!(gap.len(), 1);
+        assert!(matches!(&gap[0], BarUpdate::Forming(_, bar) if bar.time() == T0 + 12 * MINUTE));
+
+        let stale = adapter
+            .handle_ws_message(&series, &candle_message(T0 + 9 * MINUTE, "109.0"))
+            .expect("stale");
+        assert!(stale.is_empty());
+    }
+
+    #[test]
+    fn ws_ack_trade_and_error_frames() {
+        let adapter = adapter();
+        let series = key(Timeframe::M1);
+        assert!(adapter
+            .handle_ws_message(
+                &series,
+                r#"{"channel":"subscriptionResponse","data":{"method":"subscribe","subscription":{"type":"candle","interval":"1m","coin":"BTC"}}}"#
+            )
+            .expect("ack")
+            .is_empty());
+        assert!(
+            adapter
+                .handle_ws_message(&series, ws_trade_fixture())
+                .expect("trade")
+                .is_empty()
+        );
+        assert!(
+            adapter
+                .handle_ws_message(&series, r#"{"channel":"error","data":"bad subscription"}"#)
+                .is_err()
+        );
+        assert!(adapter.keepalive_message().is_some());
+    }
+
+    #[test]
+    fn ws_other_coin_or_interval_is_ignored() {
+        let adapter = adapter();
+        let series = key(Timeframe::M1);
+        let other_coin = r#"{"channel":"candle","data":{"t":1,"s":"ETH","i":"1m","o":"1","c":"1","h":"2","l":"0.5","v":"1"}}"#;
+        assert!(
+            adapter
+                .handle_ws_message(&series, other_coin)
+                .expect("other coin")
+                .is_empty()
+        );
+        let other_interval = r#"{"channel":"candle","data":{"t":1,"s":"BTC","i":"5m","o":"1","c":"1","h":"2","l":"0.5","v":"1"}}"#;
+        assert!(
+            adapter
+                .handle_ws_message(&series, other_interval)
+                .expect("other interval")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn malformed_payloads_are_rejected() {
+        let adapter = adapter();
+        let series = key(Timeframe::M1);
+        for body in [
+            &b""[..],
+            b"not json",
+            b"{}",
+            b"[1]",
+            b"[{}]",
+            br#"[{"t":1,"s":"BTC","i":"1m","o":"1","h":"2","l":"0.5","c":"1"}]"#,
+            br#"[{"t":1,"s":"BTC","i":"1m","o":"1","h":"0.5","l":"2","c":"1","v":"1"}]"#,
+            br#"[{"t":1,"s":"ETH","i":"1m","o":"1","h":"2","l":"0.5","c":"1","v":"1"}]"#,
+        ] {
+            assert!(adapter.parse_history(&series, body).is_err(), "{body:?}");
+        }
+        let huge = vec![b' '; MAX_HISTORY_BODY_BYTES + 1];
+        assert!(adapter.parse_history(&series, &huge).is_err());
+        for message in [
+            "",
+            "not json",
+            "{}",
+            r#"{"channel":"candle"}"#,
+            r#"{"channel":"candle","data":{}}"#,
+            r#"{"channel":"candle","data":{"s":"BTC","i":"1m","t":"bad","o":"1","c":"1","h":"2","l":"0.5","v":"1"}}"#,
+        ] {
+            assert!(
+                adapter.handle_ws_message(&series, message).is_err(),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn symbol_mapping_and_requests() {
+        let adapter = adapter();
+        let btc = adapter.canonical_symbol("btc").expect("default");
+        assert_eq!(btc.symbol(), "BTC");
+        assert_eq!(btc.venue(), "HYPERLIQUID");
+        assert_eq!(btc.display_name(), "BTC-PERP");
+        let generic = adapter.canonical_symbol("kPEPE").expect("generic");
+        assert_eq!(generic.symbol(), "kPEPE");
+        assert_eq!(generic.venue_symbol(), "kPEPE");
+        assert!(adapter.canonical_symbol("bad coin").is_none());
+
+        let custom =
+            HyperliquidAdapter::with_endpoints("http://127.0.0.1:9", "ws://127.0.0.1:9/ws")
+                .expect("endpoints");
+        let request = custom
+            .history_request(&key(Timeframe::M1), 5, Some(T0 + 1_000_000))
+            .expect("request");
+        assert_eq!(request.url().to_string(), "http://127.0.0.1:9/info");
+        assert_eq!(request.method(), ochart_net::HttpMethod::Post);
+        assert_eq!(
+            request.headers(),
+            &[("Content-Type".to_owned(), "application/json".to_owned())]
+        );
+        let body: Value = serde_json::from_slice(request.body().expect("body")).expect("json");
+        assert_eq!(body["type"], "candleSnapshot");
+        assert_eq!(body["req"]["coin"], "BTC");
+        assert_eq!(body["req"]["interval"], "1m");
+        assert_eq!(body["req"]["endTime"], T0 + 1_000_000);
+        assert_eq!(body["req"]["startTime"], T0 + 1_000_000 - 6 * MINUTE);
+        let latest = custom
+            .history_request(&key(Timeframe::H1), 2, None)
+            .expect("latest");
+        let body: Value = serde_json::from_slice(latest.body().expect("body")).expect("json");
+        assert_eq!(body["req"]["interval"], "1h");
+        assert!(body["req"]["startTime"].as_i64().expect("start") > 0);
+
+        assert!(
+            custom
+                .history_request(&key(Timeframe::M1), 5_001, None)
+                .is_err()
+        );
+        assert!(
+            custom
+                .history_request(&key(Timeframe::M1), 5_000, None)
+                .is_ok()
+        );
+        assert!(
+            custom
+                .history_request(&key(Timeframe::M1), 0, None)
+                .is_err()
+        );
+        assert_eq!(custom.max_history_bars(Timeframe::W1), 5_000);
+
+        let subscription = custom.live_subscription(&key(Timeframe::W1)).expect("ws");
+        assert_eq!(subscription.ws_url.to_string(), "ws://127.0.0.1:9/ws");
+        assert_eq!(
+            subscription.subscribe_messages,
+            vec![
+                r#"{"method":"subscribe","subscription":{"coin":"BTC","interval":"1w","type":"candle"}}"#
+            ]
+        );
+        assert_eq!(subscription.keepalive_interval_ms, Some(50_000));
+    }
+}

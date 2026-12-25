@@ -1,0 +1,15 @@
+{
+  "channel": "trade",
+  "type": "update",
+  "data": [
+    {
+      "symbol": "BTC/USD",
+      "side": "buy",
+      "price": 109.5,
+      "qty": 0.1,
+      "ord_type": "limit",
+      "trade_id": 1,
+      "timestamp": "2026-01-01T00:09:31.000000000Z"
+    }
+  ]
+}

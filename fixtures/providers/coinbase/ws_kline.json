@@ -1,0 +1,36 @@
+{
+  "channel": "market_trades",
+  "timestamp": "2026-01-01T00:09:26.000000Z",
+  "sequence_num": 2,
+  "events": [
+    {
+      "type": "update",
+      "trades": [
+        {
+          "product_id": "BTC-USD",
+          "trade_id": "102",
+          "price": "107.5",
+          "size": "2.0",
+          "time": "2026-01-01T00:09:25.000000Z",
+          "side": "SELL"
+        },
+        {
+          "product_id": "BTC-USD",
+          "trade_id": "101",
+          "price": "109.75",
+          "size": "5.0",
+          "time": "2026-01-01T00:09:20.000000Z",
+          "side": "BUY"
+        },
+        {
+          "product_id": "BTC-USD",
+          "trade_id": "100",
+          "price": "109.0",
+          "size": "4.0",
+          "time": "2026-01-01T00:09:10.000000Z",
+          "side": "BUY"
+        }
+      ]
+    }
+  ]
+}
