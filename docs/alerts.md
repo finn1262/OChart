@@ -402,9 +402,11 @@ for an exhausted 5xx/transport delivery).
 
 ### Secret handling and redaction
 
-- `SecretStore::get_secret(id) -> Option<String>` is implemented by the application (DPAPI-
-  encrypted local configuration or Windows Credential Manager); `MemorySecretStore` exists for
-  tests/headless harnesses and its `Debug` output lists ids only.
+- `SecretStore::get_secret(id) -> Option<String>` is the contract the application will implement;
+  `ochart-platform-windows` already exposes the DPAPI `protect_secret`/`unprotect_secret`
+  helpers, while the app-side DPAPI-backed `SecretStore` wiring is delivered with the app
+  feature work tracked in issue #23. `MemorySecretStore` exists for tests/headless harnesses
+  and its `Debug` output lists ids only.
 - Rules and `AlertState` store only `webhook_secret_id`; the secret value never enters the
   persisted state, events, log entries or error messages.
 - Attempt details are sanitized before being stored: any occurrence of the secret is replaced

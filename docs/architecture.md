@@ -108,7 +108,7 @@ All crates live under `crates/`; the executable is `apps/ochart` (binary `ochart
 |---|---|
 | `check` | `cargo fmt --check`, `cargo clippy --workspace --all-targets --locked -D warnings`, `cargo test --workspace --locked`, crate boundary check, `cargo deny check`, gitleaks |
 | `build` | release build of the whole workspace (LTO, strip, embedded icon/manifest/version resource via `apps/ochart/build.rs` + `windres`) |
-| `test-ui` | placeholder hook on this branch; the `ochart-ui` toolkit and `ochart` app headless/golden suites already run under `cargo test` |
+| `test-ui` | runs the headless `ochart-render`, `ochart-ui`, `ochart-engine` and `ochart` snapshot/interaction suites on the CPU rasterizer; `OCHART_GPU_TESTS=1` adds the opt-in Direct3D 11 GPU smoke test |
 | `fixtures` | write/verify deterministic synthetic benchmark fixtures |
 | `bench` | release benchmark harness on deterministic fixtures |
 | `package` | release build with `OCHART_REQUIRE_RESOURCES=1` (icon/manifest/version resource must embed), portable zip, Inno Setup installer, SHA-256 sums, packaged-exe GPU smoke test (`ochart.exe --smoke --frames 20`, marker `OCHART_SMOKE_OK`); `--skip-smoke` skips only the smoke run |
