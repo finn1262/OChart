@@ -879,3 +879,92 @@ fn degenerate_metrics_never_produce_nan_layout() {
     assert_eq!(layout.hit_test(10.0, 10.0), 3);
     assert!(layout.selection_rects(0, 5).is_empty());
 }
+
+struct CountingRasterizer {
+    inner: BitmapTextRasterizer,
+    measure_calls: usize,
+}
+
+impl TextRasterizer for CountingRasterizer {
+    fn measure_line(&mut self, text: &str, style: &TextStyle) -> TextMetrics {
+        self.measure_calls += 1;
+        self.inner.measure_line(text, style)
+    }
+
+    fn rasterize_line(
+        &mut self,
+        text: &str,
+        style: &TextStyle,
+    ) -> Result<RasterizedText, TextError> {
+        self.inner.rasterize_line(text, style)
+    }
+}
+
+#[test]
+fn layout_measures_each_character_a_linear_number_of_times() {
+    let text = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau";
+    let characters = text.chars().count();
+    let style = TextStyle::ui(8.0);
+
+    // Wrapped: one call per character plus the empty-string baseline measure. The previous
+    // cumulative-prefix implementation called measure_line O(n^2) times (~characters * characters / 2).
+    let mut wrapped = CountingRasterizer {
+        inner: BitmapTextRasterizer::new(),
+        measure_calls: 0,
+    };
+    let layout = layout_text(
+        &mut wrapped,
+        text,
+        &style,
+        Some(60.0),
+        true,
+        TextAlign::Left,
+    );
+    assert!(layout.lines.len() > 3);
+    assert_eq!(
+        wrapped.measure_calls,
+        characters + 1,
+        "wrapped layout must measure each character once"
+    );
+    assert!(wrapped.measure_calls < characters * 2);
+
+    // Ellipsized: one extra measurement for the ellipsis glyph; the binary search over prefix sums
+    // does not call measure_line again.
+    let mut ellipsized = CountingRasterizer {
+        inner: BitmapTextRasterizer::new(),
+        measure_calls: 0,
+    };
+    let trimmed = layout_text_ellipsized(
+        &mut ellipsized,
+        text,
+        &style,
+        Some(60.0),
+        false,
+        TextAlign::Left,
+        true,
+    );
+    assert_eq!(trimmed.lines.len(), 1);
+    assert!(trimmed.lines[0].text.ends_with('\u{2026}'));
+    assert_eq!(
+        ellipsized.measure_calls,
+        characters + 2,
+        "ellipsized layout adds exactly one ellipsis measurement"
+    );
+
+    // Multi-paragraph text: baseline measure plus one call per character across all paragraphs
+    // (the trailing empty paragraph has no characters to measure).
+    let mut paragraphs = CountingRasterizer {
+        inner: BitmapTextRasterizer::new(),
+        measure_calls: 0,
+    };
+    let multi = layout_text(
+        &mut paragraphs,
+        "abc\ndefgh\n",
+        &style,
+        None,
+        false,
+        TextAlign::Left,
+    );
+    assert_eq!(multi.lines.len(), 3);
+    assert_eq!(paragraphs.measure_calls, 8 + 1);
+}

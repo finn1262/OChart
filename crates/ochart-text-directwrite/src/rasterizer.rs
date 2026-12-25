@@ -140,19 +140,38 @@ impl TextRasterizer for DirectWriteRasterizer {
                 ..RasterizedText::default()
             });
         }
-        if !width.is_finite() || width < 0.0 || !line_height.is_finite() || line_height <= 0.0 {
+        // NaN or non-positive metrics are backend faults; infinite widths/heights can only come
+        // from an oversized finite style size overflowing float math and are reported as oversized
+        // below.
+        if width.is_nan() || width < 0.0 || line_height.is_nan() || line_height <= 0.0 {
             return Err(TextError::Backend(
-                "font produced non-finite metrics".to_owned(),
+                "font produced invalid metrics".to_owned(),
             ));
         }
         let padding = ((style.size_px * 0.5).ceil() as u32).clamp(2, MAX_PADDING);
-        let content_width = width.ceil() as u64;
-        let content_height = line_height.ceil() as u64;
-        let bitmap_width = content_width + 2 * u64::from(padding);
-        let bitmap_height = content_height + 2 * u64::from(padding);
+        // Reject oversized lines in floating point *before* casting to integers: `ceil() as u64`
+        // saturates at `u64::MAX` for finite sizes above ~1.8e19, and adding the padding would
+        // then overflow in debug or wrap around in release. `style.size_px` may be any finite
+        // positive value, so the limit has to be enforced here.
+        let max_content = (MAX_RASTER_DIMENSION - 2 * u64::from(padding)) as f32;
+        let content_width_f = width.ceil();
+        let content_height_f = line_height.ceil();
+        if !content_width_f.is_finite()
+            || !content_height_f.is_finite()
+            || content_width_f > max_content
+            || content_height_f > max_content
+        {
+            return Err(invalid_argument(
+                "rasterized line would exceed the bitmap size limit",
+            ));
+        }
+        let content_width = content_width_f as u64;
+        let content_height = content_height_f as u64;
+        let bitmap_width = content_width.saturating_add(2 * u64::from(padding));
+        let bitmap_height = content_height.saturating_add(2 * u64::from(padding));
         if bitmap_width > MAX_RASTER_DIMENSION
             || bitmap_height > MAX_RASTER_DIMENSION
-            || bitmap_width * bitmap_height > MAX_RASTER_PIXELS
+            || bitmap_width.saturating_mul(bitmap_height) > MAX_RASTER_PIXELS
         {
             return Err(invalid_argument(
                 "rasterized line would exceed the bitmap size limit",

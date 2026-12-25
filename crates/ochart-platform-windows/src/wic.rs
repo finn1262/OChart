@@ -25,8 +25,9 @@ use windows::core::{GUID, Interface};
 
 /// Largest image side accepted for encode or decode.
 const MAX_DIMENSION: u32 = 16_384;
-/// Largest pixel count accepted for encode or decode.
-const MAX_PIXELS: u64 = 100_000_000;
+/// Largest pixel count accepted for encode or decode (32 mepixels: 128 MiB RGBA, about 256 MiB
+/// peak while decoding converts BGRA and swizzles to RGBA).
+const MAX_PIXELS: u64 = 33_554_432;
 /// Largest encoded payload accepted by the decoder (256 MiB).
 const MAX_ENCODED_BYTES: usize = 256 * 1024 * 1024;
 

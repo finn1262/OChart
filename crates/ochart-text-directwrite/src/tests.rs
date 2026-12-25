@@ -224,3 +224,40 @@ fn integrates_with_layout_caret_and_ellipsis() {
     assert_eq!(selection.len(), 1);
     assert!(selection[0].2 > 0.0 && selection[0].2 <= max_width);
 }
+
+#[test]
+fn rejects_oversized_finite_font_sizes_without_panicking() {
+    let mut rasterizer = DirectWriteRasterizer::new().expect("DirectWrite initialises");
+
+    // Regression: finite sizes above ~1.8e19 used to saturate `ceil() as u64` to `u64::MAX`,
+    // overflowing on `+ 2 * padding` in debug (panic) and wrapping in release. Every one of these
+    // must return `InvalidArgument` in both profiles.
+    for size in [1e15_f32, 1e19, 1e20, 1e25, 1e30, 1e35, f32::MAX] {
+        let style = TextStyle::ui(size);
+        let result = rasterizer.rasterize_line("abc", &style);
+        let rejected = matches!(&result, Err(TextError::InvalidArgument(_)));
+        assert!(
+            rejected,
+            "size {size:e}: expected InvalidArgument, got {}",
+            match &result {
+                Ok(raster) => format!("Ok({}x{})", raster.width, raster.height),
+                Err(error) => format!("{error:?}"),
+            }
+        );
+    }
+
+    // Measuring never panics for huge finite sizes either; metrics may be very large or infinite.
+    for size in [1e20_f32, 1e30, f32::MAX] {
+        let metrics = rasterizer.measure_line("abc", &TextStyle::ui(size));
+        assert!(
+            metrics.width.is_nan() || metrics.width > 0.0,
+            "size {size:e}: unexpected metrics {metrics:?}"
+        );
+    }
+
+    // Normal sizes still work after the rejected calls.
+    let normal = rasterizer
+        .rasterize_line("abc", &TextStyle::ui(13.0))
+        .expect("normal size rasterizes");
+    assert!(!normal.is_empty());
+}

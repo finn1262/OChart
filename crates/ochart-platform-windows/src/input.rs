@@ -8,6 +8,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 /// Virtual-key code for F4.
 pub(crate) const VK_F4_CODE: u16 = 0x73;
 
+/// Virtual-key codes whose key-down state must be cleared when re-querying the printable
+/// character of a Ctrl/Alt combination: Control, Alt, left/right Control and left/right Alt.
+const CTRL_AND_ALT_KEYS: [usize; 6] = [0x11, 0x12, 0xA2, 0xA3, 0xA4, 0xA5];
+
 /// Maps named navigation/editing/function virtual keys to logical [`Key`] values.
 ///
 /// Printable keys return `None` and are resolved by [`key_for_vk`] through the active keyboard
@@ -56,48 +60,119 @@ fn ascii_fallback(vk: u16) -> Option<char> {
     }
 }
 
+/// Result of asking `ToUnicodeEx` what a key produces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PeekOutcome {
+    /// A printable character was produced.
+    Char(char),
+    /// Only control characters were produced (typical while Ctrl is held: Ctrl+'+' yields 0x1D).
+    ControlOnly,
+    /// A dead key or incomplete composition: no character yet and keyboard state must not change.
+    Dead,
+    /// Nothing was produced.
+    None,
+}
+
+/// Queries `ToUnicodeEx` for `vk` using an explicit key state and classifies the result.
+///
+/// The `0x4` flag peeks without modifying keyboard state or dead-key buffers.
+fn to_unicode_character(vk: u16, scan_code: u32, key_state: &[u8; 256]) -> PeekOutcome {
+    // SAFETY: GetKeyboardLayout(0) returns the calling thread's active HKL; it takes no pointers.
+    let layout = unsafe { GetKeyboardLayout(0) };
+    let mut buffer = [0u16; 8];
+    // SAFETY: key_state has 256 entries, buffer holds 8 writable UTF-16 units, layout is the
+    // current HKL and flags 0x4 peek without mutating keyboard state.
+    let count = unsafe {
+        ToUnicodeEx(
+            u32::from(vk),
+            scan_code,
+            key_state,
+            &mut buffer,
+            0x4,
+            Some(layout),
+        )
+    };
+    if count < 0 {
+        return PeekOutcome::Dead;
+    }
+    if count == 0 {
+        return PeekOutcome::None;
+    }
+    let mut saw_control = false;
+    for character in char::decode_utf16(buffer[..count as usize].iter().copied()).flatten() {
+        if character.is_control() {
+            saw_control = true;
+        } else {
+            return PeekOutcome::Char(character);
+        }
+    }
+    if saw_control {
+        PeekOutcome::ControlOnly
+    } else {
+        PeekOutcome::None
+    }
+}
+
+/// Returns a copy of `key_state` with Ctrl and Alt cleared, keeping Shift and Caps Lock so the
+/// printable character of Ctrl+Shift+`+` / Ctrl+`-` style shortcuts matches the unmodified key.
+fn without_control_and_alt(key_state: &[u8; 256]) -> [u8; 256] {
+    let mut plain = *key_state;
+    for index in CTRL_AND_ALT_KEYS {
+        plain[index] = 0;
+    }
+    plain
+}
+
+/// Resolves the printable character of `vk` from an explicit keyboard state.
+///
+/// When Ctrl or Alt is held, `ToUnicodeEx` reports ASCII control characters for printable keys
+/// (for example Ctrl+'+' -> 0x1D, Ctrl+'-' -> 0x1F, Ctrl+'[' -> 0x1B). Those control units are
+/// never typed text, so the lookup is repeated with Ctrl and Alt cleared to recover the
+/// underlying printable key; the real modifiers are still reported on the key event. This keeps
+/// shortcuts such as Ctrl+'+' / Ctrl+'-' usable from `KeyDown`.
+fn resolve_character(vk: u16, scan_code: u32, key_state: &[u8; 256]) -> Option<char> {
+    match to_unicode_character(vk, scan_code, key_state) {
+        PeekOutcome::Char(character) => Some(character),
+        PeekOutcome::Dead => None,
+        PeekOutcome::None if !ctrl_or_alt_held(key_state) => ascii_fallback(vk),
+        PeekOutcome::ControlOnly | PeekOutcome::None => {
+            // Ctrl/Alt is held. ToUnicodeEx either maps the key to an ASCII control character
+            // (Ctrl+'+' -> 0x1D, Ctrl+'-' -> 0x1F) or returns nothing for punctuation without a
+            // control mapping (Ctrl+';' on US layouts); re-query with Ctrl and Alt cleared.
+            let plain_state = without_control_and_alt(key_state);
+            match to_unicode_character(vk, scan_code, &plain_state) {
+                PeekOutcome::Char(character) => Some(character),
+                PeekOutcome::Dead => None,
+                PeekOutcome::ControlOnly | PeekOutcome::None => ascii_fallback(vk),
+            }
+        }
+    }
+}
+
+/// Returns `true` when any Control or Alt virtual key is down in `key_state`.
+fn ctrl_or_alt_held(key_state: &[u8; 256]) -> bool {
+    CTRL_AND_ALT_KEYS
+        .iter()
+        .any(|index| key_state[*index] & 0x80 != 0)
+}
+
 /// Peeks the character produced by `vk` with the current keyboard state without disturbing dead
-/// keys or the keyboard state (the `ToUnicodeEx` flag `0x4` keeps key state and buffers intact).
+/// keys or the keyboard state.
 fn peek_character(vk: u16, scan_code: u32) -> Option<char> {
     let mut key_state = [0u8; 256];
     // SAFETY: key_state is a valid 256-byte buffer for GetKeyboardState.
-    if unsafe { GetKeyboardState(&mut key_state) }.is_ok() {
-        let layout = unsafe { GetKeyboardLayout(0) };
-        let mut buffer = [0u16; 8];
-        // SAFETY: key_state has 256 entries, buffer holds 8 UTF-16 units and layout is the
-        // calling thread's active HKL; flags 0x4 peek without mutating keyboard state.
-        let count = unsafe {
-            ToUnicodeEx(
-                u32::from(vk),
-                scan_code,
-                &key_state,
-                &mut buffer,
-                0x4,
-                Some(layout),
-            )
-        };
-        if count > 0 {
-            let units = &buffer[..count as usize];
-            if let Some(character) = char::decode_utf16(units.iter().copied())
-                .flatten()
-                .find(|character| !character.is_control())
-            {
-                return Some(character);
-            }
-        }
-        // A negative count means a dead key or an incomplete composition: no key character yet.
-        if count < 0 {
-            return None;
-        }
+    if unsafe { GetKeyboardState(&mut key_state) }.is_err() {
+        return ascii_fallback(vk);
     }
-    ascii_fallback(vk)
+    resolve_character(vk, scan_code, &key_state)
 }
 
 /// Translates a Win32 virtual-key code and scan code to a logical [`Key`].
 ///
 /// Named keys map directly; printable keys resolve to [`Key::Char`] carrying the produced
-/// character lowercased by [`Key::from_char`]. Returns `None` for modifier keys, dead keys, IME
-/// process keys and other keys without a printable character.
+/// character lowercased by [`Key::from_char`], including Ctrl/Alt combinations with printable
+/// non-alphanumeric keys (Ctrl+'+', Ctrl+'-', ...). Returns `None` for modifier keys, dead keys,
+/// IME process keys and other keys without a printable character.
 pub(crate) fn key_for_vk(vk: u16, scan_code: u32) -> Option<Key> {
     if let Some(key) = named_key(vk) {
         return Some(key);
@@ -132,6 +207,18 @@ pub(crate) fn wheel_delta_logical(raw_delta: i32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC, MapVirtualKeyW};
+
+    fn scan_code(vk: u16) -> u32 {
+        // SAFETY: MapVirtualKeyW maps a virtual-key code to its scan code and takes no pointers.
+        unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) }
+    }
+
+    fn active_layout_language_id() -> u32 {
+        // SAFETY: GetKeyboardLayout(0) returns the calling thread's HKL; its low word is the LANGID.
+        let layout = unsafe { GetKeyboardLayout(0) };
+        (layout.0 as usize & 0xFFFF) as u32
+    }
 
     #[test]
     fn named_keys_cover_the_contract_vocabulary() {
@@ -197,10 +284,138 @@ mod tests {
     }
 
     #[test]
-    fn letter_virtual_keys_produce_lowercase_chars() {
-        // Works both with a live keyboard layout and with the ASCII fallback.
-        assert_eq!(key_for_vk(0x41, 0x1E), Some(Key::Char('a')));
-        assert_eq!(key_for_vk(0x5A, 0x2C), Some(Key::Char('z')));
-        assert_eq!(key_for_vk(0x31, 0x02), Some(Key::Char('1')));
+    fn key_for_vk_matches_layout_translation() {
+        // Locale-independent: compare against the active layout's own translation instead of
+        // assuming a US key map (VK 0x41 is 'q' on AZERTY, Cyrillic on Russian layouts, ...).
+        let mut key_state = [0u8; 256];
+        // SAFETY: key_state is a valid 256-byte buffer for GetKeyboardState.
+        let _ = unsafe { GetKeyboardState(&mut key_state) };
+        for vk in [0x41u16, 0x5A, 0x51, 0x31, 0x32] {
+            let scan = scan_code(vk);
+            let expected = resolve_character(vk, scan, &key_state).map(Key::from_char);
+            assert_eq!(key_for_vk(vk, scan), expected, "vk {vk:#x}");
+        }
+        assert_eq!(key_for_vk(0x1B, 0), Some(Key::Escape));
+    }
+
+    #[test]
+    fn clearing_ctrl_and_alt_keeps_shift_and_caps_lock() {
+        let mut state = [0u8; 256];
+        state[0x10] = 0x80; // Shift
+        state[0x11] = 0x80; // Control
+        state[0x12] = 0x80; // Alt
+        state[0xA0] = 0x80; // LShift
+        state[0xA2] = 0x80; // LControl
+        state[0xA4] = 0x80; // LAlt
+        state[0x14] = 0x01; // Caps Lock toggled on
+        state[0x41] = 0x81; // A key held
+        let plain = without_control_and_alt(&state);
+        for vk in CTRL_AND_ALT_KEYS {
+            assert_eq!(plain[vk], 0, "vk {vk:#x} must be cleared");
+        }
+        assert_eq!(plain[0x10], 0x80);
+        assert_eq!(plain[0xA0], 0x80);
+        assert_eq!(plain[0x14], 0x01);
+        assert_eq!(plain[0x41], 0x81);
+        // The original state is left untouched.
+        assert_eq!(state[0x11], 0x80);
+        assert_eq!(state[0x12], 0x80);
+    }
+
+    #[test]
+    fn ctrl_punctuation_keeps_its_printable_key() {
+        // Synthetic key state without Ctrl/Alt: ToUnicodeEx reads the key state passed in, so
+        // this exercises the real translation path without needing physical Ctrl held.
+        let plain = [0u8; 256];
+        let mut with_ctrl = [0u8; 256];
+        with_ctrl[0x11] = 0x80; // VK_CONTROL down
+        with_ctrl[0xA2] = 0x80; // VK_LCONTROL down
+        let mut with_ctrl_alt = with_ctrl;
+        with_ctrl_alt[0x12] = 0x80; // VK_MENU down
+        with_ctrl_alt[0xA4] = 0x80; // VK_LMENU down
+
+        // Locale-independent: holding Ctrl or Ctrl+Alt must not change or drop the printable
+        // character of punctuation, OEM, letter or digit keys.
+        let keys = [
+            0x41u16, 0x31, 0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xC0, 0xDB, 0xDC, 0xDD, 0xDE, 0xDF,
+        ];
+        for vk in keys {
+            let scan = scan_code(vk);
+            let expected = resolve_character(vk, scan, &plain);
+            assert_eq!(
+                resolve_character(vk, scan, &with_ctrl),
+                expected,
+                "vk {vk:#x} with Ctrl"
+            );
+            assert_eq!(
+                resolve_character(vk, scan, &with_ctrl_alt),
+                expected,
+                "vk {vk:#x} with Ctrl+Alt"
+            );
+        }
+
+        // On the US layout (LANGID 0x0409), ToUnicodeEx maps some Ctrl+punctuation combinations to
+        // ASCII control characters (Ctrl+'[' -> 0x1B, Ctrl+'\\' -> 0x1C, Ctrl+']' -> 0x1D) and
+        // returns nothing for other punctuation (Ctrl+'-' and Ctrl+'=' have no control mapping).
+        // Both paths must still resolve to the underlying printable key with Ctrl held.
+        if active_layout_language_id() == 0x0409 {
+            for (vk, expected_char, control_outcome) in [
+                (0xDBu16, '[', Some(PeekOutcome::ControlOnly)),
+                (0xDC, '\\', Some(PeekOutcome::ControlOnly)),
+                (0xDD, ']', Some(PeekOutcome::ControlOnly)),
+                (0xBD, '-', None),
+                (0xBB, '=', None),
+            ] {
+                let scan = scan_code(vk);
+                assert_eq!(
+                    to_unicode_character(vk, scan, &plain),
+                    PeekOutcome::Char(expected_char),
+                    "vk {vk:#x} plain"
+                );
+                let ctrl_outcome = to_unicode_character(vk, scan, &with_ctrl);
+                assert_ne!(
+                    ctrl_outcome,
+                    PeekOutcome::Char(expected_char),
+                    "vk {vk:#x}: Ctrl must not report the printable character directly"
+                );
+                if let Some(expected_outcome) = control_outcome {
+                    assert_eq!(ctrl_outcome, expected_outcome, "vk {vk:#x} Ctrl outcome");
+                }
+                assert_eq!(
+                    resolve_character(vk, scan, &with_ctrl),
+                    Some(expected_char),
+                    "vk {vk:#x} resolves with Ctrl held"
+                );
+                assert_eq!(
+                    resolve_character(vk, scan, &with_ctrl).map(Key::from_char),
+                    Some(Key::from_char(expected_char))
+                );
+            }
+            // Ctrl+Shift+'=' is Ctrl+'+' on a US keyboard: the re-query keeps Shift, so the
+            // resolved key is '+' while the event still reports Ctrl.
+            let mut plain_shift = plain;
+            plain_shift[0x10] = 0x80;
+            plain_shift[0xA0] = 0x80;
+            let mut ctrl_shift = with_ctrl;
+            ctrl_shift[0x10] = 0x80;
+            ctrl_shift[0xA0] = 0x80;
+            let plus = 0xBBu16;
+            assert_eq!(
+                resolve_character(plus, scan_code(plus), &plain_shift),
+                Some('+')
+            );
+            assert_eq!(
+                resolve_character(plus, scan_code(plus), &ctrl_shift),
+                Some('+')
+            );
+            assert_eq!(
+                resolve_character(plus, scan_code(plus), &ctrl_shift).map(Key::from_char),
+                Some(Key::Char('+'))
+            );
+            assert_eq!(
+                resolve_character(0xBD, scan_code(0xBD), &with_ctrl).map(Key::from_char),
+                Some(Key::Char('-'))
+            );
+        }
     }
 }

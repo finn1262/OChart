@@ -252,15 +252,21 @@ fn safe_width(width: f32) -> f32 {
 ///
 /// * `\n` always starts a new line; `\r` is treated as an ordinary character.
 /// * When `wrap` is true and `max_width` is a finite positive width, paragraphs are wrapped
-///   greedily at spaces (spaces stay at the end of the line they belong to); words wider than
-///   `max_width` are hard-broken at character boundaries, and every line holds at least one
-///   character.
+///   greedily at spaces (a break happens right after a space, so the space stays at the end of the
+///   line it was read on; a continuation line may therefore start with a space when the breaking
+///   space itself started a new line, e.g. `"abcde f"` at 30 px becomes `["abcde", " f"]` and
+///   `"a  b"` at 12 px becomes `["a ", " b"]`); words wider than `max_width` are hard-broken at
+///   character boundaries, and every line holds at least one character.
 /// * `max_width` is the alignment extent when provided: left, center and right alignment place
 ///   lines inside `0..max_width`. Without it, lines align inside the widest line.
 /// * `ellipsis` truncates lines that are wider than `max_width`, appending `…`. With `wrap`
 ///   enabled this only affects lines that cannot fit even one character; without `wrap` it
 ///   trims overflowing single lines. Caret hit-testing clamps positions past the visible prefix
 ///   to the prefix end.
+///
+/// Widths come from an [`AdvanceTable`]: each character is measured once and prefix sums give
+/// every substring width, ellipsis candidate and caret offset, so layout is O(n) in calls to
+/// `measure_line` instead of O(n^2).
 ///
 /// See [`layout_text`] and [`layout_text_ellipsized`] for the public entry points.
 fn build_layout(
@@ -295,20 +301,17 @@ fn build_layout(
             Some(offset) => paragraph_start + offset,
             None => text.len(),
         };
-        if paragraph_start == paragraph_end {
-            raw_lines.push(context.build_raw_line(paragraph_start, paragraph_end, constraint));
-        } else if wrap && let Some(wrap_width) = constraint {
-            context.wrap_paragraph(paragraph_start, paragraph_end, wrap_width, &mut raw_lines);
-        } else {
-            raw_lines.push(context.build_raw_line(paragraph_start, paragraph_end, constraint));
-        }
+        context.layout_paragraph(
+            paragraph_start,
+            paragraph_end,
+            constraint,
+            wrap,
+            &mut raw_lines,
+        );
         if paragraph_end >= text.len() {
             break;
         }
         paragraph_start = paragraph_end + 1;
-    }
-    if raw_lines.is_empty() {
-        raw_lines.push(context.build_raw_line(0, 0, constraint));
     }
 
     let widest = raw_lines
@@ -406,6 +409,81 @@ struct RawLine {
     carets: Vec<f32>,
 }
 
+/// Adds two non-negative advances, saturating at `f32::MAX` when their sum overflows.
+fn next_total(total: f32, advance: f32) -> f32 {
+    let sum = total + advance;
+    if sum.is_finite() {
+        sum.max(0.0)
+    } else {
+        f32::MAX
+    }
+}
+
+/// Adds two non-negative widths, saturating at `f32::MAX` when their sum overflows.
+fn safe_add(left: f32, right: f32) -> f32 {
+    next_total(safe_width(left), safe_width(right))
+}
+
+/// Per-character advance table for one paragraph.
+///
+/// Measuring every cumulative prefix with `measure_line` is O(n^2). The rasterizer contract
+/// guarantees additive advances (see [`TextRasterizer`]), so each character is measured once and
+/// prefix sums give the width of any character-aligned substring in O(1). Wrapping, ellipsis
+/// truncation, line widths and caret offsets all read from this table, keeping the number of
+/// `measure_line` calls linear in the paragraph length.
+struct AdvanceTable {
+    /// Byte offset of each character boundary inside the paragraph slice; length `chars + 1`.
+    boundaries: Vec<usize>,
+    /// Advance width of the first `i` characters; length `chars + 1`, `prefix[0] == 0.0`.
+    prefix: Vec<f32>,
+}
+
+impl AdvanceTable {
+    /// Measures each character of `slice` once and builds the prefix sums.
+    fn measure(rasterizer: &mut dyn TextRasterizer, style: &TextStyle, slice: &str) -> Self {
+        let mut boundaries = Vec::new();
+        let mut prefix = Vec::with_capacity(slice.len() + 1);
+        prefix.push(0.0f32);
+        let mut total = 0.0f32;
+        for (offset, character) in slice.char_indices() {
+            boundaries.push(offset);
+            let end = offset + character.len_utf8();
+            let advance = safe_width(rasterizer.measure_line(&slice[offset..end], style).width);
+            total = next_total(total, advance);
+            prefix.push(total);
+        }
+        boundaries.push(slice.len());
+        Self { boundaries, prefix }
+    }
+
+    /// Number of characters in the paragraph.
+    fn char_count(&self) -> usize {
+        self.prefix.len() - 1
+    }
+
+    /// Width of characters `start..end` (character indices, not bytes).
+    fn width_chars(&self, start: usize, end: usize) -> f32 {
+        let width = self.prefix[end] - self.prefix[start];
+        if width.is_finite() && width > 0.0 {
+            width
+        } else {
+            0.0
+        }
+    }
+
+    /// Byte offset of character boundary `char_index` inside the paragraph slice.
+    fn byte_offset(&self, char_index: usize) -> usize {
+        self.boundaries[char_index]
+    }
+
+    /// Caret x offsets relative to `start` for character boundaries `start..=end`.
+    fn carets(&self, start: usize, end: usize) -> Vec<f32> {
+        (start..=end)
+            .map(|boundary| self.width_chars(start, boundary))
+            .collect()
+    }
+}
+
 /// Shared state for building raw lines: rasterizer, style, source text and ellipsis flag.
 struct LayoutContext<'a> {
     rasterizer: &'a mut dyn TextRasterizer,
@@ -415,160 +493,158 @@ struct LayoutContext<'a> {
 }
 
 impl LayoutContext<'_> {
-    /// Measures the caret x offsets for each character boundary of `visible` and returns them
-    /// along with the advance width of the whole string.
-    fn prefix_carets(&mut self, visible: &str) -> (Vec<f32>, f32) {
-        let style = self.style;
-        let mut carets = Vec::with_capacity(visible.chars().count() + 1);
-        carets.push(0.0f32);
-        let mut width = 0.0f32;
-        for (offset, character) in visible.char_indices() {
-            let boundary = offset + character.len_utf8();
-            width = safe_width(
-                self.rasterizer
-                    .measure_line(&visible[..boundary], style)
-                    .width,
-            );
-            carets.push(width);
-        }
-        (carets, width)
-    }
-
-    /// Builds one raw line from the source range `source_start..source_end`, applying ellipsis
-    /// truncation when requested and the line does not fit `constraint`.
-    fn build_raw_line(
-        &mut self,
-        source_start: usize,
-        source_end: usize,
-        constraint: Option<f32>,
-    ) -> RawLine {
-        let text = self.text;
-        let slice = &text[source_start..source_end];
-        if self.ellipsis
-            && let Some(max_width) = constraint
-        {
-            let total = safe_width(self.rasterizer.measure_line(slice, self.style).width);
-            if total > max_width {
-                let (keep_bytes, display) = self.ellipsize(slice, max_width);
-                let visible_end = source_start + keep_bytes;
-                let (carets, _) = self.prefix_carets(&slice[..keep_bytes]);
-                let width = safe_width(self.rasterizer.measure_line(&display, self.style).width);
-                return RawLine {
-                    text: display,
-                    width,
-                    source_start,
-                    source_end,
-                    visible_end,
-                    carets,
-                };
-            }
-        }
-        let (carets, width) = self.prefix_carets(slice);
-        RawLine {
-            text: slice.to_owned(),
-            width,
-            source_start,
-            source_end,
-            visible_end: source_end,
-            carets,
-        }
-    }
-
-    /// Returns the byte length of the longest prefix of `slice` that fits `max_width` when
-    /// followed by an ellipsis, plus the display string `prefix + "…"`.
-    fn ellipsize(&mut self, slice: &str, max_width: f32) -> (usize, String) {
-        let style = self.style;
-        let boundaries: Vec<usize> = slice
-            .char_indices()
-            .map(|(offset, _)| offset)
-            .chain(std::iter::once(slice.len()))
-            .collect();
-        let last_char_count = boundaries.len() - 1;
-        let mut candidate = String::with_capacity(slice.len() + ELLIPSIS.len());
-        let mut fits = |rasterizer: &mut dyn TextRasterizer, kept_chars: usize| -> bool {
-            candidate.clear();
-            candidate.push_str(&slice[..boundaries[kept_chars]]);
-            candidate.push_str(ELLIPSIS);
-            safe_width(rasterizer.measure_line(&candidate, style).width) <= max_width
-        };
-        let mut best = 0usize;
-        let mut low = 0usize;
-        let mut high = last_char_count;
-        while low <= high {
-            let middle = low + (high - low) / 2;
-            if fits(&mut *self.rasterizer, middle) {
-                best = middle;
-                low = middle + 1;
-            } else if middle == 0 {
-                break;
-            } else {
-                high = middle - 1;
-            }
-        }
-        let keep_bytes = boundaries[best];
-        let mut display = String::with_capacity(keep_bytes + ELLIPSIS.len());
-        display.push_str(&slice[..keep_bytes]);
-        display.push_str(ELLIPSIS);
-        (keep_bytes, display)
-    }
-
-    /// Greedily wraps one paragraph (`text[paragraph_start..paragraph_end]`) into raw lines.
-    fn wrap_paragraph(
+    /// Lays out one paragraph (`text[paragraph_start..paragraph_end]`) into raw lines.
+    fn layout_paragraph(
         &mut self,
         paragraph_start: usize,
         paragraph_end: usize,
-        max_width: f32,
+        constraint: Option<f32>,
+        wrap: bool,
         out: &mut Vec<RawLine>,
     ) {
         let style = self.style;
         let text = self.text;
         let slice = &text[paragraph_start..paragraph_end];
-        let len = slice.len();
-        let mut cursor = 0usize;
-        while cursor < len {
-            let mut last_space_break: Option<usize> = None;
-            let mut furthest_fit_end = cursor;
-            let mut overflow: Option<usize> = None;
-            for (rel, character) in slice[cursor..].char_indices() {
-                let absolute_rel = cursor + rel;
-                let end_rel = absolute_rel + character.len_utf8();
-                let width = safe_width(
-                    self.rasterizer
-                        .measure_line(&slice[cursor..end_rel], style)
-                        .width,
+        let table = AdvanceTable::measure(self.rasterizer, style, slice);
+        let char_count = table.char_count();
+        let ellipsis_advance = if self.ellipsis && constraint.is_some() {
+            safe_width(self.rasterizer.measure_line(ELLIPSIS, style).width)
+        } else {
+            0.0
+        };
+        for (start_char, end_char) in wrap_ranges(&table, slice, char_count, wrap, constraint) {
+            let source_start = paragraph_start + table.byte_offset(start_char);
+            let source_end = paragraph_start + table.byte_offset(end_char);
+            let width = table.width_chars(start_char, end_char);
+            if self.ellipsis
+                && let Some(max_width) = constraint
+                && width > max_width
+            {
+                let keep_chars = ellipsis_prefix_chars(
+                    &table,
+                    start_char,
+                    end_char,
+                    ellipsis_advance,
+                    max_width,
                 );
-                if width > max_width {
-                    overflow = Some(absolute_rel);
-                    break;
-                }
-                furthest_fit_end = end_rel;
-                if character == ' ' {
-                    last_space_break = Some(end_rel);
-                }
+                let visible_end = paragraph_start + table.byte_offset(start_char + keep_chars);
+                let mut display =
+                    String::with_capacity(visible_end - source_start + ELLIPSIS.len());
+                display.push_str(
+                    &slice
+                        [table.byte_offset(start_char)..table.byte_offset(start_char + keep_chars)],
+                );
+                display.push_str(ELLIPSIS);
+                let display_width = safe_add(
+                    table.width_chars(start_char, start_char + keep_chars),
+                    ellipsis_advance,
+                );
+                out.push(RawLine {
+                    text: display,
+                    width: display_width,
+                    source_start,
+                    source_end,
+                    visible_end,
+                    carets: table.carets(start_char, start_char + keep_chars),
+                });
+            } else {
+                out.push(RawLine {
+                    text: slice[table.byte_offset(start_char)..table.byte_offset(end_char)]
+                        .to_owned(),
+                    width,
+                    source_start,
+                    source_end,
+                    visible_end: source_end,
+                    carets: table.carets(start_char, end_char),
+                });
             }
-            let line_end = match overflow {
-                None => len,
-                Some(overflow_at) => {
-                    if let Some(break_at) = last_space_break {
-                        break_at
-                    } else if furthest_fit_end > cursor {
-                        furthest_fit_end
-                    } else {
-                        // A single character wider than max_width still gets its own line.
-                        let char_len = slice[overflow_at..]
-                            .chars()
-                            .next()
-                            .map_or(len - overflow_at, char::len_utf8);
-                        overflow_at + char_len
-                    }
-                }
-            };
-            out.push(self.build_raw_line(
-                paragraph_start + cursor,
-                paragraph_start + line_end,
-                Some(max_width),
-            ));
-            cursor = line_end;
         }
     }
+}
+
+/// Computes the character ranges of the visual lines for one paragraph.
+///
+/// Greedy wrap: extend the line while it fits `max_width`; on overflow break right after the last
+/// space inside the line if there is one, otherwise hard-break before the overflowing character.
+/// A single character wider than `max_width` still gets its own line.
+fn wrap_ranges(
+    table: &AdvanceTable,
+    slice: &str,
+    char_count: usize,
+    wrap: bool,
+    constraint: Option<f32>,
+) -> Vec<(usize, usize)> {
+    if char_count == 0 {
+        return vec![(0, 0)];
+    }
+    let Some(max_width) = constraint.filter(|_| wrap) else {
+        return vec![(0, char_count)];
+    };
+    let mut ranges = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < char_count {
+        let mut last_space_break: Option<usize> = None;
+        let mut furthest_fit = cursor;
+        let mut overflow: Option<usize> = None;
+        for index in cursor..char_count {
+            let width = table.width_chars(cursor, index + 1);
+            if width > max_width {
+                overflow = Some(index);
+                break;
+            }
+            furthest_fit = index + 1;
+            if &slice[table.byte_offset(index)..table.byte_offset(index + 1)] == " " {
+                last_space_break = Some(index + 1);
+            }
+        }
+        let line_end = match overflow {
+            None => char_count,
+            Some(overflow_at) => {
+                if let Some(break_at) = last_space_break {
+                    break_at
+                } else if furthest_fit > cursor {
+                    furthest_fit
+                } else {
+                    // A single character wider than max_width still gets its own line.
+                    overflow_at + 1
+                }
+            }
+        };
+        let line_end = line_end.clamp(cursor + 1, char_count);
+        ranges.push((cursor, line_end));
+        cursor = line_end;
+    }
+    ranges
+}
+
+/// Largest number of characters kept from `start_char..end_char` such that the kept prefix plus
+/// the ellipsis fits `max_width`; zero means even the ellipsis alone overflows and only `…` is
+/// shown. Binary search over the prefix sums (O(log n) probes).
+fn ellipsis_prefix_chars(
+    table: &AdvanceTable,
+    start_char: usize,
+    end_char: usize,
+    ellipsis_advance: f32,
+    max_width: f32,
+) -> usize {
+    let count = end_char - start_char;
+    let mut best = 0usize;
+    let mut low = 0usize;
+    let mut high = count;
+    while low <= high {
+        let middle = low + (high - low) / 2;
+        let candidate = safe_add(
+            table.width_chars(start_char, start_char + middle),
+            ellipsis_advance,
+        );
+        if candidate <= max_width {
+            best = middle;
+            low = middle + 1;
+        } else if middle == 0 {
+            break;
+        } else {
+            high = middle - 1;
+        }
+    }
+    best
 }

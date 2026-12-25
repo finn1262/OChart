@@ -9,6 +9,7 @@ use ochart_platform::{
 };
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC, MapVirtualKeyW};
 use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageW, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
@@ -250,6 +251,37 @@ fn wic_bmp_round_trips_opaque_images() {
 }
 
 #[test]
+fn wic_enforces_pixel_limit_before_allocating() {
+    let mut codec = WicCodec::new();
+    // 16,384 x 4,096 = 67,108,864 pixels exceeds the 33,554,432 pixel ceiling: rejected by the
+    // dimension check before any buffer is allocated.
+    let over = ImageData {
+        width: 16_384,
+        height: 4_096,
+        rgba: vec![0; 16],
+    };
+    let error = codec.encode_png(&over).expect_err("over pixel cap");
+    assert!(
+        error.message().contains("pixel limit"),
+        "unexpected error: {error}"
+    );
+    // 16,384 x 2,048 equals the ceiling, so it passes the dimension check and fails on the
+    // mismatched RGBA buffer length instead.
+    let at_cap = ImageData {
+        width: 16_384,
+        height: 2_048,
+        rgba: vec![0; 16],
+    };
+    let error = codec
+        .encode_png(&at_cap)
+        .expect_err("buffer length mismatch");
+    assert!(
+        error.message().contains("image buffer"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
 fn windows_window_pumps_translated_input_events() {
     let options = WindowOptions::popup("OChart pump test", 320, 200).with_min_size(200, 120);
     let mut window = WindowsWindow::create(&options).expect("window is created");
@@ -272,10 +304,18 @@ fn windows_window_pumps_translated_input_events() {
     send(hwnd, WM_CHAR, 0xDE00, 0);
 
     // Keys: named keys, printable keys lowercased, auto-repeat and key-up, modifier keys skipped.
+    // The printable expectation is derived from the active layout so the test also passes on
+    // non-QWERTY layouts (VK 0x41 is 'a' on QWERTY but 'q' on AZERTY).
+    // SAFETY: MapVirtualKeyW maps a virtual-key code to a scan code and takes no pointers.
+    let letter_scan = unsafe { MapVirtualKeyW(0x41, MAPVK_VK_TO_VSC) };
+    let expected_letter = crate::input::key_for_vk(0x41, letter_scan)
+        .expect("VK_A resolves to a printable key on the active layout");
+    assert!(matches!(expected_letter, Key::Char(character) if !character.is_control()));
+    let letter_lparam = 1 | ((letter_scan as isize) << 16);
     send(hwnd, WM_KEYDOWN, 0x1B, 1);
-    send(hwnd, WM_KEYDOWN, 0x41, 1 | (0x1E << 16));
-    send(hwnd, WM_KEYDOWN, 0x41, 1 | (0x1E << 16) | (1 << 30));
-    send(hwnd, WM_KEYUP, 0x41, 1 | (0x1E << 16) | (3 << 30));
+    send(hwnd, WM_KEYDOWN, 0x41, letter_lparam);
+    send(hwnd, WM_KEYDOWN, 0x41, letter_lparam | (1 << 30));
+    send(hwnd, WM_KEYUP, 0x41, letter_lparam | (3 << 30));
     send(hwnd, WM_KEYDOWN, 0x70, 1);
     send(hwnd, WM_KEYDOWN, 0x10, 1);
 
@@ -312,25 +352,22 @@ fn windows_window_pumps_translated_input_events() {
     assert!(matches!(
         events[2],
         InputEvent::KeyDown {
-            key: Key::Char('a'),
+            key,
             repeat: false,
             ..
-        }
+        } if key == expected_letter
     ));
     assert!(matches!(
         events[3],
         InputEvent::KeyDown {
-            key: Key::Char('a'),
+            key,
             repeat: true,
             ..
-        }
+        } if key == expected_letter
     ));
     assert!(matches!(
         events[4],
-        InputEvent::KeyUp {
-            key: Key::Char('a'),
-            ..
-        }
+        InputEvent::KeyUp { key, .. } if key == expected_letter
     ));
     assert!(matches!(
         events[5],

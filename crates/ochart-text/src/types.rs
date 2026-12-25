@@ -182,6 +182,11 @@ impl std::error::Error for TextError {}
 ///
 /// Multi-line layout, wrapping, ellipsis and alignment are implemented in this crate on top of
 /// this trait so every backend shares identical layout semantics.
+///
+/// Advances must be additive: the width of a concatenation equals the sum of the widths of its
+/// characters. Layout measures each character once and derives substring widths, wrap decisions,
+/// ellipsis prefixes and caret x offsets from prefix sums, so backends must not introduce
+/// context-dependent kerning in `measure_line`.
 pub trait TextRasterizer {
     /// Measures a single line of text (without newlines) in physical pixels.
     fn measure_line(&mut self, text: &str, style: &TextStyle) -> TextMetrics;
