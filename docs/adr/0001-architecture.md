@@ -17,7 +17,7 @@ Two constraints shape every dependency decision:
 
 ### Crate map and dependency direction
 
-Dependencies point inward from `apps/ochart` and internal crates toward `ochart-core`. `cargo xtask check` enforces dependency direction and the foundation allowlist from `cargo metadata --no-deps` plus a source scan (every non-backend crate root must carry `#![forbid(unsafe_code)]` and platform API tokens are restricted to crates allowed to use them). This catches sub-table, target-specific and workspace-inherited dependency forms.
+Dependencies point inward from `apps/ochart` and internal crates toward `ochart-core`. `cargo xtask check` enforces dependency direction and the foundation allowlist from `cargo metadata --no-deps` plus a source scan (every non-backend crate root must carry `#![forbid(unsafe_code)]` and platform API tokens are restricted to crates allowed to use them). This catches sub-table, target-specific and workspace-inherited dependency forms. Platform API tokens match only at identifier boundaries, so the approved internal crate path `ochart_platform_windows::` is not mistaken for raw `windows::` API use.
 
 | Crate | Responsibility | Allowed internal dependencies |
 |---|---|---|
@@ -68,7 +68,7 @@ Never: charting, UI, windowing, async-runtime, webview or scripting crates. Any 
 - Every other crate: no external foundation dependency.
 - Dev-dependencies in any crate: `proptest`, `criterion`, `tempfile` only.
 
-**Current slice:** the placeholder information fetcher's product crates use the Rust standard library only. `xtask` uses `serde_json` for the metadata-driven boundary check. `serde`/`serde_json`, `windows` and TLS crates enter product crates in later M0/M1/M4 work through ADR updates.
+**Current slice (2026-12-25):** `ochart-gfx-d3d11`, `ochart-text-directwrite` and `ochart-platform-windows` use `windows` 0.101.0 (MIT OR Apache-2.0) with `default-features = false` and the `std` feature only for M0 spike A (issue #3, ADR 0002). Disabling the default `windows-core` proc-macro helpers avoids `windows-implement`/`windows-interface` -> `syn 2` -> `unicode-ident` (Unicode-3.0, outside the D8 license allowlist) without losing any API these crates use. `ochart-gfx-d3d11` consumes the Direct3D 11, DXGI, Fxc and Hlsl features; `ochart-text-directwrite` consumes DirectWrite and GDI; `ochart-platform-windows` consumes Win32 windowing, input, GDI, HiDpi and library-loader features. Other product crates use the Rust standard library only. `xtask` uses `serde_json` for the metadata-driven boundary check. TLS (rustls/SChannel) enters `ochart-net` in M0 spike C/M4; `serde`/`serde_json` enter remaining data crates in later milestones through ADR updates.
 
 ## Placeholder information fetcher (first M0 slice)
 
@@ -89,4 +89,4 @@ When real adapters arrive in M4, they implement `DataAdapter`; the contract, nor
 - Product crates compile with the standard library only; `xtask` adds `serde_json` for `cargo metadata` parsing. The toolchain is Rust 1.100.1 for the `x86_64-pc-windows-gnu` host, edition 2024.
 - `ochart-data` cannot depend on `ochart-sdk`; wiring an adapter to normalization happens in the composition root or an allowed crate. This keeps the data layer free of extension contracts.
 - Crate stubs exist for every planned crate so boundary checks and future work start from a compiling workspace. They contain no dead implementation.
-- M0 feasibility spikes A/B/C and ADR 0002 (measured rendering/UI numbers) are still pending; this ADR records the architecture, not their outcome.
+- M0 spikes A/B/C are recorded in ADR 0002. Spike A (Direct3D 11 100k-candle renderer on `windows` 0.101.0, `x86_64-pc-windows-gnu`) passed on 2026-12-25; Spikes B (own UI primitives) and C (TLS WebSocket) are still pending. This ADR records the architecture and foundation allowlist, not their outcome.

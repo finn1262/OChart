@@ -1,9 +1,14 @@
-//! Command-line parsing for the M0 placeholder fetch command.
+//! Command-line parsing for the M0 placeholder fetch command and spike A renderer.
 
 use std::fmt;
 
 use ochart_adapters::PLACEHOLDER_MAX_BARS;
 use ochart_core::{SeriesKey, Timeframe};
+
+const MAX_BENCHMARK_FRAMES: usize = 1_000_000;
+const MIN_WINDOW_WIDTH: u32 = 320;
+const MIN_WINDOW_HEIGHT: u32 = 240;
+const MAX_WINDOW_SIDE: u32 = 8192;
 
 /// Parsed command-line action.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,6 +17,8 @@ pub enum Command {
     Help,
     /// Fetch bars from a data source and print CSV.
     Fetch(FetchArgs),
+    /// Run the M0 spike A Direct3D 11 candle renderer.
+    SpikeA(SpikeAArgs),
 }
 
 /// Arguments for the `fetch` command.
@@ -45,6 +52,49 @@ impl FetchArgs {
     }
 }
 
+/// Arguments for the `spike-a` Direct3D 11 100k-candle feasibility spike.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpikeAArgs {
+    benchmark: bool,
+    frames: usize,
+    width: u32,
+    height: u32,
+    vsync: bool,
+    simulate_device_loss_at: Option<usize>,
+}
+
+impl SpikeAArgs {
+    /// Whether to run the fixed-length automatic pan/zoom benchmark and exit.
+    pub const fn benchmark(&self) -> bool {
+        self.benchmark
+    }
+
+    /// Number of frames for benchmark mode.
+    pub const fn frames(&self) -> usize {
+        self.frames
+    }
+
+    /// Client width in physical pixels.
+    pub const fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Client height in physical pixels.
+    pub const fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Whether benchmark mode presents with vsync (sync interval 1) instead of uncapped.
+    pub const fn vsync(&self) -> bool {
+        self.vsync
+    }
+
+    /// Zero-based frame index at which to simulate device loss by rebuilding the renderer.
+    pub const fn simulate_device_loss_at(&self) -> Option<usize> {
+        self.simulate_device_loss_at
+    }
+}
+
 /// Error returned when command-line arguments are invalid.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliError {
@@ -74,10 +124,11 @@ impl std::error::Error for CliError {}
 
 /// Returns the command-line help text.
 pub const fn help_text() -> &'static str {
-    "ochart - native charting workstation for Windows (M0 CLI placeholder)
+    "ochart - native charting workstation for Windows (M0 CLI: placeholder fetcher + spike A)
 
 USAGE:
     ochart fetch [OPTIONS]
+    ochart spike-a [OPTIONS]
     ochart --help
 
 FETCH OPTIONS:
@@ -89,9 +140,21 @@ FETCH OPTIONS:
     --end-time-ms <ms>   As-of cutoff in UTC epoch milliseconds [default: 2026-01-01T00:00:00Z]
     -h, --help           Show this help
 
+SPIKE-A OPTIONS (Direct3D 11 100k-candle renderer):
+    --benchmark          Run auto pan/zoom frames, print timings and exit
+                         [defaults: 1920x1080, uncapped Present with GPU event sync]
+    --frames <count>     Benchmark frame count, 1..=1000000 [default: 300]
+    --size <WxH>         Window client size in pixels, 320x240..=8192x8192
+                         [default: 1440x900 interactive, 1920x1080 benchmark]
+    --vsync              Use Present sync interval 1 (vsync) in benchmark mode
+    --simulate-device-loss-at <frame>
+                         Rebuild device, swap chain and pipelines at zero-based frame index
+    -h, --help           Show this help
+
 OUTPUT:
-    CSV to stdout: time,open,high,low,close,volume,state
-    Closed history rows are followed by one provisional forming row.
+    fetch: CSV to stdout: time,open,high,low,close,volume,state
+           Closed history rows are followed by one provisional forming row.
+    spike-a: interactive window until Esc/close, or benchmark timing report on stdout.
 "
 }
 
@@ -104,12 +167,16 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, Cli
     if first == "-h" || first == "--help" || first == "help" {
         return Ok(Command::Help);
     }
-    if first != "fetch" {
-        return Err(CliError::new(format!(
-            "unknown command '{first}'; expected 'fetch' (run 'ochart --help')"
-        )));
+    match first.as_str() {
+        "fetch" => parse_fetch(&args),
+        "spike-a" => parse_spike_a(&args),
+        other => Err(CliError::new(format!(
+            "unknown command '{other}'; expected 'fetch' or 'spike-a' (run 'ochart --help')"
+        ))),
     }
+}
 
+fn parse_fetch(args: &[String]) -> Result<Command, CliError> {
     let mut source = String::from("placeholder");
     let mut venue = String::from("DEMO");
     let mut symbol = String::from("BTCUSD");
@@ -172,6 +239,125 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, Cli
     }))
 }
 
+fn parse_spike_a(args: &[String]) -> Result<Command, CliError> {
+    let mut benchmark = false;
+    let mut frames: Option<usize> = None;
+    let mut size: Option<(u32, u32)> = None;
+    let mut vsync = false;
+    let mut simulate_device_loss_at = None;
+
+    let mut index = 1usize;
+    while index < args.len() {
+        let flag = args[index].as_str();
+        match flag {
+            "-h" | "--help" => return Ok(Command::Help),
+            "--benchmark" => {
+                benchmark = true;
+                index += 1;
+            }
+            "--vsync" => {
+                vsync = true;
+                index += 1;
+            }
+            "--frames" => {
+                let value = option_value(args, index, flag)?;
+                let parsed = value.parse::<usize>().map_err(|_| {
+                    CliError::new(format!(
+                        "invalid value '{value}' for --frames: expected a positive integer"
+                    ))
+                })?;
+                if parsed == 0 || parsed > MAX_BENCHMARK_FRAMES {
+                    return Err(CliError::new(format!(
+                        "--frames must be between 1 and {MAX_BENCHMARK_FRAMES}, got {parsed}"
+                    )));
+                }
+                frames = Some(parsed);
+                index += 2;
+            }
+            "--size" => {
+                let value = option_value(args, index, flag)?;
+                size = Some(parse_size(value)?);
+                index += 2;
+            }
+            "--simulate-device-loss-at" => {
+                let value = option_value(args, index, flag)?;
+                let parsed = value.parse::<usize>().map_err(|_| {
+                    CliError::new(format!(
+                        "invalid value '{value}' for --simulate-device-loss-at: expected a non-negative integer"
+                    ))
+                })?;
+                if parsed > MAX_BENCHMARK_FRAMES {
+                    return Err(CliError::new(format!(
+                        "--simulate-device-loss-at must be at most {MAX_BENCHMARK_FRAMES}"
+                    )));
+                }
+                simulate_device_loss_at = Some(parsed);
+                index += 2;
+            }
+            other => {
+                return Err(CliError::new(format!(
+                    "unknown option '{other}' for spike-a; run 'ochart --help'"
+                )));
+            }
+        }
+    }
+
+    let frames = frames.unwrap_or(300);
+    if let Some(at) = simulate_device_loss_at
+        && benchmark
+        && at >= frames
+    {
+        return Err(CliError::new(format!(
+            "--simulate-device-loss-at must be less than --frames ({frames}), got {at}"
+        )));
+    }
+    let (width, height) = match size {
+        Some(size) => size,
+        None if benchmark => (1920, 1080),
+        None => (1440, 900),
+    };
+    Ok(Command::SpikeA(SpikeAArgs {
+        benchmark,
+        frames,
+        width,
+        height,
+        vsync,
+        simulate_device_loss_at,
+    }))
+}
+
+fn option_value<'a>(args: &'a [String], index: usize, flag: &str) -> Result<&'a str, CliError> {
+    args.get(index + 1)
+        .map(String::as_str)
+        .ok_or_else(|| CliError::new(format!("option '{flag}' requires a value")))
+}
+
+fn parse_size(value: &str) -> Result<(u32, u32), CliError> {
+    let (width_text, height_text) = value.split_once(['x', 'X']).ok_or_else(|| {
+        CliError::new(format!(
+            "invalid value '{value}' for --size: expected WIDTHxHEIGHT"
+        ))
+    })?;
+    let width = width_text.parse::<u32>().map_err(|_| {
+        CliError::new(format!(
+            "invalid width in '{value}' for --size: expected WIDTHxHEIGHT"
+        ))
+    })?;
+    let height = height_text.parse::<u32>().map_err(|_| {
+        CliError::new(format!(
+            "invalid height in '{value}' for --size: expected WIDTHxHEIGHT"
+        ))
+    })?;
+    if !(MIN_WINDOW_WIDTH..=MAX_WINDOW_SIDE).contains(&width)
+        || !(MIN_WINDOW_HEIGHT..=MAX_WINDOW_SIDE).contains(&height)
+    {
+        return Err(CliError::new(format!(
+            "--size must be between {MIN_WINDOW_WIDTH}x{MIN_WINDOW_HEIGHT} and {MAX_WINDOW_SIDE}x{MAX_WINDOW_SIDE}, got {value}"
+        )));
+    }
+    Ok((width, height))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,7 +410,9 @@ mod tests {
     fn help_is_available_at_top_level_and_subcommand() {
         assert_eq!(parse(&["--help"]), Ok(Command::Help));
         assert_eq!(parse(&["fetch", "--help"]), Ok(Command::Help));
+        assert_eq!(parse(&["spike-a", "--help"]), Ok(Command::Help));
         assert!(help_text().contains("ochart fetch [OPTIONS]"));
+        assert!(help_text().contains("ochart spike-a [OPTIONS]"));
     }
 
     #[test]
@@ -239,5 +427,66 @@ mod tests {
         assert!(parse(&["fetch", "--timeframe", "2h"]).is_err());
         assert!(parse(&["fetch", "--symbol", "BAD SYMBOL"]).is_err());
         assert!(parse(&["fetch", "--end-time-ms", "soon"]).is_err());
+    }
+
+    #[test]
+    fn spike_a_defaults_are_interactive_and_1080p_in_benchmark() {
+        let Command::SpikeA(interactive) = parse(&["spike-a"]).expect("interactive parses") else {
+            panic!("expected spike-a");
+        };
+        assert!(!interactive.benchmark());
+        assert_eq!((interactive.width(), interactive.height()), (1440, 900));
+        assert_eq!(interactive.frames(), 300);
+        assert!(!interactive.vsync());
+        assert_eq!(interactive.simulate_device_loss_at(), None);
+
+        let Command::SpikeA(benchmark) =
+            parse(&["spike-a", "--benchmark"]).expect("benchmark parses")
+        else {
+            panic!("expected spike-a");
+        };
+        assert!(benchmark.benchmark());
+        assert_eq!((benchmark.width(), benchmark.height()), (1920, 1080));
+    }
+
+    #[test]
+    fn spike_a_options_are_applied_and_validated() {
+        let Command::SpikeA(args) = parse(&[
+            "spike-a",
+            "--benchmark",
+            "--frames",
+            "90",
+            "--size",
+            "1600x900",
+            "--vsync",
+            "--simulate-device-loss-at",
+            "30",
+        ])
+        .expect("options parse") else {
+            panic!("expected spike-a");
+        };
+        assert!(args.benchmark());
+        assert_eq!(args.frames(), 90);
+        assert_eq!((args.width(), args.height()), (1600, 900));
+        assert!(args.vsync());
+        assert_eq!(args.simulate_device_loss_at(), Some(30));
+
+        assert!(parse(&["spike-a", "--frames", "0"]).is_err());
+        assert!(parse(&["spike-a", "--frames"]).is_err());
+        assert!(parse(&["spike-a", "--size", "100x100"]).is_err());
+        assert!(parse(&["spike-a", "--size", "wide"]).is_err());
+        assert!(parse(&["spike-a", "--size", "1920x"]).is_err());
+        assert!(
+            parse(&[
+                "spike-a",
+                "--benchmark",
+                "--frames",
+                "10",
+                "--simulate-device-loss-at",
+                "10"
+            ])
+            .is_err()
+        );
+        assert!(parse(&["spike-a", "--bogus"]).is_err());
     }
 }
