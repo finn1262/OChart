@@ -1,9 +1,59 @@
-//! OChart Win32/WinRT platform implementation and UI Automation bridge.
+//! OChart Win32/WinRT platform backend.
 //!
-//! M0 spike scope: a minimal native window, client-size tracking and input message pump used by
-//! the Direct3D 11 and UI primitives feasibility spikes (issues #3 and #4). The production
-//! platform contracts and UIA bridge arrive in M1/M3.
+//! Implements the `ochart-platform` contracts on Windows:
+//!
+//! * [`WindowsWindow`] - native window with per-monitor DPI awareness v2 and a full Win32 input
+//!   pump (keyboard, text input, mouse, wheel, focus, resize, close, DPI changes, minimum size,
+//!   cursor shapes). [`NativeWindow`], [`WindowEvent`] and [`WindowError`] keep the M0 spike A
+//!   API compiling.
+//! * [`WindowsClipboard`] - Unicode clipboard text.
+//! * [`WicCodec`] - WIC PNG (via `ImageCodec`) and BMP encode/decode.
+//! * [`SystemClock`] - wall clock.
+//! * [`protect_secret`] / [`unprotect_secret`] - DPAPI secret protection.
+//! * [`open_file_dialog`] / [`save_file_dialog`] - `comdlg32` file dialogs.
+//! * [`show_notification`] - shell balloon notification with WinRT toast and message-box fallback.
+//! * [`app_data_dir`] / [`ensure_app_data_dir`] - `%LOCALAPPDATA%\OChart`.
+//! * [`beep`] - system notification sound.
+//!
+//! All `windows` crate usage (Win32, COM, WIC, WinRT) stays inside this crate.
 
+mod clipboard;
+mod clock;
+mod dialogs;
+mod dpapi;
+mod input;
+mod notifications;
+mod paths;
+mod wic;
 mod window;
 
-pub use window::{NativeWindow, WindowError, WindowEvent, WindowOptions};
+pub use clipboard::WindowsClipboard;
+pub use clock::SystemClock;
+pub use dialogs::{open_file_dialog, save_file_dialog};
+pub use dpapi::{protect_secret, unprotect_secret};
+pub use notifications::show_notification;
+pub use ochart_platform::{
+    Cursor, InputEvent, Key, Modifiers, MouseButton, PlatformError, PlatformErrorKind,
+    PlatformWindow, WindowOptions,
+};
+pub use paths::{app_data_dir, ensure_app_data_dir};
+pub use wic::WicCodec;
+pub use window::{NativeWindow, WindowError, WindowEvent, WindowsWindow};
+
+/// Plays the standard system notification sound (`MessageBeep(MB_OK)`).
+///
+/// # Errors
+///
+/// Returns [`PlatformError`] when the system sound could not be played.
+pub fn beep() -> Result<(), PlatformError> {
+    // SAFETY: MessageBeep takes a constant sound type and no pointers.
+    unsafe {
+        windows::Win32::System::Diagnostics::Debug::MessageBeep(
+            windows::Win32::UI::WindowsAndMessaging::MB_OK,
+        )
+    }
+    .map_err(|error| PlatformError::windows(&error))
+}
+
+#[cfg(test)]
+mod tests;
