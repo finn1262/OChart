@@ -130,8 +130,12 @@ impl UiaBridge {
   `OChartWindow` (`Unsupported` for foreign windows, whose window procedure would not route
   `WM_GETOBJECT` to the bridge). A second bridge on the same window is rejected with
   `InvalidArgument` until the first one is dropped or detached. Dropping the bridge (or calling
-  `detach`) detaches it. The handle is registered in a process-wide registry keyed by `HWND`;
-  `WM_NCDESTROY` removes the entry so a reused handle can never resolve to a stale bridge.
+  `detach`) stops new `WM_GETOBJECT` answers; providers already handed out keep their own `Arc` to
+  the runtime and remain usable while the window lives. The registry keeps a weak record of every
+  runtime created for an `HWND` independently of the attached bridge, so `WM_NCDESTROY` marks all
+  of them destroyed — including runtimes whose bridge was dropped or detached before the window —
+  and removes the handle entry so a reused handle can never resolve to a stale bridge or revive an
+  old runtime.
 * `update_tree` / `set_tree` validate the tree first (`InvalidArgument` with the validation message
   on failure, leaving the previous tree untouched) and then replace it.
 * `poll_actions` drains queued requests in arrival order. Requests are produced on whichever thread
@@ -159,8 +163,10 @@ default arm:
 
 Each node is represented by a reference-counted `ProviderObject` that holds the shared runtime and
 the node id. It exposes seven interface heads (each head is a pointer to its own vtable; the
-canonical `IUnknown` pointer is the first head). Every vtable entry point wraps its body in
-`catch_unwind` and returns `E_FAIL` on panic.
+canonical `IUnknown` pointer is the first head). Every HRESULT-returning vtable entry point
+(including `IUnknown::QueryInterface`) wraps its body in `catch_unwind` and returns `E_FAIL` on
+panic; `IUnknown::AddRef` and `Release` are panic-free by construction and intentionally not
+wrapped (see Panic policy below).
 
 | Interface | Handed out when | Notes |
 |---|---|---|
@@ -185,10 +191,13 @@ obtained before `update_tree` sees the new tree; a node removed from the tree yi
 `UIA_E_ELEMENTNOTAVAILABLE` from property reads, `GetPatternProvider` and pattern calls; a node
 that loses an action returns `UIA_E_NOTSUPPORTED` from the existing pattern interface.
 
-**Destroyed window.** `WM_NCDESTROY` removes the registry entry and calls `on_window_destroyed`,
-which sets a `destroyed` flag on the runtime; provider liveness is that flag plus `IsWindow`, so a
-provider kept alive past destruction cannot be revived if Windows reuses the HWND value. Once the
-window is gone, the object stays a valid COM object for the three base interfaces above and
+**Destroyed window.** On `WM_NCDESTROY`, `on_window_destroyed` removes the handle entry and sets
+the `destroyed` flag on every runtime recorded for that `HWND` (attached or detached, as long as a
+provider or caller still holds an `Arc` to it); provider liveness is that flag plus `IsWindow`, so
+a provider kept alive past destruction — even one whose bridge was dropped before the window —
+cannot be revived if Windows reuses the HWND value. The registry keeps weak runtime records per
+`HWND` separately from the attached bridge exactly for this. Once the window is gone, the object
+stays a valid COM object for the three base interfaces above and
 `ProviderOptions` still returns `ServerSideProvider`, but every data call returns
 `UIA_E_ELEMENTNOTAVAILABLE`: `GetPropertyValue`, `GetPatternProvider`, `HostRawElementProvider`,
 `IRawElementProviderFragment::{Navigate, GetRuntimeId, BoundingRectangle, GetEmbeddedFragmentRoots,
@@ -196,7 +205,10 @@ SetFocus, FragmentRoot}`, `IRawElementProviderFragmentRoot::{GetFocus, ElementPr
 and every pattern method (`Invoke`, `Toggle`, `ToggleState`, `Select`, `IsSelected`,
 `SelectionContainer`, `SetValue`, `Value`, `IsReadOnly`). `QueryInterface` for
 `IRawElementProviderFragmentRoot` and the pattern interfaces returns `E_NOINTERFACE`. The unit
-test `providers_report_element_not_available_after_window_destroyed` locks this behaviour.
+tests `providers_report_element_not_available_after_window_destroyed`,
+`providers_outliving_a_dropped_bridge_observe_window_destruction` (provider outlives a dropped
+bridge and the window is then destroyed) and `destroyed_runtime_rejects_a_reused_window_handle` (a
+destroyed runtime bound to a live HWND reports not-alive) lock this behaviour.
 
 **Panic policy.** Every HRESULT-returning vtable entry point, including
 `IUnknown::QueryInterface`, wraps its body in `catch_unwind` and returns `E_FAIL` on panic.
@@ -489,7 +501,7 @@ loop {
   action names, builders, pattern-support rules, tree construction and focus normalisation,
   validation errors (empty, duplicates, invalid bounds, missing parent, self parent, root count,
   unreachable cycle, focus mismatches), navigation helpers, hit testing and action requests.
-* `crates/ochart-platform-windows/src/uia.rs`: 14 unit tests covering attach validation (zero,
+* `crates/ochart-platform-windows/src/uia.rs`: 16 unit tests covering attach validation (zero,
   bogus, duplicate, re-attach, window destroyed), tree replacement and rejection, every property
   and control type, provider options and host provider, Invoke / Value / Toggle / SelectionItem
   pattern calls and error codes (disabled, read-only, null input, overlong input capping, removed
@@ -498,8 +510,12 @@ loop {
   coordinates), SetFocus, RuntimeId stability and full 64-bit encoding, live provider reads after
   `update_tree`, every documented destroyed-window result (base QI stays `S_OK`, pattern and
   FragmentRoot QI return `E_NOINTERFACE`, `ProviderOptions` still answers, all simple/fragment/pattern
-  data calls return `UIA_E_ELEMENTNOTAVAILABLE`), and the `WM_GETOBJECT` routing decision.
-  Every production and test `unsafe` block carries its own `// SAFETY:` comment. Tests that create real windows share
+  data calls return `UIA_E_ELEMENTNOTAVAILABLE`), a provider outliving a bridge that was dropped
+  before `WM_NCDESTROY`, a destroyed runtime bound to a live (reused) HWND reporting not-alive, and
+  the `WM_GETOBJECT` routing decision.
+  Every production and test `unsafe` block carries its own `// SAFETY:` comment; the test helper
+  `vtbl_of` and the production helper `read_pcwstr` are `unsafe fn` with `# Safety` contracts
+  documented at the declaration and `// SAFETY:` at every call site. Tests that create real windows share
   `tests::window_test_lock()` so focus messages from one test's window cannot corrupt another
   test's event-sequence assertions (existing window tests take the same lock).
 * External check: `examples/uia_demo_verify.ps1` (section 4).
@@ -509,7 +525,7 @@ Recorded results (2026-12-26):
 ```text
 cargo test -p ochart-platform -p ochart-platform-windows --locked
   ochart-platform:         15 passed; 0 failed
-  ochart-platform-windows: 31 passed; 0 failed; 1 ignored (desktop notification, pre-existing)
+  ochart-platform-windows: 33 passed; 0 failed; 1 ignored (desktop notification, pre-existing)
   doc-tests:               0 passed; 0 failed each
 ```
 
@@ -547,6 +563,7 @@ cargo test -p ochart-platform -p ochart-platform-windows --locked
   a null string returns `E_INVALIDARG`. All external strings are copied before returning to the
   app; `UiaTree` validation rejects non-finite/negative bounds.
 * **Events depend on `UiaClientsAreListening()`** and are best-effort; failures are ignored.
-* **Docs elsewhere:** `docs/accessibility.md` (status section) and `docs/platform.md` still say the
-  UIA provider is not implemented; the lead should update them when this lands. `apps/ochart`
-  wiring is the remaining Phase B task (section 5).
+* **Docs:** `docs/accessibility.md` and `docs/platform.md` were updated in this change to describe
+  the bridge as implemented in the platform crates and to point here; wiring `apps/ochart`'s
+  semantics tree into the bridge remains the Phase B task (#23, section 5). The workspace-root
+  `index.md` registry rows for the new files are local-only and maintained by the lead at landing.

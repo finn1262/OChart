@@ -31,7 +31,7 @@ use std::mem::ManuallyDrop;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock, Weak};
 
 use ochart_platform::uia::{UiaAction, UiaActionRequest, UiaNode, UiaRole, UiaTree};
 use ochart_platform::{PlatformError, PlatformErrorKind};
@@ -115,6 +115,12 @@ impl UiaRuntime {
         self.destroyed.store(true, Ordering::Release);
     }
 
+    /// True once WM_NCDESTROY has marked this runtime destroyed.
+    #[cfg(test)]
+    fn is_destroyed(&self) -> bool {
+        self.destroyed.load(Ordering::Acquire)
+    }
+
     /// Returns the live window handle, or None once the window has been destroyed or hidden
     /// from the registry by WM_NCDESTROY. The destroyed flag guards against HWND reuse.
     fn hwnd(&self) -> Option<HWND> {
@@ -165,31 +171,56 @@ impl UiaRuntime {
     }
 }
 
-/// Attached bridges, keyed by window handle. WM_GETOBJECT looks up the runtime here; provider
-/// objects hold strong references so they keep working after the bridge itself is dropped.
-static REGISTRY: LazyLock<Mutex<HashMap<isize, std::sync::Weak<UiaRuntime>>>> =
+/// Per-window registry state.
+#[derive(Default)]
+struct RegistryEntry {
+    /// Runtime of the currently attached bridge, if any. WM_GETOBJECT answers only from this.
+    attached: Option<Weak<UiaRuntime>>,
+    /// Weak records of every runtime created for this HWND. They are kept until WM_NCDESTROY so
+    /// a bridge dropped or detached before the window cannot hide the destruction notification
+    /// from providers that still hold an Arc to the runtime.
+    runtimes: Vec<Weak<UiaRuntime>>,
+}
+
+/// Window registry keyed by HWND. Provider objects hold strong references to their runtime, so
+/// they keep working after the bridge itself is dropped; the weak records above let
+/// on_window_destroyed mark every such runtime destroyed.
+static REGISTRY: LazyLock<Mutex<HashMap<isize, RegistryEntry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn register_bridge(hwnd: isize, runtime: &Arc<UiaRuntime>) -> Result<(), PlatformError> {
     let mut registry = REGISTRY.lock().unwrap_or_else(PoisonError::into_inner);
-    if registry
-        .get(&hwnd)
+    let entry = registry.entry(hwnd).or_default();
+    entry.runtimes.retain(|weak| weak.strong_count() > 0);
+    if entry
+        .attached
+        .as_ref()
         .is_some_and(|weak| weak.strong_count() > 0)
     {
         return Err(PlatformError::invalid_argument(
             "a UI Automation bridge is already attached to this window",
         ));
     }
-    registry.insert(hwnd, Arc::downgrade(runtime));
+    entry.attached = Some(Arc::downgrade(runtime));
+    entry.runtimes.push(Arc::downgrade(runtime));
     Ok(())
 }
 
 fn unregister_bridge(hwnd: isize, runtime: &Arc<UiaRuntime>) {
     let mut registry = REGISTRY.lock().unwrap_or_else(PoisonError::into_inner);
-    let same_runtime = registry
-        .get(&hwnd)
+    let Some(entry) = registry.get_mut(&hwnd) else {
+        return;
+    };
+    let same_runtime = entry
+        .attached
+        .as_ref()
         .is_some_and(|weak| std::ptr::eq(weak.as_ptr(), Arc::as_ptr(runtime)));
     if same_runtime {
+        entry.attached = None;
+    }
+    // Keep live weak records for WM_NCDESTROY; drop only records whose runtime is already gone.
+    entry.runtimes.retain(|weak| weak.strong_count() > 0);
+    if entry.attached.is_none() && entry.runtimes.is_empty() {
         registry.remove(&hwnd);
     }
 }
@@ -198,8 +229,10 @@ fn lookup_runtime(hwnd: isize) -> Option<Arc<UiaRuntime>> {
     REGISTRY
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .get(&hwnd)
-        .and_then(std::sync::Weak::upgrade)
+        .get(&hwnd)?
+        .attached
+        .as_ref()?
+        .upgrade()
 }
 
 /// Called from the window procedure on WM_GETOBJECT.
@@ -238,7 +271,17 @@ pub(crate) fn on_window_destroyed(hwnd: HWND) {
         let mut registry = REGISTRY.lock().unwrap_or_else(PoisonError::into_inner);
         registry.remove(&(hwnd.0 as isize))
     };
-    if let Some(runtime) = removed.and_then(|weak| weak.upgrade()) {
+    let Some(entry) = removed else {
+        return;
+    };
+    // Mark every runtime ever created for this HWND, including runtimes whose bridge was dropped
+    // or detached before the window (providers may still hold an Arc to them).
+    let runtimes = entry
+        .runtimes
+        .into_iter()
+        .chain(entry.attached)
+        .filter_map(|weak| weak.upgrade());
+    for runtime in runtimes {
         runtime.mark_destroyed();
     }
 }
@@ -866,12 +909,17 @@ fn runtime_id_array(node_id: u64) -> *mut SAFEARRAY {
 }
 
 /// Copies a caller-supplied NUL-terminated wide string, capped at MAX_SET_VALUE_UNITS.
-fn read_pcwstr(value: PCWSTR) -> String {
+///
+/// # Safety
+///
+/// `value` must be null or point to a NUL-terminated UTF-16 string that stays valid for reads
+/// until its terminator or until `MAX_SET_VALUE_UNITS` code units have been read.
+unsafe fn read_pcwstr(value: PCWSTR) -> String {
     let mut units = Vec::new();
     if !value.is_null() {
         for index in 0..MAX_SET_VALUE_UNITS {
-            // SAFETY: the caller supplied a NUL-terminated UTF-16 string; we stop at the first
-            // NUL or at the cap, so we never read past the terminator.
+            // SAFETY: the caller guarantees a NUL-terminated UTF-16 string valid for this many
+            // code units; we stop at the first NUL or at the cap.
             let unit = unsafe { *value.as_ptr().add(index) };
             if unit == 0 {
                 break;
@@ -1407,9 +1455,12 @@ unsafe extern "system" fn value_set_value(this: *mut c_void, value: PCWSTR) -> H
         if value.is_null() {
             return E_INVALIDARG;
         }
+        // SAFETY: value was checked non-null above and the COM caller guarantees a
+        // NUL-terminated UTF-16 string valid for the duration of this SetValue call.
+        let text = unsafe { read_pcwstr(value) };
         object
             .runtime
-            .push_action(UiaActionRequest::set_value(node.id, read_pcwstr(value)));
+            .push_action(UiaActionRequest::set_value(node.id, text));
         S_OK
     })
 }
@@ -1878,28 +1929,36 @@ mod tests {
     /// Returns the static vtable behind a live COM interface pointer handed out by the test's
     /// providers. Only the first word (the vtable pointer) is read; the vtable itself is one of
     /// the static vtables in the parent module, so the returned reference is 'static.
-    fn vtbl_of<T>(pointer: *mut c_void) -> &'static T {
-        // SAFETY: every pointer passed here is a live COM interface pointer returned by our own
-        // provider objects (or a provider held alive by a reference in the test); its first word
-        // is a pointer to the matching static vtable of type T.
+    ///
+    /// # Safety
+    ///
+    /// `pointer` must be a live COM interface pointer of interface type `T` whose first word
+    /// points at a static vtable of type `T`, and the reference that keeps the interface alive must
+    /// be held by the caller for as long as the returned reference is used.
+    unsafe fn vtbl_of<T>(pointer: *mut c_void) -> &'static T {
+        // SAFETY: the caller guarantees pointer is a live interface pointer whose first word
+        // points at the matching static vtable of type T.
         unsafe { &**(pointer as *const *const T) }
     }
 
     fn add_ref(pointer: *mut c_void) -> u32 {
-        let vtbl = vtbl_of::<RawUnknownVtbl>(pointer);
+        // SAFETY: pointer is a live COM interface pointer held by this test; its first word points at a vtable whose first three entries are the IUnknown methods described by RawUnknownVtbl.
+        let vtbl = unsafe { vtbl_of::<RawUnknownVtbl>(pointer) };
         // SAFETY: pointer is a live COM interface pointer.
         unsafe { (vtbl.add_ref)(pointer) }
     }
 
     fn release(pointer: *mut c_void) -> u32 {
         assert!(!pointer.is_null(), "release of null interface");
-        let vtbl = vtbl_of::<RawUnknownVtbl>(pointer);
+        // SAFETY: pointer is a live COM interface pointer held by this test; its first word points at a vtable whose first three entries are the IUnknown methods described by RawUnknownVtbl.
+        let vtbl = unsafe { vtbl_of::<RawUnknownVtbl>(pointer) };
         // SAFETY: pointer is a live COM interface pointer whose reference is being released.
         unsafe { (vtbl.release)(pointer) }
     }
 
     fn query(pointer: *mut c_void, iid: GUID) -> Result<*mut c_void, HRESULT> {
-        let vtbl = vtbl_of::<RawUnknownVtbl>(pointer);
+        // SAFETY: pointer is a live COM interface pointer held by this test; its first word points at a vtable whose first three entries are the IUnknown methods described by RawUnknownVtbl.
+        let vtbl = unsafe { vtbl_of::<RawUnknownVtbl>(pointer) };
         let mut out: *mut c_void = ptr::null_mut();
         // SAFETY: pointer is a live COM interface pointer; iid and out are valid for the call.
         let hr = unsafe { (vtbl.query_interface)(pointer, &iid, &mut out) };
@@ -1916,7 +1975,8 @@ mod tests {
     }
 
     fn get_property(provider: *mut c_void, property: UIA_PROPERTY_ID) -> VARIANT {
-        let vtbl = vtbl_of::<IRawElementProviderSimple_Vtbl>(provider);
+        // SAFETY: provider is a live IRawElementProviderSimple_Vtbl interface pointer held by this test (not yet released); its first word points at that interface's static vtable.
+        let vtbl = unsafe { vtbl_of::<IRawElementProviderSimple_Vtbl>(provider) };
         let mut variant = VARIANT::default();
         // SAFETY: provider is live; variant is a valid out pointer.
         let hr = unsafe { (vtbl.GetPropertyValue)(provider, property, &mut variant) };
@@ -1925,7 +1985,8 @@ mod tests {
     }
 
     fn get_pattern(provider: *mut c_void, pattern: UIA_PATTERN_ID) -> *mut c_void {
-        let vtbl = vtbl_of::<IRawElementProviderSimple_Vtbl>(provider);
+        // SAFETY: provider is a live IRawElementProviderSimple_Vtbl interface pointer held by this test (not yet released); its first word points at that interface's static vtable.
+        let vtbl = unsafe { vtbl_of::<IRawElementProviderSimple_Vtbl>(provider) };
         let mut out: *mut c_void = ptr::null_mut();
         // SAFETY: provider is live; out is a valid out pointer.
         let hr = unsafe { (vtbl.GetPatternProvider)(provider, pattern, &mut out) };
@@ -2111,7 +2172,8 @@ mod tests {
         assert!(unsafe { ClientToScreen(fixture.hwnd(), &mut screen_origin) }.as_bool());
         assert_eq!(bounds[0], f64::from(screen_origin.x));
         assert_eq!(bounds[1], f64::from(screen_origin.y));
-        let simple = vtbl_of::<IRawElementProviderSimple_Vtbl>(root);
+        // SAFETY: root is a live IRawElementProviderSimple_Vtbl interface pointer held by this test (not yet released); its first word points at that interface's static vtable.
+        let simple = unsafe { vtbl_of::<IRawElementProviderSimple_Vtbl>(root) };
         let mut options = ProviderOptions::default();
         assert_eq!(
             // SAFETY: root is live; options is a valid out pointer.
@@ -2193,7 +2255,8 @@ mod tests {
         // BoundingRectangle also works through the Fragment interface.
         let fragment =
             query(save, <IRawElementProviderFragment as Interface>::IID).expect("fragment");
-        let fragment_vtbl = vtbl_of::<IRawElementProviderFragment_Vtbl>(fragment);
+        // SAFETY: fragment is a live IRawElementProviderFragment_Vtbl interface pointer held by this test (not yet released); its first word points at that interface's static vtable.
+        let fragment_vtbl = unsafe { vtbl_of::<IRawElementProviderFragment_Vtbl>(fragment) };
         let mut fragment_rect = WinUiaRect::default();
         assert_eq!(
             // SAFETY: fragment is live; fragment_rect is a valid out pointer.
@@ -2342,7 +2405,8 @@ mod tests {
         assert!(!invoke.is_null());
         let queried = query(save, <IInvokeProvider as Interface>::IID).expect("invoke interface");
         assert!(!queried.is_null());
-        let invoke_vtbl = vtbl_of::<IInvokeProvider_Vtbl>(invoke);
+        // SAFETY: invoke is a live IInvokeProvider_Vtbl interface pointer held by this test (not yet released); its first word points at that interface's static vtable.
+        let invoke_vtbl = unsafe { vtbl_of::<IInvokeProvider_Vtbl>(invoke) };
         // SAFETY: invoke is a live IInvokeProvider pointer.
         assert_eq!(unsafe { (invoke_vtbl.Invoke)(invoke) }, S_OK);
         assert_eq!(release(invoke), 0);
@@ -2359,7 +2423,8 @@ mod tests {
         let disabled = provider(&fixture, DISABLED);
         let invoke = get_pattern(disabled, UIA_InvokePatternId);
         assert!(!invoke.is_null());
-        let invoke_vtbl = vtbl_of::<IInvokeProvider_Vtbl>(invoke);
+        // SAFETY: invoke is a live IInvokeProvider_Vtbl interface pointer held by this test (not yet released); its first word points at that interface's static vtable.
+        let invoke_vtbl = unsafe { vtbl_of::<IInvokeProvider_Vtbl>(invoke) };
         assert_eq!(
             // SAFETY: invoke is a live IInvokeProvider pointer.
             unsafe { (invoke_vtbl.Invoke)(invoke) },
@@ -2385,7 +2450,8 @@ mod tests {
         let mut tree = sample_tree();
         tree.nodes[1].actions.clear();
         fixture.set(UiaTree::with_focused(tree.nodes, Some(SAVE)).expect("valid"));
-        let invoke_vtbl = vtbl_of::<IInvokeProvider_Vtbl>(invoke);
+        // SAFETY: invoke is a live IInvokeProvider_Vtbl interface pointer held by this test (not yet released); its first word points at that interface's static vtable.
+        let invoke_vtbl = unsafe { vtbl_of::<IInvokeProvider_Vtbl>(invoke) };
         assert_eq!(
             // SAFETY: invoke is a live IInvokeProvider pointer.
             unsafe { (invoke_vtbl.Invoke)(invoke) },
@@ -2404,7 +2470,8 @@ mod tests {
         let symbol = provider(&fixture, SYMBOL);
         let value = get_pattern(symbol, UIA_ValuePatternId);
         assert!(!value.is_null());
-        let value_vtbl = vtbl_of::<IValueProvider_Vtbl>(value);
+        // SAFETY: value is a live IValueProvider_Vtbl interface pointer held by this test (not yet released); its first word points at that interface's static vtable.
+        let value_vtbl = unsafe { vtbl_of::<IValueProvider_Vtbl>(value) };
 
         let mut text: *mut c_void = ptr::null_mut();
         // SAFETY: value is live; text is a valid out pointer for a BSTR.
@@ -2462,7 +2529,8 @@ mod tests {
         let locked = provider(&fixture, LOCKED);
         let value = get_pattern(locked, UIA_ValuePatternId);
         assert!(!value.is_null());
-        let value_vtbl = vtbl_of::<IValueProvider_Vtbl>(value);
+        // SAFETY: value is a live IValueProvider_Vtbl interface pointer held by this test (not yet released); its first word points at that interface's static vtable.
+        let value_vtbl = unsafe { vtbl_of::<IValueProvider_Vtbl>(value) };
         let mut read_only = BOOL(0);
         assert_eq!(
             // SAFETY: value is live; read_only is a valid out pointer.
@@ -2486,7 +2554,8 @@ mod tests {
         let symbol = provider(&fixture, SYMBOL);
         let value = get_pattern(symbol, UIA_ValuePatternId);
         assert!(!value.is_null());
-        let value_vtbl = vtbl_of::<IValueProvider_Vtbl>(value);
+        // SAFETY: value is a live IValueProvider_Vtbl interface pointer held by this test (not yet released); its first word points at that interface's static vtable.
+        let value_vtbl = unsafe { vtbl_of::<IValueProvider_Vtbl>(value) };
         assert_eq!(
             // SAFETY: value is live; target is a valid NUL-terminated UTF-16 string.
             unsafe { (value_vtbl.SetValue)(value, PCWSTR(target.as_ptr())) },
@@ -2514,7 +2583,8 @@ mod tests {
         let grid = provider(&fixture, GRID);
         let toggle = get_pattern(grid, UIA_TogglePatternId);
         assert!(!toggle.is_null());
-        let toggle_vtbl = vtbl_of::<IToggleProvider_Vtbl>(toggle);
+        // SAFETY: toggle is a live IToggleProvider_Vtbl interface pointer held by this test (not yet released); its first word points at that interface's static vtable.
+        let toggle_vtbl = unsafe { vtbl_of::<IToggleProvider_Vtbl>(toggle) };
         let mut state = ToggleState_Off;
         assert_eq!(
             // SAFETY: toggle is live; state is a valid out pointer.
@@ -2541,7 +2611,8 @@ mod tests {
             ToggleState_Off.0
         );
         let toggle = get_pattern(grid, UIA_TogglePatternId);
-        let toggle_vtbl = vtbl_of::<IToggleProvider_Vtbl>(toggle);
+        // SAFETY: toggle is a live IToggleProvider_Vtbl interface pointer held by this test (not yet released); its first word points at that interface's static vtable.
+        let toggle_vtbl = unsafe { vtbl_of::<IToggleProvider_Vtbl>(toggle) };
         let mut state = ToggleState_On;
         assert_eq!(
             // SAFETY: toggle is live; state is a valid out pointer.
@@ -2566,7 +2637,8 @@ mod tests {
         let row = provider(&fixture, ROW_A);
         let select = get_pattern(row, UIA_SelectionItemPatternId);
         assert!(!select.is_null());
-        let select_vtbl = vtbl_of::<ISelectionItemProvider_Vtbl>(select);
+        // SAFETY: select is a live ISelectionItemProvider_Vtbl interface pointer held by this test (not yet released); its first word points at that interface's static vtable.
+        let select_vtbl = unsafe { vtbl_of::<ISelectionItemProvider_Vtbl>(select) };
         let mut selected = BOOL(0);
         assert_eq!(
             // SAFETY: select is live; selected is a valid out pointer.
@@ -2610,7 +2682,8 @@ mod tests {
         let tab = provider(&fixture, TAB_B);
         let select = get_pattern(tab, UIA_SelectionItemPatternId);
         assert!(!select.is_null());
-        let select_vtbl = vtbl_of::<ISelectionItemProvider_Vtbl>(select);
+        // SAFETY: select is a live ISelectionItemProvider_Vtbl interface pointer held by this test (not yet released); its first word points at that interface's static vtable.
+        let select_vtbl = unsafe { vtbl_of::<ISelectionItemProvider_Vtbl>(select) };
         let mut selected = BOOL(1);
         assert_eq!(
             // SAFETY: select is live; selected is a valid out pointer.
@@ -2644,7 +2717,8 @@ mod tests {
         let root = provider(&fixture, ROOT);
         let fragment =
             query(root, <IRawElementProviderFragment as Interface>::IID).expect("fragment");
-        let fragment_vtbl = vtbl_of::<IRawElementProviderFragment_Vtbl>(fragment);
+        // SAFETY: fragment is a live IRawElementProviderFragment_Vtbl interface pointer held by this test (not yet released); its first word points at that interface's static vtable.
+        let fragment_vtbl = unsafe { vtbl_of::<IRawElementProviderFragment_Vtbl>(fragment) };
 
         let mut child: *mut c_void = ptr::null_mut();
         assert_eq!(
@@ -2666,7 +2740,8 @@ mod tests {
         let root = provider(&fixture, ROOT);
         let fragment =
             query(root, <IRawElementProviderFragment as Interface>::IID).expect("fragment");
-        let fragment_vtbl = vtbl_of::<IRawElementProviderFragment_Vtbl>(fragment);
+        // SAFETY: fragment is a live IRawElementProviderFragment_Vtbl interface pointer held by this test (not yet released); its first word points at that interface's static vtable.
+        let fragment_vtbl = unsafe { vtbl_of::<IRawElementProviderFragment_Vtbl>(fragment) };
 
         // Sibling walk: Save -> Symbol -> Save; first child has no previous sibling.
         let mut save: *mut c_void = ptr::null_mut();
@@ -2676,7 +2751,8 @@ mod tests {
             S_OK
         );
         assert_eq!(read_name(save), "Save");
-        let save_vtbl = vtbl_of::<IRawElementProviderFragment_Vtbl>(save);
+        // SAFETY: save is a live IRawElementProviderFragment_Vtbl interface pointer held by this test (not yet released); its first word points at that interface's static vtable.
+        let save_vtbl = unsafe { vtbl_of::<IRawElementProviderFragment_Vtbl>(save) };
         let mut next: *mut c_void = ptr::null_mut();
         assert_eq!(
             // SAFETY: save is live; next is a valid out pointer.
@@ -2684,7 +2760,8 @@ mod tests {
             S_OK
         );
         assert_eq!(read_name(next), "Symbol");
-        let next_vtbl = vtbl_of::<IRawElementProviderFragment_Vtbl>(next);
+        // SAFETY: next is a live IRawElementProviderFragment_Vtbl interface pointer held by this test (not yet released); its first word points at that interface's static vtable.
+        let next_vtbl = unsafe { vtbl_of::<IRawElementProviderFragment_Vtbl>(next) };
         let mut back: *mut c_void = ptr::null_mut();
         assert_eq!(
             // SAFETY: next is live; back is a valid out pointer.
@@ -2763,7 +2840,8 @@ mod tests {
         // FragmentRoot root interface: GetFocus and ElementProviderFromPoint.
         let fragment_root = query(root, <IRawElementProviderFragmentRoot as Interface>::IID)
             .expect("fragment root interface");
-        let root_vtbl = vtbl_of::<IRawElementProviderFragmentRoot_Vtbl>(fragment_root);
+        // SAFETY: fragment_root is a live IRawElementProviderFragmentRoot_Vtbl interface pointer held by this test (not yet released); its first word points at that interface's static vtable.
+        let root_vtbl = unsafe { vtbl_of::<IRawElementProviderFragmentRoot_Vtbl>(fragment_root) };
         let mut focused: *mut c_void = ptr::null_mut();
         assert_eq!(
             // SAFETY: fragment_root is live; focused is a valid out pointer.
@@ -2838,14 +2916,16 @@ mod tests {
             vec![UiaActionRequest::focus(SAVE)]
         );
         let disabled = create_provider(fixture.runtime(), DISABLED, FRAGMENT_HEAD);
-        let disabled_vtbl = vtbl_of::<IRawElementProviderFragment_Vtbl>(disabled);
+        // SAFETY: disabled is a live IRawElementProviderFragment_Vtbl interface pointer held by this test (not yet released); its first word points at that interface's static vtable.
+        let disabled_vtbl = unsafe { vtbl_of::<IRawElementProviderFragment_Vtbl>(disabled) };
         assert_eq!(
             // SAFETY: disabled is live.
             unsafe { (disabled_vtbl.SetFocus)(disabled) },
             uia_hresult(UIA_E_ELEMENTNOTENABLED)
         );
         let label = create_provider(fixture.runtime(), LABEL, FRAGMENT_HEAD);
-        let label_vtbl = vtbl_of::<IRawElementProviderFragment_Vtbl>(label);
+        // SAFETY: label is a live IRawElementProviderFragment_Vtbl interface pointer held by this test (not yet released); its first word points at that interface's static vtable.
+        let label_vtbl = unsafe { vtbl_of::<IRawElementProviderFragment_Vtbl>(label) };
         assert_eq!(
             // SAFETY: label is live.
             unsafe { (label_vtbl.SetFocus)(label) },
@@ -2871,7 +2951,8 @@ mod tests {
         let save = provider(&fixture, SAVE);
         let fragment =
             query(save, <IRawElementProviderFragment as Interface>::IID).expect("fragment");
-        let fragment_vtbl = vtbl_of::<IRawElementProviderFragment_Vtbl>(fragment);
+        // SAFETY: fragment is a live IRawElementProviderFragment_Vtbl interface pointer held by this test (not yet released); its first word points at that interface's static vtable.
+        let fragment_vtbl = unsafe { vtbl_of::<IRawElementProviderFragment_Vtbl>(fragment) };
         let read_runtime_id = || {
             let mut array: *mut SAFEARRAY = ptr::null_mut();
             assert_eq!(
@@ -2947,7 +3028,8 @@ mod tests {
         let root = provider(&fixture, ROOT);
         let fragment_root = query(root, <IRawElementProviderFragmentRoot as Interface>::IID)
             .expect("fragment root");
-        let root_vtbl = vtbl_of::<IRawElementProviderFragmentRoot_Vtbl>(fragment_root);
+        // SAFETY: fragment_root is a live IRawElementProviderFragmentRoot_Vtbl interface pointer held by this test (not yet released); its first word points at that interface's static vtable.
+        let root_vtbl = unsafe { vtbl_of::<IRawElementProviderFragmentRoot_Vtbl>(fragment_root) };
         let mut focused: *mut c_void = ptr::null_mut();
         assert_eq!(
             // SAFETY: fragment_root is live; focused is a valid out pointer.
@@ -2972,7 +3054,8 @@ mod tests {
         tree.nodes.retain(|node| node.id != ROW_B);
         fixture.set(UiaTree::with_focused(tree.nodes, Some(SAVE)).expect("valid"));
 
-        let simple = vtbl_of::<IRawElementProviderSimple_Vtbl>(row);
+        // SAFETY: row is a live IRawElementProviderSimple_Vtbl interface pointer held by this test (not yet released); its first word points at that interface's static vtable.
+        let simple = unsafe { vtbl_of::<IRawElementProviderSimple_Vtbl>(row) };
         let mut variant = VARIANT::default();
         assert_eq!(
             // SAFETY: row is a live provider object; variant is a valid out pointer.
@@ -2997,7 +3080,8 @@ mod tests {
             query(row, <ISelectionItemProvider as Interface>::IID),
             Err(E_NOINTERFACE)
         );
-        let select_vtbl = vtbl_of::<ISelectionItemProvider_Vtbl>(select);
+        // SAFETY: select is a live ISelectionItemProvider_Vtbl interface pointer held by this test (not yet released); its first word points at that interface's static vtable.
+        let select_vtbl = unsafe { vtbl_of::<ISelectionItemProvider_Vtbl>(select) };
         assert_eq!(
             // SAFETY: select remains a live provider object while row holds a reference.
             unsafe { (select_vtbl.Select)(select) },
@@ -3019,7 +3103,8 @@ mod tests {
             .expect("save node");
         node.enabled = false;
         fixture.set(UiaTree::with_focused(tree.nodes, Some(SAVE)).expect("valid"));
-        let invoke_vtbl = vtbl_of::<IInvokeProvider_Vtbl>(invoke);
+        // SAFETY: invoke is a live IInvokeProvider_Vtbl interface pointer held by this test (not yet released); its first word points at that interface's static vtable.
+        let invoke_vtbl = unsafe { vtbl_of::<IInvokeProvider_Vtbl>(invoke) };
         assert_eq!(
             // SAFETY: invoke is live.
             unsafe { (invoke_vtbl.Invoke)(invoke) },
@@ -3050,7 +3135,8 @@ mod tests {
         assert_eq!(query(provider, bogus), Err(E_NOINTERFACE));
 
         // QueryInterface with a null out pointer returns E_POINTER.
-        let vtbl = vtbl_of::<IRawElementProviderSimple_Vtbl>(provider);
+        // SAFETY: provider is a live IRawElementProviderSimple_Vtbl interface pointer held by this test (not yet released); its first word points at that interface's static vtable.
+        let vtbl = unsafe { vtbl_of::<IRawElementProviderSimple_Vtbl>(provider) };
         assert_eq!(
             // SAFETY: provider is live; a null out pointer is explicitly rejected.
             unsafe {
@@ -3180,7 +3266,8 @@ mod tests {
         );
 
         // ProviderOptions is static provider metadata and keeps answering.
-        let simple = vtbl_of::<IRawElementProviderSimple_Vtbl>(save);
+        // SAFETY: save is a live IRawElementProviderSimple_Vtbl interface pointer held by this test (not yet released); its first word points at that interface's static vtable.
+        let simple = unsafe { vtbl_of::<IRawElementProviderSimple_Vtbl>(save) };
         let mut options = ProviderOptions::default();
         // SAFETY: save is a live provider object held by this test's reference; options is a valid out pointer.
         assert_eq!(
@@ -3212,7 +3299,8 @@ mod tests {
         assert!(host.is_null());
 
         // Every fragment data call reports UIA_E_ELEMENTNOTAVAILABLE too.
-        let fragment_vtbl = vtbl_of::<IRawElementProviderFragment_Vtbl>(fragment);
+        // SAFETY: fragment is a live IRawElementProviderFragment_Vtbl interface pointer held by this test (not yet released); its first word points at that interface's static vtable.
+        let fragment_vtbl = unsafe { vtbl_of::<IRawElementProviderFragment_Vtbl>(fragment) };
         let mut child: *mut c_void = ptr::null_mut();
         // SAFETY: fragment is a live interface pointer held by this test; child is a valid out pointer.
         assert_eq!(
@@ -3254,7 +3342,8 @@ mod tests {
         assert!(root.is_null());
 
         // A pattern interface obtained before destruction also reports the element as gone.
-        let invoke_vtbl = vtbl_of::<IInvokeProvider_Vtbl>(invoke);
+        // SAFETY: invoke is a live IInvokeProvider_Vtbl interface pointer held by this test (not yet released); its first word points at that interface's static vtable.
+        let invoke_vtbl = unsafe { vtbl_of::<IInvokeProvider_Vtbl>(invoke) };
         // SAFETY: invoke is a live IInvokeProvider pointer held by this test.
         assert_eq!(
             unsafe { (invoke_vtbl.Invoke)(invoke) },
@@ -3268,12 +3357,105 @@ mod tests {
     }
 
     #[test]
+    fn providers_outliving_a_dropped_bridge_observe_window_destruction() {
+        let fixture = Fixture::new("UIA outlive test", sample_tree());
+        let runtime = Arc::clone(fixture.runtime());
+        let save = provider(&fixture, SAVE);
+        let handle = fixture.window.raw_handle();
+        let Fixture {
+            bridge,
+            window,
+            _window_guard,
+        } = fixture;
+
+        // Dropping the bridge stops WM_GETOBJECT answers, but the provider keeps its own Arc to
+        // the runtime and still works while the window lives.
+        drop(bridge);
+        assert!(
+            handle_wm_getobject(
+                HWND(handle as *mut c_void),
+                WPARAM(0),
+                LPARAM(UiaRootObjectId as isize)
+            )
+            .is_none()
+        );
+        assert!(!runtime.is_destroyed());
+        assert_eq!(read_name(save), "Save");
+
+        // WM_NCDESTROY must still find and mark the runtime destroyed even though the bridge was
+        // dropped before the window.
+        drop(window);
+        assert!(
+            runtime.is_destroyed(),
+            "WM_NCDESTROY marks runtimes whose bridge was already dropped"
+        );
+        assert!(runtime.hwnd().is_none());
+
+        // SAFETY: save is a live IRawElementProviderSimple interface pointer held by this test; its first word points at that interface's static vtable.
+        let simple = unsafe { vtbl_of::<IRawElementProviderSimple_Vtbl>(save) };
+        let mut variant = VARIANT::default();
+        // SAFETY: save is a live provider object held by this test; variant is a valid out pointer.
+        assert_eq!(
+            unsafe { (simple.GetPropertyValue)(save, UIA_NamePropertyId, &mut variant) },
+            uia_hresult(UIA_E_ELEMENTNOTAVAILABLE)
+        );
+        assert_eq!(
+            query(save, <IInvokeProvider as Interface>::IID),
+            Err(E_NOINTERFACE)
+        );
+        assert_eq!(release(save), 0);
+        // The weak registry records are gone after WM_NCDESTROY; dropping the last Arc is clean.
+        drop(runtime);
+    }
+
+    #[test]
+    fn destroyed_runtime_rejects_a_reused_window_handle() {
+        let _window_guard = crate::tests::window_test_lock();
+        let window =
+            WindowsWindow::create(&WindowOptions::popup("UIA reused handle test", 320, 200))
+                .expect("window is created");
+        // Simulate a provider from an older destroyed window whose HWND value now belongs to
+        // this live window: the destroyed flag must win over IsWindow.
+        let runtime = Arc::new(UiaRuntime::new(window.raw_handle()));
+        runtime.mark_destroyed();
+        let hwnd = HWND(window.raw_handle() as *mut c_void);
+        // SAFETY: IsWindow accepts any handle value; hwnd belongs to the live test window.
+        assert!(unsafe { IsWindow(Some(hwnd)) }.as_bool());
+        assert!(runtime.is_destroyed());
+        assert!(runtime.hwnd().is_none());
+
+        let save = create_provider(&runtime, SAVE, SIMPLE_HEAD);
+        // SAFETY: save is a live IRawElementProviderSimple interface pointer held by this test; its first word points at that interface's static vtable.
+        let simple = unsafe { vtbl_of::<IRawElementProviderSimple_Vtbl>(save) };
+        let mut variant = VARIANT::default();
+        // SAFETY: save is a live provider object; variant is a valid out pointer.
+        assert_eq!(
+            unsafe { (simple.GetPropertyValue)(save, UIA_NamePropertyId, &mut variant) },
+            uia_hresult(UIA_E_ELEMENTNOTAVAILABLE)
+        );
+        assert_eq!(
+            query(save, <IInvokeProvider as Interface>::IID),
+            Err(E_NOINTERFACE)
+        );
+        // ProviderOptions keeps answering for a destroyed runtime.
+        let mut options = ProviderOptions::default();
+        // SAFETY: save is a live provider object; options is a valid out pointer.
+        assert_eq!(
+            unsafe { (simple.ProviderOptions)(save, &mut options) },
+            S_OK
+        );
+        assert_eq!(options, ProviderOptions_ServerSideProvider);
+        assert_eq!(release(save), 0);
+    }
+
+    #[test]
     fn element_provider_from_point_falls_back_to_root_for_invalid_coordinates() {
         let fixture = Fixture::new("UIA point test", sample_tree());
         let root = provider(&fixture, ROOT);
         let fragment_root = query(root, <IRawElementProviderFragmentRoot as Interface>::IID)
             .expect("fragment root interface");
-        let root_vtbl = vtbl_of::<IRawElementProviderFragmentRoot_Vtbl>(fragment_root);
+        // SAFETY: fragment_root is a live IRawElementProviderFragmentRoot_Vtbl interface pointer held by this test (not yet released); its first word points at that interface's static vtable.
+        let root_vtbl = unsafe { vtbl_of::<IRawElementProviderFragmentRoot_Vtbl>(fragment_root) };
 
         // Non-finite coordinates and values outside the i32 range must return the root provider
         // without being cast or passed to ScreenToClient.
