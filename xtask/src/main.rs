@@ -8,13 +8,18 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+mod bench;
 mod boundary;
+#[path = "../../fixtures/generator/mod.rs"]
+mod fixture_gen;
+mod fixtures;
 
 fn main() -> ExitCode {
     let mut args = env::args().skip(1);
     let command = args.next().unwrap_or_else(|| "help".to_owned());
+    let rest: Vec<String> = args.collect();
     let root = workspace_root();
-    match run(&command, &root) {
+    match run(&command, &rest, &root) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("xtask error: {error}");
@@ -30,7 +35,7 @@ fn workspace_root() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn run(command: &str, root: &Path) -> Result<(), String> {
+fn run(command: &str, args: &[String], root: &Path) -> Result<(), String> {
     match command {
         "check" => check(root),
         "build" => run_tool(
@@ -42,20 +47,17 @@ fn run(command: &str, root: &Path) -> Result<(), String> {
             println!("xtask test-ui: placeholder - headless UI tests arrive in M1");
             Ok(())
         }
-        "bench" => run_tool(
-            root,
-            "cargo",
-            &["test", "--workspace", "--release", "--locked"],
-        ),
+        "fixtures" => fixtures::run(root, args),
+        "bench" => bench::run(root, args),
         "package" => {
             println!("xtask package: placeholder - installer and portable zip arrive in M8");
             Ok(())
         }
         "verify" => {
             check(root)?;
-            run("build", root)?;
-            run("test-ui", root)?;
-            run("package", root)
+            run("build", &[], root)?;
+            run("test-ui", &[], root)?;
+            run("package", &[], root)
         }
         "help" | "-h" | "--help" => {
             print_help();
@@ -130,7 +132,8 @@ Commands:
   check     fmt, clippy -D warnings, tests, cargo metadata + source boundary check, cargo deny, gitleaks
   build     release build of the workspace
   test-ui   headless UI/engine snapshot tests (M1 placeholder)
-  bench     release-mode workspace tests (M0 skeleton)
+  fixtures  write deterministic synthetic fixtures (committed 1k; gitignored 10k/100k/1M) or verify with --check
+  bench     build and run the release benchmark harness on deterministic fixtures (bench/out/report.md, .json)
   package   release package, installer and portable zip (M8 placeholder)
   verify    check + build + test-ui + package
   help      show this help"
