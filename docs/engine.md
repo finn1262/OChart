@@ -156,11 +156,13 @@ Every pane is split internally like this:
 
 - `main_plot`: full pane height when the pane has no own-pane studies; 65% with one own-pane
   study group; 55% with two or more groups (remaining height split equally).
-- An **own-pane group** is the set of `OwnPane` plots sharing a `study_id`, in order of first
-  appearance. Each group gets its own automatically fitted linear `PriceScale` (computed from
-  its visible values; histogram/area groups include the zero baseline) and shares the pane's
+- An **own-pane group** is the set of visible `OwnPane` plots sharing a `study_id`, in order of
+  first appearance. Each group gets its own automatically fitted linear `PriceScale` (computed
+  from its visible values; histogram/area groups include the zero baseline) and shares the pane's
   time scale. A study title (`study_id`) is drawn in the top-left corner of its sub-plot and its
-  price axis column gets the same tick treatment as the main scale (up to 4 ticks).
+  price axis column gets the same tick treatment as the main scale (up to 4 ticks). Hiding every
+  own-pane plot of a study releases its sub-pane immediately and the main plot regains the
+  height (`PaneModel::own_pane_study_ids` lists only visible own-pane plots).
 - `price_axis` is the right column (`area.right - axis_width .. area.right`) of the main plot.
 - `time_axis` is only attached to the bottom-most pane; it spans the plot columns.
 
@@ -269,12 +271,20 @@ used finite).
   `time` (UTC ms), `x` and `label`. The granularity is the smallest of
   `Second(1,5,15,30)`, `Minute(1,5,15,30)`, `Hour(1,2,4,6,12)`, `Day`, `Week`, `Month(1,3)`,
   `Year(1,2,5,10)` whose nominal duration is at least `max(bar_step, 48 px / bar_width * bar_step)`.
-  A tick is emitted on visible bars whose **local wall-clock time in `tz`** sits on that
-  granularity's boundary (`"is_boundary"`): for example hourly bars on a New York view place day
-  ticks at 05:00 UTC in winter and 04:00 UTC during EDT. Labels: `HH:MM:SS` for seconds,
+  Ticks do not require a bar to open exactly on a local boundary. Each local wall-clock reading
+  is mapped to a bucket ordinal (`TimeGranularity::bucket_index`: calendar day/week/month/year
+  or clock second/minute/hour in `tz`), and a tick is emitted on the first visible bar whose
+  local time enters a new bucket compared with the previous bar (or one bar interval earlier for
+  the first slot). This works for any display timezone offset, including half-hour offsets and
+  DST shifts, and for bars opened at 00:00 UTC viewed in New York: daily bars get local-date
+  labels, weekly buckets tick on the first bar whose local open is Monday, hourly bars in Tokyo
+  or Kolkata tick on the bars entering each 6-hour local bucket, and intraday data with gaps
+  across local days labels the first tick of the new day with a date prefix
+  (`Mar 10 09:30`), replacing an adjacent last tick when needed. Labels: `HH:MM:SS` for seconds,
   `HH:MM` for minutes/hours, `%b %d` for days/weeks, `%b` (or `%b %Y` when the visible span is at
   least 300 days) for months and `%Y` for years. Ticks closer than 36 px to the previous tick
-  are skipped as a safety net. `TimeGranularity` is public and unit tested directly.
+  are skipped as a safety net. `TimeGranularity` is public and unit tested directly (including
+  `is_boundary`, which guards invalid hand-built months).
 
 ### 5.4 Civil time and bundled timezones (`ochart-core::civil`)
 
@@ -310,8 +320,9 @@ mutate data.
 
 - `format_price(value, decimals)`: fixed decimals, comma grouping, half-to-even rounding, no
   negative zero, em dash `—` for non-finite values.
-- `decimals_for_range(low, high)`: range ≥ 100 → 2, ≥ 10 → 3, ≥ 1 → 4, ≥ 0.1 → 5, ≥ 0.01 → 6,
-  ≥ 0.001 → 7, positive smaller → 8; zero/non-finite range → 2.
+- `decimals_for_range(low, high)`: range `|high - low|` ≥ 100 → 2, ≥ 10 → 3, ≥ 1 → 4,
+  ≥ 0.1 → 5, ≥ 0.01 → 6, ≥ 0.001 → 7, positive smaller → 8; reversed bounds are ordered
+  automatically, and a zero or non-finite range falls back to 2.
 - `decimals_for_step(step)`: minimal decimals that print the step exactly (up to 10).
 - `format_volume(value)`: two decimals with `K/M/B/T` suffix at 1e3/1e6/1e9/1e12.
 - `format_time_short(utc_ms, tz)` (`HH:MM`), `format_time_long(utc_ms, tz)` (`YYYY-MM-DD
@@ -338,10 +349,12 @@ Paint order:
    rule, own-pane sub-plots (background, horizontal grid, plots, study title, up-to-4 axis
    labels, axis rule) and the pane separator.
 5. Time axis: top rule, divider, tick marks and centered labels (`HH:MM` etc. formatted in the
-   display timezone). Labels within 24 px of a plot edge keep only their tick mark so centered
-   text never overlaps its neighbour.
+   display timezone). Ticks come from the bottom-most pane that has bars, so an empty bottom pane
+   does not blank the shared axis while upper panes show data. Labels within 24 px of a plot edge
+   keep only their tick mark so centered text never overlaps its neighbour.
 6. Drawings of the primary pane (bodies clipped to the main plot) and the selected drawing's
-   8x8 handles (drawn unclipped when within 8 px of the plot), then the pending creation preview.
+   8x8 handles (drawn unclipped when within 8 px of the plot), then the pending creation preview
+   on top of existing drawings.
 7. Crosshair: 4-3 dashed vertical/horizontal lines snapped to the bar centre and price, a price
    tag on the pane's axis column and a time tag (`YYYY-MM-DD HH:MM` for intraday bars,
    `YYYY-MM-DD` otherwise) on the shared time axis.
@@ -486,8 +499,11 @@ Shared drawing behaviour:
   when magnet is on; free conversion otherwise), `constrain_angle(origin, target, 45.0)`.
 - Selection rendering: the selected drawing's stroke (or rectangle/fib outline) uses
   `theme.selection`, and 8x8 handles (fill `theme.handle_fill`, border `theme.selection`) are
-  drawn at its anchors when it is visible and unlocked. Locked drawings render normally with
-  their own colour and cannot be hit-tested or modified. Hidden drawings are skipped entirely.
+  drawn at its anchors when it is visible and unlocked. Unselected locked drawings render with
+  their own colour. A drawing that is locked while still selected keeps its selection colour
+  but loses its handles; locking keeps the selection, and locked drawings cannot be hit-tested
+  or modified. Hiding the selected drawing clears the selection. Hidden drawings are skipped
+  entirely.
 - `Chart` drawing API: `create_drawing(tool, anchors) -> Option<DrawingId>`,
   `add_drawing(Drawing) -> Option<DrawingId>` (validates, assigns a fresh id),
   `restore_drawings(Vec<Drawing>)`, `snapshot_drawings() -> Vec<Drawing>`, `delete_drawing(id)
@@ -521,9 +537,11 @@ Shared drawing behaviour:
   - `new(total)` (1 bar per second at 1x, all bars available), `with_timing(total,
     base_interval_ms)` (intervals below 1 ms clamp to 1 ms), `with_availability(total,
     available, base_interval_ms)`.
-  - `play(now)` anchors a timing segment at the current cursor. Calling `play` while playing is
-    a no-op; calling `play` at the end is a no-op and leaves the scheduler paused. If the cursor
-    has already caught up with `available < total`, playback starts in `buffering` state.
+  - `play(now)` anchors a timing segment at the current cursor. Calling `play` while already
+    playing is a true no-op: it returns immediately without touching `playing`, `buffering`, the
+    cursor or the anchor (so a later `advance` still counts bars from the original anchor).
+    Calling `play` at the end is a no-op and leaves the scheduler paused. If the cursor has
+    caught up with `available < total`, playback starts in `buffering` state.
   - `advance(now) -> usize` computes
     `target = anchor_revealed + floor((now - anchor_ms) * speed / base_interval_ms)` capped at
     `min(available, total)` and returns the number of newly revealed bars. The anchor is kept
@@ -537,10 +555,15 @@ Shared drawing behaviour:
     `set_speed(speed, now)` first reveals anything due under the old speed up to `now`, then
     anchors the new speed at `now`.
   - `step(now)` reveals at most one bar regardless of play state (returns `bool`) and
-    re-anchors the timer at `now`; `seek(revealed, now)` jumps (clamped to available/ total,
-    entering `buffering` when seeking past loaded bars while more exist); `reset()` returns to
-    zero revealed and paused; `set_total(total, now)` and `set_available(available, now)` update
-    the bounds and re-anchor at `now`.
+    re-anchors the timer at `now`. `seek(revealed, now)` jumps (clamped to available/total): while
+    playing, reaching or passing the loaded edge (`revealed >= available < total`) sets
+    `buffering` immediately, before the next timing interval elapses, and seeking back below
+    `available` clears it; while paused, `buffering` stays false until `play` is called.
+    `reset()` returns to zero revealed and paused. `set_available(available, now)` updates the
+    loaded count. `set_total(total, now)` updates the series length: if the series was fully
+    loaded before the update (`available == total`), `available` mirrors the new `total`
+    (appended bars are treated as loaded); if only part was available, `available` is kept and
+    clamped to the new `total`. Both re-anchor at `now`.
   - Accessors: `revealed()`, `total()`, `available()`, `playing()`, `buffering()`, `speed()`,
     `base_interval_ms()`, `cursor()`, `view(&bars)`.
 
@@ -637,17 +660,22 @@ budget for 100k bars because items are emitted only for the visible index range 
 
 Unit tests (all in-crate, deterministic, no network or OS services):
 
-- `ochart-core`: 31 unit tests — 13 pre-existing bar/series/timeframe tests plus 12 civil-time tests (calendar round-trips across eras, leap years, weekdays,
-  negative epoch milliseconds, pattern tokens, exact New York/London/Berlin/Sydney DST
-  transitions, Asian offsets, all bundled zones parse, malformed TZif errors, far-future POSIX
-  footer rules at year 2400, extreme instants) and 6 format tests; 2 doctests.
-- `ochart-replay`: 16 tests including 10,000-bar determinism across all five speeds, two tick
+- `ochart-core`: 32 unit tests - 13 pre-existing bar/series/timeframe tests, 13 civil-time
+  tests (calendar round-trips across eras, leap years, weekdays, negative epoch milliseconds,
+  pattern tokens, exact New York/London/Berlin/Sydney DST transitions, Asian offsets, all bundled
+  zones parse, malformed TZif errors, a synthetic 32-bit TZif v1 fixture, far-future POSIX footer
+  rules at year 2400, extreme instants) and 6 format tests; 2 doctests.
+- `ochart-replay`: 19 tests including 10,000-bar determinism across all five speeds, two tick
   granularities and repeated runs (each bar revealed exactly once, identical checkpoints), stalls,
   pause/resume, auto-pause, buffering/availability/extension, seek/step clamping, speed change,
-  no-lookahead canary and empty/degenerate inputs; 1 doctest.
-- `ochart-engine`: 55 unit tests across themes, model, scales, ticks, drawing geometry/hit
-  testing for all eight tools, Fibonacci levels, measure statistics, magnet snapping, angle
-  constraints, layout/splitter math, interaction, crosshair/legend, drawing management and
+  no-lookahead canary, empty/degenerate inputs, `play` called while already playing/at end/while
+  buffering, seeking to the loaded edge while playing, and `set_total` growing `available` when
+  the series was fully loaded; 1 doctest.
+- `ochart-engine`: 59 unit tests across themes, model, scales, ticks (including D1 UTC bars in
+  New York, hourly bars in Tokyo/Kolkata and session-gapped intraday data), drawing
+  geometry/hit testing for all eight tools, Fibonacci levels, measure statistics, magnet
+  snapping, angle constraints, layout/splitter math, own-pane collapse when hidden, shared time
+  axis with an empty bottom pane, interaction, crosshair/legend, drawing management and
   empty/degenerate safety; 12 golden tests, 2 performance guard tests (ignored release
   benchmarks), 1 doctest.
 
@@ -672,6 +700,10 @@ Documented limitations and deviations:
   `0.01..=1.0` when no positive high exists; non-positive prices map to the plot bottom.
 - **Tick density heuristics** (28 px per price label, 48 px minimum time-label spacing, 24 px
   edge margin) are fixed and documented above rather than measured from real glyphs.
+- **Time ticks sit on bar slots, not between them.** A tick is placed on the first bar whose
+  local time enters a new granularity bucket; with bars coarser than the local boundary the tick
+  can sit up to one bar away from the exact boundary instant, and gaps spanning several buckets
+  produce a single tick at the first bar after the gap.
 - **Golden PNG size:** `ochart-render`'s encoder uses stored (uncompressed) deflate, so each
   600x380 golden is ~912 KB. Golden text uses the test bitmap rasterizer, not DirectWrite.
 - **Benchmarks** cover display-list emission and CPU interpreter/rasterization only; GC-free GPU
