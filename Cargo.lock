@@ -45,6 +45,8 @@ name = "ochart-data"
 version = "0.0.0"
 dependencies = [
  "ochart-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
