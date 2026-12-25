@@ -136,15 +136,15 @@ fn live_history_loads_then_forming_renders_and_closed_replaces_once() {
         WsStep::Text(binance_ws_kline(
             "BTCUSDT", "1m", t5, 119.0, 121.0, 118.0, 120.0, 5.0, false,
         )),
-        WsStep::Sleep(140),
+        WsStep::Sleep(300),
         WsStep::Text(binance_ws_kline(
             "BTCUSDT", "1m", t5, 119.0, 122.0, 118.0, 121.5, 7.0, true,
         )),
-        WsStep::Sleep(140),
+        WsStep::Sleep(300),
         WsStep::Text(binance_ws_kline(
             "BTCUSDT", "1m", t6, 121.5, 123.0, 121.0, 122.0, 6.0, false,
         )),
-        WsStep::Sleep(140),
+        WsStep::Sleep(300),
         WsStep::Text(binance_ws_kline(
             "BTCUSDT", "1m", t6, 121.5, 125.0, 121.0, 124.5, 9.0, false,
         )),
@@ -258,22 +258,22 @@ fn live_reconnect_after_disconnect_heals_without_duplicates_or_gaps() {
             WsStep::Text(binance_ws_kline(
                 "BTCUSDT", "1m", t3, 124.0, 126.0, 123.0, 125.0, 2.0, false,
             )),
-            WsStep::Sleep(70),
+            WsStep::Sleep(120),
             WsStep::CloseAbrupt,
         ],
         vec![
             WsStep::Text(binance_ws_kline(
                 "BTCUSDT", "1m", t3, 124.0, 127.0, 123.0, 126.0, 3.0, false,
             )),
-            WsStep::Sleep(70),
+            WsStep::Sleep(120),
             WsStep::Text(binance_ws_kline(
                 "BTCUSDT", "1m", t3, 124.0, 127.5, 123.0, 127.0, 4.0, true,
             )),
-            WsStep::Sleep(70),
+            WsStep::Sleep(120),
             WsStep::Text(binance_ws_kline(
                 "BTCUSDT", "1m", t4, 127.0, 128.0, 126.5, 128.0, 2.0, false,
             )),
-            WsStep::Sleep(90),
+            WsStep::Sleep(160),
             WsStep::CloseFrame,
         ],
         vec![
@@ -286,8 +286,8 @@ fn live_reconnect_after_disconnect_heals_without_duplicates_or_gaps() {
     let mut options = live_options();
     options.max_attempts = 4;
     // Backoff long enough that the explicit RECONNECTING state is observable between frames.
-    options.backoff_base_ms = 250;
-    options.backoff_max_ms = 400;
+    options.backoff_base_ms = 400;
+    options.backoff_max_ms = 600;
     let mut t = launch_live(&root, 3, provider(&history, &ws), options, None);
     t.choose_dropdown(ids::top_venue(), 1);
     let mut states_seen: BTreeSet<String> = BTreeSet::new();
@@ -334,11 +334,11 @@ fn malformed_ws_message_is_ignored_and_logged_without_crashing() {
     let t2 = base + 2 * MINUTE;
     let ws = MockWsServer::start(vec![vec![
         WsStep::Text(String::from("{this is not valid json")),
-        WsStep::Sleep(50),
+        WsStep::Sleep(250),
         WsStep::Text(String::from(
             "{\"e\":\"kline\",\"s\":\"BTCUSDT\",\"k\":{\"i\":\"1m\",\"t\":\"bad\"}}",
         )),
-        WsStep::Sleep(50),
+        WsStep::Sleep(250),
         WsStep::Text(binance_ws_kline(
             "BTCUSDT", "1m", t2, 139.0, 141.0, 138.0, 140.0, 3.0, false,
         )),
@@ -379,11 +379,11 @@ fn changing_source_cancels_old_feed_and_ignores_late_messages() {
         WsStep::Text(binance_ws_kline(
             "BTCUSDT", "1m", t3, 199.0, 201.0, 198.0, 200.0, 2.0, false,
         )),
-        WsStep::Sleep(200),
+        WsStep::Sleep(800),
         WsStep::Text(binance_ws_kline(
             "BTCUSDT", "1m", t3, 199.0, 203.0, 198.0, 202.0, 4.0, true,
         )),
-        WsStep::Sleep(200),
+        WsStep::Sleep(800),
         WsStep::Text(binance_ws_kline(
             "BTCUSDT", "1m", t4, 202.0, 204.0, 201.0, 203.0, 2.0, false,
         )),
@@ -508,11 +508,11 @@ fn stale_and_delayed_states_follow_the_injected_clock() {
         WsStep::Text(binance_ws_kline(
             "BTCUSDT", "1m", t2, 149.0, 151.0, 148.0, 150.0, 2.0, false,
         )),
-        WsStep::Sleep(500),
+        WsStep::Sleep(900),
         WsStep::Text(binance_ws_kline(
             "BTCUSDT", "1m", t2, 149.0, 152.0, 148.0, 151.0, 3.0, false,
         )),
-        WsStep::Sleep(500),
+        WsStep::Sleep(900),
         WsStep::Text(binance_ws_kline(
             "BTCUSDT", "1m", t2, 149.0, 153.0, 148.0, 152.0, 4.0, false,
         )),
@@ -564,7 +564,7 @@ fn venue_catalog_metadata_shown_in_about_and_symbol_picker_switches_live_symbol(
         WsStep::Text(binance_ws_kline(
             "BTCUSDT", "1m", t2, 159.0, 161.0, 158.0, 160.0, 2.0, false,
         )),
-        WsStep::Sleep(900),
+        WsStep::Sleep(5000),
     ]]);
     let mut t = launch_live(&root, 2, provider(&history, &ws), live_options(), None);
     let catalog = t.app.venue_catalog().to_vec();

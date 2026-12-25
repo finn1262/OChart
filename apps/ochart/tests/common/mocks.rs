@@ -61,7 +61,8 @@ impl WebhookServer {
                 while !stop_flag.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
-                            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(1500)));
                             if let Some(request) = read_http_request(&mut stream) {
                                 let status = statuses[index.min(statuses.len() - 1)];
                                 index += 1;
@@ -69,8 +70,10 @@ impl WebhookServer {
                                 let response = format!(
                                     "HTTP/1.1 {status} X\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
                                 );
+                                let _ = stream.set_write_timeout(Some(Duration::from_millis(1500)));
                                 let _ = stream.write_all(response.as_bytes());
                                 let _ = stream.flush();
+                                let _ = stream.shutdown(std::net::Shutdown::Both);
                             }
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -190,9 +193,30 @@ impl MockHistoryServer {
                 while !stop_flag.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
-                            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                            // Accepted sockets must be switched to blocking mode explicitly so a
+                            // partially written response can never be dropped on a loaded runner.
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(1500)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_millis(1500)));
                             let mut scratch = [0u8; 2048];
-                            let _ = stream.read(&mut scratch);
+                            let mut seen = 0usize;
+                            while seen < scratch.len() {
+                                match stream.read(&mut scratch[seen..]) {
+                                    Ok(0) => break,
+                                    Ok(read) => {
+                                        seen += read;
+                                        if find_subslice(&scratch[..seen], b"\r\n\r\n").is_some() {
+                                            break;
+                                        }
+                                    }
+                                    Err(error)
+                                        if error.kind() == std::io::ErrorKind::Interrupted =>
+                                    {
+                                        continue;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
                             count.fetch_add(1, Ordering::SeqCst);
                             let response = format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -201,6 +225,7 @@ impl MockHistoryServer {
                             );
                             let _ = stream.write_all(response.as_bytes());
                             let _ = stream.flush();
+                            let _ = stream.shutdown(std::net::Shutdown::Both);
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(3));
