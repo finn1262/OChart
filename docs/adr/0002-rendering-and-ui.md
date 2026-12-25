@@ -1,6 +1,6 @@
 # ADR 0002 - Rendering and UI feasibility spikes (M0)
 
-- **Status:** Partially accepted - Spike A (Direct3D 11 100k-candle renderer, issue #3) passed on 2026-12-25; Spike B (#4) and Spike C (#5) results still pending
+- **Status:** Accepted - all three M0 spikes passed on 2026-12-25: Spike A (Direct3D 11 100k-candle renderer, issue #3), Spike B (own UI primitives and text input, issue #4/#15) and Spike C (TLS WebSocket, issue #5/#18)
 - **Deciders:** OChart owner (plan v2.0 approved 2026-12-25; D2 Direct3D 11 path validated by this spike)
 - **Related:** plan M0 decision gate; issues #3, #4, #5; ADR 0001 (crate boundaries and foundation allowlist)
 
@@ -110,10 +110,44 @@ Manual/automated screenshot check on the release build, 1200x700 overlapped wind
 
 Carry into M1: define the real `ochart-gfx`, `ochart-text` and `ochart-platform` contracts and replace the spike-shaped APIs; build the glyph atlas and text layout service; decide whether release shaders stay runtime-compiled or are precompiled in CI with a pinned compiler; add a real TDR/driver-reset test if practical.
 
-## Spike B - own UI primitives and text input (issue #4)
+## Spike B - own UI primitives and text input (issue #4; delivered with platform/text workstream #15)
 
-Pending. To be recorded here when #4 lands: text input caret/selection/clipboard, button/splitter/focus rings, hit-testing, keyboard and mouse results, crispness at 100% and 150% DPI, and optional UI Automation visibility.
+**Pass.** The M1 platform/text contracts (merged in PR #35) were exercised through the headless proof test `cargo test -p ochart-text-directwrite --test spike_b_proof -- --nocapture` on the pinned toolchain:
 
-## Spike C - TLS WebSocket connectivity (issue #5)
+```text
+dpi=100% style_px=13.0 line_height=17.29 advance=82.16 raster=97x32 ink=315 soft=211 clicked_caret=5 selection_px=1161 split=0.63
+dpi=150% style_px=19.5 line_height=25.94 advance=123.25 raster=144x46 ink=663 soft=465 clicked_caret=5 selection_px=2535 split=0.63
+```
 
-Pending. To be recorded here and in ADR 0001 when #5 lands: keyless public venue WebSocket target, TLS path (rustls or SChannel), pinned toolchain result and opt-in live smoke command.
+What the proof covers:
+
+- Text input with our own text layout and DirectWrite rasterization: typing, a blinking caret positioned from UTF-8 byte offsets, mouse click hit-testing to the caret, Shift+selection, selection replacement, Ctrl+A/C/X/V through the clipboard contract, and undo/redo; caret, selection and advance geometry scale exactly x1.50 between 100% and 150% DPI (82.16 -> 123.25 px advance; 97x32 -> 144x46 raster; 465 partially covered antialiased pixels at 150%).
+- A button, a splitter and focus rings with our own hit-testing: Tab/Shift+Tab focus cycle (TextInput -> Button -> Splitter), Enter/Space/mouse activation, splitter drag (0.63 ratio), Escape handling, and focus ring rendering only when focus is keyboard-visible.
+- Ellipsis and wrapping behavior in the text layout, plus the Win32 message pump translation of keys, text input (surrogate pairs, control-character suppression), mouse, wheel, focus, resize and DPI-change events in `ochart-platform-windows` tests.
+- Text is crisp at both scales: DirectWrite renders the requested physical pixel size directly (pixels_per_dip = 1.0, 19.5 px at 150%) with grayscale antialiasing instead of stretching a 100% bitmap.
+
+Not covered in M0 (carried to M3/M8): the full widget toolkit, IME composition window placement, GPU-window screenshots, and a Windows UI Automation provider bridge (the semantics tree is built in `ochart-ui`; the UIA bridge is recorded as a gap until implemented). DirectWrite in `windows` 0.101.0 exposes no `DrawTextLayout` binding, so shaping is per-code-point with cached faces/metrics (no kerning/ligatures/complex shaping; documented in `docs/platform.md`).
+
+## Spike C - TLS WebSocket connectivity (issue #5; delivered with net workstream #18)
+
+**Pass.** `ochart-net` implements our own HTTP/1.1 and RFC 6455 WebSocket clients directly over Windows SChannel (`windows` 0.101.0), with server certificate chain, expiry and host-name validation active (`SCH_CRED_AUTO_CRED_VALIDATION`, target host passed to `InitializeSecurityContextW`; no insecure escape hatch). No `rustls` or other new runtime crate was added.
+
+Opt-in live smoke command (outside the gate; not run in CI, output not committed as data):
+
+```powershell
+$env:OCHART_LIVE_SMOKE = "1"
+cargo test -p ochart-net --test live_smoke --locked -- --ignored --nocapture
+```
+
+Observed on the reference machine on 2026-12-25 with Rust 1.100.1 `x86_64-pc-windows-gnu`:
+
+```text
+live smoke OK https url=https://data-api.binance.vision/api/v3/time status=200 bytes=28 elapsed_ms=410
+live smoke OK websocket url=wss://data-stream.binance.vision/ws/btcusdt@kline_1m kind=text frame_bytes=329 kline_json=true symbol=BTCUSDT elapsed_ms=914
+```
+
+A negative hostname test (`live_tls_rejects`) connects to a keyless host with a wrong target name and is rejected with `SEC_E_WRONG_PRINCIPAL (0x80090322)`, proving certificate host validation is active. Protocol details, mock-server tests (HTTP framing/redirects/caps and WebSocket framing/fragmentation/close/oversize paths) and limitations are recorded in [0002-spike-c-net.md](0002-spike-c-net.md) and ADR 0001.
+
+## M0 decision gate
+
+All three M0 spikes pass, so M1 may proceed: Spike A frame p95 3.78-6.97 ms (<= 16.7 ms) and gap p95 <= 7.1 ms (<= 50 ms) at 1920x1080 with 100k candles; Spike B text input caret/selection/clipboard/focus/button/splitter verified at 100% and 150% DPI; Spike C TLS WebSocket message received on the pinned toolchain. The uncapped (`Present(0,0)` + GPU event sync) convention is used for the Spike A frame budget; vsync cadence is recorded above and remains M1 presentation work.
