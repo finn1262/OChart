@@ -97,6 +97,7 @@ The list is one Tab stop with roving focus; the header controls (watchlist selec
 - Settings tab list: `Up/Down` switch tabs immediately; `Tab` moves from the tab list into the panel and on to the footer.
 - Import column mapping: selects are standard comboboxes; `Tab` moves Time -> Open -> High -> Low -> Close -> Volume -> format options; `Enter` triggers `Import` only when enabled.
 - Confirmation dialogs put initial focus on the safe action (`Cancel`); destructive buttons repeat the verb and use danger styling.
+- Alerts panel: `Up/Down` move through Active and History rows; `Enter` opens the focused row or expands/collapses its delivery attempts; `Space` toggles enable/disable on an Active rule; `Delete` removes the rule after a confirmation naming the rule; `Esc` closes the panel and returns focus to the Alerts button.
 
 ## 3. Contrast targets and measured values
 
@@ -110,10 +111,10 @@ Measured with the WCAG 2.x relative-luminance formula on the hex values in [toke
 | `text.primary` on `bg.selected` | 10.17 | 14.49 | 4.5 |
 | `text.secondary` on `bg.panel` | 8.58 | 7.95 | 4.5 |
 | `text.secondary` on `bg.selected` | 5.76 | 6.50 | 4.5 |
-| `text.muted` on `bg.panel` | 6.40 | 5.63 | 4.5 |
+| `text.muted` on `bg.panel` | 6.97 | 5.63 | 4.5 |
 | `text.muted` on `bg.hover` | 5.80 | 5.00 | 4.5 |
 | `text.muted` on `bg.selected` | 4.68 | 4.60 | 4.5 |
-| `text.muted` on `bg.canvas` | 6.85 | 5.14 | 4.5 |
+| `text.muted` on `bg.canvas` | 7.45 | 5.14 | 4.5 |
 | `accent.text` on `bg.panel` | 9.75 | 6.07 | 4.5 |
 | `accent.text` on `bg.selected` | 6.55 | 4.96 | 4.5 |
 | `accent.text` on `accent.subtle` | 7.12 | 5.23 | 4.5 |
@@ -138,15 +139,17 @@ Measured with the WCAG 2.x relative-luminance formula on the hex values in [toke
 | `chart.alert.label` on `chart.alert` | 9.54 | 5.10 | 4.5 |
 | `chart.axis.text` vs `chart.background` | 7.45 | 7.28 | 4.5 |
 | `chart.crosshair` vs `chart.background` | 7.07 | 5.14 | 3.0 |
-| `chart.crosshair.label.text` on `.label.bg` | 15.14 | 17.72 | 4.5 |
+| `chart.crosshair.label.text` on `.label.bg` | 16.20 | 17.72 | 4.5 |
 | `chart.grid.major` vs `chart.background` (decorative) | 1.66 | 1.56 | - |
-| `chart.grid.minor` vs `chart.background` (decorative) | 1.20 | 1.20 | - |
+| `chart.grid.minor` vs `chart.background` (decorative) | 1.22 | 1.20 | - |
 | `series.1`-`series.8` vs `chart.background` (range) | 7.54-10.72 | 5.03-7.08 | 3.0 |
 | `status.danger` / `.warning` / `.success` / `.info` on `bg.panel` | 6.40 / 9.66 / 7.55 / 7.69 | 5.80 / 5.10 / 5.20 / 6.08 | 4.5 |
 | Feed foregrounds on `bg.panel` (range) | 6.40-10.90 | 5.78-7.64 | 4.5 |
 | Feed foregrounds on `feed.*.subtle` chips (range) | 5.10-7.62 | 4.86-6.30 | 4.5 |
 
 Exception worth knowing: light-theme `status.warning` on `bg.selected` is 4.17. On selected rows, status colors are used for the icon or left bar only; text always uses `color.text.primary`.
+
+`border.strong` is scoped to control surfaces, where it passes 3:1: `bg.panel` 4.00 / 3.65, `bg.raised` 3.63 / 3.65, `bg.hover` 3.33 / 3.24 and `bg.canvas` 4.28 / 3.34 (Dark / Light). It is not used as a control boundary on `bg.active` (2.82 / 2.96) or `bg.selected` (2.68 / 2.99) fills; those states are carried by the fill, the accent bar and the UIA state instead.
 
 **High-contrast themes (built-in).** Targets: text >= 7:1, non-text >= 3:1.
 
@@ -163,6 +166,8 @@ Exception worth knowing: light-theme `status.warning` on `bg.selected` is 4.17. 
 | `chart.grid.major` vs chart background | 6.25 | 5.10 |
 | Feed foregrounds on surfaces (range) | 8.65-16.07 | 7.48-10.36 |
 | `series.1`-`series.8` vs chart background (range) | 7.57-21.00 | 7.16-10.53 |
+
+In the HC themes `focus.inner` equals the panel surface (black in HC Dark, white in HC Light) by design: it is a 2px separator over black-outlined controls and over the scrim, and the visible focus indicator is the 2px `focus.ring` (13.65 on `bg.panel` / 7.96 on `bg.selected` in HC Dark; 7.16 / 5.49 in HC Light).
 
 ## 4. Focus order, focus ring and focus management
 
@@ -211,10 +216,10 @@ If the invoking control no longer exists when a dialog closes (for example after
 | Status strip | `StatusBar` | - | Name "Status" | `status` |
 | Button (text or icon) | `Button` | `Invoke` | Name = label or icon accessible name ("Settings"); `HelpText` = shortcut/hint | `topbar.settings`, `dialog.import.chooseFile` |
 | Toggle button (rail toggles, notify toggles) | `Button` | `Invoke`, `Toggle` | ToggleState checked/off | `rail.hideDrawings`, `rail.lockDrawings` |
-| Checkbox / switch | `CheckBox` | `Toggle` | Checked state; Space toggles | `settings.general.confirmRemovePane` |
+| Checkbox / switch | `CheckBox` | `Toggle` | Checked state; Space toggles | `settings.general.confirmRemovePane`, `dialog.alert.webhookAllowLocal` |
 | Radio button | `RadioButton` | `SelectionItem` | SelectionGroup for the group | `settings.appearance.theme.light` |
 | Tabs / tab list | `Tab` + `TabItem` | `SelectionItem` | Selected tab; Up/Down neighbor switching; Ctrl+Tab is not hijacked | `dialog.settings.tabs` |
-| Text / numeric input | `Edit` | `Value`, `Text` | Name = field label; `Value.Value` = current text; ReadOnly when applicable; invalid state + message via `HelpText`/live region (UIA has no IsInvalid property) | `dialog.alert.price`, `topbar.symbolSearch` |
+| Text / numeric input | `Edit` | `Value`, `Text` | Name = field label; `Value.Value` = current text; ReadOnly when applicable; invalid state + message via `HelpText`/live region (UIA has no IsInvalid property) | `dialog.alert.price`, `dialog.alert.webhookUrl`, `topbar.symbolSearch` |
 | Select / combobox | `ComboBox` | `ExpandCollapse`, `Selection`, `Value` | Options are `ListItem` children; selected option name as value | `topbar.timeframe`, `dialog.import.mapping.time` |
 | Menu bar / menu / item | `MenuBar`, `Menu`, `MenuItem` | `Invoke`, `ExpandCollapse`, `Toggle` | Checkable items expose ToggleState; submenu via ExpandCollapse | `menu.app`, `menu.app.import` |
 | Watchlist | `List` | `Selection`, `Scroll`, `VirtualizedItem` (provider) | Single selection; `ItemStatus` = sort state; rows as `ListItem` | `watchlist.list`, `watchlist.row.BTCUSDT` |
@@ -229,6 +234,7 @@ If the invoking control no longer exists when a dialog closes (for example after
 | Tooltip | `ToolTip` | - | Not focusable; no interactive children | `tooltip.*` |
 | Progress indicator | `ProgressBar` | `RangeValue` | Determinate = percent; indeterminate = `HelpText` "Busy" plus static busy glyph under reduced motion | `dialog.import.progress` |
 | Inline banner / toast | `Group` | - | LiveSetting Polite (errors Assertive); children `Text` + action `Button` | `banner.chart.offline`, `toast.*` |
+| Alert history / delivery log | `List` + `ListItem` | `Selection`, `ExpandCollapse` | Event rows: Name = "12 Dec 14:32, BTC/USDT crossed above 64,500.00 at 64,512.00, every crossing"; delivery attempt rows: attempt number, time, host, HTTP status or error, duration and outcome (delivered / retrying / failed) as text; secrets redacted | `panel.alerts.history`, `panel.alerts.history.row.0` |
 
 **Live regions and announcements** (polite = queued, assertive = interrupts):
 
@@ -238,7 +244,8 @@ If the invoking control no longer exists when a dialog closes (for example after
 | Active pane / symbol / timeframe change | Polite | "Active pane: BTC/USDT, 1 hour, Binance" |
 | Keyboard crosshair movement | Polite | Readout for the focused bar ("14:32, open 64,118.0, high 64,250.5, low 64,050.0, close 64,231.5, up 0.18 percent"); coalesced to at most 1 update per second |
 | Drawing placed / deleted / locked | Polite | "Trend line added" / "Drawing deleted" |
-| Alert created / triggered | Polite / Assertive | "Alert armed: BTC/USDT crosses above 64,500.00" / "Alert triggered: BTC/USDT crossed above 64,500.00 at 64,512.00" plus persistent banner |
+| Alert created / triggered / missed while closed | Polite / Assertive | "Alert armed: BTC/USDT crosses above 64,500.00, every crossing" / "Alert triggered: BTC/USDT crossed above 64,500.00 at 64,512.00" plus persistent banner; a hit detected at next launch is announced as "Alert triggered while OChart was closed: ..." |
+| Webhook delivery | Polite | Only failures after the retry budget are announced ("Webhook delivery failed after 3 attempts: HTTP 503"); individual retries are not announced; every attempt stays in History |
 | Import progress / completion / failure | None / Polite / Assertive | Progress is only exposed through ProgressBar RangeValue while the dialog is open; completion "Imported 49,981 bars"; failure assertive with skipped-row summary |
 | Command palette result count | Polite | Only while palette open, debounced 150 ms: "6 results" |
 | Replay cursor step / play-pause | Polite | "Bar 148 of 320, 12 Dec 14:32 UTC"; stepping throttled to 2 announcements per second, play/pause announced immediately |
@@ -258,7 +265,7 @@ Every piece of information carried by color also has a shape, glyph, text or pos
 | Active tool | `bg.active` + accent icon | 2px accent bar on the rail edge + pressed/selected state in UIA |
 | Checked toggle / checkbox | Accent fill | Check glyph (`x`/tick) or knob position; UIA ToggleState |
 | Validation error | `status.danger` | Danger icon + message text next to the field + 2px border; message linked via `HelpText` and live region |
-| Alert armed / triggered | `chart.alert` line; warning/danger accents | Bell tag on the price axis, badge text (`ARMED`, `TRIGGERED 14:32`), persistent banner with text on trigger |
+| Alert armed / triggered / history | `chart.alert` line; warning/danger accents | Bell tag on the price axis, badge text (`ARMED`, `TRIGGERED 14:32`, `MISSED WHILE CLOSED`), persistent banner with text on trigger; delivery attempts show outcome as text (`DELIVERED 200`, `RETRY 1/3 503`, `FAILED`) beside glyphs; secrets redacted |
 | Replay active | `feed.replay` | `REPLAY` chip in every pane header, replay bar with position text, status-strip segment, disabled top-bar controls with tooltips |
 | Offline / stale chart | `feed.offline` / `stale` | Pane header chip + inline banner ("Offline - showing cached data..."), never restyled as live |
 | Drawing selected | `chart.selection` | 8x8 resize handles at anchors/midpoints + selection outline |
@@ -268,9 +275,9 @@ Every piece of information carried by color also has a shape, glyph, text or pos
 
 ## 7. Reduced motion, high contrast, DPI and text scaling
 
-**Reduced motion.** Setting `appearance.reduced_motion` = `system` (default, follows Windows "Show animations in Windows" / `UISettings.AnimationsEnabled`) | `always` | `never`; changes apply live on `WM_SETTINGCHANGE`. When reduced: every motion token duration is 0 ms, eases become cuts, no fade/translate/scale/slide, spinners stop rotating and show a static busy glyph + text ("Working..."), tooltips appear after the 400 ms dwell without fade, toasts appear/disappear without slide (dwell unchanged), scrolling and focus movement jump without easing, the optional watchlist tick tint flash is disabled, and menu/palette/dialog open instantly. Functional feedback stays: focus rings, selection bars, progress bar lengths, value changes and live-region announcements are unchanged. No element ever flashes more than 3 times per second, and charts never animate data, pans, zooms, crosshair moves or replay steps regardless of the motion setting.
+**Reduced motion.** Setting `appearance.reduced_motion` = `system` (default, follows Windows "Show animations in Windows" / `UISettings.AnimationsEnabled`) | `always` | `never`; changes apply live on `WM_SETTINGCHANGE`. When reduced: every motion token duration is 0 ms, eases become cuts, no fade/translate/scale/slide, spinners stop rotating and show a static busy glyph + text ("Working..."), tooltips appear after the 400 ms dwell without fade, toasts appear/disappear without slide (dwell unchanged), list scrolling and keyboard navigation stay instant in every mode (`motion.instant`; focus rings never animate), the optional watchlist tick tint flash is disabled, and menus, the palette and dialogs open instantly. Functional feedback stays: focus rings, selection bars, progress bar lengths, value changes and live-region announcements are unchanged. No element ever flashes more than 3 times per second, and charts never animate data, pans, zooms, crosshair moves or replay steps regardless of the motion setting.
 
-**High contrast.** Built-in HC Dark and HC Light themes replace dark/light whenever "Use Windows high contrast theme when active" is on (default) and the platform reports a contrast theme; the switch applies live without restart. HC rules: no tints, shadows or blur; 2px raised-surface outlines; 2px stroke minimum for chart marks and series; minor grid disabled; feed chips use panel fill + 1px feed-color border + glyph + label; focus ring stays dual (2px inner + 2px outer). System contrast-theme color mapping is best-effort and must be verified with Accessibility Insights in M8.
+**High contrast.** Built-in HC Dark and HC Light themes replace dark/light whenever "Use Windows high contrast theme when active" is on (default) and the platform reports a contrast theme; the switch applies live without restart. HC rules: no gradients, shadows or blur and no tinted feed chips; 2px raised-surface outlines; 2px stroke minimum for chart marks and series; minor grid disabled; feed chips use panel fill + 1px feed-color border + glyph + label; focus keeps the same 2px + 2px geometry, but `focus.inner` matches the surface and the visible indicator is the 2px outer `focus.ring`. System contrast-theme color mapping is best-effort and must be verified with Accessibility Insights in M8.
 
 **DPI and text scaling.** Per-monitor DPI v2; layout computes in DIPs, converts to physical pixels, snaps 1px strokes and text baselines to physical pixels and rasterizes glyphs at physical size (no bitmap scaling). Windows text scale (100-225%) multiplies font size and line height; control heights grow via `max(token, line_height + 2 * padding_y)`; bars and rows grow with their content. Text wraps or ellipsizes with a tooltip and full UIA name; essential values (prices, OHLC, feed labels, dialog buttons) never truncate. Dialogs clamp to `window - 32` and scroll their body; minimum window stays 1024x640 logical and the shell reflows per [wireframes.md](wireframes.md#1-shell-layout). Pointer targets stay >= 24 DIP at all scales (except the documented splitter/scrollbar exception).
 
@@ -279,7 +286,7 @@ Every piece of information carried by color also has a shape, glyph, text or pos
 Planned checks - none have been run at M0 (this change only adds documents):
 
 - [ ] `ochart-ui` unit test: compute WCAG contrast for every pair in section 3 for all four themes and fail below the recorded minimums.
-- [ ] Keyboard-only walkthrough (M3 exit): open app, switch symbol (`Ctrl+Shift+S`), change timeframe, add indicator, add/remove pane, open/close Settings, Import, Alert and About, run a command palette action, toggle theme, edit settings, undo/redo drawings - with no mouse.
+- [ ] Keyboard-only walkthrough (M3 exit, extended in M6): open app, switch symbol (`Ctrl+Shift+S`), change timeframe, add indicator, add/remove pane, open/close Settings, Import, Alert and About, run a command palette action, toggle theme, edit settings, undo/redo drawings, create/edit an alert (above/below/either, once/every-crossing, missed-while-closed, webhook local-endpoint opt-in) and browse History and delivery attempts - with no mouse.
 - [ ] UIA inspection (Accessibility Insights / Inspect + Narrator smoke): every control in section 5 exposes its role, name, patterns and states; virtualized watchlist rows realize on demand; live-region announcements fire once per event.
 - [ ] Focus audit: dual ring visible on every focusable control on all surfaces, including selected rows, toolbars, chart region, splitters, and at scroll edges.
 - [ ] Grayscale audit of section 6 states (feed chips, candles, selection, alerts, replay, validation).

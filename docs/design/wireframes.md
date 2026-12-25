@@ -18,13 +18,13 @@
 | ... (1,000 rows)         | |   ..................................................    64,000  | |     |
 |                          | |   volume lane at bottom 20%                                     | |  H  |
 |                          | +-----------------------------------------------------------------+ |     |
-|                          |   time axis  14:00      14:15      14:30      14:45      15:00      |  V  |
-|                          | ======================= splitter (6px) ============================ |     |
+|                          | ======================= splitter (6px) ============================ |  V  |
 | selected row: bg +       | Pane 2: RSI 14  56.4                                           [..] |     |
 | 2px accent bar + bold    | +-----------------------------------------------------------------+ |  [] |
 |                          | |   RSI plot                                                      | |     |
-| scrollbar overlays right | +-----------------------------------------------------------------+ |     |
-| edge (10px, no gutter)   | (time axis shared: drawn once, on the bottom-most pane only)        |  F  |
+|                          | +-----------------------------------------------------------------+ |     |
+| scrollbar overlays right |   time axis 14:00   14:15   14:30   14:45   15:00  (bottom pane)    |     |
+| edge (10px, no gutter)   |                                                                     |  F  |
 |                          |                                                                     |     |
 | [ + Add symbol... ]      |                                                                     |  T  |
 |                          |                                                                     |     |
@@ -38,7 +38,7 @@
 ```
 
 ```text
-DIP widths at 1920x1080:  watchlist 248 + splitter 6 + chart column flex (about 1620, incl. 44 tool rail) + status 24 at bottom
+DIP widths at 1920x1080:  watchlist 248 + splitter 6 + chart column 1666 (44 tool rail + 1622 chart/plot area); status strip 24 at bottom
 Heights: top bar 40 | chart pane header 28 | time axis 24 | splitter 6 | status strip 24
 ```
 
@@ -70,7 +70,7 @@ Heights: top bar 40 | chart pane header 28 | time axis 24 | splitter 6 | status 
 | Timeframe select | 56 x 28 | `1m` | Dropdown of 1m, 5m, 15m, 30m, 1h, 4h, 1d, 1w; applies to the active pane | Chart-local `1`-`8` |
 | Add indicator | 28 high, icon + label | `+ Indicator` | Opens the indicator picker: search field + the built-in studies (SMA, EMA, VWAP, Bollinger Bands, RSI, MACD, ATR, Stochastic, Volume) with placement hint (Overlay / Own pane); picking adds it to the active pane and opens its settings inline | - |
 | Layout | 28 high, icon + label | `Layout` | Menu: saved layouts (single pane default, split presets), New layout, Rename, Duplicate, Delete, Reset layout | - |
-| Replay | 28 high, icon + label | `Replay` | Starts replay (M7, issue #25). Disabled until replay engine is wired: tooltip "Replay arrives in M7". Active state: accent fill, label `Exit replay` | `Ctrl+Shift+R` (M7) |
+| Replay | 28 high, icon + label | `Replay` | Starts replay (M7, issue #25): opens a start popover (start at the first visible bar, or pick a start date/time in UTC), then shows the replay bar (section 6). Disabled until the replay engine is wired: tooltip "Replay arrives in M7". Active state: accent fill, label `Exit replay` | `Ctrl+Shift+R` (M7) |
 | Alerts | 28 high, icon + label | `Alerts` | Opens the alerts panel (section 11; full behavior M6, issue #24). Shows a count badge when active alerts exist | `Ctrl+Shift+A` opens New alert |
 | Settings | 28x28 icon button | Gear | Opens the Settings dialog | `Ctrl+,` |
 | Caption buttons | 46x40 each | `_` `o` `X` | Minimize, max/restore, close (platform-provided hit zones) | `Alt+F4` closes |
@@ -195,7 +195,7 @@ Anchored under the symbol box, width 360 DIP (min 320), max height 400 DIP, `ele
 |    ............................................................             |  64,200        |
 |    ............................................................             |  64,100        |
 |    [ volume lane (bottom 20% of pane) ]                                     |                |
-|    14:00           14:15           14:30           14:45           15:00                     |
+|    (no time axis: bottom-most pane only)                                    |                |
 +----------------------------------------------------------------------------------------------+
 +======================= splitter 6 DIP (drag / focusable, hit area 8) ========================+
 | Pane 2 (28): RSI 14   56.4    +RSI 9   52.1                                          [..]    |
@@ -232,7 +232,7 @@ Anchored under the symbol box, width 360 DIP (min 320), max height 400 DIP, `ele
 
 ```text
 +--------------------------------------------------------------------------------------------------+
-| [Exit replay]   |<    <    [Play]    >    >|    Bar 148 / 320   12 Dec 14:32 UTC   Speed [1x v]  |
+| [Exit replay] |< < [Pause] > >|  Bar 148 / 320  12 Dec 14:32 UTC  [Jump to date...] [1x v]       |
 +------------------------------+-------------------------------------------------------------------+
 | BTC/USDT Binance 1m [REPLAY] +SMA 20 64,102  O 64,118 H 64,250.5 L 64,050 C 64,231.5 +0.18% [..] |
 +--------------------------------------------------------------------------------------------------+
@@ -242,10 +242,20 @@ Anchored under the symbol box, width 360 DIP (min 320), max height 400 DIP, `ele
 +--------------------------------------------------------------------------------------------------+
 ```
 
-- The replay bar (36 DIP) sits at the top of the chart column under the top bar, above the pane stack. Left: `Exit replay` button. Center-left: transport `|< < [Play/Pause] > >|` (32x28 buttons, 16 DIP icons), position text `Bar 148 / 320` and `12 Dec 14:32 UTC`, speed select `1x` (1x, 2x, 4x, 8x). It is not a floating overlay; it pushes the pane stack down.
-- Every bar, axis tick, study value, last-price tag and drawing segment to the right of the cursor is absent from the display list and from hit-testing (engine `ReplayView` guarantee, canary-tested in #25). The replay cursor line is a 1px solid `color.accent.default` line with an axis tag in `color.bg.selected`/`color.text.primary`.
-- Status strip adds a `REPLAY` segment when active. Top-bar symbol, timeframe, Add indicator and Layout controls are disabled while replay is active. The Alerts button stays enabled but "New alert" is disabled with tooltip "Alerts do not fire in replay"; existing alerts are listed read-only during replay.
-- Keyboard (reserved for M7): `Space` play/pause when replay bar or chart focused, `Left/Right` step 1 bar, `Shift+Left/Right` step 10 bars, `Home/End` jump to start/end of replay range, `Esc` exits replay immediately and returns focus to the chart.
+```text
+ playing    [Exit replay] |< < [Pause] > >|  Bar 148 / 320  12 Dec 14:32 UTC  [Jump to date...] [1x v]
+ buffering  [Exit replay] |< < [busy ] > >|  Bar 162 / 320  BUFFERING: loading bars 14:41-14:50 UTC...
+ end        [Exit replay] |< < [Play ] > >|  Bar 320 / 320  End of data (auto-paused)  [Jump to date...]
+```
+
+- **Entry.** Pressing `Replay` in the top bar (or `Ctrl+Shift+R`) opens a small start popover anchored under the button: `Start from` radio `First visible bar` (default) or `Date...` (UTC date/time field), then `Start replay` / `Cancel`. Starting enters replay with the cursor at the chosen bar; the replay bar appears at the top of the chart column.
+- **Replay bar** (36 DIP, top of the chart column under the top bar, above the pane stack; it pushes the pane stack down and is not a floating overlay). Left: `Exit replay` button. Transport: `|<` jump to replay start, `<` step back 1 bar, `[Play]`/`[Pause]`, `>` step forward 1 bar, `>|` jump to the end of the loaded range. Position text `Bar 148 / 320` (cursor index / bars in the replay range) and `12 Dec 14:32 UTC` (cursor bar open time). `Jump to date...` opens a UTC date/time picker (initial focus in the date field, `Enter` confirms, `Esc` cancels) and moves the cursor to the bar at that time (the last bar with `time <= target`); a jump never skips or duplicates a bar and is disabled while buffering. Speed select offers `1x`, `2x`, `5x`, `10x`, `50x` (default `1x`), applied immediately to running playback. Buttons are 32x28 with 16 DIP icons; `Jump to date...` and the speed select stay enabled while playing.
+- **Playback semantics.** The engine's elapsed-time scheduler computes which bars are revealed from actual elapsed time, so timer jitter, sleep/resume or stalls never skip or duplicate bars; pause takes effect immediately and freezes the cursor. Playback reveals closed bars only, and engine, studies and alert evaluation treat the cursor bar as closed and never read a bar to the right of the cursor (no-lookahead canary, #25). Live feed updates buffer separately and never enter the replay view; drawings stay visible (clipped at the cursor, section 4) and study caches rebuild deterministically as bars reveal.
+- **Auto-pause at end.** When the cursor reaches the last bar of the replay range (the loaded range end or the user's chosen range end), playback pauses automatically, the position text shows `End of data`, and `Play` is disabled until the user jumps to an earlier date/bar or extends the loaded range. There is no wrap-around.
+- **Buffering / loading state.** If the next reveal needs bars that are not loaded yet, playback enters an explicit `BUFFERING` state instead of skipping: the replay bar shows a static busy glyph (rotating spinner only in full-motion mode) + `Loading bars 14:41-14:50 UTC...` with a progress hint when the total is known, `Play` is disabled, and the cursor holds on the last revealed bar. `Cancel` stops waiting and returns to paused at the held cursor. When the bars arrive, playback resumes from the held cursor without skipping or duplicating. If the load fails, the replay bar shows error text + `Retry` (and `Cancel`), still paused at the held cursor. The status strip replay segment reads `REPLAY - buffering` while waiting; buffering is a replay-transport state, not one of the six feed states.
+- **No-lookahead rendering.** Every bar, axis tick, study value, last-price tag and drawing segment to the right of the cursor is absent from the display list and from hit-testing (engine `ReplayView` guarantee, canary-tested in #25). The replay cursor line is a 1px solid `color.accent.default` line with an axis tag in `color.bg.selected`/`color.text.primary`.
+- **While replay is active.** The status strip adds a `REPLAY` segment. Top-bar symbol, timeframe, Add indicator and Layout controls are disabled. The Alerts button stays enabled, but "New alert" is disabled with tooltip "Alerts do not fire in replay"; existing alerts are listed read-only during replay (replay playback never sends live notifications or webhook deliveries).
+- **Keyboard (reserved for M7).** `Space` play/pause when the replay bar or chart is focused, `Left/Right` step 1 bar (`Shift`: 10 bars), `Ctrl+Left/Right` pan 10% (`Ctrl+Shift`: 50%), `Home/End` jump to start/end of the replay range, `Esc` exits replay immediately and returns focus to the chart. `Tab` order in the replay bar follows its visual order; transport buttons are standard buttons and the speed select is a combobox.
 
 ## 7. Status strip and feed states
 
@@ -263,7 +273,7 @@ Anchored under the symbol box, width 360 DIP (min 320), max height 400 DIP, `ele
 |---|---|---|
 | Feed state | Feed glyph + uppercase label + `Venue SYMBOL TF`; shows the active pane's feed | Button: opens feed details popover (below) |
 | Degraded counter | `+N feeds degraded` when any other pane's feed is not live | Button: opens feed details list for all panes |
-| Replay (only when active) | Replay glyph + `REPLAY` + `Cursor 12 Dec 14:32` + speed | Button: focuses the replay bar |
+| Replay (only when active) | Replay glyph + `REPLAY` + `Cursor 12 Dec 14:32` + speed (`1x`...`50x`); reads `REPLAY - buffering` while waiting for bars | Button: focuses the replay bar |
 | Timezone | `UTC v` - display timezone for all axes (view-only; stored data stays UTC) | Select: searchable timezone list from bundled IANA tzdata; changes axes immediately |
 | Data delay | `Delay 0.0s` when live; `Delayed 1.2s` (feed.delayed); `Last update 14:05:12 (3m ago)` when stale/offline | Plain text; full detail in feed popover |
 | Clock | `14:32:05` local-to-timezone wall clock (display only) | None |
@@ -366,11 +376,13 @@ Modal, 760x600 DIP, `elevation.2`. One dialog with three phases in the same fram
 |   Time [timestamp v]   Open [open v]   High [high v]   Low [low v]                 |
 |   Close [close v]   Volume [volume v]                                              |
 +------------------------------------------------------------------------------------+
-| Preview (first 3 of 50,000 rows)                                                   |
+| Preview (first 5 valid rows)                                                       |
 |   Time (UTC)          Open       High       Low        Close      Volume           |
 |   2026-12-24 23:55    64,100.0   64,150.0   64,080.0   64,120.0   812              |
 |   2026-12-24 23:56    64,120.0   64,180.0   64,110.0   64,160.0   654              |
 |   2026-12-24 23:57    64,160.0   64,205.0   64,140.0   64,175.5   1,204            |
+|   2026-12-24 23:58    64,175.5   64,230.0   64,170.0   64,215.0   987              |
+|   2026-12-24 23:59    64,215.0   64,260.0   64,201.0   64,231.5   1,431            |
 +------------------------------------------------------------------------------------+
 | Dataset name  [btc_1m_2026_12          ] -> %LOCALAPPDATA%\OChart\datasets\        |
 +------------------------------------------------------------------------------------+
@@ -378,7 +390,7 @@ Modal, 760x600 DIP, `elevation.2`. One dialog with three phases in the same fram
 +------------------------------------------------------------------------------------+
 ```
 
-- **Configure phase.** File row shows path, size, detected format and row count (row count may read "counting..." with static busy glyph until the scanner finishes; file pick is not blocked). Format override (Auto / CSV / JSON), timestamp unit (Auto / seconds / milliseconds / microseconds), naive timestamp timezone (default UTC; all stored data ends up UTC), duplicate policy (Keep latest default / Keep first / Reject). Column mapping dropdowns list source columns plus `(none)` (volume optional; time/open/high/low/close required, no duplicate mapping). Preview shows the first 5 valid rows and updates on mapping changes; parsing 100k rows stays on the worker.
+- **Configure phase.** File row shows path, size, detected format and row count (row count may read "counting..." with static busy glyph until the scanner finishes; file pick is not blocked). Format override (Auto / CSV / JSON), timestamp unit (Auto / seconds / milliseconds / microseconds), naive timestamp timezone (default UTC; all stored data ends up UTC), duplicate policy (Keep latest default / Keep first / Reject). Column mapping dropdowns list source columns plus `(none)` (volume optional; time/open/high/low/close required, no duplicate mapping). Preview shows the first 5 valid rows (or all of them when fewer than 5 parse) and updates on mapping changes; parsing 100k rows stays on the worker.
 - `Import` is disabled until the mapping is valid and at least one row parses; the footer summary states skipped rows ("12 rows will be skipped (show details)") and expands to the first 100 skipped rows with line number and reason. File-level errors replace the summary line with an inline danger banner (icon + text): unreadable file, unsupported format, exceeds row cap.
 - **Progress phase.** Determinate 8 DIP progress bar (`color.accent.default` on `color.bg.active`), rows processed / total, current step text, `Cancel` button. Close (X) and Esc ask "Cancel import?" (Cancel is the default-focused safe action, "Stop import" danger-styled). Progress repaints at most every 1% or 100 ms. The app stays usable; the dialog is modal but cancelable.
 - **Result phase.** Summary row (glyph + text, never color alone): `[ok] 49,981 bars imported | 7 duplicates removed | 12 rows skipped`; skipped-row list expandable; `Open chart` adds the dataset to the active pane and closes, `Import more` returns to the configure phase, `Close` closes. Completion is also reported by a toast ("Imported 49,981 bars into btc_1m_2026_12") and a polite UIA announcement. Zero accepted rows: danger banner "No valid rows found" + skipped list, `Open chart` hidden.
@@ -407,41 +419,75 @@ Modal, 760x600 DIP, `elevation.2`. One dialog with three phases in the same fram
 
 ## 11. Alert dialog and alerts panel (M6, issue #24)
 
-Create/edit alert dialog: modal, 520 DIP wide (`size.dialog.md`), `elevation.2`. Title "New alert - BTC/USDT" with subtitle "Binance 1m (active pane)". Opened from the Alerts panel "New alert", the app menu, the watchlist/pane context menu, or `Ctrl+Shift+A`.
+Create/edit alert dialog: modal, 520 DIP wide (`size.dialog.md`), `elevation.2`. Title "New alert - BTC/USDT" with subtitle "Binance 1m (active pane)". Opened from the Alerts panel "New alert", the app menu, the watchlist/pane context menu, or `Ctrl+Shift+A`; the same dialog edits an existing rule (title "Edit alert"). An alert's level line on the chart can also be dragged (prices snap to the instrument tick) and releasing commits through the same validation as the Price field.
 
 ```text
 +------------------------------------------------------------------+
 | New alert - BTC/USDT   Binance  1m  (active pane)                |
 +------------------------------------------------------------------+
-| Condition  [Price crosses above     v]                           |
-| Price      [64,500.00        ]        last 64,231.50             |
-| Note       [                 ]        optional                   |
+| Condition  [Price crosses above       v]                         |
+| Price      [64,500.00          ]        last 64,231.50           |
+| Mode       [Every crossing        v]                             |
+| Note       [                   ]        optional                 |
 +------------------------------------------------------------------+
-| Notify     [x] In-app   [x] Desktop notification                 |
+| Notify     [x] In-app  [x] Desktop  [x] Sound                    |
 +------------------------------------------------------------------+
 | > Webhook (optional)                                             |
-|   URL      [https://...                              ]           |
+|   URL      [https://...                               ]          |
 |   Secret   [********               ]  stored via DPAPI           |
-|   [Send test]  result inline; the secret is never shown          |
+|   [ ] Allow local/private endpoints (default off)                |
+|   [Send test] signed test; result inline; secret hidden          |
 +------------------------------------------------------------------+
-| Evaluated on 1m bar close. Fires at most once for this rule,     |
-| bar and condition, then moves to History.                        |
+| Evaluated on 1m bar close. Fires at most once per rule,          |
+| bar and condition. Missed while closed: [Notify once v]          |
 +------------------------------------------------------------------+
 | [Cancel]                                        [Create alert]   |
 +------------------------------------------------------------------+
 ```
 
+```text
++------------------------------------------------------------------------+
+| Alerts                                                            [X]  |
+| [ + New alert ]   [x] Sound   [All v]                                  |
++------------------------------------------------------------------------+
+| ACTIVE                                                                 |
+|  (armed) BTC/USDT  Crosses above 64,500.00   Every crossing  [on] [..] |
+|  (armed) ETH/USDT  Crosses either side of 3,200.00  Once     [on] [..] |
++------------------------------------------------------------------------+
+| HISTORY                                                                |
+|  (hit)  12 Dec 14:32  BTC/USDT  Crossed above 64,500.00 at 64,512.00   |
+|         In-app sent | Desktop sent | Webhook delivered  [v attempts]   |
+|           #1 14:32:01  hook.example.com  200  240 ms  delivered        |
+|           #2 14:32:04  hook.example.com  503  180 ms  retry 1/3 (2 s)  |
+|           #3 14:32:09  hook.example.com  200  205 ms  delivered        |
+|  (hit)  12 Dec 11:05  ETH/USDT  Crossed below 3,200.00 at 3,198.40     |
+|         In-app sent | Desktop sent | Webhook failed after 3 attempts   |
+|  (miss) 09 Dec 08:15  SOL/USDT  Crossed below 140.00 at 139.20         |
+|         Missed while closed (notified once at next launch)             |
++------------------------------------------------------------------------+
+```
+
 | Field | Control | Rules |
 |---|---|---|
-| Condition | Select: `Price crosses above`, `Price crosses below` | Bar-close evaluation only in v1 |
+| Condition | Select: `Price crosses above`, `Price crosses below`, `Price crosses either side (both)` | Bar-close evaluation only in v1: a trigger is a bar close that crosses the level relative to the previous evaluated close (a touch without crossing does not fire); `either side` fires on a cross in either direction. The dialog echoes the choice in plain words under the select, e.g. "Fires when a 1m close crosses above 64,500.00" |
 | Price | Numeric input, prefilled with the active pane's last close | Finite and > 0; accepts `,` grouping; inline danger icon + "Enter a price greater than 0" |
+| Mode | Select: `Once`, `Every crossing` (default `Every crossing`) | `Once` fires at most once, then the rule shows `TRIGGERED` and stops evaluating until re-armed from its panel menu. `Every crossing` stays armed and fires at most once per rule, bar and condition on each bar close where the condition flips from false to true. Dedupe state is persisted, so a restart never re-fires the same rule + bar + condition |
 | Note | Single-line text, optional, 200 chars | Counter appears after 150 chars |
-| Notify | Toggles: `In-app` (default on), `Desktop notification` (default on) | Desktop toggle disabled with hint when unavailable |
-| Webhook | Collapsed `Webhook (optional)` section: URL (https only), signing secret (password field), `Send test` | URL validated with the SSRF/private-range rule explained in plain words; the secret is never revealed after save, stored via DPAPI/Windows Credential Manager and never logged; `Send test` is disabled until the URL is valid and reports "Test delivered (200) in 240 ms" or an error without echoing the secret |
+| Notify | Toggles: `In-app` (default on), `Desktop` notification (default on), `Sound` (default off) | Desktop toggle disabled with hint when native notifications are unavailable; `Sound` also follows the global toggle in the Alerts panel |
+| Webhook | Collapsed `Webhook (optional)` section: `URL` (`http://` or `https://` only), signing secret (write-only password field), `Allow local/private network endpoints` checkbox (default off), `Send test` | URL is validated with the SSRF rule below and re-validated on every attempt; the secret is never shown again after save, is stored via Windows Credential Manager or DPAPI-encrypted local config and is never logged, displayed or echoed. `Send test` is disabled until the URL passes validation and reports an inline result ("Test delivered: HTTP 200 in 240 ms" or the error); the test also appears in History |
+| Missed while closed | Select: `Notify once on next launch` (default), `Ignore` | OChart is local-only and evaluates nothing while it is closed. `Notify once`: at next launch, closed bars since the rule's last evaluation are checked against the condition (using cached/refetched history); at most one History entry labelled `Missed while closed` is recorded per rule per offline gap and delivered to the configured channels. `Ignore`: bars closed while OChart was closed are skipped and the rule resumes at the next live bar close |
+
+**Webhook delivery rules (M6 scope, issue #24; AGENTS section 6.3).** The dialog explains these in plain words next to the fields; the engine enforces them on every attempt.
+
+- **Scheme:** `http` and `https` only; any other scheme is rejected inline ("Only http:// and https:// URLs are supported").
+- **SSRF-safe validation:** the host is resolved and every resolved address is checked before connecting. Loopback, private, link-local, multicast and unspecified ranges are blocked unless the user explicitly ticks `Allow local/private network endpoints` for this rule (default off, helper text "Only enable for a webhook on your own machine or LAN"). The URL is re-resolved and re-checked on every delivery attempt, and redirects are refused (never followed).
+- **Request and signing:** `POST` with a JSON body; signature is HMAC-SHA256 over timestamp + body using the per-rule secret (sent with a timestamp header so the receiver can reject stale deliveries); 10 s timeout; bounded retries with backoff only on transport errors or 5xx responses (4xx responses and validation failures are not retried).
+- **Delivery log:** every attempt is recorded (attempt number, time, destination host, HTTP status or error, duration, outcome) and surfaced in the alert's History row with secrets redacted. Secrets never appear in the log, UI after save, diagnostics, logs or exports.
 
 Footer: `Cancel`, `Create alert` (primary; disabled while invalid). Enter in single-line fields submits when valid; Esc cancels and restores focus to the invoking control; if the form differs from its initial values, a confirm dialog asks "Discard alert?" (Cancel is the default focus).
 
-- Alerts panel (top bar Alerts button, popover 380 DIP wide, max height 480): sections `ACTIVE` and `HISTORY`; each row shows state glyph + text badge (`ARMED`, `TRIGGERED 14:32`), symbol, condition ("Crosses above 64,500.00"), time, and a `..` menu (Edit, Delete, View on chart). Active alerts also draw their line on matching panes. A triggered alert fires an in-app banner (persistent until dismissed) and, when the window is unfocused and the setting is on, a native notification; it never relies on color alone. Empty state: "No alerts yet" + `Create alert` button. Alert firing during replay is suppressed and stated in the replay tooltip above.
+- **Alerts panel** (top bar Alerts button, popover 380 DIP wide, max height 480; delivered by M6, issue #24): header `+ New alert`, global `Sound` toggle and filter (`All` / `Active` / `History`). `ACTIVE` rows show state glyph + text badge (`ARMED`), symbol, condition in words ("Crosses above 64,500.00", "Crosses either side of 3,200.00"), mode (`Once` / `Every crossing`), an enable/disable switch and a `..` menu (Edit, Disable/Enable, Re-arm when `TRIGGERED`, Delete, View on chart). Active rules also draw their level line on matching panes. `HISTORY` rows are trigger events, newest first: glyph + text badge (`TRIGGERED 14:32`, `MISSED WHILE CLOSED`), symbol, condition, trigger price and bar time, channel outcomes (`In-app sent`, `Desktop sent`, `Webhook delivered` / `Webhook failed after 3 attempts`) and an expandable delivery-attempt list (`#1 14:32:01 hook.example.com 200 240 ms delivered`, `#2 ... 503 180 ms retry 1/3 (2 s)`, ...). Deleting a rule asks for confirmation naming the rule; invalid stored alert records are quarantined with a visible warning instead of crashing the panel.
+- **Trigger-time behavior.** A triggered alert shows an in-app banner (persistent until dismissed) and, when the window is unfocused and the setting is on, a native Windows notification plus optional sound; activating the notification restores the window and selects the alert's pane. Every state carries a glyph and text (never color alone). Empty state: "No alerts yet" + `Create alert` button. Creating alerts is disabled during replay ("Alerts do not fire in replay"); existing alerts are listed read-only during replay and replay playback never sends live notifications or webhook deliveries.
 
 ## 12. About dialog
 
@@ -449,23 +495,24 @@ Modal, 400 DIP wide (`size.dialog.sm`), `elevation.2`. Opened from the app menu.
 
 ```text
 +--------------------------------------------------------------------+
-| About OChart                                                  [X]  |
+| About OChart (version, commit and providers illustrative)     [X]  |
 +--------------------------------------------------------------------+
-| OChart  0.0.2-alpha.1                                              |
+| OChart  0.0.2-alpha.1  (placeholder value)                         |
 | Native charting workstation for Windows                            |
 +--------------------------------------------------------------------+
-| Commit 36b7854   Target x86_64-pc-windows-gnu   2026-12-25         |
+| Commit 36b7854 (placeholder)  Target x86_64-pc-windows-gnu         |
 | License  GNU AGPL-3.0-only (app and non-reusable crates);          |
 |          Apache-2.0 for reusable crates.         [Notices...]      |
 +--------------------------------------------------------------------+
 | Data     Your local instance fetches public venue feeds directly.  |
 |          Personal local use only; provider terms apply.            |
-|          Providers in use: Binance, Bybit, ...                     |
+|          Providers in use: Binance, Bybit, ... (registered list)   |
 +--------------------------------------------------------------------+
 | [Copy diagnostics]                                         [Close] |
 +--------------------------------------------------------------------+
 ```
 
+- **Illustrative mock values.** The version `0.0.2-alpha.1`, commit `36b7854` and provider list in the wireframe are placeholders only. The dialog reads the version from the workspace manifest (currently `0.0.0` until a release bump) and commit/target/build date injected at build time; the provider list comes from the adapters registered in the build.
 - Shows product name, semantic version from the workspace manifest, commit/target/build date injected at build time, license summary (application and non-reusable crates AGPL-3.0-only; reusable crates Apache-2.0) and a `Notices...` button that switches the dialog body to a scrollable third-party notices view with a Back button.
 - Data notice is plain language and always visible: the local instance fetches public venue feeds directly; personal local use only; provider terms apply; OChart does not redistribute market data. "Providers in use" lists the adapters actually registered in this build with their terms class and snapshot date (from the adapter descriptors / `docs/data-sources.md`).
 - `Copy diagnostics` copies a plain-text block to the clipboard: app version, commit, target, build date, Windows build, DPI scale, text scale, active theme id, reduced-motion setting, renderer backend name and adapter name. No secrets, tokens, webhook URLs, workspace paths or market data are included. A toast confirms "Diagnostics copied".

@@ -13,12 +13,13 @@
 ## Direction at a glance
 
 - **Dark-first workstation.** Calm graphite surfaces (`#0D1117` canvas, `#131920` panels), one teal accent (`#2BB3C7`), dense 28 DIP controls, 40 DIP top bar that doubles as the window title bar with in-client caption buttons (46x40 hit zones). Light theme is a first-class peer, not a filter.
-- **Four self-contained themes.** `dark`, `light`, `hc_dark`, `hc_light`. Built-in high-contrast palettes take over automatically when Windows reports a contrast theme (default setting, live update). HC removes tints, shadows and minor grid, and thickens strokes.
+- **Four self-contained themes.** `dark`, `light`, `hc_dark`, `hc_light`. Built-in high-contrast palettes take over automatically when Windows reports a contrast theme (default setting, live update). HC removes gradients, shadows, tinted feed chips and minor grid, and thickens strokes.
 - **Charts readable without color.** Up candles are hollow, down candles are solid, doji are ticks; every change readout carries a sign and arrow; a color-blind-safe blue/orange mode reuses the same shape rules. Feed state is always glyph + uppercase label + color.
 - **System fonts only.** Segoe UI Variable (fallback Segoe UI) for UI, Cascadia Mono / Consolas for diagnostics, tabular figures for numerics. Nothing bundled, no icon fonts; icons come from our own 16px-grid vector set.
 - **Keyboard-first.** Global shortcuts are modifier chords; single-key shortcuts act only in the chart and watchlist; `Ctrl+K` palette, `Ctrl+Shift+S` symbol search, `Ctrl+B` watchlist, `F6` region cycling. Dialogs trap and restore focus. Focus is a dual 2px+2px ring outside the widget bounds.
 - **Motion is optional.** Charts never animate data, pan, zoom, crosshair or replay. Only overlays and tiny state indicators animate, and reduced motion (system or explicit) zeroes every duration and replaces spinners with static busy glyphs.
-- **No lookahead in replay UI.** Replay chrome (M7) hides every bar, tick, study value and drawing segment to the right of the cursor from both rendering and hit-testing.
+- **No lookahead in replay UI.** Replay chrome (M7) hides every bar, tick, study value and drawing segment to the right of the cursor from both rendering and hit-testing. Playback offers 1x/2x/5x/10x/50x speeds, jump to date, auto-pause at end and an explicit buffering/loading state.
+- **Alerts per M6.** Cross above, below or either side of a level on bar close; `Once` or `Every crossing` modes with explicit missed-while-closed handling; optional signed webhooks (http/https only, SSRF-checked with an explicit local-endpoint opt-in, redirects refused, bounded retries on transport/5xx only) and a redacted delivery-attempt history in the alert log.
 - **Honest feed states.** Exactly six states come from the data layer; the UI never shows stale, delayed, offline, reconnecting or replay data as live.
 
 ## How the docs map to code
@@ -33,7 +34,7 @@
 - Chart geometry, tick placement, scale math and drawing interaction math, which are owned by `ochart-engine` (M2, #17); this draft only fixes chrome, tokens and interaction surfaces around the plot.
 - Blur shadows: the M1 display list has no blur primitive, so v1 renders outline-only elevation (see `tokens.md` section 6); blur shadows are post-v1.
 - Windows system contrast-theme color mapping is specified as best effort; the built-in HC themes are the tested target until the M8 accessibility pass verifies system-theme behavior.
-- The Alerts dialog/panel (M6, #24) and replay chrome (M7, #25) are wireframed here because they shape the top bar and pane header, but their logic ships in those milestones.
+- The Alerts dialog/panel and delivery log (M6, #24) and replay chrome (M7, #25) are wireframed here at their planned scope because they shape the top bar and pane header; their logic ships in those milestones.
 
 ## Related documents
 

@@ -28,7 +28,7 @@
 | `color.bg.scrim` | `#05070A9E` | `#0B152066` | Modal scrim over the app (62% / 40%) |
 | `color.border.subtle` | `#222C38` | `#E1E7EE` | Row separators, inner hairlines, pane borders |
 | `color.border.default` | `#2E3A49` | `#C3CEDA` | Panel/toolbar dividers, raised-surface outline, splitter line |
-| `color.border.strong` | `#647A93` | `#768899` | Control boundaries (inputs, selects, checkboxes, radio, toggle), tooltip outline, splitter grip. >= 3:1 against adjacent surfaces |
+| `color.border.strong` | `#647A93` | `#768899` | Control boundaries (inputs, selects, checkboxes, radio, toggle), tooltip outline, splitter grip. >= 3:1 against the control surfaces `bg.panel`, `bg.canvas`, `bg.raised` and `bg.hover`; not used as a boundary on `bg.selected` or `bg.active` fills |
 | `color.text.primary` | `#E8EEF5` | `#101923` | Default text, values, headings |
 | `color.text.secondary` | `#A9B6C6` | `#435267` | Labels, legend names, secondary table columns |
 | `color.text.muted` | `#95A4B7` | `#58697D` | Units, timestamps, placeholder text, keyboard hints, helper copy |
@@ -114,7 +114,9 @@ Each state has a foreground color (icon + 11px uppercase label), a tinted chip b
 
 ## 3. High-contrast themes
 
-Built-in HC palettes. Rules: no tints, gradients or shadows; dialogs and raised surfaces get a 2px `color.border.strong` outline; minor grid lines are disabled (`grid.minor` set equal to `chart.background`); feed chips use `color.bg.panel` fill with a 1px border in the feed color; disabled controls remain exempt but stay >= 7:1 in these palettes. Series lines and candlestick strokes render at 2px in HC.
+Built-in HC palettes. Rules: no gradients, shadows or blur, and no tinted feed chips (chips use `color.bg.panel` fill with a 1px border in the feed color); dialogs and raised surfaces get a 2px `color.border.strong` outline; minor grid lines are disabled (`grid.minor` set equal to `chart.background`); disabled controls remain exempt but stay >= 7:1 in these palettes; series lines and candlestick strokes render at 2px. Solid opaque fills stay for `color.accent.subtle` (checked toggles, info banners), and the only low-alpha fills kept in HC are `color.chart.volume.*` (50%) and `color.chart.measure.fill` (30%), which sit over the opaque chart background.
+
+**HC focus ring is intentionally an outer-ring indicator.** In both HC palettes `color.focus.inner` equals the panel surface (black in HC Dark, white in HC Light). It acts as a 2px separator between a control's outline and the ring, so the visible focus indicator in HC is the 2px `color.focus.ring`: HC Dark `#00E5FF` (13.65:1 on black, 7.96:1 on `bg.selected`), HC Light `#B3001B` (7.16:1 on white, 5.49:1 on `bg.selected`). Geometry matches the standard dual ring (2px + 2px, drawn outside the widget bounds).
 
 | Token | HC Dark | HC Light | Token | HC Dark | HC Light |
 |---|---|---|---|---|---|
