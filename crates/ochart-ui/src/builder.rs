@@ -479,9 +479,10 @@ impl<'a> UiFrame<'a> {
             let parent_clip = self.tree.nodes[parent_idx].clip;
             node.clip = parent_clip;
             node.parent = Some(parent_idx);
+            let _ = (slot.w, outer_h);
             let idx = self.tree.add_node(node);
             self.tree.nodes[parent_idx].children.push(idx);
-            advance_cursor(frame, slot.w, outer_h);
+            // The parent's cursor is advanced once in close_frame, when the real height is known.
             idx
         };
         self.stack.push(CFrame {
@@ -561,7 +562,7 @@ impl<'a> UiFrame<'a> {
     ) {
         let local = id.into();
         let id = self.scoped(local);
-        let node = self.open_container_impl(
+        self.open_container_impl(
             id,
             NodeKind::Column,
             CKind::Column,
@@ -573,7 +574,6 @@ impl<'a> UiFrame<'a> {
             false,
             false,
         );
-        let _ = node;
         self.scope.push(id);
         build(self);
         self.scope.pop();
@@ -658,7 +658,158 @@ impl<'a> UiFrame<'a> {
         self.close_frame();
     }
 
-    /// Overlay stack: every child receives the full stack area; the stack fills its parent.
+    /// App-shell page layout inside a fill-height column: `header` sits at the top, `footer` is
+    /// pinned to the bottom (its height is measured first and reserved), and `body` fills the
+    /// remaining space between them. Children are painted in header, body, footer order.
+    ///
+    /// Use this instead of a plain `column_fill` when a fill-height body (such as `split_h` or
+    /// `scroll_area`) is followed by a bottom bar: a plain column hands all remaining height to
+    /// the fill child, which would push later siblings outside the window.
+    pub fn page(
+        &mut self,
+        id: impl Into<Id>,
+        gap: f32,
+        header: impl FnOnce(&mut UiFrame<'_>),
+        body: impl FnOnce(&mut UiFrame<'_>),
+        footer: impl FnOnce(&mut UiFrame<'_>),
+    ) {
+        let id = self.scoped(id.into());
+        self.open_container_impl(
+            id,
+            NodeKind::Column,
+            CKind::Column,
+            SizeReq::Fill,
+            SizeReq::Fill,
+            0.0,
+            gap,
+            Insets::ZERO,
+            false,
+            false,
+        );
+        let Some(page_idx) = self.stack.last().map(|frame| frame.node) else {
+            return;
+        };
+        let (origin_x, origin_y, content_w, content_h) = {
+            let frame = self.stack.last().expect("page frame");
+            (
+                frame.origin_x,
+                frame.origin_y,
+                frame.content_w,
+                frame.fixed_h.unwrap_or(frame.fill_h),
+            )
+        };
+        let page_clip = self.tree.nodes[page_idx].clip;
+        self.scope.push(id);
+        header(self);
+        let used_after_header = self.stack.last().map_or(0.0, |frame| frame.used_main);
+        // Measure the footer first at a temporary origin so the body knows how much height is
+        // left. The footer node stays a child of the page and is moved to the bottom afterwards.
+        let footer_id = id.child("footer");
+        let mut footer_node = Node::new(
+            footer_id,
+            NodeKind::Column,
+            LRect::new(origin_x, origin_y, content_w, 0.0),
+        );
+        footer_node.interactive = false;
+        footer_node.focusable = false;
+        footer_node.disabled = self.is_disabled();
+        footer_node.clip = page_clip;
+        footer_node.parent = Some(page_idx);
+        let footer_idx = self.tree.add_node(footer_node);
+        self.stack.push(CFrame {
+            node: footer_idx,
+            kind: CKind::Column,
+            attached: false,
+            origin_x,
+            origin_y,
+            content_w,
+            pad: Insets::ZERO,
+            gap,
+            fixed_h: None,
+            fill_h: 0.0,
+            used_main: 0.0,
+            has_child: false,
+            max_child_h: 0.0,
+            spacers: Vec::new(),
+            grid_cols: 1,
+            grid_col: 0,
+            grid_row_max_h: 0.0,
+            center_x: false,
+            align_center: false,
+        });
+        self.scope.push(footer_id);
+        footer(self);
+        self.scope.pop();
+        let footer_frame = self.stack.pop();
+        let footer_h = footer_frame.map_or(0.0, |frame| {
+            if frame.has_child {
+                (frame.used_main - frame.gap).max(0.0)
+            } else {
+                0.0
+            }
+        });
+        let reserved = if footer_h > 0.0 { footer_h + gap } else { 0.0 };
+        let body_h = (content_h - used_after_header - reserved).max(0.0);
+        // Body: fills the space between header and footer, attached to the page node.
+        self.stack.push(CFrame {
+            node: page_idx,
+            kind: CKind::Column,
+            attached: false,
+            origin_x,
+            origin_y: origin_y + used_after_header,
+            content_w,
+            pad: Insets::ZERO,
+            gap,
+            fixed_h: Some(body_h),
+            fill_h: body_h,
+            used_main: 0.0,
+            has_child: false,
+            max_child_h: 0.0,
+            spacers: Vec::new(),
+            grid_cols: 1,
+            grid_col: 0,
+            grid_row_max_h: 0.0,
+            center_x: false,
+            align_center: false,
+        });
+        body(self);
+        let _ = self.stack.pop();
+        // Move the footer to the bottom of the page and append it after the body children.
+        let footer_y = origin_y + content_h - footer_h;
+        translate_nodes(&mut self.tree.nodes, footer_idx, 0.0, footer_y - origin_y);
+        let footer_node = &mut self.tree.nodes[footer_idx];
+        footer_node.rect = LRect::new(origin_x, footer_y, content_w, footer_h);
+        footer_node.hit = footer_node.rect;
+        footer_node.layer = Layer::Base;
+        let page_idx = self.tree.nodes[page_idx].id;
+        let _ = page_idx;
+        self.tree.nodes[footer_idx].parent = self.stack.last().map(|frame| frame.node);
+        if let Some(page) = self.stack.last() {
+            let page_node = page.node;
+            self.tree.nodes[page_node].children.push(footer_idx);
+        }
+        self.scope.pop();
+        let popped = self.stack.pop();
+        if let Some(frame) = popped {
+            let outer_w = frame.content_w + frame.pad.horizontal();
+            let outer_h = content_h + frame.pad.vertical();
+            {
+                let node = &mut self.tree.nodes[frame.node];
+                node.rect.w = outer_w;
+                node.rect.h = outer_h;
+                node.hit = node.rect;
+            }
+            if frame.attached {
+                if let Some(parent) = self.stack.last_mut() {
+                    advance_cursor(parent, outer_w, outer_h);
+                }
+            }
+        }
+    }
+
+    /// Overlay stack: children are placed at the stack origin. `Fill`-sized children (the
+    /// default for containers such as `stack`, `column_fill`, `panel_fill`) receive the full
+    /// stack area; auto-height widgets hug their content. The stack fills its parent.
     pub fn stack(&mut self, id: impl Into<Id>, build: impl FnOnce(&mut UiFrame<'_>)) {
         let id = self.scoped(id.into());
         self.open_container_impl(
@@ -689,7 +840,7 @@ impl<'a> UiFrame<'a> {
     ) {
         let columns = columns.max(1);
         let id = self.scoped(id.into());
-        let node = self.open_container_impl(
+        self.open_container_impl(
             id,
             NodeKind::Grid,
             CKind::Grid,
@@ -704,7 +855,6 @@ impl<'a> UiFrame<'a> {
         if let Some(frame) = self.stack.last_mut() {
             frame.grid_cols = columns;
         }
-        let _ = node;
         self.scope.push(id);
         build(self);
         self.scope.pop();
@@ -967,8 +1117,10 @@ impl<'a> UiFrame<'a> {
         };
         let rect = self.alloc_leaf(SizeReq::Fill, hreq, 0.0, |_| config.height.unwrap_or(0.0));
         let viewport_h = rect.h;
-        // Effective selection.
-        {
+        // Effective selection. Scrolling into view happens only when the effective selection
+        // (or the item count) actually changed; wheel / scrollbar scrolling with an unchanged
+        // selection is never snapped back.
+        let (selected, ensure_visible) = {
             let text_child = self.state.node(id);
             let list = text_child.list.get_or_insert_with(ListState::default);
             if !list.initialized {
@@ -979,12 +1131,18 @@ impl<'a> UiFrame<'a> {
                 list.selected = config.selected;
                 list.last_passed = Some(config.selected);
             }
-        }
-        let selected = self
-            .state
-            .node_ref(id)
-            .and_then(|s| s.list.as_ref())
-            .and_then(|l| l.selected);
+            let selected = list.selected;
+            let mut ensure_visible = false;
+            if list.last_count != Some(count) {
+                list.last_count = Some(count);
+                ensure_visible = true;
+            }
+            if list.last_auto_scroll != Some(selected) {
+                list.last_auto_scroll = Some(selected);
+                ensure_visible = true;
+            }
+            (selected, ensure_visible)
+        };
         let max_scroll = (content_h - viewport_h).max(0.0);
         {
             let node_state = self.state.node(id);
@@ -992,14 +1150,15 @@ impl<'a> UiFrame<'a> {
                 node_state.scroll = 0.0;
                 node_state.scroll_initialized = true;
             }
-            // Keep the selected row visible when selection changed.
-            if let Some(sel) = selected {
-                let sel_top = (sel as f32) * row_h;
-                let sel_bottom = sel_top + row_h;
-                if sel_top < node_state.scroll {
-                    node_state.scroll = sel_top;
-                } else if sel_bottom > node_state.scroll + viewport_h {
-                    node_state.scroll = sel_bottom - viewport_h;
+            if ensure_visible {
+                if let Some(sel) = selected {
+                    let sel_top = (sel as f32) * row_h;
+                    let sel_bottom = sel_top + row_h;
+                    if sel_top < node_state.scroll {
+                        node_state.scroll = sel_top;
+                    } else if sel_bottom > node_state.scroll + viewport_h {
+                        node_state.scroll = sel_bottom - viewport_h;
+                    }
                 }
             }
             node_state.scroll = node_state.scroll.clamp(0.0, max_scroll);
@@ -1078,7 +1237,7 @@ impl<'a> UiFrame<'a> {
                     center_x: false,
                     align_center: true,
                 });
-                self.scope.push(Id::new(&format!("row#{index}")));
+                self.scope.push(id.derive(Id::new(&format!("row#{index}"))));
                 self.auto_seq = 0;
                 build_row(self, index);
                 self.scope.pop();
@@ -1161,30 +1320,50 @@ impl<'a> UiFrame<'a> {
         };
         let handle = self.theme.sizes.splitter;
         let hit = self.theme.sizes.splitter_hit.max(handle);
-        let min_eff = min.max(24.0);
-        let max_eff = max.min((total - handle - 24.0).max(min_eff)).max(min_eff);
+        // Non-finite bounds fall back to sensible defaults so NaN never reaches layout geometry.
+        let total = if total.is_finite() {
+            total.max(0.0)
+        } else {
+            0.0
+        };
+        let min_req = if min.is_finite() { min } else { 0.0 };
+        let max_req = if max.is_finite() { max } else { total };
+        let size_req = if size.is_finite() { size } else { min_req };
+        let min_eff = min_req.max(24.0);
+        let max_eff = max_req
+            .max(min_eff)
+            .min((total - handle - 24.0).max(min_eff))
+            .max(min_eff);
         // Effective size state.
         let effective = {
             let node_state = self.state.node(id);
             let split = node_state.split.get_or_insert_with(SplitState::default);
             if !split.initialized {
-                split.size = size;
-                split.default_size = size;
+                split.size = size_req;
+                split.default_size = size_req;
                 split.last_passed = Some(size);
                 split.initialized = true;
             } else if split.last_passed != Some(size) {
-                split.size = size;
+                split.size = size_req;
                 split.last_passed = Some(size);
             }
-            split.size = split.size.clamp(min_eff, max_eff);
+            split.size = if split.size.is_finite() {
+                split.size.clamp(min_eff, max_eff)
+            } else {
+                min_eff
+            };
             split.size
         };
         let default_size = self
             .state
             .node_ref(id)
             .and_then(|s| s.split.as_ref())
-            .map_or(size, |s| s.default_size)
-            .clamp(min_eff, max_eff);
+            .map_or(size_req, |s| s.default_size);
+        let default_size = if default_size.is_finite() {
+            default_size.clamp(min_eff, max_eff)
+        } else {
+            min_eff
+        };
         let (handle_rect, hit_rect, first_rect, second_rect) = match orientation {
             Orientation::Horizontal => (
                 LRect::new(rect.x + effective, rect.y, handle, rect.h),
@@ -1760,9 +1939,9 @@ impl<'a> UiFrame<'a> {
         options: NumericInputOptions<'_>,
     ) -> Id {
         let id = self.scoped(id.into());
-        let min = options.min.min(options.max);
-        let max = options.max.max(options.min);
-        let step = if options.step > 0.0 {
+        // Non-finite bounds fall back to the default range; swapped bounds are ordered.
+        let (min, max) = sanitize_numeric_range(options.min, options.max);
+        let step = if options.step.is_finite() && options.step > 0.0 {
             options.step
         } else {
             1.0
@@ -1828,9 +2007,36 @@ fn safe_dpi(dpi: f32) -> f32 {
     }
 }
 
+/// Default numeric-input range bounds used when an option is non-finite.
+const NUMERIC_DEFAULT_MIN: f64 = -1.0e12;
+const NUMERIC_DEFAULT_MAX: f64 = 1.0e12;
+
+/// Sanitises numeric-input bounds: non-finite values fall back to the default range and
+/// reversed bounds are swapped, so `min <= max` always holds with finite values.
+fn sanitize_numeric_range(min: f64, max: f64) -> (f64, f64) {
+    let lo = if min.is_finite() {
+        min
+    } else {
+        NUMERIC_DEFAULT_MIN
+    };
+    let hi = if max.is_finite() {
+        max
+    } else {
+        NUMERIC_DEFAULT_MAX
+    };
+    if lo <= hi { (lo, hi) } else { (hi, lo) }
+}
+
+/// Clamps `value` into the finite, ordered range `min..=max`; non-finite input becomes `min`.
 fn clamp_finite(value: f64, min: f64, max: f64) -> f64 {
     if value.is_finite() {
-        value.clamp(min, max)
+        if value < min {
+            min
+        } else if value > max {
+            max
+        } else {
+            value
+        }
     } else {
         min
     }
@@ -2065,10 +2271,12 @@ impl<'a> UiFrame<'a> {
         let icon_rect = self.alloc_leaf(SizeReq::Fixed(32.0), SizeReq::Fixed(32.0), 32.0, |_| 32.0);
         let mut items = Vec::new();
         {
+            // Items are painted widget-local (origin 0,0) and offset by the node's final laid-out
+            // rectangle at paint time, so they follow row flex, scrolling and modal centering.
             let mut painter = Painter::new(
                 &mut items,
-                icon_rect.x,
-                icon_rect.y,
+                0.0,
+                0.0,
                 icon_rect.w,
                 icon_rect.h,
                 safe_dpi(self.tree.dpi),
@@ -2129,8 +2337,10 @@ impl<'a> UiFrame<'a> {
 
     /// Custom paint escape hatch: a `width` x `height` logical area painted immediately with a
     /// logical-coordinate [`Painter`] (rects, rounded rectangles, lines, polylines, polygons,
-    /// circles, text and clips). The closure runs during the build pass and its display items
-    /// are stored in the frame's display list in tree order.
+    /// circles, text and clips). The closure runs during the build pass; items are stored in
+    /// widget-local coordinates and offset by the widget's final laid-out rectangle when painted,
+    /// so custom art follows row flex distribution, scrolling, splitter resizes and modal
+    /// centering/scroll.
     pub fn custom(&mut self, width: f32, height: f32, paint: impl FnOnce(&mut Painter<'_>)) -> Id {
         let id = self.auto_id("custom");
         self.emit_custom(id, width, height, paint);
@@ -2164,10 +2374,13 @@ impl<'a> UiFrame<'a> {
         });
         let mut items = Vec::new();
         {
+            // Paint widget-local (origin 0,0); the paint pass offsets the items by the node's
+            // final laid-out rectangle so custom art follows flex distribution, scrolling and
+            // modal centering/scroll translations.
             let mut painter = Painter::new(
                 &mut items,
-                rect.x,
-                rect.y,
+                0.0,
+                0.0,
                 rect.w,
                 rect.h,
                 safe_dpi(self.tree.dpi),
@@ -2190,11 +2403,18 @@ impl<'a> UiFrame<'a> {
     /// unless hovered; error toasts persist until the application stops building them.
     pub fn toast(&mut self, id: impl Into<Id>, options: ToastOptions<'_>) -> Id {
         let id = self.scoped(id.into());
+        let frame = self.state.frame;
         {
             let node_state = self.state.node(id);
-            if node_state.toast.shown_ms.is_none() {
+            let continuous = node_state.toast.last_built_frame == Some(frame.wrapping_sub(1));
+            if !continuous {
+                // First appearance, or the same id was reused after the toast was gone: restart.
                 node_state.toast.shown_ms = Some(self.tree.now_ms);
+                node_state.toast.dismissed = false;
+                node_state.toast.hovered = false;
+                node_state.toast.last_frame_ms = Some(self.tree.now_ms);
             }
+            node_state.toast.last_built_frame = Some(frame);
             if node_state.toast.dismissed {
                 return id;
             }

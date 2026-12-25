@@ -43,12 +43,25 @@ fn modal_initial_focus_trap_escape_restore_and_inert_background() {
     assert!(out.actions.contains(&UiAction::Clicked(id("open"))));
     assert_eq!(out.focused, Some(id("open")));
 
+    // Capture the background widget geometry before the modal hides the base layer.
+    let behind_rect = out.find(id("behind")).expect("behind").bounds;
+    let behind_input_rect = out.find(id("behind.input")).expect("behind input").bounds;
+
     // Open the modal: initial focus moves to the first focusable inside the dialog.
     open = true;
     let out = h.frame(|ui| modal_scene(open, ui));
     assert_eq!(out.active_modal, Some(id("settings")));
     assert_eq!(out.focused, Some(id("dialog.name")));
     assert!(h.ui.focus_visible());
+    // The base layer is inert: its controls are not published in the semantics tree while the
+    // dialog is open.
+    assert!(
+        out.find(id("behind")).is_none(),
+        "base controls must be hidden from semantics under a modal"
+    );
+    assert!(out.find(id("behind.input")).is_none());
+    assert!(out.find(id("open")).is_none());
+    assert!(out.find(id("dialog.name")).is_some());
     let dialog = out.find(id("settings")).expect("dialog");
     assert_eq!(dialog.role, Role::Dialog);
     assert_eq!(dialog.name, "Settings");
@@ -78,7 +91,7 @@ fn modal_initial_focus_trap_escape_restore_and_inert_background() {
 
     // A click on a background widget only hits the scrim: the modal closes and the background
     // button is NOT clicked or focused.
-    let behind = out.find(id("behind")).expect("behind").bounds;
+    let behind = behind_rect;
     h.click_at(behind.x + 10.0, behind.y + 10.0);
     let out = h.frame(|ui| modal_scene(open, ui));
     assert_eq!(
@@ -96,7 +109,7 @@ fn modal_initial_focus_trap_escape_restore_and_inert_background() {
     assert_eq!(out.focused, Some(id("dialog.name")));
     // A background text input cannot receive focus or text while the modal is open (its location
     // is behind the scrim, so clicking closes the dialog and nothing is typed).
-    let behind_input = out.find(id("behind.input")).expect("behind input").bounds;
+    let behind_input = behind_input_rect;
     h.click_at(behind_input.x + 10.0, behind_input.y + 10.0);
     let _ = h.frame(|ui| modal_scene(open, ui));
     open = false;

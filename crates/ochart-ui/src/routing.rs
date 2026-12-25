@@ -216,6 +216,8 @@ impl Route<'_, '_> {
         let open_ids: Vec<Id> = open_modals.iter().map(|&(_, id)| id).collect();
         if let Some(&(modal_idx, modal_id)) = open_modals.last() {
             if !self.state.last_modals.contains(&modal_id) {
+                // A newly opened modal closes any popup that was opened from the layer below it.
+                self.close_popup_silent();
                 let focus_inside = self.state.focus.is_some_and(|focus| {
                     self.frame
                         .nodes
@@ -228,7 +230,13 @@ impl Route<'_, '_> {
                 if !focus_inside {
                     self.state.modal_restore_focus = self.state.focus;
                     let order = self.frame.focus_order(modal_idx, false, Layer::Overlay);
-                    self.state.focus = order.first().map(|&idx| self.frame.nodes[idx].id);
+                    if let Some(&first) = order.first() {
+                        let first_id = self.frame.nodes[first].id;
+                        self.state.focus = Some(first_id);
+                        self.focus_widget(first_id);
+                    } else {
+                        self.state.focus = None;
+                    }
                     self.state.focus_visible = true;
                 }
                 self.state.last_modals = open_ids;
@@ -237,12 +245,21 @@ impl Route<'_, '_> {
             self.state.last_modals.clear();
             self.restore_focus_after_overlay();
         }
-        // Popup validity: drop popups whose owner vanished or that conflict with a modal.
-        if self.state.popup.is_some()
-            && (matches!(self.top_layer(), Top::Palette | Top::Modal(_))
-                || self.frame.popup.is_none())
-        {
-            self.close_popup(false);
+        // Popup validity: drop popups whose owner vanished, conflict with the palette, or
+        // belong to a layer underneath the active modal. A popup owned by a control inside the
+        // active modal stays open and sits above the dialog.
+        if self.state.popup.is_some() {
+            let allowed = self.frame.popup.is_some()
+                && !self.state.palette_open
+                && match self.active_modal() {
+                    Some(modal) => self.frame.popup.as_ref().is_some_and(|info| {
+                        info.owner == modal || is_descendant(self.frame, info.owner, modal)
+                    }),
+                    None => true,
+                };
+            if !allowed {
+                self.close_popup_silent();
+            }
         }
         // Focus validity.
         if !self.state.palette_open {
@@ -271,8 +288,12 @@ impl Route<'_, '_> {
     }
 
     fn end(&mut self) {
-        // Toast timers (hovered toasts pause their dwell).
-        let pointer = self.state.pointer;
+        // Toast timers: hovered toasts pause their dwell (remaining time is preserved).
+        let pointer = if self.state.pointer_inside {
+            self.state.pointer
+        } else {
+            None
+        };
         let mut to_dismiss: Vec<Id> = Vec::new();
         for &idx in &self.frame.toasts {
             let (id, kind, has_action, rect) = match &self.frame.nodes[idx].kind {
@@ -291,17 +312,19 @@ impl Route<'_, '_> {
             let hovered = pointer.is_some_and(|(x, y)| rect.contains(x, y));
             let node_state = self.state.node(id);
             node_state.toast.hovered = hovered;
-            if node_state.toast.shown_ms.is_none() {
-                node_state.toast.shown_ms = Some(self.now_ms);
-            }
+            let previous = node_state.toast.last_frame_ms.unwrap_or(self.now_ms);
+            let elapsed = (self.now_ms - previous).max(0);
+            node_state.toast.last_frame_ms = Some(self.now_ms);
+            let shown = *node_state.toast.shown_ms.get_or_insert(self.now_ms);
             if kind.is_error() {
                 continue;
             }
             if hovered {
-                node_state.toast.shown_ms = Some(self.now_ms);
+                // Pause: advance the start by the hovered interval so the remaining dwell is
+                // preserved when the pointer leaves.
+                node_state.toast.shown_ms = Some(shown.saturating_add(elapsed));
                 continue;
             }
-            let shown = node_state.toast.shown_ms.unwrap_or(self.now_ms);
             let dwell = if has_action {
                 self.theme.motion.toast_dwell_action_ms
             } else {
@@ -322,17 +345,35 @@ impl Route<'_, '_> {
             node.focused = focus == Some(node.id);
             node.focus_visible = node.focused && visible;
         }
+        // Tooltip suppression lasts for the frame that pressed/scrolled/dismissed; the next
+        // frame restarts the 400 ms dwell even without pointer movement (focus-triggered tips).
+        self.state.tooltip_suppressed = false;
+    }
+
+    /// True when an open popup belongs to the active layer: either no modal is active, or the
+    /// popup owner is a control inside the active modal subtree.
+    fn popup_allowed(&self) -> bool {
+        let Some(info) = self.frame.popup.as_ref() else {
+            return false;
+        };
+        if self.state.popup.is_none() {
+            return false;
+        }
+        match self.active_modal() {
+            Some(modal) => info.owner == modal || is_descendant(self.frame, info.owner, modal),
+            None => true,
+        }
     }
 
     fn top_layer(&self) -> Top {
         if self.state.palette_open {
             return Top::Palette;
         }
+        if self.popup_allowed() {
+            return Top::Popup;
+        }
         if let Some(modal) = self.active_modal() {
             return Top::Modal(modal);
-        }
-        if self.frame.popup.is_some() {
-            return Top::Popup;
         }
         Top::Base
     }
@@ -359,6 +400,13 @@ impl Route<'_, '_> {
             highlight,
         });
         self.rebuild_popup();
+    }
+
+    /// Closes any open popup without emitting an action or moving focus (used when a popup
+    /// becomes invalid because its owner vanished or another layer took over).
+    fn close_popup_silent(&mut self) {
+        self.state.popup = None;
+        self.frame.popup = None;
     }
 
     fn close_popup(&mut self, emit_closed: bool) {
@@ -407,6 +455,7 @@ impl Route<'_, '_> {
                     }
                 }
                 self.pointer_move(lx, ly);
+                self.hover_popup_item(lx, ly);
                 self.refresh_hover();
             }
             InputEvent::MouseDown {
@@ -453,9 +502,8 @@ impl Route<'_, '_> {
                 self.state.pointer_inside = false;
                 self.state.hover = None;
                 self.state.pressed = None;
-                if !matches!(self.state.capture, Some(Capture::ScrollThumb { .. })) {
-                    self.state.capture = None;
-                }
+                self.state.capture = None;
+                self.state.toast_press = None;
                 self.refresh_hover();
             }
             InputEvent::Focused(true)
@@ -467,6 +515,25 @@ impl Route<'_, '_> {
     }
 
     // ----- hover & tooltips -------------------------------------------------------------
+
+    /// Updates the open popup's highlight from the pointer position (mouse movement only).
+    fn hover_popup_item(&mut self, x: f32, y: f32) {
+        if !self.popup_allowed() {
+            return;
+        }
+        let Some(info) = self.frame.popup.clone() else {
+            return;
+        };
+        if let Some(item) = info
+            .items
+            .iter()
+            .find(|item| item.enabled && item.rect.contains(x, y))
+        {
+            if let Some(popup) = self.state.popup.as_mut() {
+                popup.highlight = item.index;
+            }
+        }
+    }
 
     fn refresh_hover(&mut self) {
         for node in &mut self.frame.nodes {
@@ -517,20 +584,10 @@ impl Route<'_, '_> {
                     self.frame.nodes[idx].hovered = true;
                 }
             }
-            Top::Popup => {
-                if let Some(info) = self.frame.popup.clone() {
-                    if let Some(item) = info
-                        .items
-                        .iter()
-                        .find(|item| item.enabled && item.rect.contains(px, py))
-                    {
-                        if let Some(popup) = self.state.popup.as_mut() {
-                            popup.highlight = item.index;
-                        }
-                    }
-                }
+            Top::Popup | Top::Palette => {
+                // Popup hover highlighting is applied on MouseMove only (hover_popup_item) so
+                // keyboard navigation is never overridden by a stationary pointer.
             }
-            Top::Palette => {}
         }
         self.update_tooltips();
     }
@@ -640,10 +697,7 @@ impl Route<'_, '_> {
             if let Some(toast_idx) = self.toast_at(x, y) {
                 if let Some(action_id) = self.toast_action_hit(toast_idx, x, y) {
                     let toast = self.frame.nodes[toast_idx].id;
-                    self.actions.push(UiAction::ToastAction {
-                        toast,
-                        action: action_id,
-                    });
+                    self.state.toast_press = Some((toast, action_id));
                 }
                 return;
             }
@@ -714,6 +768,17 @@ impl Route<'_, '_> {
 
     fn mouse_up(&mut self, button: MouseButton, x: f32, y: f32) {
         if button != MouseButton::Left {
+            return;
+        }
+        if let Some((toast, action)) = self.state.toast_press.take() {
+            // Toast actions fire on release inside the action button (dragging off cancels).
+            if let Some(idx) = self.toast_at(x, y) {
+                if self.frame.nodes[idx].id == toast
+                    && self.toast_action_hit(idx, x, y) == Some(action)
+                {
+                    self.actions.push(UiAction::ToastAction { toast, action });
+                }
+            }
             return;
         }
         if self.state.capture.is_some() {
@@ -887,7 +952,7 @@ impl Route<'_, '_> {
                             self.dpi,
                             self.frame.text_scale,
                             &buffer.text,
-                            x - text_x,
+                            x - text_x + buffer.scroll_x,
                             self.text,
                         ),
                         None => 0,
@@ -1235,23 +1300,28 @@ impl Route<'_, '_> {
         let Some(info) = self.frame.popup.clone() else {
             return;
         };
-        let Some(item) = info
-            .items
-            .iter()
-            .find(|item| item.index == index && item.enabled)
-            .copied()
-        else {
-            return;
-        };
         match info.kind {
             PopupKind::Dropdown => {
+                if index >= info.option_count {
+                    return;
+                }
                 self.close_popup(false);
                 self.actions.push(UiAction::DropdownSelected {
                     id: info.owner_id,
-                    index: item.index,
+                    index,
                 });
+                self.state.focus = Some(info.owner_id);
+                self.state.focus_visible = true;
             }
             PopupKind::Menu => {
+                let Some(item) = info
+                    .items
+                    .iter()
+                    .find(|item| item.index == index && item.enabled)
+                    .copied()
+                else {
+                    return;
+                };
                 let item_id = item
                     .node
                     .and_then(|node| self.frame.nodes.get(node))
@@ -1262,41 +1332,78 @@ impl Route<'_, '_> {
                 }
             }
         }
-        if matches!(info.kind, PopupKind::Dropdown) {
-            self.state.focus = Some(info.owner_id);
-            self.state.focus_visible = true;
-        }
     }
 
+    /// Moves the popup highlight by `delta` selectable entries (wrapping). Dropdowns navigate
+    /// over the full option range (not only the visible window) and rebuild the popup geometry
+    /// so the window scrolls with the highlight.
     fn move_popup_highlight(&mut self, delta: i32) {
         let Some(info) = self.frame.popup.clone() else {
             return;
         };
-        let selectable: Vec<usize> = info
-            .items
-            .iter()
-            .filter(|item| item.enabled)
-            .map(|item| item.index)
-            .collect();
-        if selectable.is_empty() {
-            return;
-        }
         let Some(popup) = self.state.popup.as_mut() else {
             return;
         };
-        let current = selectable.iter().position(|&i| i == popup.highlight);
-        let len = selectable.len() as i32;
-        let next = match current {
-            Some(pos) => (pos as i32 + delta).rem_euclid(len),
-            None => {
-                if delta >= 0 {
-                    0
-                } else {
-                    len - 1
+        match info.kind {
+            PopupKind::Dropdown => {
+                let total = info.option_count as i32;
+                if total <= 0 {
+                    return;
+                }
+                popup.highlight = (popup.highlight as i32 + delta).rem_euclid(total) as usize;
+            }
+            PopupKind::Menu => {
+                let selectable: Vec<usize> = info
+                    .items
+                    .iter()
+                    .filter(|item| item.enabled)
+                    .map(|item| item.index)
+                    .collect();
+                if selectable.is_empty() {
+                    return;
+                }
+                let current = selectable.iter().position(|&i| i == popup.highlight);
+                let len = selectable.len() as i32;
+                let next = match current {
+                    Some(pos) => (pos as i32 + delta).rem_euclid(len),
+                    None => {
+                        if delta >= 0 {
+                            0
+                        } else {
+                            len - 1
+                        }
+                    }
+                };
+                popup.highlight = selectable[next as usize];
+            }
+        }
+        self.rebuild_popup();
+    }
+
+    fn set_popup_extreme(&mut self, last: bool) {
+        let Some(info) = self.frame.popup.clone() else {
+            return;
+        };
+        let Some(popup) = self.state.popup.as_mut() else {
+            return;
+        };
+        match info.kind {
+            PopupKind::Dropdown => {
+                if info.option_count > 0 {
+                    popup.highlight = if last { info.option_count - 1 } else { 0 };
                 }
             }
-        };
-        popup.highlight = selectable[next as usize];
+            PopupKind::Menu => {
+                let item = if last {
+                    info.items.iter().rev().find(|item| item.enabled)
+                } else {
+                    info.items.iter().find(|item| item.enabled)
+                };
+                if let Some(item) = item {
+                    popup.highlight = item.index;
+                }
+            }
+        }
         self.rebuild_popup();
     }
 
@@ -1305,37 +1412,40 @@ impl Route<'_, '_> {
             Key::Escape => self.close_popup(true),
             Key::Up => self.move_popup_highlight(-1),
             Key::Down => self.move_popup_highlight(1),
-            Key::Home => {
-                if let Some(info) = self.frame.popup.clone() {
-                    if let Some(first) = info.items.iter().find(|i| i.enabled) {
-                        if let Some(popup) = self.state.popup.as_mut() {
-                            popup.highlight = first.index;
-                        }
-                        self.rebuild_popup();
-                    }
-                }
+            Key::PageUp => {
+                let page = self
+                    .frame
+                    .popup
+                    .as_ref()
+                    .map_or(1, |info| info.items.len().max(1) as i32);
+                self.move_popup_highlight(-page);
             }
-            Key::End => {
-                if let Some(info) = self.frame.popup.clone() {
-                    if let Some(last) = info.items.iter().rev().find(|i| i.enabled) {
-                        if let Some(popup) = self.state.popup.as_mut() {
-                            popup.highlight = last.index;
-                        }
-                        self.rebuild_popup();
-                    }
-                }
+            Key::PageDown => {
+                let page = self
+                    .frame
+                    .popup
+                    .as_ref()
+                    .map_or(1, |info| info.items.len().max(1) as i32);
+                self.move_popup_highlight(page);
             }
+            Key::Home => self.set_popup_extreme(false),
+            Key::End => self.set_popup_extreme(true),
             Key::Enter | Key::Space => {
-                let highlight = self.state.popup.as_ref().map(|p| p.highlight);
-                if let Some(highlight) = highlight {
-                    let enabled = self.frame.popup.as_ref().is_some_and(|info| {
-                        info.items
-                            .iter()
-                            .any(|item| item.index == highlight && item.enabled)
-                    });
-                    if enabled {
-                        self.activate_popup_item(highlight);
-                    }
+                let Some(info) = self.frame.popup.clone() else {
+                    return;
+                };
+                let Some(highlight) = self.state.popup.as_ref().map(|p| p.highlight) else {
+                    return;
+                };
+                let enabled = match info.kind {
+                    PopupKind::Dropdown => highlight < info.option_count,
+                    PopupKind::Menu => info
+                        .items
+                        .iter()
+                        .any(|item| item.index == highlight && item.enabled),
+                };
+                if enabled {
+                    self.activate_popup_item(highlight);
                 }
             }
             Key::Tab => {
@@ -1349,34 +1459,83 @@ impl Route<'_, '_> {
 
     // ----- modal ------------------------------------------------------------------------
 
+    /// Moves focus to an existing widget and initialises focus-time state (text focus value,
+    /// numeric editing mode) as if the widget had been focused through set_focus.
+    fn focus_restored(&mut self, id: Id) {
+        self.state.focus = Some(id);
+        self.focus_widget(id);
+        self.state.focus_visible = true;
+    }
+
     fn close_modal(&mut self, modal_idx: usize, modal_id: Id) {
+        // A popup opened from inside this modal closes silently with it.
+        let popup_inside = self.frame.popup.as_ref().is_some_and(|info| {
+            info.owner == modal_idx || is_descendant(self.frame, info.owner, modal_idx)
+        });
+        if popup_inside {
+            self.close_popup_silent();
+        }
         self.state.dismissed_modal = Some((self.state.frame, modal_id));
         self.state.last_modals.retain(|id| *id != modal_id);
         self.actions.push(UiAction::ModalClosed(modal_id));
-        let _ = modal_idx;
+        let remaining = self.active_modal();
         let restore = self.state.modal_restore_focus.take();
         self.state.focus = None;
         if let Some(restore) = restore {
-            if self.frame.nodes.iter().any(|node| {
-                node.id == restore && node.focusable && !node.disabled && node.layer == Layer::Base
+            if let Some(restore_idx) = (0..self.frame.nodes.len()).find(|&i| {
+                self.frame.nodes[i].id == restore
+                    && self.frame.nodes[i].focusable
+                    && !self.frame.nodes[i].disabled
             }) {
-                self.state.focus = Some(restore);
+                let allowed = match remaining {
+                    Some(outer) => {
+                        restore_idx == outer || is_descendant(self.frame, restore_idx, outer)
+                    }
+                    None => self.frame.nodes[restore_idx].layer == Layer::Base,
+                };
+                if allowed {
+                    self.focus_restored(restore);
+                    return;
+                }
             }
         }
-        if self.state.focus.is_none() {
-            let order = self.frame.focus_order(self.frame.root, true, Layer::Base);
-            self.state.focus = order.first().map(|&idx| self.frame.nodes[idx].id);
+        let fallback = match remaining {
+            Some(outer) => {
+                let order = self.frame.focus_order(outer, false, Layer::Overlay);
+                order.first().map(|&idx| self.frame.nodes[idx].id)
+            }
+            None => {
+                let order = self.frame.focus_order(self.frame.root, true, Layer::Base);
+                order.first().map(|&idx| self.frame.nodes[idx].id)
+            }
+        };
+        self.state.focus = None;
+        if let Some(fallback) = fallback {
+            self.focus_restored(fallback);
+        } else {
+            self.state.focus_visible = true;
         }
-        self.state.focus_visible = true;
     }
 
     fn restore_focus_after_overlay(&mut self) {
         let restore = self.state.modal_restore_focus.take();
+        let outer = self.active_modal();
         if let Some(restore) = restore {
-            if self.frame.nodes.iter().any(|node| {
-                node.id == restore && node.focusable && !node.disabled && node.layer == Layer::Base
+            if let Some(restore_idx) = (0..self.frame.nodes.len()).find(|&i| {
+                self.frame.nodes[i].id == restore
+                    && self.frame.nodes[i].focusable
+                    && !self.frame.nodes[i].disabled
             }) {
-                self.state.focus = Some(restore);
+                let allowed = match outer {
+                    Some(outer) => {
+                        restore_idx == outer || is_descendant(self.frame, restore_idx, outer)
+                    }
+                    None => self.frame.nodes[restore_idx].layer == Layer::Base,
+                };
+                if allowed {
+                    self.focus_restored(restore);
+                    return;
+                }
             }
         }
         self.state.focus_visible = true;
@@ -1390,7 +1549,8 @@ impl Route<'_, '_> {
         let ctrl_only = modifiers == Modifiers::NONE.with_ctrl();
         if ctrl_only
             && char_key(key, 'k')
-            && !matches!(self.top_layer(), Top::Palette | Top::Modal(_))
+            && !self.state.palette_open
+            && self.active_modal().is_none()
         {
             self.open_palette();
             return;
@@ -1461,13 +1621,33 @@ impl Route<'_, '_> {
         let Some(modal) = self.active_modal() else {
             return;
         };
+        let modal_id = self.frame.nodes[modal].id;
+        let dismissible = match &self.frame.nodes[modal].kind {
+            NodeKind::Modal(data) => data.dismissible,
+            _ => false,
+        };
+        let focused_idx = self.state.focus.and_then(|focus| {
+            (0..self.frame.nodes.len()).find(|&i| {
+                self.frame.nodes[i].id == focus
+                    && (i == modal || is_descendant(self.frame, i, modal))
+            })
+        });
+        let focused_input = focused_idx.is_some_and(|idx| {
+            matches!(
+                self.frame.nodes[idx].kind,
+                NodeKind::TextInput { .. } | NodeKind::NumericInput { .. }
+            )
+        });
+        // Focused text / numeric inputs consume editing keys inside dialogs, including Escape
+        // (which reverts the field's uncommitted/unfocused value instead of closing the dialog).
+        if let Some(idx) = focused_idx {
+            if focused_input && self.text_widget_key(idx, key, modifiers, repeat) {
+                return;
+            }
+        }
         if key == Key::Escape {
-            let (id, dismissible) = match &self.frame.nodes[modal].kind {
-                NodeKind::Modal(data) => (self.frame.nodes[modal].id, data.dismissible),
-                _ => return,
-            };
             if dismissible {
-                self.close_modal(modal, id);
+                self.close_modal(modal, modal_id);
             }
             return;
         }
@@ -1475,15 +1655,14 @@ impl Route<'_, '_> {
             self.move_focus(modifiers.shift, Some(modal));
             return;
         }
-        let Some(focus) = self.state.focus else {
-            return;
-        };
-        let Some(idx) = (0..self.frame.nodes.len()).find(|&i| {
-            self.frame.nodes[i].id == focus && (i == modal || is_descendant(self.frame, i, modal))
-        }) else {
-            return;
-        };
-        self.widget_key(idx, key, modifiers, repeat);
+        if let Some(idx) = focused_idx {
+            if focused_input {
+                // Remaining keys (e.g. Ctrl+chords, F-keys) do nothing: global shortcuts are
+                // suppressed while a modal dialog is active.
+            } else {
+                self.widget_key(idx, key, modifiers, repeat);
+            }
+        }
     }
 
     fn move_focus(&mut self, backwards: bool, modal: Option<usize>) {
@@ -1645,7 +1824,7 @@ impl Route<'_, '_> {
                 }
             }
             KindTag::Slider => {
-                let (min, max, step, value) = match &self.frame.nodes[idx].kind {
+                let (min, max, step, node_value) = match &self.frame.nodes[idx].kind {
                     NodeKind::Slider {
                         min,
                         max,
@@ -1655,6 +1834,12 @@ impl Route<'_, '_> {
                     } => (*min, *max, *step, *value),
                     _ => return false,
                 };
+                // Use the effective value so several key events batched in one frame accumulate.
+                let value = self
+                    .state
+                    .node_ref(id)
+                    .and_then(|state| state.slider.as_ref())
+                    .map_or(node_value, |slider| slider.value);
                 let mult = if modifiers.shift { 10.0 } else { 1.0 };
                 let new_value = match key {
                     Key::Left | Key::Down => Some(value - step * mult),
@@ -1729,10 +1914,16 @@ impl Route<'_, '_> {
                 }
             }
             KindTag::Splitter => {
-                let (min, max, size, default_size) = match &self.frame.nodes[idx].kind {
+                let (min, max, node_size, default_size) = match &self.frame.nodes[idx].kind {
                     NodeKind::Split(data) => (data.min, data.max, data.size, data.default_size),
                     _ => return false,
                 };
+                // Use the effective size so several key events batched in one frame accumulate.
+                let size = self
+                    .state
+                    .node_ref(id)
+                    .and_then(|state| state.split.as_ref())
+                    .map_or(node_size, |split| split.size);
                 let step = if modifiers.shift { 32.0 } else { 8.0 };
                 let new_size = match key {
                     Key::Left | Key::Up => Some(size - step),
@@ -1846,7 +2037,6 @@ impl Route<'_, '_> {
             return false;
         };
         let result = self.apply_edit_key(&mut buffer, key, modifiers, is_numeric);
-        let mut changed_emitted = false;
         if result.cancelled {
             if is_numeric {
                 let (decimals, value) = {
@@ -1860,7 +2050,13 @@ impl Route<'_, '_> {
                         .map_or(0.0, |n| n.value);
                     (decimals, value)
                 };
-                buffer.set_text(&format_number(value, decimals));
+                let committed = format_number(value, decimals);
+                if buffer.text == committed {
+                    // Nothing uncommitted to revert: Escape is not consumed (a modal closes).
+                    self.state.node(id).text = Some(buffer);
+                    return false;
+                }
+                buffer.set_text(&committed);
                 buffer.clear_selection();
                 if let Some(numeric) = self.state.node(id).numeric.as_mut() {
                     numeric.editing = true;
@@ -1870,6 +2066,12 @@ impl Route<'_, '_> {
                     text: buffer.text.clone(),
                 });
             } else {
+                if buffer.focus_text.is_none() {
+                    // Nothing to revert (already at the focus-time value): do not consume Escape
+                    // so a surrounding modal dialog can close.
+                    self.state.node(id).text = Some(buffer);
+                    return false;
+                }
                 let reverted = buffer.revert();
                 let text = buffer.text.clone();
                 self.actions.push(UiAction::TextCancelled {
@@ -1926,9 +2128,7 @@ impl Route<'_, '_> {
                 id,
                 text: buffer.text.clone(),
             });
-            changed_emitted = true;
         }
-        let _ = changed_emitted;
         self.state.node(id).text = Some(buffer);
         result.consumed || result.changed || result.submitted || result.cancelled
     }
@@ -2120,6 +2320,7 @@ impl Route<'_, '_> {
         if self.state.palette_open {
             return;
         }
+        self.close_popup_silent();
         self.state.palette_open = true;
         self.state.palette_restore_focus = self.state.focus;
         self.state.palette = TextBuffer::new();

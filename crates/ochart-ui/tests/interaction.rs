@@ -867,7 +867,13 @@ fn virtual_list_realizes_only_visible_rows_with_overscan_and_scrolls() {
     assert_eq!(realized, (0..14).collect::<Vec<_>>());
     let list = out.find(id("list")).expect("list semantics");
     assert_eq!(list.role, Role::List);
-    assert_eq!(list.children.len(), 14);
+    // Semantics publishes only the visible rows (overscan rows with empty bounds are hidden).
+    assert_eq!(list.children.len(), 10);
+    assert_eq!(
+        list.children[0].name.split_whitespace().next(),
+        Some("SYM000")
+    );
+    assert!(list.children.iter().all(|c| c.bounds.h > 0.0));
     let list_rect = list.bounds;
 
     // Scroll to the middle: rows around index 500 are realized, at most 10 + 8 overscan.
@@ -879,15 +885,15 @@ fn virtual_list_realizes_only_visible_rows_with_overscan_and_scrolls() {
     assert_eq!(realized.first(), Some(&496));
     assert_eq!(realized.last(), Some(&513));
     let list = out.find(id("list")).expect("list");
-    assert_eq!(list.children.len(), 18);
-    let realized_in_view = list.children.iter().filter(|c| c.bounds.h > 0.0).count();
+    assert_eq!(list.children.len(), 10);
+    assert!(list.children.iter().all(|c| c.bounds.h > 0.0));
     assert_eq!(
-        realized_in_view, 10,
-        "only visible rows have non-empty bounds"
+        list.children[0].name.split_whitespace().next(),
+        Some("SYM500")
     );
     assert_eq!(
-        list.children[4].name.split_whitespace().next(),
-        Some("SYM500")
+        list.children[9].name.split_whitespace().next(),
+        Some("SYM509")
     );
 
     // Wheel scroll up by 84 px (3 rows).
@@ -931,6 +937,61 @@ fn virtual_list_realizes_only_visible_rows_with_overscan_and_scrolls() {
         .map(|c| c.name.split_whitespace().next().unwrap_or("").to_owned())
         .collect();
     assert!(rows.contains(&"SYM500".to_owned()));
+
+    // Regression: with a selected row (500) wheel scrolling must not snap back to it.
+    h.ui.set_scroll_offset(id("list"), 28.0 * 500.0);
+    let _ = h.frame(|ui| watchlist(ui, selected, &mut count, &mut realized));
+    h.wheel(list_rect.x + 60.0, list_rect.y + 60.0, 84.0);
+    let _ = h.frame(|ui| watchlist(ui, selected, &mut count, &mut realized));
+    assert_eq!(h.ui.scroll_offset(id("list")), Some(28.0 * 500.0 - 84.0));
+    count = 0;
+    realized.clear();
+    let _ = h.frame(|ui| watchlist(ui, selected, &mut count, &mut realized));
+    assert_eq!(
+        h.ui.scroll_offset(id("list")),
+        Some(28.0 * 500.0 - 84.0),
+        "wheel scroll with a selected row must persist (no re-pin)"
+    );
+    assert_eq!(realized.first(), Some(&493));
+
+    // Regression: scrollbar thumb drag with a selected row also persists across frames.
+    let offset_before = 28.0 * 500.0 - 84.0;
+    let content_h = 1000.0 * 28.0;
+    let track_top = list_rect.y + 2.0;
+    let track_h = list_rect.h - 4.0;
+    let thumb_h = ((list_rect.h / content_h) * track_h)
+        .max(32.0_f32.min(track_h))
+        .min(track_h);
+    let max_scroll = content_h - list_rect.h;
+    let thumb_top = track_top + (offset_before / max_scroll) * (track_h - thumb_h);
+    let thumb_x = list_rect.right() - 5.0;
+    let grab_y = thumb_top + thumb_h * 0.5;
+    h.mouse_move(thumb_x, grab_y);
+    h.mouse_down(thumb_x, grab_y);
+    let _ = h.frame(|ui| watchlist(ui, selected, &mut count, &mut realized));
+    h.mouse_move(thumb_x, grab_y + 40.0);
+    let out = h.frame(|ui| watchlist(ui, selected, &mut count, &mut realized));
+    let after_drag = h.ui.scroll_offset(id("list")).expect("offset");
+    assert!(
+        after_drag > offset_before + 100.0,
+        "scrollbar drag should scroll down: {after_drag} vs {offset_before}"
+    );
+    assert!(
+        out.actions
+            .iter()
+            .any(|a| matches!(a, UiAction::Scroll { id: i, .. } if *i == id("list")))
+    );
+    h.mouse_up(thumb_x, grab_y + 40.0);
+    let _ = h.frame(|ui| watchlist(ui, selected, &mut count, &mut realized));
+    let _ = h.frame(|ui| watchlist(ui, selected, &mut count, &mut realized));
+    assert_eq!(
+        h.ui.scroll_offset(id("list")),
+        Some(after_drag),
+        "scrollbar drag offset with a selected row must persist"
+    );
+    // Restore the middle position for the End/Home checks below.
+    h.ui.set_scroll_offset(id("list"), 28.0 * 500.0);
+    let _ = h.frame(|ui| watchlist(ui, selected, &mut count, &mut realized));
 
     // End jumps to the last item and keeps the realized window bounded.
     h.key(Key::End, Modifiers::NONE);
@@ -1344,15 +1405,27 @@ fn styled_frame_and_fill_containers_fill_available_space() {
     let col = out.find(id("col")).expect("col").bounds;
     let box_ = out.find(id("box")).expect("box").bounds;
     assert_eq!(box_.w, col.w);
-    assert_eq!(box_.x, 0.0);
-    assert_eq!(out.find(id("box")).expect("box").bounds.x, 0.0);
+    assert_eq!((box_.x, box_.y), (0.0, 0.0));
+    // Box content: two 16 DIP label lines with a 4 DIP gap plus 10 DIP padding = 56 DIP.
+    assert_eq!(box_.h, 56.0);
     let grid = out.find(id("grid")).expect("grid").bounds;
-    // 3 equal columns across 600 px with two 8 px gaps: (600 - 16)/3 = 194.67.
+    // Containers advance the parent cursor exactly once: the 8 DIP column gap separates them.
+    assert_eq!(grid.y, box_.bottom() + 8.0);
+    // 3 equal columns across 600 px with two 8 px gaps: cell = (600 - 16) / 3.
+    let cell = (600.0 - 16.0) / 3.0;
     let g1 = out.find(id("g1")).expect("g1").bounds;
     let g2 = out.find(id("g2")).expect("g2").bounds;
+    let g3 = out.find(id("g3")).expect("g3").bounds;
     let g4 = out.find(id("g4")).expect("g4").bounds;
-    let _ = (grid, g1, g2, g4);
-    // Buttons hug their natural width inside grid cells.
-    assert!(out.find(id("g3")).expect("g3").bounds.x > out.find(id("g2")).expect("g2").bounds.x);
-    assert!(out.find(id("g4")).expect("g4").bounds.y > out.find(id("g1")).expect("g1").bounds.y);
+    assert!((g1.x - 0.0).abs() < 0.01 && (g1.y - grid.y).abs() < 0.01);
+    assert!((g2.x - (cell + 8.0)).abs() < 0.01, "g2.x={}", g2.x);
+    assert!((g3.x - 2.0 * (cell + 8.0)).abs() < 0.01, "g3.x={}", g3.x);
+    assert_eq!(
+        (g4.x, g4.y),
+        (0.0, grid.y + 28.0 + 8.0),
+        "second grid row wraps with 8 DIP gap"
+    );
+    // Buttons hug their natural width (min 72 DIP) inside the 194.67 DIP cells.
+    assert_eq!(g1.w, 72.0);
+    assert_eq!(grid.h, 28.0 + 8.0 + 28.0);
 }

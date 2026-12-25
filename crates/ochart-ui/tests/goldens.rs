@@ -39,8 +39,6 @@ fn app_menu_items(ui: &mut UiFrame<'_>) {
 
 fn title_logo(ui: &mut UiFrame<'_>) {
     ui.custom(18.0, 18.0, |p| {
-        let theme = Theme::dark();
-        let _ = theme;
         p.rounded_rect(
             0.0,
             0.0,
@@ -302,90 +300,98 @@ fn watchlist_panel(ui: &mut UiFrame<'_>, selected: Option<usize>, count: usize) 
 fn shell_scene(ui: &mut UiFrame<'_>, watchlist_selected: Option<usize>) {
     let theme = ui.theme().clone();
     ui.stack(id("root"), |ui| {
-        ui.column_fill(id("app"), 0.0, |ui| {
-            ui.toolbar(id("topbar"), |ui| {
-                title_logo(ui);
-                ui.label_strong("OChart");
-                ui.spacer();
-                ui.dropdown_with(
-                    id("timeframe"),
-                    &["1m", "5m", "15m", "1h", "4h", "1d"],
-                    0,
-                    ochart_ui::DropdownOptions::new()
-                        .width(56.0)
-                        .label("Timeframe"),
-                );
-                ui.text_input_with(
-                    id("symbol.search"),
-                    TextInputOptions::new("Search...")
-                        .width(150.0)
-                        .label("Search symbol"),
-                );
-                ui.primary_button(id("add.symbol"), "Add symbol");
-                ui.icon_button(id("settings"), BuiltinIcon::Gear, "Settings");
-            });
-            ui.split_h(
-                id("shell.split"),
-                240.0,
-                120.0,
-                300.0,
-                |ui| watchlist_panel(ui, watchlist_selected, 40),
-                |ui| {
-                    ui.column_fill(id("main"), 8.0, |ui| {
-                        ui.frame_box_fill(
-                            id("chart.card"),
-                            FrameStyle::new()
-                                .fill(theme.chart.background)
-                                .border(
-                                    if theme.is_high_contrast() { 2.0 } else { 1.0 },
-                                    theme.borders.default,
-                                )
-                                .radius(theme.radii.md)
-                                .padding(Insets::all(10.0))
-                                .gap(6.0),
-                            |ui| {
-                                ui.row_centered(id("chart.header"), 8.0, |ui| {
-                                    ui.label_strong("BTC/USDT");
-                                    ui.label_secondary("Binance 1m");
-                                    ui.spacer();
-                                    ui.styled_text(
-                                        "+0.18%",
-                                        TypeToken::SmallStrong,
-                                        theme.chart.up,
-                                    );
-                                });
-                                ui.row_centered(id("chart.header2"), 8.0, |ui| {
-                                    ui.styled_text(
-                                        "O 64,118 H 64,250 L 64,050 C 64,231",
-                                        TypeToken::Caption,
-                                        theme.text.secondary,
-                                    );
-                                    ui.spacer();
-                                    ui.styled_text(
-                                        "SMA 20  64,102",
-                                        TypeToken::Caption,
-                                        theme.accent.text,
-                                    );
-                                });
-                                chart_canvas(ui, 331.0, 202.0);
-                            },
-                        );
-                        ui.row_centered(id("chart.options"), 12.0, |ui| {
-                            ui.checkbox(id("opt.volume"), true, "Volume");
-                            ui.toggle(id("opt.autoscale"), true, "Auto scale");
-                            ui.spacer();
-                            ui.caption("UTC");
+        ui.page(
+            id("app"),
+            0.0,
+            |ui| {
+                ui.toolbar(id("topbar"), |ui| {
+                    title_logo(ui);
+                    ui.label_strong("OChart");
+                    ui.spacer();
+                    ui.dropdown_with(
+                        id("timeframe"),
+                        &["1m", "5m", "15m", "1h", "4h", "1d"],
+                        0,
+                        ochart_ui::DropdownOptions::new()
+                            .width(56.0)
+                            .label("Timeframe"),
+                    );
+                    ui.text_input_with(
+                        id("symbol.search"),
+                        TextInputOptions::new("Search...")
+                            .width(150.0)
+                            .label("Search symbol"),
+                    );
+                    ui.primary_button(id("add.symbol"), "Add symbol");
+                    ui.icon_button(id("settings"), BuiltinIcon::Gear, "Settings");
+                });
+            },
+            |ui| {
+                ui.split_h(
+                    id("shell.split"),
+                    240.0,
+                    120.0,
+                    300.0,
+                    |ui| watchlist_panel(ui, watchlist_selected, 40),
+                    |ui| {
+                        ui.column_fill(id("main"), 8.0, |ui| {
+                            ui.frame_box_fill(
+                                id("chart.card"),
+                                FrameStyle::new()
+                                    .fill(theme.chart.background)
+                                    .border(
+                                        if theme.is_high_contrast() { 2.0 } else { 1.0 },
+                                        theme.borders.default,
+                                    )
+                                    .radius(theme.radii.md)
+                                    .padding(Insets::all(10.0))
+                                    .gap(6.0),
+                                |ui| {
+                                    ui.row_centered(id("chart.header"), 8.0, |ui| {
+                                        ui.label_strong("BTC/USDT");
+                                        ui.label_secondary("Binance 1m");
+                                        ui.spacer();
+                                        ui.styled_text(
+                                            "+0.18%",
+                                            TypeToken::SmallStrong,
+                                            theme.chart.up,
+                                        );
+                                    });
+                                    ui.row_centered(id("chart.header2"), 8.0, |ui| {
+                                        ui.styled_text(
+                                            "O 64,118 H 64,250 L 64,050 C 64,231",
+                                            TypeToken::Caption,
+                                            theme.text.secondary,
+                                        );
+                                        ui.spacer();
+                                        ui.styled_text(
+                                            "SMA 20  64,102",
+                                            TypeToken::Caption,
+                                            theme.accent.text,
+                                        );
+                                    });
+                                    chart_canvas(ui, 331.0, 202.0);
+                                },
+                            );
+                            ui.row_centered(id("chart.options"), 12.0, |ui| {
+                                ui.checkbox(id("opt.volume"), true, "Volume");
+                                ui.toggle(id("opt.autoscale"), true, "Auto scale");
+                                ui.spacer();
+                                ui.caption("UTC");
+                            });
                         });
-                    });
-                },
-            );
-            ui.status_bar(id("status"), |ui| {
-                ui.styled_text("LIVE", TypeToken::Caption, theme.status.success);
-                ui.label_secondary("Binance | BTC/USDT | 1m");
-                ui.spacer();
-                ui.caption("Delay 0.0s | 14:32:05 UTC");
-            });
-        });
+                    },
+                );
+            },
+            |ui| {
+                ui.status_bar(id("status"), |ui| {
+                    ui.styled_text("LIVE", TypeToken::Caption, theme.status.success);
+                    ui.label_secondary("Binance | BTC/USDT | 1m");
+                    ui.spacer();
+                    ui.caption("Delay 0.0s | 14:32:05 UTC");
+                });
+            },
+        );
     });
 }
 
@@ -428,27 +434,35 @@ fn golden_shell_high_contrast_light() {
 
 fn modal_background(ui: &mut UiFrame<'_>) {
     ui.stack(id("root"), |ui| {
-        ui.column_fill(id("app"), 0.0, |ui| {
-            ui.toolbar(id("topbar"), |ui| {
-                title_logo(ui);
-                ui.label_strong("OChart");
-                ui.spacer();
-                ui.button(id("bg.import"), "Import");
-                ui.button(id("bg.export"), "Export");
-                ui.icon_button(id("bg.settings"), BuiltinIcon::Gear, "Settings");
-            });
-            ui.column(id("body"), |ui| {
-                ui.label_strong("Workspace");
-                ui.label_secondary("BTC/USDT · 1m · Binance");
-                ui.checkbox(id("bg.alerts"), true, "Price alerts");
-                ui.toggle(id("bg.sound"), false, "Sound");
-            });
-            ui.status_bar(id("status"), |ui| {
-                ui.label_secondary("LIVE");
-                ui.spacer();
-                ui.caption("UTC 14:32:05");
-            });
-        });
+        ui.page(
+            id("app"),
+            0.0,
+            |ui| {
+                ui.toolbar(id("topbar"), |ui| {
+                    title_logo(ui);
+                    ui.label_strong("OChart");
+                    ui.spacer();
+                    ui.button(id("bg.import"), "Import");
+                    ui.button(id("bg.export"), "Export");
+                    ui.icon_button(id("bg.settings"), BuiltinIcon::Gear, "Settings");
+                });
+            },
+            |ui| {
+                ui.column(id("body"), |ui| {
+                    ui.label_strong("Workspace");
+                    ui.label_secondary("BTC/USDT | 1m | Binance");
+                    ui.checkbox(id("bg.alerts"), true, "Price alerts");
+                    ui.toggle(id("bg.sound"), false, "Sound");
+                });
+            },
+            |ui| {
+                ui.status_bar(id("status"), |ui| {
+                    ui.label_secondary("LIVE");
+                    ui.spacer();
+                    ui.caption("UTC 14:32:05");
+                });
+            },
+        );
     });
 }
 
@@ -830,35 +844,43 @@ fn golden_toast() {
 fn golden_empty_state() {
     fn scene(ui: &mut UiFrame<'_>) {
         ui.stack(id("root"), |ui| {
-            ui.column_fill(id("app"), 0.0, |ui| {
-                ui.toolbar(id("bar"), |ui| {
-                    title_logo(ui);
-                    ui.label_strong("OChart");
-                    ui.spacer();
-                    ui.icon_button(id("bar.gear"), BuiltinIcon::Gear, "Settings");
-                });
-                ui.panel_fill(id("watchlist"), |ui| {
-                    ui.row(id("wl.header"), |ui| {
-                        ui.label_strong("Watchlist");
+            ui.page(
+                id("app"),
+                0.0,
+                |ui| {
+                    ui.toolbar(id("bar"), |ui| {
+                        title_logo(ui);
+                        ui.label_strong("OChart");
                         ui.spacer();
-                        ui.caption("EMPTY");
+                        ui.icon_button(id("bar.gear"), BuiltinIcon::Gear, "Settings");
                     });
-                    ui.empty_state(
-                        id("wl.empty"),
-                        EmptyStateOptions::new(
-                            BuiltinIcon::Chart,
-                            "No symbols yet",
-                            "Add a symbol to your watchlist to start tracking markets and live prices.",
-                        )
-                        .action(id("wl.add"), "Add symbol"),
-                    );
-                });
-                ui.status_bar(id("status"), |ui| {
-                    ui.label_secondary("OFFLINE");
-                    ui.spacer();
-                    ui.caption("No data loaded");
-                });
-            });
+                },
+                |ui| {
+                    ui.panel_fill(id("watchlist"), |ui| {
+                        ui.row(id("wl.header"), |ui| {
+                            ui.label_strong("Watchlist");
+                            ui.spacer();
+                            ui.caption("EMPTY");
+                        });
+                        ui.empty_state(
+                            id("wl.empty"),
+                            EmptyStateOptions::new(
+                                BuiltinIcon::Chart,
+                                "No symbols yet",
+                                "Add a symbol to your watchlist to start tracking markets and live prices.",
+                            )
+                            .action(id("wl.add"), "Add symbol"),
+                        );
+                    });
+                },
+                |ui| {
+                    ui.status_bar(id("status"), |ui| {
+                        ui.label_secondary("OFFLINE");
+                        ui.spacer();
+                        ui.caption("No data loaded");
+                    });
+                },
+            );
         });
     }
     let mut h = Harness::new(480.0, 320.0);
@@ -898,4 +920,123 @@ fn golden_menu() {
     let out = h.frame(scene);
     assert!(out.find(id("file.menu").child("popup")).is_some());
     check_golden("menu", &h.render_validated(&out));
+}
+
+// ----- custom painter in a scrolled area & dropdown inside a modal ----------------------
+
+#[test]
+fn golden_scroll_custom() {
+    fn scene(ui: &mut UiFrame<'_>) {
+        let theme = ui.theme().clone();
+        ui.panel_fill(id("p"), |ui| {
+            ui.scroll_area(id("scroll"), |ui| {
+                ui.label_strong("Custom painter in a scrolled area");
+                for i in 0..3 {
+                    ui.button(id(&format!("top{i}")), "Row");
+                }
+                ui.custom_with_id(id("art"), 260.0, 56.0, move |p| {
+                    p.rounded_rect(
+                        0.0,
+                        0.0,
+                        260.0,
+                        56.0,
+                        4.0,
+                        Some(theme.chart.background),
+                        Some((1.0, theme.borders.default)),
+                    );
+                    let bars = [18.0, 30.0, 22.0, 44.0, 36.0, 50.0, 28.0, 40.0];
+                    for (i, h) in bars.iter().enumerate() {
+                        let x = 8.0 + i as f32 * 20.0;
+                        p.fill_rect(
+                            x,
+                            52.0 - h,
+                            12.0,
+                            *h,
+                            if i % 2 == 0 {
+                                theme.chart.up
+                            } else {
+                                theme.chart.down
+                            },
+                        );
+                    }
+                    p.polyline(
+                        &[
+                            (8.0, 30.0),
+                            (60.0, 18.0),
+                            (110.0, 26.0),
+                            (160.0, 10.0),
+                            (220.0, 16.0),
+                        ],
+                        theme.accent.text,
+                        1.5,
+                        false,
+                    );
+                    p.text(
+                        184.0,
+                        4.0,
+                        "SPARK",
+                        TypeToken::Caption,
+                        theme.text.secondary,
+                    );
+                });
+                for i in 0..4 {
+                    ui.button(id(&format!("bottom{i}")), "Bottom row");
+                }
+            });
+        });
+    }
+    let mut h = Harness::new(360.0, 260.0);
+    let _ = h.frame(scene);
+    h.ui.set_scroll_offset(id("scroll"), 48.0);
+    let out = h.frame(scene);
+    check_golden("scroll_custom", &h.render_validated(&out));
+}
+
+#[test]
+fn golden_modal_dropdown() {
+    fn scene(open: bool, selected: usize, ui: &mut UiFrame<'_>) {
+        ui.panel_fill(id("bg"), |ui| {
+            ui.label("Background");
+        });
+        if open {
+            ui.modal(id("dlg"), "Alert", |ui| {
+                ui.row_centered(id("dlg.row"), 8.0, |ui| {
+                    ui.label("Condition");
+                    ui.dropdown_with(
+                        id("dlg.dir"),
+                        &["Crosses above", "Crosses below", "Either direction"],
+                        selected,
+                        ochart_ui::DropdownOptions::new().width(180.0),
+                    );
+                });
+                ui.custom_with_id(id("dlg.art"), 300.0, 24.0, |p| {
+                    p.fill_rect(0.0, 0.0, 300.0, 24.0, Color::rgb(18, 54, 63));
+                    p.text(
+                        8.0,
+                        5.0,
+                        "Alert preview: BTC/USDT above 64,500.00",
+                        TypeToken::Caption,
+                        Color::rgb(94, 208, 224),
+                    );
+                });
+                ui.row(id("dlg.footer"), |ui| {
+                    ui.spacer();
+                    ui.button(id("dlg.cancel"), "Cancel");
+                    ui.primary_button(id("dlg.ok"), "Save");
+                });
+            });
+        }
+    }
+    let mut h = Harness::new(480.0, 360.0);
+    let _ = h.frame(|ui| scene(false, 0, ui));
+    let _ = h.frame(|ui| scene(true, 0, ui));
+    let out = h.frame(|ui| scene(true, 0, ui));
+    let dd = out.find(id("dlg.dir")).expect("dropdown").bounds;
+    h.click_at(dd.x + 20.0, dd.y + dd.h * 0.5);
+    let _ = h.frame(|ui| scene(true, 0, ui));
+    h.key(Key::Down, Modifiers::NONE);
+    let out = h.frame(|ui| scene(true, 0, ui));
+    assert!(out.find(id("dlg.dir").child("popup")).is_some());
+    assert_eq!(out.active_modal, Some(id("dlg")));
+    check_golden("modal_dropdown", &h.render_validated(&out));
 }

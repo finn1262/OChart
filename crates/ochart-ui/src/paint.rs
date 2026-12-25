@@ -215,9 +215,90 @@ impl Canvas<'_, '_> {
         painter.finish();
     }
 
-    /// Extends the display list with pre-painted custom items.
-    fn custom_items(&mut self, items: &[DisplayItem]) {
-        self.list.items.extend(items.iter().cloned());
+    /// Extends the display list with widget-local custom items, offset by the node's final
+    /// laid-out top-left corner (converted to physical pixels). Custom art therefore follows
+    /// row flex distribution, scrolling, splitter resizes and modal centering/scroll.
+    fn custom_items(&mut self, items: &[DisplayItem], origin_x: f32, origin_y: f32) {
+        let dx = origin_x * self.dpi;
+        let dy = origin_y * self.dpi;
+        for item in items {
+            let shifted = match item {
+                DisplayItem::Rect {
+                    rect,
+                    radius,
+                    fill,
+                    border,
+                } => DisplayItem::Rect {
+                    rect: Rect::new(rect.x + dx, rect.y + dy, rect.w, rect.h),
+                    radius: *radius,
+                    fill: *fill,
+                    border: *border,
+                },
+                DisplayItem::Line {
+                    from,
+                    to,
+                    color,
+                    width,
+                } => DisplayItem::Line {
+                    from: Point::new(from.x + dx, from.y + dy),
+                    to: Point::new(to.x + dx, to.y + dy),
+                    color: *color,
+                    width: *width,
+                },
+                DisplayItem::Polyline {
+                    points,
+                    color,
+                    width,
+                    closed,
+                } => DisplayItem::Polyline {
+                    points: points
+                        .iter()
+                        .map(|point| Point::new(point.x + dx, point.y + dy))
+                        .collect(),
+                    color: *color,
+                    width: *width,
+                    closed: *closed,
+                },
+                DisplayItem::Polygon {
+                    points,
+                    fill,
+                    stroke,
+                } => DisplayItem::Polygon {
+                    points: points
+                        .iter()
+                        .map(|point| Point::new(point.x + dx, point.y + dy))
+                        .collect(),
+                    fill: *fill,
+                    stroke: *stroke,
+                },
+                DisplayItem::Text {
+                    x,
+                    y,
+                    max_width,
+                    text,
+                    style,
+                    color,
+                    align,
+                    wrap,
+                    ellipsis,
+                } => DisplayItem::Text {
+                    x: x + dx,
+                    y: y + dy,
+                    max_width: *max_width,
+                    text: text.clone(),
+                    style: style.clone(),
+                    color: *color,
+                    align: *align,
+                    wrap: *wrap,
+                    ellipsis: *ellipsis,
+                },
+                DisplayItem::PushClip { rect } => DisplayItem::PushClip {
+                    rect: Rect::new(rect.x + dx, rect.y + dy, rect.w, rect.h),
+                },
+                DisplayItem::PopClip => DisplayItem::PopClip,
+            };
+            self.list.items.push(shifted);
+        }
     }
 }
 struct PaintCtx<'a, 't> {
@@ -285,9 +366,11 @@ impl<'a, 't> PaintCtx<'a, 't> {
         for child in root_children {
             self.paint_node(child);
         }
-        self.paint_popup();
         self.paint_tooltip();
         self.paint_modals();
+        // Popups paint above modals so dropdowns and menus opened from dialog controls sit on
+        // top of the dialog (base-layer popups are only open when no modal is active).
+        self.paint_popup();
         self.paint_palette();
         self.paint_toasts();
     }
@@ -835,6 +918,8 @@ impl<'a, 't> PaintCtx<'a, 't> {
                     );
                     widths.push((w + 2.0 * theme.spacing.md).max(theme.sizes.tab_min_width));
                 }
+                // Tabs wider than the strip are clipped to the strip bounds.
+                self.canvas.push_clip(rect);
                 self.canvas.line(
                     rect.x,
                     rect.bottom() - 0.5,
@@ -883,6 +968,7 @@ impl<'a, 't> PaintCtx<'a, 't> {
                     }
                     cursor += w;
                 }
+                self.canvas.pop_clip();
                 if focused {
                     self.canvas.focus_ring(rect, theme.radii.sm);
                 }
@@ -1289,7 +1375,7 @@ impl<'a, 't> PaintCtx<'a, 't> {
                 }
             }
             NodeKind::Custom { items } => {
-                self.canvas.custom_items(items);
+                self.canvas.custom_items(items, rect.x, rect.y);
             }
             NodeKind::MenuButton { label } => {
                 let open = self
@@ -2592,15 +2678,10 @@ impl SemCtx<'_, '_> {
                     .and_then(|state| state.text.as_ref())
                     .map(|buffer| buffer.text.clone())
                     .unwrap_or_default();
-                let mut state = base;
-                if self.state.focus == Some(id) {
-                    state.insert(StateFlags::READONLY); // placeholder; removed below
-                    state.remove(StateFlags::READONLY);
-                }
                 Some(
                     SemanticsNode::new(id, Role::TextInput, name, bounds)
                         .with_value(value)
-                        .with_state(state)
+                        .with_state(base)
                         .with_actions(&[SemanticsAction::SetValue, SemanticsAction::Focus]),
                 )
             }
@@ -2762,6 +2843,10 @@ impl SemCtx<'_, '_> {
                         state.insert(StateFlags::SELECTED);
                     }
                     let row_bounds = self.bounds(row_idx);
+                    // Overscan rows that are fully clipped are not published to assistive tech.
+                    if row_bounds.w <= 0.0 || row_bounds.h <= 0.0 {
+                        continue;
+                    }
                     let item = SemanticsNode::new(
                         id.child(&format!("item#{}", entry.index)),
                         Role::ListItem,
@@ -3079,23 +3164,38 @@ fn build_semantics_root(
         "OChart",
         phys(dpi, frame.bounds),
     );
-    let base_children = frame.nodes[frame.root].children.clone();
-    for child in base_children {
-        if let Some(node) = ctx.node_semantics(child) {
+    // While a modal dialog or the command palette is open the base layer is inert: it receives
+    // no input and is hidden from the semantics tree so assistive technology cannot reach
+    // controls underneath the scrim.
+    let overlay_blocks_base = state.palette_open
+        || frame.modals.iter().any(|&idx| {
+            let id = frame.nodes[idx].id;
+            state.dismissed_modal != Some((state.frame, id))
+        });
+    if !overlay_blocks_base {
+        let base_children = frame.nodes[frame.root].children.clone();
+        for child in base_children {
+            if let Some(node) = ctx.node_semantics(child) {
+                root.children.push(node);
+            }
+        }
+    }
+    if let Some(tooltip) = ctx.tooltip_semantics() {
+        root.children.push(tooltip);
+    }
+    // Only the topmost active modal is exposed; outer dialogs are covered by its scrim and are
+    // inert while the inner dialog is open.
+    let top_modal = frame.modals.iter().rev().copied().find(|&idx| {
+        let id = frame.nodes[idx].id;
+        state.dismissed_modal != Some((state.frame, id))
+    });
+    if let Some(modal) = top_modal {
+        if let Some(node) = ctx.modal_semantics(modal) {
             root.children.push(node);
         }
     }
     if let Some(popup) = ctx.popup_semantics() {
         root.children.push(popup);
-    }
-    if let Some(tooltip) = ctx.tooltip_semantics() {
-        root.children.push(tooltip);
-    }
-    let modals = frame.modals.clone();
-    for modal in modals {
-        if let Some(node) = ctx.modal_semantics(modal) {
-            root.children.push(node);
-        }
     }
     if state.palette_open {
         let palette = ctx.palette_semantics();

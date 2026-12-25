@@ -361,6 +361,10 @@ pub(crate) struct ListState {
     pub selected: Option<usize>,
     pub last_passed: Option<Option<usize>>,
     pub initialized: bool,
+    /// Last selection that was automatically scrolled into view (avoids re-pinning scroll).
+    pub last_auto_scroll: Option<Option<usize>>,
+    /// Last item count seen (a count change re-checks visibility once).
+    pub last_count: Option<usize>,
 }
 
 /// Splitter state (effective size plus the last size the application passed).
@@ -378,6 +382,10 @@ pub(crate) struct ToastState {
     pub shown_ms: Option<i64>,
     pub hovered: bool,
     pub dismissed: bool,
+    /// Previous frame time, used to pause the dwell timer while hovered.
+    pub last_frame_ms: Option<i64>,
+    /// Frame number in which the toast was last built (re-showing after absence restarts it).
+    pub last_built_frame: Option<u64>,
 }
 
 /// Persistent state attached to one widget id.
@@ -445,6 +453,8 @@ pub(crate) struct UiState {
     pub last_click_id: Option<Id>,
     pub last_click_index: Option<usize>,
     pub last_click_ms: Option<i64>,
+    /// Pending toast action press: `(toast id, action id)` emitted on release inside the action.
+    pub toast_press: Option<(Id, Id)>,
 }
 
 impl UiState {

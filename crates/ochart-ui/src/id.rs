@@ -1,9 +1,13 @@
 //! Stable widget identifiers.
 //!
 //! Identifiers are 64-bit hashes derived from names so widgets can be addressed by readable
-//! string literals in application code while remaining cheap to copy, hash and compare. Ids are
-//! scoped: widgets created inside a container derive their id from the container id plus a local
-//! name, so two panels can both contain a `close` button without colliding.
+//! string literals in application code while remaining cheap to copy, hash and compare. Explicit
+//! ids passed to widgets are used exactly as given — derive unique ids yourself with [`Id::child`]
+//! / [`Id::derive`] (for example `id("row1.save")` or `id("panel").child("close")`). Built-in
+//! composite widgets derive their internal child ids from the widget id (tabs, radio options,
+//! virtual-list rows, modal close button, toast parts), and automatic ids for unlabelled elements
+//! (plain labels, custom areas) are scoped to the enclosing container so two panels can both
+//! contain an unnamed label without colliding.
 
 use std::fmt;
 

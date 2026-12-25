@@ -81,7 +81,8 @@ fn frame(app: &mut App, bounds: Rect, events: &[InputEvent], clipboard: &mut dyn
         FrameInput { bounds, events, clipboard, time_ms, dpi_scale, text },
         |ui| {
             ui.stack(id("root"), |ui| {
-                ui.column_fill(id("app"), 0.0, |ui| {
+                // page = header at the top, body fills the rest, footer pinned to the bottom.
+                ui.page(id("app"), 0.0, |ui| {
                     ui.toolbar(id("topbar"), |ui| {
                         ui.label_strong("OChart");
                         ui.spacer();
@@ -90,39 +91,43 @@ fn frame(app: &mut App, bounds: Rect, events: &[InputEvent], clipboard: &mut dyn
                         ui.tooltip("Open settings", |ui| {
                             ui.icon_button(id("settings"), BuiltinIcon::Gear, "Settings");
                         });
-                    });
-                    ui.panel_fill(id("watchlist"), |ui| {
-                        ui.row_centered(id("wl.header"), 8.0, |ui| {
-                            ui.label_strong("Watchlist");
-                            ui.spacer();
-                            ui.caption(&format!("{} SYMBOLS", app.watchlist.len()));
-                        });
-                        if app.watchlist.is_empty() {
-                            ui.empty_state(
-                                id("wl.empty"),
-                                ochart_ui::EmptyStateOptions::new(
-                                    BuiltinIcon::Chart, "No symbols yet",
-                                    "Add a symbol to start tracking markets.",
-                                )
-                                .action(id("wl.add"), "Add symbol"),
-                            );
-                        } else {
-                            let cfg = VirtualListConfig::new(28.0, app.watchlist.len())
-                                .selected(app.selected);
-                            let symbols = &app.watchlist;
-                            ui.virtual_list(id("wl.list"), cfg, |ui, index| {
-                                ui.label_strong(&symbols[index]);
+                    },
+                    |ui| {
+                        ui.panel_fill(id("watchlist"), |ui| {
+                            ui.row_centered(id("wl.header"), 8.0, |ui| {
+                                ui.label_strong("Watchlist");
                                 ui.spacer();
-                                ui.label("64,231.5");
+                                ui.caption(&format!("{} SYMBOLS", app.watchlist.len()));
                             });
-                        }
-                    });
-                    ui.status_bar(id("status"), |ui| {
-                        ui.styled_text("LIVE", ochart_ui::TypeToken::Caption, theme.status.success);
-                        ui.spacer();
-                        ui.caption("UTC 14:32:05");
-                    });
-                });
+                            if app.watchlist.is_empty() {
+                                ui.empty_state(
+                                    id("wl.empty"),
+                                    ochart_ui::EmptyStateOptions::new(
+                                        BuiltinIcon::Chart, "No symbols yet",
+                                        "Add a symbol to start tracking markets.",
+                                    )
+                                    .action(id("wl.add"), "Add symbol"),
+                                );
+                            } else {
+                                let cfg = VirtualListConfig::new(28.0, app.watchlist.len())
+                                    .selected(app.selected);
+                                let symbols = &app.watchlist;
+                                ui.virtual_list(id("wl.list"), cfg, |ui, index| {
+                                    ui.label_strong(&symbols[index]);
+                                    ui.spacer();
+                                    ui.label("64,231.5");
+                                });
+                            }
+                        });
+                    },
+                    |ui| {
+                        ui.status_bar(id("status"), |ui| {
+                            ui.styled_text("LIVE", ochart_ui::TypeToken::Caption, theme.status.success);
+                            ui.spacer();
+                            ui.caption("UTC 14:32:05");
+                        });
+                    },
+                );
                 if app.settings_open {
                     ui.modal(id("settings"), "Settings", |ui| {
                         ui.label_secondary("Appearance");
@@ -247,9 +252,10 @@ to flex spacers (and to `Fill`-width children placed as the last child).
 
 | Method | Layout |
 |---|---|
-| `stack(id, build)` | Overlay stack; children fill the stack area; stack fills its parent. |
+| `stack(id, build)` | Overlay stack; children are placed at the stack origin. `Fill`-sized children (the default for containers such as `stack`, `column_fill`, `panel_fill`) receive the full stack area; auto-height widgets hug content. The stack fills its parent. |
 | `column(id, build)` | Vertical, gap 8, fills width, hugs height. `column_gap(id, gap, build)`. |
-| `column_fill(id, gap, build)` | Vertical, fills remaining height (use for app shells). |
+| `column_fill(id, gap, build)` | Vertical, fills remaining height. `Fill`-height children consume the remaining height at placement time, so a fill-height child followed by a footer would push the footer out — use `page` for header/body/footer shells. |
+| `page(id, gap, header, body, footer)` | App-shell page: `header` at the top, `footer` pinned to the bottom (measured first and reserved), `body` fills the space between them; children paint in header, body, footer order. |
 | `row(id, build)`, `row_gap(id, gap, build)`, `row_centered(id, gap, build)` | Horizontal, fills width, hugs height; `row_centered` vertically centers children. |
 | `grid(id, columns, gap, build)` | Equal-width columns, row-major, vertical gap 8/`gap`, hugs height. |
 | `frame_box(id, FrameStyle, build)`, `frame_box_fill(id, FrameStyle, build)` | Generic fill/border/radius/padding/gap column. |
@@ -294,9 +300,11 @@ to flex spacers (and to `Fill`-width children placed as the last child).
 ### 3.5 `Painter` (custom paint)
 
 `ui.custom(width, height, |painter| { ... })` allocates a fixed logical area and runs the closure
-during the build pass. Painter coordinates are logical DIPs relative to the area's top-left corner;
-items are converted to physical pixels and stored in tree order. `painter.size()` returns
-`(width, height)` (the area size).
+during the build pass. Painter coordinates are logical DIPs relative to the area's top-left corner.
+Items are stored widget-local (physical pixels relative to the widget origin) and offset by the
+node's final laid-out rectangle at paint time, so custom art follows row flex/spacer distribution,
+splitter resizes, `scroll_area` scrolling and modal centering/body scroll and is clipped by
+scroll/modal clips. `painter.size()` returns `(width, height)` (the area size).
 
 | Method | Description |
 |---|---|
@@ -326,7 +334,11 @@ items are converted to physical pixels and stored in tree order. `painter.size()
   breaks stripped for single-line fields); Ctrl+Z undo; Ctrl+Y / Ctrl+Shift+Z redo; Enter →
   `TextSubmitted { id, text }` (keeps focus); Esc reverts the buffer to the value recorded when
   focus was gained (or the committed numeric value for numeric inputs) and emits `TextCancelled`
-  (plus `TextChanged` when the text changed). Undo history keeps 200 snapshots.
+  (plus `TextChanged` when the text changed). Undo history keeps 200 snapshots. Esc is only
+  consumed when there is something to revert (an edit session recorded at focus time, or
+  uncommitted numeric text): a second Esc without edits is not consumed, so inside a modal dialog
+  the first Esc reverts the field and the next Esc closes the dialog; in the base layer it does
+  nothing.
 - **Text input events**: characters arrive as `InputEvent::TextInput`; `TextChanged { id, text }`
   is emitted for text inputs after every edit (not for numeric inputs, which emit `NumericChanged`
   on commit/step and `TextSubmitted` on Enter).
@@ -335,7 +347,9 @@ items are converted to physical pixels and stored in tree order. `painter.size()
 - **Numeric inputs**: only digits, `.`, `-`, `+` are accepted into the edit buffer; Up/Down step by
   `step` (Shift ×10); `+`/`-` buttons step by `step` (Shift ×10); values are clamped to
   `min..=max`; Enter commits (parsing the buffer, reverting to the committed value if invalid);
-  losing focus commits the parsed value; Esc restores the committed value.
+  losing focus commits the parsed value; Esc restores the committed value. Non-finite
+  `NumericInputOptions::range` bounds fall back to the default range (-1e12..=1e12), reversed
+  bounds are swapped and non-finite values clamp to the minimum (no panics).
 - Long text scrolls horizontally so the caret stays visible; selection is drawn as accent-tinted
   rectangles; the placeholder is shown in `text.muted` while empty.
 
@@ -346,10 +360,16 @@ items are converted to physical pixels and stored in tree order. `painter.size()
   18 DIP semibold + 28×28 close button), body content padded 20×12. Height hugs content and is
   clamped to 85% of window height; overflowing bodies scroll with the wheel and show a scrollbar.
   Initial focus moves to the first focusable inside the dialog; Tab/Shift+Tab cycle inside it
-  (focus trap); base widgets do not receive pointer or keyboard input; Escape, the close button and
-  scrim clicks close a `dismissible` dialog (`ModalOptions::dismissible(false)` disables all three)
-  and emit `ModalClosed(id)`; focus is restored to the invoking widget (or the first focusable base
-  control when it disappeared). While a modal is open, global command shortcuts are suppressed.
+  (focus trap); base widgets do not receive pointer or keyboard input, are hidden from the
+  semantics tree and are dimmed by the scrim. Focused text and numeric inputs inside the dialog
+  take all editing keys (typing, Backspace/Delete, arrows/Home/End, Ctrl+A/C/X/V/Z/Y, numeric
+  Up/Down, Enter submit/commit); Escape reverts the field first if there is something to revert,
+  otherwise Escape, the close button and scrim clicks close a `dismissible` dialog
+  (`ModalOptions::dismissible(false)` disables all three) and emit `ModalClosed(id)`; focus is
+  restored to the invoking widget (inside the outer dialog for nested modals, or the first
+  focusable base control when the invoker disappeared). While a modal is open, global command
+  shortcuts are suppressed. Dropdowns and menu buttons inside the dialog open their popup above
+  the dialog (see Menus / dropdowns).
 - **Command palette**: Ctrl+K (or `Ui::open_command_palette()`) opens a modal overlay: scrim,
   panel width `min(640, window - 48)` at 12% of window height (clamped 16–120), search row 44,
   `COMMANDS` section header 28, up to 8 result rows (36 DIP, scrolled window around the selection),
@@ -367,22 +387,35 @@ items are converted to physical pixels and stored in tree order. `painter.size()
   suppressed); editing chords (Ctrl+A/C/X/V/Z/Y) are consumed by the field first.
 - **Tooltip**: shown for the first wrapper whose 400 ms dwell elapsed while hovered (pointer inside
   the wrapper bounds, no active capture/press) or while a descendant has keyboard focus; hidden on
-  press, wheel, Escape, open popup/modal/palette. `bg.raised`, `radius.md`, `border.strong`,
-  padding 8×6, 12 DIP text wrapped to max width 280, centered below the target (flipped above when
-  it would leave the window). Semantics `ToolTip` with the text.
+  press, wheel, Escape, open popup/modal/palette. Suppression lasts for the event frame only; the
+  400 ms dwell restarts on the next frame, so a focus-triggered tooltip reappears after Escape
+  without pointer movement. `bg.raised`, `radius.md`, `border.strong`, padding 8×6, 12 DIP text
+  wrapped to max width 280, centered below the target (flipped above when it would leave the
+  window). Semantics `ToolTip` with the text.
 - **Toast**: stacked bottom-right above the 24 DIP status strip (12 DIP offset, 360 DIP wide, max 3
   visible). `bg.raised`, `radius.md`, border (2 DIP strong in HC), 3 DIP status bar, status icon,
   title + wrapped message, optional action button. Info/success/warning dwell 5000 ms (8000 ms
-  with an action) and pause while hovered; errors persist until the app stops building them.
+  with an action) and pause while hovered with the pointer inside the window, preserving the
+  remaining dwell when the pointer leaves; errors persist until the app stops building them.
   Expiry marks the toast dismissed (hidden from then on), emits `ToastDismissed(id)` and does not
-  require app cooperation to hide. Action clicks emit `ToastAction { toast, action }` and are
-  consumed before any layer underneath. Semantics: `Group` with `LIVE_POLITE` (errors
-  `LIVE_ASSERTIVE`), title/message `Text` and optional action `Button`.
+  require app cooperation to hide; removing the toast for a frame and reusing the same id later
+  restarts it fresh. Action buttons use press-and-release: `ToastAction { toast, action }` fires
+  on release inside the action when the press started there (dragging off cancels), and clicks
+  inside a toast are consumed before any layer underneath. Semantics: `Group` with
+  `LIVE_POLITE` (errors `LIVE_ASSERTIVE`), title/message `Text` and optional action `Button`.
 - **Menus / dropdowns**: popup panel `bg.raised`, `radius.md`, border (1 DIP default, 2 DIP strong
   in HC), 4 DIP padding, 28 DIP rows; menus include a check column, shortcut hints right-aligned
   and 9 DIP separators; danger items use `status.danger`, disabled items `text.disabled`.
-  Dropdowns open below (above when out of room), keep the highlighted option in a scrolled window
-  for long lists and mark the selected option with a check glyph.
+  Dropdowns open below (above when out of room) and mark the selected option with a check glyph.
+  Keyboard navigation covers all options, not just the visible window: Up/Down wrap over the full
+  option range, Home/End jump to the first/last option and PageUp/PageDown move by one window,
+  scrolling the visible window with the highlight; mouse hover only changes the highlight when the
+  pointer actually moves, so keyboard navigation is never overridden by a stationary pointer.
+  Menus opened from controls inside an active modal dialog stay open, render above the dialog,
+  receive keyboard and pointer input before the dialog, and close with it silently; clicking
+  outside the popup but inside the dialog closes only the popup (`MenuClosed`). Menu items are
+  not windowed: a menu taller than the window is clamped to the window top but not scrollable.
+  Popups owned by the base layer close silently when a modal opens.
 
 ### 3.8 Virtual list
 
@@ -392,10 +425,14 @@ are built by the `build_row(index)` closure; each realized row is a 28/24 DIP ro
 horizontal padding and 6 DIP right reserve for the overlay scrollbar. Clicking a row or using
 Up/Down/PageUp/PageDown/Home/End/Enter updates the effective selection, emits `ListSelected` (and
 `ListItemActivated` on Enter or double click within 400 ms) and scrolls it into view; the wheel and
-scrollbar drag scroll (`Scroll { id, offset }`). Rows are keyed by index in ids and content looks
-up by stable key; selection is stored as an index in the toolkit and passed by the app in
-`selected`. Semantics: `List` with `ListItem` children for realized rows (name from descendant
-labels, `SELECTED` state, `Select`/`Invoke`/`Realize` actions, empty bounds when clipped).
+scrollbar drag scroll (`Scroll { id, offset }`). Scrolling into view happens only when the
+effective selection or the item count changes (or on the keyboard/click selection action itself),
+so wheel and scrollbar scrolling persist with a selected row instead of snapping back. Rows are
+keyed by index in ids (`list_id.derive("row#i")` for the row node and automatic ids inside it) and
+content looks up by stable key; selection is stored as an index in the toolkit and passed by the
+app in `selected`. Semantics: `List` with `ListItem` children for the visible rows only
+(overscan rows that are fully clipped are not published; name from descendant labels, `SELECTED`
+state, `Select`/`Invoke`/`Realize` actions).
 
 ### 3.9 Focus, keyboard and semantics
 
@@ -422,8 +459,11 @@ labels, `SELECTED` state, `Select`/`Invoke`/`Realize` actions, empty bounds when
   `READONLY`, `REQUIRED`, `INVALID`, `BUSY`, `MODAL`, `LIVE_POLITE`, `LIVE_ASSERTIVE`. Actions:
   `Invoke`, `Toggle`, `Select`, `Expand`, `Collapse`, `SetValue`, `Increment`, `Decrement`,
   `Scroll`, `Focus`, `ShowContextMenu`, `Realize`. Bounds are physical pixels; fully clipped nodes
-  report an empty rect. `SemanticsNode::find(id)`, `find_all(role, &mut out)`, `visit(..)`,
-  `node_count()`.
+  report an empty rect. While a modal dialog or the command palette is open the base layer is
+  hidden from the semantics tree (inert, matching input routing); with nested modals only the
+  topmost active dialog is exposed, and a popup opened from inside it is listed after the dialog.
+  Virtual lists publish only visible rows; fully clipped nodes report an empty rect.
+  `SemanticsNode::find(id)`, `find_all(role, &mut out)`, `visit(..)`, `node_count()`.
 
 ### 3.10 Themes and tokens
 
@@ -473,10 +513,20 @@ scale or DPI changes.
 - `tests/overlays.rs` — modal initial focus/trap/Escape/restore, close button, scrim, non-dismissible
   modals, opener-disappears fallback, shortcut matching/suppression, command palette filtering,
   navigation, click, paging, programmatic open/close.
-- `tests/goldens.rs` — 14 CPU goldens under `tests/goldens/` (`shell_dark`, `shell_light`,
+- `tests/regressions.rs` — regression tests for review findings: virtual-list
+  wheel/scrollbar scrolling with a selected row, custom painter translation inside scrolled
+  `scroll_area`s / rows with spacers / modals (centering and body scroll), non-finite numeric and
+  splitter bounds, modal text/numeric editing and Escape revert-then-close, long dropdown keyboard
+  navigation over 40 options, dropdowns and menus inside modals, semantics inertness under
+  palette/nested modals, tooltip reappearing after Escape without mouse movement, batched
+  slider/splitter keys, numeric caret hit-testing with horizontal scroll, focus loss releasing
+  scrollbar capture, toast pause/reuse/press-release action, `page` layout and list-scoped row
+  auto ids.
+- `tests/goldens.rs` — 16 CPU goldens under `tests/goldens/` (`shell_dark`, `shell_light`,
   `shell_high_contrast_dark`, `shell_high_contrast_light`, `modal_dialog`, `command_palette`,
   `text_input_selection`, `tabs`, `dropdown_open`, `tooltip`, `virtual_list`, `toast`,
-  `empty_state`, `menu`) compared byte-for-byte and pixel-for-pixel. Regenerate intentionally with
+  `empty_state`, `menu`, `scroll_custom`, `modal_dropdown`) compared byte-for-byte and
+  pixel-for-pixel. Regenerate intentionally with
   `OCHART_BLESS_GOLDENS=1 cargo test -p ochart-ui --test goldens --locked` and inspect every
   changed image.
 
@@ -492,7 +542,13 @@ bridge, painter, theme tokens/contrast and semantics helpers.
   toolbars). Radio groups, tabs, menus, the palette results and virtual lists already use single tab
   stops with internal arrow navigation.
 - **Modal close button**: drawn and click-handled, but not a Tab stop; keyboard users close with
-  Escape (content controls trap Tab focus). Documented in `UiFrame::modal`.
+  Escape (content controls trap Tab focus; Escape in a focused text/numeric input reverts the field
+  first). Documented in `UiFrame::modal`.
+- **Long menus**: dropdown option lists scroll their window for keyboard navigation, but menus
+  taller than the window are clamped without scrolling (no menu item windowing yet).
+- **Fill-height layout**: eager single-pass layout gives a `Fill`-height child all remaining space
+  at placement time; an app shell with a bottom bar must use `page(header, body, footer)` (or place
+  the footer before a fill child manually) rather than a plain `column_fill`.
 - **Command palette** lists registered commands only (no symbols/settings deep-link sections or
   `>`/`@`/`#` prefix modes yet; those belong to the app round, which can register symbol/setting
   entries as commands or extend the palette).

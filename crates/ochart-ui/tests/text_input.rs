@@ -360,16 +360,12 @@ fn enter_submit_escape_revert_and_set_text_sync() {
         text: String::from("initial")
     }));
     assert_eq!(h.ui.text_value(id("name")), Some("initial"));
-    // A second Escape without edits still emits TextCancelled with the unchanged text.
+    // A second Escape without an active edit session is not consumed and emits nothing (inside a
+    // modal dialog it closes the dialog instead).
     h.key(Key::Escape, Modifiers::NONE);
     let out = h.frame(one_input);
-    assert_eq!(
-        out.actions,
-        vec![UiAction::TextCancelled {
-            id: id("name"),
-            text: String::from("initial")
-        }]
-    );
+    assert!(out.actions.is_empty());
+    assert_eq!(out.focused, Some(id("name")));
 
     // set_text overwrites when different and is a no-op when equal.
     h.ui.set_text(id("name"), "synced");

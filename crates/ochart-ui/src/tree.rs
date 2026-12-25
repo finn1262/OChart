@@ -438,6 +438,9 @@ pub(crate) struct PopupInfo {
     pub rect: LRect,
     /// Selectable items (dropdown options or enabled/disabled menu items, without separators).
     pub items: Vec<PopupItem>,
+    /// Total number of selectable entries in the popup (all dropdown options even when only a
+    /// window of them is listed in `items`; non-separator menu items for menus).
+    pub option_count: usize,
 }
 
 /// Everything computed for one frame.
@@ -651,6 +654,7 @@ fn build_dropdown_popup(
         kind: PopupKind::Dropdown,
         rect,
         items,
+        option_count: count,
     })
 }
 
@@ -738,6 +742,7 @@ fn build_menu_popup(
         kind: PopupKind::Menu,
         rect,
         items,
+        option_count: selectable,
     })
 }
 
