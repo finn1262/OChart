@@ -1,5 +1,9 @@
-//! OChart Win32/WinRT platform implementation and UI Automation bridge (M0 scaffold). The only crate allowed to make Win32/WinRT calls once implemented.
+//! OChart Win32/WinRT platform implementation and UI Automation bridge.
 //!
-//! Status: M0 scaffold. See the repository ADRs for the approved architecture and crate boundaries.
+//! M0 spike scope: a minimal native window, client-size tracking and input message pump used by
+//! the Direct3D 11 and UI primitives feasibility spikes (issues #3 and #4). The production
+//! platform contracts and UIA bridge arrive in M1/M3.
 
-#![forbid(unsafe_code)]
+mod window;
+
+pub use window::{NativeWindow, WindowError, WindowEvent, WindowOptions};
