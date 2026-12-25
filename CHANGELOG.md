@@ -7,10 +7,10 @@ All notable changes to OChart are documented in this file. The format follows Ke
 ### Added
 
 - M0 workspace scaffold: Cargo workspace with all planned `crates/ochart-*`, `apps/ochart` and `xtask`, pinned Rust 1.100.1 toolchain, formatting and lint configuration.
-- `cargo xtask` automation: `check` (rustfmt, clippy `-D warnings`, tests, crate boundary check, `cargo deny`, gitleaks), `build`, `test-ui` placeholder, `bench`, `package` placeholder and `verify`.
-- Placeholder information fetcher: `ochart-core` time/timeframe/bar/series types and validation, `ochart-sdk` `DataAdapter` contract, `ochart-data` deterministic normalization, `ochart-adapters` deterministic synthetic `PlaceholderAdapter`, and the `ochart fetch` command that emits chart-ready CSV.
+- `cargo xtask` automation: `check` (rustfmt, clippy `-D warnings`, locked tests, `cargo metadata` + source-scan crate boundary check, `cargo deny`, gitleaks), `build`, `test-ui` placeholder, `bench`, `package` placeholder and `verify`.
+- Placeholder information fetcher: `ochart-core` time/timeframe/bar/series types and validation, `ochart-sdk` `DataAdapter` contract (with rustdoc example), `ochart-data` deterministic normalization, `ochart-adapters` deterministic synthetic `PlaceholderAdapter` capped at 100,000 bars, and the `ochart fetch` command that emits chart-ready CSV.
 - License files and decision records: ADR 0001 (architecture and crate boundaries) and ADR 0003 (AGPL-3.0-only application, Apache-2.0 reusable crates, DCO).
-- GitHub workflow files: CI running `cargo xtask check` on Windows, issue templates, pull request template and CODEOWNERS.
+- GitHub workflow files: CI running `cargo xtask check` and `cargo xtask build` on Windows, issue templates, pull request template and CODEOWNERS.
 - Public project documentation: README, CONTRIBUTING, SECURITY and CHANGELOG.
 
 ### Changed

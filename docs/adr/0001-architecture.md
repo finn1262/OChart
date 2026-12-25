@@ -17,7 +17,7 @@ Two constraints shape every dependency decision:
 
 ### Crate map and dependency direction
 
-Dependencies point inward from `apps/ochart` and internal crates toward `ochart-core`. `cargo xtask check` enforces allowed internal dependencies from each `Cargo.toml`.
+Dependencies point inward from `apps/ochart` and internal crates toward `ochart-core`. `cargo xtask check` enforces dependency direction and the foundation allowlist from `cargo metadata --no-deps` plus a source scan (every non-backend crate root must carry `#![forbid(unsafe_code)]` and platform API tokens are restricted to crates allowed to use them). This catches sub-table, target-specific and workspace-inherited dependency forms.
 
 | Crate | Responsibility | Allowed internal dependencies |
 |---|---|---|
@@ -56,9 +56,23 @@ Only permissive-licensed foundation crates are allowed, and only for the primiti
 
 Never: charting, UI, windowing, async-runtime, webview or scripting crates. Any other runtime crate needs owner approval and is recorded in this ADR. Every addition is checked by `cargo deny` against the permissive license allowlist (MIT, Apache-2.0, BSD, ISC, MPL-2.0).
 
-**Current slice:** the placeholder information fetcher uses the Rust standard library only. No external crate has been added yet; `serde`/`serde_json`, `windows` and TLS crates enter in later M0/M1/M4 work through ADR updates.
+### Per-crate foundation allowlist (enforced)
+
+- `ochart-net`: `rustls`, `windows` (SChannel path only).
+- `ochart-data`: `serde`, `serde_json`, `sha2`, `hmac`.
+- `ochart-adapters`: `serde`, `serde_json`.
+- `ochart-gfx-d3d11`, `ochart-text-directwrite`, `ochart-platform-windows`: `windows`.
+- `ochart-storage`: `serde`, `serde_json`, `sha2`.
+- `ochart-alerts`: `serde`, `serde_json`, `sha2`, `hmac`.
+- `xtask`: `serde_json` (tooling only, parses `cargo metadata` for the boundary check).
+- Every other crate: no external foundation dependency.
+- Dev-dependencies in any crate: `proptest`, `criterion`, `tempfile` only.
+
+**Current slice:** the placeholder information fetcher's product crates use the Rust standard library only. `xtask` uses `serde_json` for the metadata-driven boundary check. `serde`/`serde_json`, `windows` and TLS crates enter product crates in later M0/M1/M4 work through ADR updates.
 
 ## Placeholder information fetcher (first M0 slice)
+
+The placeholder adapter caps a single request at 100,000 closed bars and the CLI rejects larger `--bars` values with an explicit error, so user input cannot trigger unbounded loops or allocations.
 
 Real data sources will be supplied by the owner later. Until then:
 
@@ -72,7 +86,7 @@ When real sources arrive, new adapters implement `DataAdapter`; the contract, no
 
 ## Consequences
 
-- The workspace compiles and gates run with the standard library only; the toolchain is Rust 1.100.1, edition 2024.
+- Product crates compile with the standard library only; `xtask` adds `serde_json` for `cargo metadata` parsing. The toolchain is Rust 1.100.1 for the `x86_64-pc-windows-gnu` host, edition 2024.
 - `ochart-data` cannot depend on `ochart-sdk`; wiring an adapter to normalization happens in the composition root or an allowed crate. This keeps the data layer free of extension contracts.
 - Crate stubs exist for every planned crate so boundary checks and future work start from a compiling workspace. They contain no dead implementation.
 - M0 feasibility spikes A/B/C and ADR 0002 (measured rendering/UI numbers) are still pending; this ADR records the architecture, not their outcome.

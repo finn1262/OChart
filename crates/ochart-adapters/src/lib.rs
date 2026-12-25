@@ -8,4 +8,4 @@
 
 mod placeholder;
 
-pub use placeholder::{PLACEHOLDER_DEFAULT_END_TIME, PlaceholderAdapter};
+pub use placeholder::{PLACEHOLDER_DEFAULT_END_TIME, PLACEHOLDER_MAX_BARS, PlaceholderAdapter};

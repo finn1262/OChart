@@ -1,18 +1,32 @@
 //! OChart command-line entry point for the M0 placeholder fetch command.
 
+#![forbid(unsafe_code)]
+
+use std::ffi::OsString;
 use std::process::ExitCode;
 
 use ochart::cli::{self, Command, FetchArgs};
 use ochart::fetch::{fetch_placeholder, render_csv};
 
 fn main() -> ExitCode {
-    match run(std::env::args().skip(1)) {
+    match run_os(std::env::args_os().skip(1)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("ochart: {message}");
             ExitCode::FAILURE
         }
     }
+}
+
+fn run_os(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
+    let mut strings = Vec::new();
+    for arg in args {
+        match arg.into_string() {
+            Ok(value) => strings.push(value),
+            Err(_) => return Err("command-line arguments must be valid Unicode".to_owned()),
+        }
+    }
+    run(strings)
 }
 
 fn run(args: impl IntoIterator<Item = String>) -> Result<(), String> {

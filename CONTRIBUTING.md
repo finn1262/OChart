@@ -24,12 +24,12 @@ Tags and GitHub releases are owner-gated and are not part of routine PRs.
 
 ## Local setup
 
-- Install Rust 1.100.1 with rustup. `rust-toolchain.toml` pins the toolchain and requests `rustfmt` and `clippy`.
+- Install Rust 1.100.1 for the `x86_64-pc-windows-gnu` host with rustup. `rust-toolchain.toml` pins that exact toolchain and requests `rustfmt` and `clippy`. A GNU linker (`gcc`/`ld`, for example from MSYS2 MinGW-w64 or winlibs) must be on `PATH`.
 - Keep Cargo caches and build output off small system drives: set `CARGO_HOME` to a roomy drive before running gates. Release builds live under `target/` (gitignored).
 - `cargo deny` and `gitleaks` must be on `PATH` for `cargo xtask check` (CI installs pinned versions).
 
 ```powershell
-cargo xtask check      # fmt, clippy -D warnings, tests, crate boundary check, cargo deny, gitleaks
+cargo xtask check      # fmt, clippy -D warnings, tests, cargo metadata + source boundary check, cargo deny, gitleaks
 cargo xtask build      # release build of the workspace
 cargo xtask test-ui    # placeholder until M1
 cargo xtask bench      # release-mode workspace tests (M0 skeleton)
@@ -43,8 +43,8 @@ cargo xtask verify     # check + build + test-ui + package
 - Keep it simple. No speculative abstractions, no hidden global state, no async runtime, no third-party charting/UI/windowing crates.
 - Errors are explicit; no panics on external input (network frames, files, user input). Validate boundaries and keep floating-point values finite.
 - Every behaviour has tests; bug fixes start with a failing regression test. Public items carry rustdoc. Comments explain why, not what.
-- `unsafe` is forbidden outside the approved backend crates (`ochart-gfx-d3d11`, `ochart-text-directwrite`, `ochart-platform-windows`) and needs a `// SAFETY:` comment.
-- Dependency direction is enforced by `cargo xtask check` and recorded in [docs/adr/0001-architecture.md](docs/adr/0001-architecture.md). Adding a runtime crate outside the approved foundation allowlist needs owner approval and an ADR.
+- `unsafe` is forbidden outside the approved backend crates (`ochart-gfx-d3d11`, `ochart-text-directwrite`, `ochart-platform-windows`, and only if unavoidable `ochart-net` for FFI) and needs a `// SAFETY:` comment. Every other crate root must carry `#![forbid(unsafe_code)]`.
+- Dependency direction and the per-crate foundation allowlist are enforced by `cargo xtask check` via `cargo metadata` plus a source scan, and recorded in [docs/adr/0001-architecture.md](docs/adr/0001-architecture.md). Adding a runtime crate outside the approved foundation allowlist needs owner approval and an ADR.
 
 ## License and sign-off
 

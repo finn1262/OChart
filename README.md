@@ -2,13 +2,13 @@
 
 **Open-source, native, local-first charting workstation for Windows** - fast candlestick charts, indicators, drawings, alerts and leak-free bar replay, built from scratch in Rust. No browser, no WebView, no Electron, no account, no server, no lock-in.
 
-> **Status: M0 (started 2026-12-25) - foundations in progress.** The owner approved plan v2.0: Rust, our own Direct3D 11 renderer, chart engine and UI toolkit, and a from-scratch data stack. The Cargo workspace is scaffolded with crate boundary gates and a **placeholder information fetcher** that emits deterministic synthetic OHLCV bars as chart-ready CSV. Real venue sources are pending owner-provided source details; no live network fetching exists yet. Requires Rust 1.100.1 (pinned in `rust-toolchain.toml`). OChart is not affiliated with or endorsed by TradingView.
+> **Status: M0 (started 2026-12-25) - foundations in progress.** The owner approved plan v2.0: Rust, our own Direct3D 11 renderer, chart engine and UI toolkit, and a from-scratch data stack. The Cargo workspace is scaffolded with crate boundary gates and a **placeholder information fetcher** that emits deterministic synthetic OHLCV bars as chart-ready CSV. Real venue sources are pending owner-provided source details; no live network fetching exists yet. Requires Rust 1.100.1 with the `x86_64-pc-windows-gnu` host (pinned in `rust-toolchain.toml`) and a GNU linker (`gcc`/`ld`) on `PATH`. OChart is not affiliated with or endorsed by TradingView.
 
 ## What works today
 
 - **Placeholder information fetcher** - validated bar/series/timeframe types in `ochart-core`, the `DataAdapter` contract in `ochart-sdk`, deterministic normalization in `ochart-data`, and a deterministic synthetic `PlaceholderAdapter` in `ochart-adapters`.
 - **Runnable CLI** - `ochart fetch` prints chart-ready CSV (`time,open,high,low,close,volume,state`) from the placeholder source.
-- **Quality gates** - `cargo xtask check` runs rustfmt, clippy (`-D warnings`), workspace tests, crate boundary check, `cargo deny` and gitleaks. `build`, `test-ui`, `bench`, `package` and `verify` exist, with honest M0 placeholders where later milestones own the work.
+- **Quality gates** - `cargo xtask check` runs rustfmt, clippy (`-D warnings`), workspace tests, a `cargo metadata` + source-scan crate boundary check, `cargo deny` and gitleaks. CI runs `cargo xtask check` and `cargo xtask build`. `test-ui`, `bench`, `package` and `verify` exist, with honest M0 placeholders where later milestones own the work.
 - **Repository hygiene** - CI workflow on Windows, issue and PR templates, CODEOWNERS, ADR 0001 (architecture), ADR 0003 (license) and the DCO contribution workflow.
 
 ## Try the placeholder fetcher
@@ -19,9 +19,10 @@ cargo run -p ochart -- fetch --symbol BTCUSD --timeframe 1m --bars 5
 cargo run -p ochart -- fetch --help
 ```
 
-- Defaults: source `placeholder`, venue `DEMO`, symbol `BTCUSD`, timeframe `1m`, 5 bars, end time `2026-01-01T00:00:00Z` (`--end-time-ms` overrides it).
+- Defaults: source `placeholder`, venue `DEMO`, symbol `BTCUSD`, timeframe `1m`, 120 bars, end time `2026-01-01T00:00:00Z` (`--end-time-ms` overrides it).
+- `--bars` accepts `0..=100000`; `--bars 0` prints only the CSV header.
 - Supported timeframes: `1m`, `5m`, `15m`, `30m`, `1h`, `4h`, `1d`, `1w`.
-- The output is deterministic synthetic demo data, not market data. The final row is the provisional forming bar (`state=forming`); closed history rows are `state=closed`.
+- The output is deterministic synthetic demo data, not market data. When at least one bar is requested, the final row is the provisional forming bar (`state=forming`); closed history rows are `state=closed`.
 
 ## Repository layout
 
@@ -33,7 +34,7 @@ cargo run -p ochart -- fetch --help
 | `crates/ochart-adapters` | Data adapters; currently the deterministic `PlaceholderAdapter` (AGPL-3.0-only) |
 | `crates/ochart-*` | Remaining planned crates scaffolded as boundary-checked stubs (engine, gfx, text, render, platform, ui, storage, alerts, replay, indicators, net) |
 | `apps/ochart` | Composition root; currently the `ochart fetch` CLI (AGPL-3.0-only) |
-| `xtask` | Repository automation and gates (AGPL-3.0-only) |
+| `xtask` | Repository automation and gates; uses `serde_json` to read `cargo metadata` for the boundary check (AGPL-3.0-only) |
 | `docs/adr` | Architecture and license decision records |
 | `fixtures/`, `bench/` | Planned deterministic fixtures and benchmark harness |
 
@@ -65,7 +66,7 @@ cargo run -p ochart -- fetch --help
 
 ## Roadmap
 
-- **Now:** M0 - foundations, toolchain, crate scaffold, gates, ADRs and the placeholder information fetcher. The three M0 feasibility spikes (Direct3D 11 rendering, own UI text/focus primitives, TLS WebSocket connectivity) are the next M0 work.
+- **Now:** M0 - foundations, toolchain, crate scaffold, gates, ADRs and the placeholder information fetcher are in place. Remaining M0 work is tracked in issues #3 (Spike A: Direct3D 11 renderer), #4 (Spike B: own UI primitives), #5 (Spike C: TLS WebSocket), #6 (fixture generator and benchmark harness) and #7 (UI design tokens and wireframes).
 - **Then:** M1 platform/GPU/text -> M2 chart engine core -> M3 UI toolkit and app shell -> M4 data engine, live feeds and import -> M5 studies -> M6 drawings and alerts -> M7 replay, layouts and exports -> M8 SDK beta, docs, installer and public beta `v0.1.0-beta.1` -> M9 beta hardening and `v1.0.0`.
 
 ## Contributing

@@ -179,6 +179,73 @@ pub trait BarSink {
 ///
 /// Adapters are synchronous and callback-driven. Threading, queues and cancellation are owned by
 /// the composition root, so adapter implementations stay deterministic and easy to test.
+///
+/// # Compatibility
+///
+/// This is contract version `DATA_ADAPTER_CONTRACT_VERSION` (currently 1). Adding a defaulted
+/// method is non-breaking; removing or changing an existing method increments the version and
+/// needs a compatibility note and ADR.
+///
+/// # Examples
+///
+/// ```
+/// use ochart_core::{BarUpdate, ClosedBar, SeriesKey, Timeframe};
+/// use ochart_sdk::{
+///     AdapterCapabilities, AdapterDescriptor, AdapterError, BarSink, DataAdapter, FetchRequest,
+/// };
+///
+/// struct OneBarAdapter {
+///     descriptor: AdapterDescriptor,
+/// }
+///
+/// impl OneBarAdapter {
+///     fn new() -> Result<Self, AdapterError> {
+///         let descriptor = AdapterDescriptor::new(
+///             "one-bar",
+///             "One bar example",
+///             AdapterCapabilities::new(true, false),
+///         )?;
+///         Ok(Self { descriptor })
+///     }
+/// }
+///
+/// impl DataAdapter for OneBarAdapter {
+///     fn descriptor(&self) -> &AdapterDescriptor {
+///         &self.descriptor
+///     }
+///
+///     fn fetch(
+///         &self,
+///         request: &FetchRequest,
+///         sink: &mut dyn BarSink,
+///     ) -> Result<(), AdapterError> {
+///         if request.limit() == 0 {
+///             return Ok(());
+///         }
+///         let bar = ClosedBar::new(60_000, 10.0, 12.0, 9.0, 11.0, 5.0)
+///             .map_err(|error| AdapterError::new(error.to_string()))?;
+///         sink.on_update(BarUpdate::Closed(request.series().clone(), bar));
+///         Ok(())
+///     }
+/// }
+///
+/// struct CountSink(usize);
+///
+/// impl BarSink for CountSink {
+///     fn on_update(&mut self, _update: BarUpdate) {
+///         self.0 += 1;
+///     }
+/// }
+///
+/// fn main() -> Result<(), Box<dyn std::error::Error>> {
+///     let adapter = OneBarAdapter::new()?;
+///     let series = SeriesKey::new("DEMO", "BTCUSD", Timeframe::M1)?;
+///     let mut sink = CountSink(0);
+///     adapter.fetch(&FetchRequest::new(series, 1), &mut sink)?;
+///     assert_eq!(sink.0, 1);
+///     Ok(())
+/// }
+/// ```
 pub trait DataAdapter {
     /// Returns the static description of this adapter.
     fn descriptor(&self) -> &AdapterDescriptor;

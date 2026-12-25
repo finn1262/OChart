@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use ochart_adapters::PLACEHOLDER_MAX_BARS;
 use ochart_core::{SeriesKey, Timeframe};
 
 /// Parsed command-line action.
@@ -84,7 +85,7 @@ FETCH OPTIONS:
     --venue <name>       Venue identifier [default: DEMO]
     --symbol <name>      Symbol identifier [default: BTCUSD]
     --timeframe <tf>     One of: 1m, 5m, 15m, 30m, 1h, 4h, 1d, 1w [default: 1m]
-    --bars <count>       Number of closed history bars [default: 120]
+    --bars <count>       Closed history bars, 0..=100000 [default: 120]
     --end-time-ms <ms>   As-of cutoff in UTC epoch milliseconds [default: 2026-01-01T00:00:00Z]
     -h, --help           Show this help
 
@@ -135,11 +136,17 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, Cli
                     .map_err(|error| CliError::new(error.to_string()))?;
             }
             "--bars" => {
-                bars = value.parse::<usize>().map_err(|_| {
+                let parsed = value.parse::<usize>().map_err(|_| {
                     CliError::new(format!(
                         "invalid value '{value}' for --bars: expected a non-negative integer"
                     ))
                 })?;
+                if parsed > PLACEHOLDER_MAX_BARS {
+                    return Err(CliError::new(format!(
+                        "--bars must be between 0 and {PLACEHOLDER_MAX_BARS}, got {parsed}"
+                    )));
+                }
+                bars = parsed;
             }
             "--end-time-ms" => {
                 end_time = Some(value.parse::<i64>().map_err(|_| {
@@ -227,6 +234,8 @@ mod tests {
         assert!(parse(&["fetch", "--bogus", "1"]).is_err());
         assert!(parse(&["fetch", "--bars"]).is_err());
         assert!(parse(&["fetch", "--bars", "-1"]).is_err());
+        assert!(parse(&["fetch", "--bars", "100001"]).is_err());
+        assert!(parse(&["fetch", "--bars", "100000"]).is_ok());
         assert!(parse(&["fetch", "--timeframe", "2h"]).is_err());
         assert!(parse(&["fetch", "--symbol", "BAD SYMBOL"]).is_err());
         assert!(parse(&["fetch", "--end-time-ms", "soon"]).is_err());

@@ -6,6 +6,12 @@ use ochart_sdk::{
 /// Default as-of cutoff used when a request has no end time: 2026-01-01T00:00:00Z.
 pub const PLACEHOLDER_DEFAULT_END_TIME: Time = 1_767_225_600_000;
 
+/// Maximum number of closed bars a single placeholder request may ask for.
+///
+/// Bounding requests keeps user input from turning into unbounded CPU and memory work: the
+/// placeholder rejects larger limits with an explicit adapter error instead of looping forever.
+pub const PLACEHOLDER_MAX_BARS: usize = 100_000;
+
 const PLACEHOLDER_ID: &str = "placeholder";
 const PLACEHOLDER_DISPLAY_NAME: &str = "Placeholder (synthetic demo data)";
 const CLOSED_VOLATILITY: f64 = 0.006;
@@ -15,7 +21,8 @@ const FORMING_VOLATILITY: f64 = 0.003;
 ///
 /// The adapter produces a seeded pseudo-random walk derived only from the series key. It performs
 /// no IO, uses no clock and never touches the network, so identical requests always produce
-/// identical updates on every platform. The data is synthetic demo data, not market data.
+/// identical updates on every platform. Requests are capped at `PLACEHOLDER_MAX_BARS` bars.
+/// The data is synthetic demo data, not market data.
 #[derive(Debug)]
 pub struct PlaceholderAdapter {
     descriptor: AdapterDescriptor,
@@ -50,6 +57,11 @@ impl DataAdapter for PlaceholderAdapter {
 
     fn fetch(&self, request: &FetchRequest, sink: &mut dyn BarSink) -> Result<(), AdapterError> {
         let limit = request.limit();
+        if limit > PLACEHOLDER_MAX_BARS {
+            return Err(AdapterError::new(format!(
+                "requested {limit} bars, but the placeholder adapter is limited to {PLACEHOLDER_MAX_BARS}"
+            )));
+        }
         if limit == 0 {
             return Ok(());
         }
@@ -371,6 +383,18 @@ mod tests {
             .fetch(&request, &mut sink)
             .expect_err("cutoff is unrepresentable");
         assert!(error.message().contains("end time"));
+        assert!(sink.updates.is_empty());
+    }
+
+    #[test]
+    fn requests_above_the_bar_limit_are_rejected() {
+        let adapter = PlaceholderAdapter::new();
+        let request = FetchRequest::new(series("BTCUSD", Timeframe::M1), PLACEHOLDER_MAX_BARS + 1);
+        let mut sink = RecordingSink::default();
+        let error = adapter
+            .fetch(&request, &mut sink)
+            .expect_err("oversized request is rejected");
+        assert!(error.message().contains("limited to 100000"));
         assert!(sink.updates.is_empty());
     }
 }

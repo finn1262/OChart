@@ -2,6 +2,8 @@
 //!
 //! Run through the cargo alias: cargo xtask <command>.
 
+#![forbid(unsafe_code)]
+
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -31,12 +33,20 @@ fn workspace_root() -> PathBuf {
 fn run(command: &str, root: &Path) -> Result<(), String> {
     match command {
         "check" => check(root),
-        "build" => run_tool(root, "cargo", &["build", "--workspace", "--release"]),
+        "build" => run_tool(
+            root,
+            "cargo",
+            &["build", "--workspace", "--release", "--locked"],
+        ),
         "test-ui" => {
             println!("xtask test-ui: placeholder - headless UI tests arrive in M1");
             Ok(())
         }
-        "bench" => run_tool(root, "cargo", &["test", "--workspace", "--release"]),
+        "bench" => run_tool(
+            root,
+            "cargo",
+            &["test", "--workspace", "--release", "--locked"],
+        ),
         "package" => {
             println!("xtask package: placeholder - installer and portable zip arrive in M8");
             Ok(())
@@ -64,12 +74,13 @@ fn check(root: &Path) -> Result<(), String> {
             "clippy",
             "--workspace",
             "--all-targets",
+            "--locked",
             "--",
             "-D",
             "warnings",
         ],
     )?;
-    run_tool(root, "cargo", &["test", "--workspace"])?;
+    run_tool(root, "cargo", &["test", "--workspace", "--locked"])?;
     boundary::check(root)?;
     run_tool(root, "cargo", &["deny", "check"])?;
     run_tool(
@@ -116,7 +127,7 @@ fn print_help() {
         "Usage: cargo xtask <command>
 
 Commands:
-  check     fmt, clippy -D warnings, tests, crate boundary check, cargo deny, gitleaks
+  check     fmt, clippy -D warnings, tests, cargo metadata + source boundary check, cargo deny, gitleaks
   build     release build of the workspace
   test-ui   headless UI/engine snapshot tests (M1 placeholder)
   bench     release-mode workspace tests (M0 skeleton)
