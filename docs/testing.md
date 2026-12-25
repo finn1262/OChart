@@ -1,6 +1,6 @@
 # Testing and release verification
 
-> **Status (2026-12-26, `0.1.0-beta.1` development branch, synced with `main` including app Phase A #44):** `cargo xtask check`, `cargo xtask build`, `cargo xtask package` (now **including the packaged-executable GPU smoke run** via `ochart.exe --smoke --frames 20`) and `cargo xtask package --skip-smoke` work on this branch. `cargo xtask test-ui` is still a placeholder: the `ochart-ui` toolkit suite and the `ochart` app headless/golden suites already run inside `cargo test --workspace`. Issue #27 stays open until the remaining M8 release checks below are recorded and the owner approves publication; no version has been tagged or released.
+> **Status (2026-12-26, `0.1.0-beta.1` development branch):** `cargo xtask check`, `cargo xtask build`, `cargo xtask test-ui`, `cargo xtask package` (including the packaged-executable GPU smoke run via `ochart.exe --smoke --frames 20`) and `cargo xtask package --skip-smoke` work on the merged tree. `cargo xtask test-ui` now runs the real headless renderer/UI/engine/app snapshot and interaction suites on the CPU reference rasterizer (`ochart-render`, `ochart-ui`, `ochart-engine`, `ochart`); setting `OCHART_GPU_TESTS=1` additionally runs the opt-in Direct3D 11 GPU smoke test. Issue #27 stays open until the remaining M8 release checks below are recorded and the owner approves publication; no version has been tagged or released.
 
 All commands run from the repository root in PowerShell with the pinned toolchain (Rust 1.100.1, host `x86_64-pc-windows-gnu`) and a GNU toolchain (`gcc`/`ld`/`windres`) on `PATH`. `cargo xtask` is a cargo alias for `cargo run --package xtask --`.
 
@@ -11,7 +11,7 @@ cargo xtask build                   # release build of the workspace (LTO, strip
 cargo test -p ochart --locked       # app unit, headless-flow, golden and build_support tests
 cargo test -p ochart --test goldens # CPU golden snapshots (OCHART_BLESS_GOLDENS=1 to regenerate intentionally)
 cargo run --release -p ochart -- --smoke --frames 20   # real window + Direct3D 11 smoke, prints OCHART_SMOKE_OK ...
-cargo xtask test-ui                 # placeholder; ochart-ui + ochart headless/golden tests run under cargo test
+cargo xtask test-ui                 # headless renderer/UI/engine/app suites on the CPU rasterizer (OCHART_GPU_TESTS=1 adds GPU smoke)
 cargo xtask package                 # portable zip, Inno Setup installer, SHA-256 sums + packaged-exe GPU smoke run
 cargo xtask package --skip-smoke    # the same without the smoke run
 cargo xtask verify                  # check + build + test-ui + package
@@ -78,7 +78,7 @@ These cannot run in `cargo xtask verify` and are recorded in the release PR/issu
 
 | Item | State |
 |---|---|
-| `cargo xtask test-ui` | Still a placeholder hook; the toolkit and app headless/golden suites run under `cargo test` (`cargo test -p ochart --locked`, `cargo test -p ochart-ui --locked`) |
+| `cargo xtask test-ui` | Runs the headless `ochart-render`, `ochart-ui`, `ochart-engine` and `ochart` suites (CPU rasterizer snapshots + interaction); `OCHART_GPU_TESTS=1` adds the opt-in Direct3D 11 GPU smoke test |
 | Phase B app features (issue #23 part 2) | Studies UI, drawing persistence/full editing, alerts/webhooks UI + DPAPI `SecretStore` wiring, replay UI, live venue feeds, imported datasets on charts (column mapping/preview/unit override/progress), PNG/CSV/workspace exports + workspace import, Windows UIA provider bridge, keyboard chart crosshair navigation, in-app shortcuts screen, local crash-log writer — see [docs/user-guide.md](user-guide.md) section 18 |
 | App-side DPAPI-backed `SecretStore`, crash-log writer and app-level redaction | Pending Phase B (#23); see [docs/security/threat-model.md](security/threat-model.md) |
 | README screenshots | Deferred until Phase B completes the app surface (tracked with #23) |

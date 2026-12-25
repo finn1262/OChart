@@ -6,6 +6,11 @@ All notable changes to OChart are documented in this file. The format follows Ke
 
 Changes after `0.1.0-beta.1` will be listed here. Nothing is planned for a release until the Phase B app integration (issue #23 part 2) completes and the owner approves the beta publication.
 
+### Changed
+
+- `cargo xtask test-ui` is no longer a placeholder: it runs the headless `ochart-render`, `ochart-ui`, `ochart-engine` and `ochart` snapshot/interaction suites on the CPU reference rasterizer; `OCHART_GPU_TESTS=1` additionally runs the opt-in Direct3D 11 GPU smoke test.
+- `docs/alerts.md` now marks the app-side DPAPI-backed `SecretStore` wiring as pending the app feature work (issue #23) instead of describing it as already implemented.
+
 ## [0.1.0-beta.1] - 2026-12-26 (development version)
 
 > **Release status:** the workspace version is `0.1.0-beta.1`, but **no git tag or GitHub release has been published yet**. The beta release (installer + portable zip + SHA-256) is owner-gated and requires the Phase B app integration (issue #23 part 2: studies UI, drawing persistence/full editing, alerts/webhooks UI + engine delivery + app-side DPAPI-backed `SecretStore`, replay UI, live venue feeds, imports on charts, exports, UIA provider, local crash-log writer), the full release checklist in [docs/testing.md](docs/testing.md) (clean Windows 10/11 VM installer/uninstall checks, manual accessibility/UIA and security passes, release benchmark re-run, final `cargo xtask verify`). The merged tree already contains the Phase A native app shell (PR #44) and the M8 SDK examples, packaging and documentation; see the notes at the end of this section.
