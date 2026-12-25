@@ -74,7 +74,7 @@ Never: charting, UI, windowing, async-runtime, webview or scripting crates. Any 
 
 The placeholder adapter caps a single request at 100,000 closed bars and the CLI rejects larger `--bars` values with an explicit error, so user input cannot trigger unbounded loops or allocations.
 
-Real data sources will be supplied by the owner later. Until then:
+The owner supplied keyless public source research on 2026-12-25; ADR 0004 records the keyless-first policy and `docs/data-sources.md` the catalogue. Real venue adapters arrive in M4 (wave 1: Binance, Bybit, OKX, Coinbase, Kraken, Hyperliquid and Deribit; issue #9). Until then:
 
 - `ochart-core` owns validated domain types: UTC epoch-millisecond `Time`, `Timeframe`, `SeriesKey`, `ClosedBar`, `FormingBar` and `BarUpdate`. Construction validates finite OHLCV values, range consistency and non-negative volume; closed and forming bars are distinct types.
 - `ochart-sdk` exposes the object-safe `DataAdapter` contract (`descriptor`, `fetch`) with `FetchRequest`, `BarSink` and `AdapterCapabilities`.
@@ -82,7 +82,7 @@ Real data sources will be supplied by the owner later. Until then:
 - `ochart-adapters` ships `PlaceholderAdapter`, a deterministic synthetic source (no network, no clock) that emits closed history plus one forming bar. It is clearly marked as placeholder in its descriptor.
 - `apps/ochart` wires an adapter, a collecting sink and normalization into the `ochart fetch` command and renders CSV for charts and imports.
 
-When real sources arrive, new adapters implement `DataAdapter`; the contract, normalization and CLI wiring stay unchanged.
+When real adapters arrive in M4, they implement `DataAdapter`; the contract, normalization and CLI wiring stay unchanged. Deterministic adapter tests use synthetic provider-shaped fixtures only - real venue market data is never committed (ADR 0004).
 
 ## Consequences
 

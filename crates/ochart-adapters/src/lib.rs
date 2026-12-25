@@ -1,8 +1,9 @@
 //! OChart data adapters.
 //!
-//! Real venue adapters (Binance, Coinbase, Kraken) arrive in M4 once the owner supplies source
-//! details. Until then this crate provides the deterministic synthetic `PlaceholderAdapter` so
-//! the fetch pipeline, normalization and chart CSV output can be built and tested.
+//! Keyless public venue adapters (wave 1: Binance, Bybit, OKX, Coinbase, Kraken, Hyperliquid and
+//! Deribit) arrive in M4 per ADR 0004 and `docs/data-sources.md`. Until then this crate provides
+//! the deterministic synthetic `PlaceholderAdapter` so the fetch pipeline, normalization and
+//! chart CSV output can be built and tested.
 
 #![forbid(unsafe_code)]
 
