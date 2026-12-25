@@ -395,7 +395,7 @@ impl LabelRenderer {
                 * design_to_em
                 * 0.5;
 
-        let run = DWRITE_GLYPH_RUN {
+        let mut run = DWRITE_GLYPH_RUN {
             fontFace: ManuallyDrop::new(Some(self.font_face.clone())),
             fontEmSize: font_size,
             glyphCount: count,
@@ -407,7 +407,7 @@ impl LabelRenderer {
         };
         // SAFETY: run borrows glyphs/advances for the duration of this call; target is a valid
         // bitmap render target and rendering_params is alive for the call.
-        unsafe {
+        let result = unsafe {
             target.DrawGlyphRun(
                 start_x_dip,
                 baseline_dip,
@@ -417,7 +417,13 @@ impl LabelRenderer {
                 colorref_from_rgb(label.color),
                 None,
             )
-        }?;
+        };
+        // SAFETY: fontFace was created by ManuallyDrop::new(Some(self.font_face.clone())) above
+        // and has not been dropped; dropping it here releases the AddRef taken by Clone.
+        unsafe {
+            ManuallyDrop::drop(&mut run.fontFace);
+        }
+        result?;
         Ok(())
     }
 }

@@ -349,11 +349,11 @@ impl NativeWindow {
             .iter()
             .any(|event| matches!(event, WindowEvent::Resize { .. }))
         {
+            // Keep the real client size, including 0x0 while minimized, so callers can skip
+            // presenting and avoid spinning on an unchanged non-zero size.
             let (width, height) = self.query_client_size();
-            if width > 0 && height > 0 {
-                self.width = width;
-                self.height = height;
-            }
+            self.width = width;
+            self.height = height;
         }
         collected
     }

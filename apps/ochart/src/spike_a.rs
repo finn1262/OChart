@@ -301,6 +301,12 @@ pub fn run_spike_a(args: &SpikeAArgs) -> Result<(), SpikeError> {
     }
 
     if args.benchmark() {
+        let summary = recorder.summary();
+        if summary.frames == 0 {
+            return Err(SpikeError::Message(
+                "benchmark measured fewer than one frame; increase --frames".to_owned(),
+            ));
+        }
         print_benchmark_report(
             args,
             &renderer,
