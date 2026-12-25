@@ -38,6 +38,13 @@ dependencies = [
 [[package]]
 name = "ochart-alerts"
 version = "0.0.0"
+dependencies = [
+ "ochart-core",
+ "ochart-net",
+ "ochart-storage",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "ochart-core"
