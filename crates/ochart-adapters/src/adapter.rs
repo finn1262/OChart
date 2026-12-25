@@ -1,0 +1,838 @@
+//! Venue adapter contract and the wave-1 adapter registry.
+
+use std::sync::Arc;
+
+use ochart_core::{BarUpdate, SeriesKey, Time, Timeframe};
+use ochart_net::{CancelToken, HttpClient, HttpRequest};
+use ochart_sdk::AdapterError;
+
+use crate::binance::BinanceAdapter;
+use crate::bybit::BybitAdapter;
+use crate::coinbase::CoinbaseAdapter;
+use crate::deribit::DeribitAdapter;
+use crate::descriptor::{IntervalSupport, VenueDescriptor};
+use crate::hyperliquid::HyperliquidAdapter;
+use crate::kraken::KrakenAdapter;
+use crate::okx::OkxAdapter;
+use crate::subscription::LiveSubscription;
+use crate::symbol::CanonicalSymbol;
+
+/// Resolved symbol and timeframe plan for one validated series request.
+#[derive(Debug, Clone)]
+pub(crate) struct SeriesPlan {
+    pub canonical: CanonicalSymbol,
+    pub support: IntervalSupport,
+    pub base_timeframe: Timeframe,
+    pub target_timeframe: Timeframe,
+}
+
+/// Validates a series against an adapter and resolves its mapping.
+pub(crate) fn plan_series<A: VenueAdapter + ?Sized>(
+    adapter: &A,
+    series: &SeriesKey,
+) -> Result<SeriesPlan, AdapterError> {
+    let descriptor = adapter.descriptor();
+    if series.venue() != descriptor.venue_code() {
+        return Err(AdapterError::new(format!(
+            "{}: series venue '{}' does not belong to this adapter (expected '{}')",
+            descriptor.id(),
+            series.venue(),
+            descriptor.venue_code()
+        )));
+    }
+    let canonical = adapter.canonical_symbol(series.symbol()).ok_or_else(|| {
+        AdapterError::new(format!(
+            "{}: unsupported symbol '{}'",
+            descriptor.id(),
+            series.symbol()
+        ))
+    })?;
+    if canonical.symbol() != series.symbol() {
+        return Err(AdapterError::new(format!(
+            "{}: symbol '{}' is not canonical; use '{}'",
+            descriptor.id(),
+            series.symbol(),
+            canonical.symbol()
+        )));
+    }
+    let support = descriptor
+        .interval(series.timeframe())
+        .ok_or_else(|| {
+            AdapterError::new(format!(
+                "{}: timeframe {} is not supported",
+                descriptor.id(),
+                series.timeframe().code()
+            ))
+        })?
+        .clone();
+    let base_timeframe = support.base_timeframe();
+    Ok(SeriesPlan {
+        canonical,
+        support,
+        base_timeframe,
+        target_timeframe: series.timeframe(),
+    })
+}
+
+/// Computes the maximum fetchable target bars for a base-bar budget.
+pub(crate) fn history_cap_for(base_cap: usize, base_tf: Timeframe, target_tf: Timeframe) -> usize {
+    let base_ms = base_tf.duration_ms();
+    let target_ms = target_tf.duration_ms();
+    if base_ms <= 0 || target_ms < base_ms {
+        return 0;
+    }
+    let ratio = usize::try_from(target_ms / base_ms).unwrap_or(usize::MAX);
+    base_cap.checked_div(ratio).unwrap_or(0).max(1)
+}
+
+/// Contract implemented by every keyless public venue adapter.
+///
+/// Adapters are stateless for history and stateful only for live updates whose venue has no
+/// closed flag or builds bars from trades. All network access goes through ochart-net; all
+/// payloads are untrusted and validated before bars are emitted.
+///
+/// # Compatibility
+///
+/// This is contract version 1 of the OChart adapter layer. Adding defaulted methods is
+/// non-breaking; changing existing signatures needs a compatibility note.
+pub trait VenueAdapter: Send + Sync {
+    /// Static metadata, capability flags, terms and attribution for the venue.
+    fn descriptor(&self) -> &VenueDescriptor;
+
+    /// Built-in symbol list shown by symbol search.
+    fn default_symbols(&self) -> Vec<CanonicalSymbol>;
+
+    /// Maps user input or a canonical symbol to a validated symbol, when supported by the venue.
+    fn canonical_symbol(&self, input: &str) -> Option<CanonicalSymbol>;
+
+    /// Searches the default symbols (and accepts a valid generic symbol when nothing matches).
+    fn search_symbols(&self, query: &str, limit: usize) -> Vec<CanonicalSymbol> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let needle = query.trim().to_ascii_lowercase();
+        let mut matches: Vec<CanonicalSymbol> = self
+            .default_symbols()
+            .into_iter()
+            .filter(|symbol| {
+                needle.is_empty()
+                    || symbol.symbol().to_ascii_lowercase().contains(&needle)
+                    || symbol.display_name().to_ascii_lowercase().contains(&needle)
+                    || symbol.base().to_ascii_lowercase().contains(&needle)
+            })
+            .collect();
+        if matches.is_empty()
+            && let Some(symbol) = self.canonical_symbol(query)
+        {
+            matches.push(symbol);
+        }
+        matches.truncate(limit);
+        matches
+    }
+
+    /// Validates that a series belongs to this adapter with a canonical symbol and mapped timeframe.
+    ///
+    /// # Errors
+    ///
+    /// Returns an adapter error when the venue, symbol or timeframe is not supported.
+    fn validate_series(&self, series: &SeriesKey) -> Result<(), AdapterError> {
+        plan_series(self, series).map(|_| ())
+    }
+
+    /// Hard cap on closed bars fetch_history accepts for a timeframe.
+    ///
+    /// Derived timeframes divide the base-bar budget by the aggregation ratio. Venues with
+    /// shallow history windows report their real depth cap (for example 720 for Kraken and
+    /// 5,000 for Hyperliquid) instead of silently truncating.
+    fn max_history_bars(&self, timeframe: Timeframe) -> usize;
+
+    /// Whether more history can be paged backwards with an earlier end time.
+    fn history_paginates(&self) -> bool {
+        true
+    }
+
+    /// Builds one bounded REST request for up to limit target bars ending at end_time.
+    ///
+    /// When end_time is None the request targets the latest available bars (the current
+    /// UTC time is used where the venue requires an explicit window boundary).
+    ///
+    /// # Errors
+    ///
+    /// Returns an adapter error for unsupported series, zero or over-limit counts, or an
+    /// invalid endpoint.
+    fn history_request(
+        &self,
+        series: &SeriesKey,
+        limit: usize,
+        end_time: Option<Time>,
+    ) -> Result<HttpRequest, AdapterError>;
+
+    /// Parses one history response body into chronological bar updates for the series.
+    ///
+    /// Closed bars are emitted in ascending order before any forming update. The returned
+    /// updates are tagged with the requested series key.
+    ///
+    /// # Errors
+    ///
+    /// Returns an adapter error for malformed, oversized or venue-error payloads.
+    fn parse_history(
+        &self,
+        series: &SeriesKey,
+        body: &[u8],
+    ) -> Result<Vec<BarUpdate>, AdapterError>;
+
+    /// Builds the live WebSocket subscription for one series.
+    ///
+    /// # Errors
+    ///
+    /// Returns an adapter error when the series or its live interval is unsupported.
+    fn live_subscription(&self, series: &SeriesKey) -> Result<LiveSubscription, AdapterError>;
+
+    /// Parses one WebSocket text message and returns any bar updates it carries.
+    ///
+    /// Unrelated channels, subscription acknowledgements and heartbeats return an empty
+    /// vector. Malformed messages produce an adapter error.
+    ///
+    /// # Errors
+    ///
+    /// Returns an adapter error for malformed or invalid payloads and for venue error frames.
+    fn handle_ws_message(
+        &self,
+        series: &SeriesKey,
+        message: &str,
+    ) -> Result<Vec<BarUpdate>, AdapterError>;
+
+    /// Optional client keepalive text sent at the subscription interval when the socket is idle.
+    fn keepalive_message(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Blocks until the adapter's history rate-limit budget allows one request.
+    ///
+    /// # Errors
+    ///
+    /// Returns an adapter error when the wait is cancelled.
+    fn throttle_history_request(&self, cancel: &CancelToken) -> Result<(), AdapterError>;
+
+    /// Fetches up to limit closed bars ending at end_time (or now), plus a forming update
+    /// for the bucket containing the cutoff when the venue provides it.
+    ///
+    /// Respects the adapter's history rate limiter and bounded pagination.
+    ///
+    /// # Errors
+    ///
+    /// Returns an adapter error for invalid series, limits above the venue cap, network or
+    /// HTTP failures, cancellation and malformed payloads.
+    fn fetch_history(
+        &self,
+        client: &HttpClient,
+        series: &SeriesKey,
+        limit: usize,
+        end_time: Option<Time>,
+        cancel: &CancelToken,
+    ) -> Result<Vec<BarUpdate>, AdapterError>;
+}
+
+/// Result of constructing one adapter for a registry.
+pub type AdapterBuildResult = Result<Arc<dyn VenueAdapter>, AdapterError>;
+
+/// One adapter that failed to construct while building a registry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdapterRegistrationFailure {
+    venue: String,
+    message: String,
+}
+
+impl AdapterRegistrationFailure {
+    /// Identifier passed to the registry for the failed adapter.
+    pub fn venue(&self) -> &str {
+        &self.venue
+    }
+
+    /// Error reported by the adapter constructor.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+/// Collection of constructed venue adapters plus any registration failures.
+///
+/// Building is isolated per venue: a failing constructor is recorded in failures and never
+/// prevents the other adapters from being registered.
+#[derive(Default)]
+pub struct AdapterRegistry {
+    adapters: Vec<Arc<dyn VenueAdapter>>,
+    failures: Vec<AdapterRegistrationFailure>,
+}
+
+impl AdapterRegistry {
+    /// Builds a registry from per-venue constructor results.
+    pub fn from_results<I>(results: I) -> Self
+    where
+        I: IntoIterator<Item = (&'static str, AdapterBuildResult)>,
+    {
+        let mut adapters = Vec::new();
+        let mut failures = Vec::new();
+        for (venue, result) in results {
+            match result {
+                Ok(adapter) => adapters.push(adapter),
+                Err(error) => failures.push(AdapterRegistrationFailure {
+                    venue: venue.to_owned(),
+                    message: error.message().to_owned(),
+                }),
+            }
+        }
+        Self { adapters, failures }
+    }
+
+    /// Builds the wave-1 registry with the seven keyless crypto venues.
+    ///
+    /// Venue order: Binance, Bybit, OKX, Coinbase, Kraken, Hyperliquid, Deribit.
+    pub fn wave1() -> Self {
+        let results: Vec<(&'static str, AdapterBuildResult)> = vec![
+            (
+                "binance",
+                BinanceAdapter::new().map(|adapter| Arc::new(adapter) as Arc<dyn VenueAdapter>),
+            ),
+            (
+                "bybit",
+                BybitAdapter::new().map(|adapter| Arc::new(adapter) as Arc<dyn VenueAdapter>),
+            ),
+            (
+                "okx",
+                OkxAdapter::new().map(|adapter| Arc::new(adapter) as Arc<dyn VenueAdapter>),
+            ),
+            (
+                "coinbase",
+                CoinbaseAdapter::new().map(|adapter| Arc::new(adapter) as Arc<dyn VenueAdapter>),
+            ),
+            (
+                "kraken",
+                KrakenAdapter::new().map(|adapter| Arc::new(adapter) as Arc<dyn VenueAdapter>),
+            ),
+            (
+                "hyperliquid",
+                HyperliquidAdapter::new().map(|adapter| Arc::new(adapter) as Arc<dyn VenueAdapter>),
+            ),
+            (
+                "deribit",
+                DeribitAdapter::new().map(|adapter| Arc::new(adapter) as Arc<dyn VenueAdapter>),
+            ),
+        ];
+        Self::from_results(results)
+    }
+
+    /// Constructed adapters in registry order.
+    pub fn adapters(&self) -> &[Arc<dyn VenueAdapter>] {
+        &self.adapters
+    }
+
+    /// Number of constructed adapters.
+    pub fn len(&self) -> usize {
+        self.adapters.len()
+    }
+
+    /// Returns true when no adapter could be constructed.
+    pub fn is_empty(&self) -> bool {
+        self.adapters.is_empty()
+    }
+
+    /// Registrations that failed while building the registry.
+    pub fn failures(&self) -> &[AdapterRegistrationFailure] {
+        &self.failures
+    }
+
+    /// Consumes the registry and returns the constructed adapters.
+    pub fn into_adapters(self) -> Vec<Arc<dyn VenueAdapter>> {
+        self.adapters
+    }
+
+    /// Looks up an adapter by uppercase venue code ("BINANCE") or lowercase adapter id ("binance").
+    pub fn by_venue(&self, venue_or_id: &str) -> Option<Arc<dyn VenueAdapter>> {
+        let needle = venue_or_id.trim();
+        self.adapters
+            .iter()
+            .find(|adapter| {
+                let descriptor = adapter.descriptor();
+                descriptor.venue_code().eq_ignore_ascii_case(needle)
+                    || descriptor.id().eq_ignore_ascii_case(needle)
+            })
+            .cloned()
+    }
+}
+
+impl std::fmt::Debug for AdapterRegistry {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AdapterRegistry")
+            .field(
+                "adapters",
+                &self
+                    .adapters
+                    .iter()
+                    .map(|adapter| adapter.descriptor().id())
+                    .collect::<Vec<_>>(),
+            )
+            .field("failures", &self.failures)
+            .finish()
+    }
+}
+
+/// Returns the seven wave-1 keyless crypto adapters that constructed successfully.
+pub fn wave1_adapters() -> Vec<Arc<dyn VenueAdapter>> {
+    AdapterRegistry::wave1().into_adapters()
+}
+
+/// Looks up one wave-1 adapter by venue code or adapter id.
+pub fn adapter_for_venue(venue_or_id: &str) -> Option<Arc<dyn VenueAdapter>> {
+    AdapterRegistry::wave1().by_venue(venue_or_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::descriptor::RateLimitBasis;
+    use crate::placeholder::PlaceholderAdapter;
+
+    #[test]
+    fn wave1_registry_constructs_all_seven_venues() {
+        let registry = AdapterRegistry::wave1();
+        assert!(registry.failures().is_empty(), "{:?}", registry.failures());
+        assert_eq!(registry.len(), 7);
+        assert!(!registry.is_empty());
+        let ids: Vec<&str> = registry
+            .adapters()
+            .iter()
+            .map(|adapter| adapter.descriptor().id())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "binance",
+                "bybit",
+                "okx",
+                "coinbase",
+                "kraken",
+                "hyperliquid",
+                "deribit"
+            ]
+        );
+        let venues: Vec<&str> = registry
+            .adapters()
+            .iter()
+            .map(|adapter| adapter.descriptor().venue_code())
+            .collect();
+        assert_eq!(
+            venues,
+            vec![
+                "BINANCE",
+                "BYBIT",
+                "OKX",
+                "COINBASE",
+                "KRAKEN",
+                "HYPERLIQUID",
+                "DERIBIT"
+            ]
+        );
+        for adapter in registry.adapters() {
+            assert!(
+                registry
+                    .by_venue(adapter.descriptor().venue_code())
+                    .is_some()
+            );
+            assert!(registry.by_venue(adapter.descriptor().id()).is_some());
+        }
+        assert!(registry.by_venue("unknown").is_none());
+        assert_eq!(wave1_adapters().len(), 7);
+        assert_eq!(
+            adapter_for_venue("OKX").expect("okx").descriptor().id(),
+            "okx"
+        );
+    }
+
+    #[test]
+    fn failing_adapter_does_not_break_others() {
+        let mut results: Vec<(&'static str, AdapterBuildResult)> = AdapterRegistry::wave1()
+            .into_adapters()
+            .into_iter()
+            .map(|adapter| {
+                let id = match adapter.descriptor().id() {
+                    "binance" => "binance",
+                    "bybit" => "bybit",
+                    "okx" => "okx",
+                    "coinbase" => "coinbase",
+                    "kraken" => "kraken",
+                    "hyperliquid" => "hyperliquid",
+                    _ => "deribit",
+                };
+                (id, Ok(adapter))
+            })
+            .collect();
+        results.insert(
+            2,
+            (
+                "broken",
+                Err(AdapterError::new("simulated constructor failure")),
+            ),
+        );
+        let registry = AdapterRegistry::from_results(results);
+        assert_eq!(registry.len(), 7);
+        assert_eq!(registry.failures().len(), 1);
+        let failure = &registry.failures()[0];
+        assert_eq!(failure.venue(), "broken");
+        assert_eq!(failure.message(), "simulated constructor failure");
+        assert!(registry.by_venue("BINANCE").is_some());
+        assert!(registry.by_venue("DERIBIT").is_some());
+        assert!(registry.by_venue("broken").is_none());
+    }
+
+    #[test]
+    fn descriptor_metadata_is_complete_for_all_wave1_adapters() {
+        for adapter in wave1_adapters() {
+            let descriptor = adapter.descriptor();
+            let id = descriptor.id();
+            assert!(!descriptor.display_name().is_empty(), "{id}");
+            assert_eq!(descriptor.asset_class().as_str(), "crypto", "{id}");
+            assert!(descriptor.supports_history(), "{id}");
+            assert!(descriptor.supports_live(), "{id}");
+            assert_eq!(descriptor.intervals().len(), 8, "{id}");
+            for timeframe in Timeframe::ALL {
+                let support = descriptor.interval(timeframe).expect("mapped");
+                assert!(!support.venue_interval().is_empty(), "{id} {timeframe}");
+                assert!(support.timeframe() == timeframe);
+                let base = support.base_timeframe();
+                assert!(
+                    timeframe.duration_ms() % base.duration_ms() == 0,
+                    "{id} {timeframe}"
+                );
+            }
+            assert!(!descriptor.history_note().is_empty(), "{id}");
+            assert!(!descriptor.terms_class().is_empty(), "{id}");
+            assert!(!descriptor.attribution_text().is_empty(), "{id}");
+            assert!(
+                descriptor
+                    .attribution_text()
+                    .contains(descriptor.display_name()),
+                "{id}"
+            );
+            assert_eq!(descriptor.terms_snapshot_date(), "2026-12-25", "{id}");
+            assert!(descriptor.docs_url().starts_with("https://"), "{id}");
+            assert!(descriptor.local_use_notice().contains("local"), "{id}");
+            assert!(
+                descriptor.local_use_notice().contains("redistribution"),
+                "{id}"
+            );
+            assert!(!descriptor.payload_notes().is_empty(), "{id}");
+            assert!(!descriptor.rate_limits().is_empty(), "{id}");
+            for spec in descriptor.rate_limits() {
+                assert!(spec.build_limiter().is_ok(), "{id}");
+                assert!(spec.client_rate_per_second() > 0.0, "{id}");
+                assert!(spec.client_burst() >= 1.0, "{id}");
+                assert!(!spec.note().is_empty(), "{id}");
+                match spec.basis() {
+                    RateLimitBasis::Published => {
+                        assert!(spec.is_published(), "{id}");
+                        assert!(spec.within_documented_limits(), "{id} {}", spec.name());
+                        assert!(
+                            spec.documented_requests().is_some_and(|value| value > 0),
+                            "{id}"
+                        );
+                        assert!(
+                            spec.documented_window_ms().is_some_and(|value| value > 0),
+                            "{id}"
+                        );
+                        assert!(
+                            spec.documented_burst().is_some_and(|value| value >= 1.0),
+                            "{id}"
+                        );
+                        assert!(spec.documented_rate_per_second().is_some(), "{id}");
+                    }
+                    RateLimitBasis::UnpublishedFallback => {
+                        assert!(!spec.is_published(), "{id}");
+                        assert!(!spec.within_documented_limits(), "{id}");
+                        assert!(spec.documented_requests().is_none(), "{id}");
+                        assert!(spec.documented_window_ms().is_none(), "{id}");
+                        assert!(spec.documented_burst().is_none(), "{id}");
+                        assert!(spec.documented_rate_per_second().is_none(), "{id}");
+                    }
+                }
+            }
+            assert!(descriptor.primary_rate_limit().is_ok());
+        }
+    }
+
+    #[test]
+    fn rate_budgets_match_the_snapshot_and_mark_unpublished_fallbacks() {
+        let expectations: &[(&str, u32, u64, f64)] = &[
+            ("binance", 6_000, 60_000, 6_000.0),
+            ("bybit", 600, 5_000, 600.0),
+            ("okx", 20, 2_000, 20.0),
+            ("kraken", 1, 3_000, 15.0),
+            ("hyperliquid", 1_200, 60_000, 1_200.0),
+        ];
+        for (id, requests, window_ms, burst) in expectations {
+            let adapter = adapter_for_venue(id).expect("adapter");
+            let spec = adapter
+                .descriptor()
+                .primary_rate_limit()
+                .expect("primary rate limit");
+            assert_eq!(spec.basis(), RateLimitBasis::Published, "{id}");
+            assert!(spec.is_published(), "{id}");
+            assert_eq!(spec.documented_requests(), Some(*requests), "{id}");
+            assert_eq!(spec.documented_window_ms(), Some(*window_ms), "{id}");
+            assert_eq!(spec.documented_burst(), Some(*burst), "{id}");
+            let documented_rate = f64::from(*requests) * 1_000.0 / *window_ms as f64;
+            assert!(
+                (spec.documented_rate_per_second().expect("documented rate") - documented_rate)
+                    .abs()
+                    < 1e-9,
+                "{id}"
+            );
+            assert!(spec.within_documented_limits(), "{id}");
+            assert!(
+                spec.client_rate_per_second() <= documented_rate + 1e-9,
+                "{id}"
+            );
+            assert!(spec.client_burst() <= *burst, "{id}");
+            assert!(spec.build_limiter().is_ok(), "{id}");
+        }
+
+        // Coinbase REST and Deribit credit limits were not published in the snapshot:
+        // their specs are explicit fallbacks with no synthesized documented figures.
+        for (id, rate, burst, note_needle) in [
+            ("coinbase", 1.5, 3.0, "REST public limits were not read"),
+            ("deribit", 1.0, 3.0, "were not published"),
+        ] {
+            let adapter = adapter_for_venue(id).expect("adapter");
+            let spec = adapter
+                .descriptor()
+                .primary_rate_limit()
+                .expect("primary rate limit");
+            assert_eq!(spec.basis(), RateLimitBasis::UnpublishedFallback, "{id}");
+            assert!(!spec.is_published(), "{id}");
+            assert!(!spec.within_documented_limits(), "{id}");
+            assert_eq!(spec.documented_requests(), None, "{id}");
+            assert_eq!(spec.documented_window_ms(), None, "{id}");
+            assert_eq!(spec.documented_burst(), None, "{id}");
+            assert_eq!(spec.documented_rate_per_second(), None, "{id}");
+            assert_eq!(spec.client_rate_per_second(), rate, "{id}");
+            assert_eq!(spec.client_burst(), burst, "{id}");
+            assert!(spec.note().contains(note_needle), "{id}: {}", spec.note());
+            assert!(spec.build_limiter().is_ok(), "{id}");
+        }
+
+        let kraken = adapter_for_venue("kraken").expect("kraken");
+        let spec = kraken.descriptor().primary_rate_limit().expect("kraken");
+        assert!(spec.client_rate_per_second() <= 0.33 + 1e-9);
+        assert!(spec.note().contains("0.33"));
+        let okx = adapter_for_venue("okx").expect("okx");
+        assert!(
+            okx.descriptor()
+                .primary_rate_limit()
+                .expect("okx")
+                .name()
+                .contains("history-candles")
+        );
+    }
+
+    #[test]
+    fn interval_mappings_mark_native_and_derived_timeframes() {
+        let expect_mode =
+            |id: &str, timeframe: Timeframe, native: bool, base: Timeframe, code: &str| {
+                let adapter = adapter_for_venue(id).expect("adapter");
+                let support = adapter
+                    .descriptor()
+                    .interval(timeframe)
+                    .unwrap_or_else(|| panic!("{id} {}", timeframe.code()));
+                assert_eq!(support.is_native(), native, "{id} {}", timeframe.code());
+                assert_eq!(support.venue_interval(), code, "{id} {}", timeframe.code());
+                assert_eq!(support.base_timeframe(), base, "{id} {}", timeframe.code());
+            };
+        expect_mode("binance", Timeframe::W1, false, Timeframe::D1, "1d");
+        expect_mode("binance", Timeframe::D1, true, Timeframe::D1, "1d");
+        expect_mode("bybit", Timeframe::W1, false, Timeframe::D1, "D");
+        expect_mode("bybit", Timeframe::H4, true, Timeframe::H4, "240");
+        expect_mode("okx", Timeframe::D1, true, Timeframe::D1, "1Dutc");
+        expect_mode("okx", Timeframe::W1, false, Timeframe::D1, "1Dutc");
+        expect_mode("okx", Timeframe::H4, true, Timeframe::H4, "4H");
+        expect_mode("coinbase", Timeframe::H4, false, Timeframe::H1, "ONE_HOUR");
+        expect_mode("coinbase", Timeframe::W1, false, Timeframe::D1, "ONE_DAY");
+        expect_mode("coinbase", Timeframe::D1, true, Timeframe::D1, "ONE_DAY");
+        expect_mode("kraken", Timeframe::W1, true, Timeframe::W1, "10080");
+        expect_mode("kraken", Timeframe::H4, true, Timeframe::H4, "240");
+        expect_mode("hyperliquid", Timeframe::W1, true, Timeframe::W1, "1w");
+        expect_mode("hyperliquid", Timeframe::H4, true, Timeframe::H4, "4h");
+        expect_mode("deribit", Timeframe::H4, false, Timeframe::H1, "60");
+        expect_mode("deribit", Timeframe::D1, false, Timeframe::H1, "60");
+        expect_mode("deribit", Timeframe::W1, false, Timeframe::H1, "60");
+        expect_mode("deribit", Timeframe::H1, true, Timeframe::H1, "60");
+
+        let kraken = adapter_for_venue("kraken").expect("kraken");
+        assert!(kraken.descriptor().history_note().contains("720"));
+        let hyper = adapter_for_venue("hyperliquid").expect("hyperliquid");
+        assert!(hyper.descriptor().history_note().contains("5,000"));
+        let deribit = adapter_for_venue("deribit").expect("deribit");
+        assert!(deribit.descriptor().history_note().contains("08:00 UTC"));
+        let okx = adapter_for_venue("okx").expect("okx");
+        assert!(okx.descriptor().payload_notes().contains("UTC+8"));
+        let coinbase = adapter_for_venue("coinbase").expect("coinbase");
+        assert!(
+            coinbase
+                .descriptor()
+                .payload_notes()
+                .contains("market_trades")
+        );
+    }
+
+    #[test]
+    fn symbol_lists_mapping_and_search_work_for_all_adapters() {
+        for adapter in wave1_adapters() {
+            let descriptor = adapter.descriptor();
+            let defaults = adapter.default_symbols();
+            assert!(defaults.len() >= 4, "{}", descriptor.id());
+            for symbol in &defaults {
+                assert_eq!(symbol.venue(), descriptor.venue_code());
+                assert!(!symbol.venue_symbol().is_empty());
+                assert!(!symbol.display_name().is_empty());
+                let key = symbol
+                    .series_key(Timeframe::M1)
+                    .expect("default symbol is a valid series key");
+                adapter
+                    .validate_series(&key)
+                    .unwrap_or_else(|error| panic!("{}: {error}", descriptor.id()));
+                let resolved = adapter
+                    .canonical_symbol(symbol.symbol())
+                    .unwrap_or_else(|| panic!("{}: default not resolvable", descriptor.id()));
+                assert_eq!(&resolved, symbol);
+                let lower = adapter
+                    .canonical_symbol(&symbol.symbol().to_ascii_lowercase())
+                    .expect("case-insensitive lookup");
+                assert_eq!(&lower, symbol);
+            }
+            let first = &defaults[0];
+            let results = adapter.search_symbols(first.base(), 3);
+            assert!(!results.is_empty(), "{}", descriptor.id());
+            assert!(results.len() <= 3);
+            assert!(
+                results
+                    .iter()
+                    .any(|symbol| symbol.symbol() == first.symbol()),
+                "{}",
+                descriptor.id()
+            );
+            assert!(adapter.search_symbols("", 100).len() >= defaults.len());
+            assert!(adapter.search_symbols("", 0).is_empty());
+            assert!(adapter.canonical_symbol("").is_none());
+            assert!(adapter.canonical_symbol("   ").is_none());
+            assert!(adapter.canonical_symbol("bad symbol with spaces").is_none());
+        }
+    }
+
+    #[test]
+    fn generic_symbols_map_where_the_venue_format_allows() {
+        let cases = [
+            ("binance", "PEPEUSDT", "PEPEUSDT"),
+            ("bybit", "PEPEUSDT", "PEPEUSDT"),
+            ("okx", "PEPE-USDT", "PEPE-USDT"),
+            ("coinbase", "PEPE-USD", "PEPE-USD"),
+            ("kraken", "PEPEUSD", "PEPEUSD"),
+            ("hyperliquid", "PEPE", "PEPE"),
+            ("deribit", "ETH-PERPETUAL", "ETH-PERPETUAL"),
+        ];
+        for (id, input, expected) in cases {
+            let adapter = adapter_for_venue(id).expect("adapter");
+            let symbol = adapter
+                .canonical_symbol(input)
+                .unwrap_or_else(|| panic!("{id}: {input} should map"));
+            assert_eq!(symbol.symbol(), expected, "{id}");
+            assert_eq!(symbol.venue_symbol(), expected, "{id}");
+            let key = symbol.series_key(Timeframe::M5).expect("series");
+            adapter.validate_series(&key).expect("valid series");
+        }
+        let binance = adapter_for_venue("binance").expect("binance");
+        let pep = binance.canonical_symbol("PEPEUSDT").expect("pepe");
+        assert_eq!(pep.base(), "PEPE");
+        assert_eq!(pep.quote(), "USDT");
+        assert_eq!(pep.display_name(), "PEPE/USDT");
+        assert!(binance.canonical_symbol("PEPE/USDT").is_some());
+        assert_eq!(
+            binance
+                .canonical_symbol("BTC-USD")
+                .expect("compacted pair")
+                .symbol(),
+            "BTCUSD"
+        );
+        let okx = adapter_for_venue("okx").expect("okx");
+        assert!(okx.canonical_symbol("PEPEUSDT").is_none());
+        let coinbase = adapter_for_venue("coinbase").expect("coinbase");
+        assert!(coinbase.canonical_symbol("PEPEUSD").is_none());
+        let kraken = adapter_for_venue("kraken").expect("kraken");
+        assert_eq!(
+            kraken
+                .canonical_symbol("PEPE/USD")
+                .expect("generic kraken pair")
+                .symbol(),
+            "PEPEUSD"
+        );
+        assert!(
+            adapter_for_venue("deribit")
+                .expect("deribit")
+                .canonical_symbol("BTCUSDT")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn validate_series_rejects_wrong_venue_symbol_case_and_non_canonical() {
+        let adapter = adapter_for_venue("binance").expect("binance");
+        let wrong_venue = SeriesKey::new("BYBIT", "BTCUSDT", Timeframe::M1).expect("key");
+        assert!(adapter.validate_series(&wrong_venue).is_err());
+        let wrong_symbol =
+            SeriesKey::new("BINANCE", "NOTAREALSYMBOL-", Timeframe::M1).expect("key");
+        assert!(adapter.validate_series(&wrong_symbol).is_err());
+        let lower = SeriesKey::new("BINANCE", "btcusdt", Timeframe::M1).expect("key");
+        let error = adapter.validate_series(&lower).expect_err("case");
+        assert!(
+            error.message().contains("not canonical"),
+            "{}",
+            error.message()
+        );
+        for timeframe in Timeframe::ALL {
+            let key = SeriesKey::new("BINANCE", "BTCUSDT", timeframe).expect("key");
+            adapter
+                .validate_series(&key)
+                .expect("all timeframes mapped");
+        }
+        let placeholder = PlaceholderAdapter::new();
+        let key = SeriesKey::new("DEMO", "BTCUSD", Timeframe::M1).expect("key");
+        let mut updates = Vec::new();
+        struct Sink<'a>(&'a mut Vec<BarUpdate>);
+        impl ochart_sdk::BarSink for Sink<'_> {
+            fn on_update(&mut self, update: BarUpdate) {
+                self.0.push(update);
+            }
+        }
+        let mut sink = Sink(&mut updates);
+        // Placeholder stays an ochart-sdk DataAdapter independent of the venue registry.
+        ochart_sdk::DataAdapter::fetch(
+            &placeholder,
+            &ochart_sdk::FetchRequest::new(key, 1),
+            &mut sink,
+        )
+        .expect("placeholder still works");
+        assert_eq!(updates.len(), 2);
+    }
+
+    #[test]
+    fn history_cap_divides_base_budget_by_aggregation_ratio() {
+        assert_eq!(
+            history_cap_for(10_000, Timeframe::M1, Timeframe::M1),
+            10_000
+        );
+        assert_eq!(history_cap_for(10_000, Timeframe::H1, Timeframe::H4), 2_500);
+        assert_eq!(history_cap_for(20_000, Timeframe::H1, Timeframe::W1), 119);
+        assert_eq!(history_cap_for(720, Timeframe::M1, Timeframe::M1), 720);
+        assert_eq!(history_cap_for(10, Timeframe::H4, Timeframe::M1), 0);
+        assert_eq!(history_cap_for(1, Timeframe::H1, Timeframe::D1), 1);
+    }
+}

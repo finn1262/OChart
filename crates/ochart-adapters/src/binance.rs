@@ -1,0 +1,683 @@
+//! Binance keyless public market-data adapter (spot).
+//!
+//! Endpoints: https://data-api.binance.vision (REST) and wss://data-stream.binance.vision
+//! (WebSocket), the market-data-only hosts. No API key, account or signature is used.
+
+use ochart_core::{BarUpdate, SeriesKey, Time, Timeframe};
+use ochart_net::{CancelToken, HttpClient, HttpRequest, Url};
+use ochart_sdk::AdapterError;
+use serde_json::Value;
+
+use crate::adapter::{VenueAdapter, history_cap_for, plan_series};
+use crate::descriptor::{
+    AssetClass, IntervalMode, RateLimitSpec, VenueDescriptor, VenueDescriptorBuilder,
+};
+use crate::history::{
+    HistoryThrottle, endpoint_url, fetch_history as fetch_history_shared, history_get,
+    page_base_count, validate_rest_base, validate_ws_base,
+};
+use crate::live::{LiveAggregator, dispatch_live};
+use crate::parse::{
+    BarStatus, RawBar, as_array, as_object, field, parse_json_text, parse_json_value,
+    raw_bar_from_fields, updates_from_base, value_bool, value_f64, value_i64, value_str,
+};
+use crate::subscription::LiveSubscription;
+use crate::symbol::{
+    CanonicalSymbol, default_symbols_from_table, find_default_symbol,
+    has_valid_identifier_characters, split_quote_suffix,
+};
+
+const ID: &str = "binance";
+const VENUE: &str = "BINANCE";
+const REST_BASE: &str = "https://data-api.binance.vision";
+const WS_BASE: &str = "wss://data-stream.binance.vision";
+const PAGE_MAX: usize = 1_000;
+const BASE_BAR_BUDGET: usize = 10_000;
+const QUOTE_ASSETS: &[&str] = &[
+    "USDT", "USDC", "FDUSD", "BUSD", "TUSD", "DAI", "USD", "BTC", "ETH", "BNB", "EUR", "TRY",
+];
+
+const DEFAULT_SYMBOLS: &[(&str, &str, &str, &str, &str)] = &[
+    ("BTCUSDT", "BTCUSDT", "BTC/USDT", "BTC", "USDT"),
+    ("ETHUSDT", "ETHUSDT", "ETH/USDT", "ETH", "USDT"),
+    ("SOLUSDT", "SOLUSDT", "SOL/USDT", "SOL", "USDT"),
+    ("XRPUSDT", "XRPUSDT", "XRP/USDT", "XRP", "USDT"),
+    ("BNBUSDT", "BNBUSDT", "BNB/USDT", "BNB", "USDT"),
+    ("DOGEUSDT", "DOGEUSDT", "DOGE/USDT", "DOGE", "USDT"),
+    ("ADAUSDT", "ADAUSDT", "ADA/USDT", "ADA", "USDT"),
+    ("LINKUSDT", "LINKUSDT", "LINK/USDT", "LINK", "USDT"),
+];
+
+fn err(message: impl AsRef<str>) -> AdapterError {
+    crate::parse::adapter_error(ID, message)
+}
+
+fn descriptor_builder() -> VenueDescriptorBuilder {
+    VenueDescriptor::builder(ID, VENUE, "Binance", AssetClass::Crypto)
+}
+
+fn build_descriptor() -> Result<VenueDescriptor, AdapterError> {
+    let rate = RateLimitSpec::new(
+        "history",
+        6_000,
+        60_000,
+        6_000.0,
+        1.0,
+        5.0,
+        "Binance keyless limit: 6,000 request weight/min/IP; klines weigh 2-4. OChart self-imposes 1 req/s with burst 5 (at most 300 weight/min).",
+    )?;
+    descriptor_builder()
+        .interval(Timeframe::M1, "1m", IntervalMode::Native)
+        .interval(Timeframe::M5, "5m", IntervalMode::Native)
+        .interval(Timeframe::M15, "15m", IntervalMode::Native)
+        .interval(Timeframe::M30, "30m", IntervalMode::Native)
+        .interval(Timeframe::H1, "1h", IntervalMode::Native)
+        .interval(Timeframe::H4, "4h", IntervalMode::Native)
+        .interval(Timeframe::D1, "1d", IntervalMode::Native)
+        .interval(
+            Timeframe::W1,
+            "1d",
+            IntervalMode::Derived {
+                base: Timeframe::D1,
+            },
+        )
+        .history_note(
+            "GET /api/v3/klines on data-api.binance.vision: 1,000 bars per request, paged backwards with endTime. Binance native 1w candles open Monday 00:00 UTC and are not aligned with OChart epoch-aligned weekly buckets, so W1 is aggregated from native 1d candles (10,000 base bars give at most 1,428 weeks per fetch).",
+        )
+        .rate_limit(rate)
+        .terms_class(
+            "Binance API Market Data Terms v1.0 (4 Dec 2026): CC BY-NC-SA 4.0, attribution and share-alike, non-commercial; commercial use needs a licence; live public display unconfirmed (#567). Keyless local instance only.",
+        )
+        .attribution_text(
+            "Binance public market data via data-api.binance.vision and data-stream.binance.vision. Binance API Market Data Terms v1.0 apply; not affiliated with or endorsed by Binance.",
+        )
+        .docs_url("https://developers.binance.com/docs/binance-spot-api-docs")
+        .payload_notes(
+            "REST klines are positional arrays [openTime, open, high, low, close, volume, closeTime, quoteVolume, trades, ...]. WS kline events carry k.x (true = closed, false = forming); stream names use lower-case symbols (btcusdt@kline_1m). REST klines have no closed flag; fetch_history derives forming from the cutoff. Market-data-only hosts are used by default.",
+        )
+        .build()
+}
+
+/// Keyless Binance spot market-data adapter.
+pub struct BinanceAdapter {
+    descriptor: VenueDescriptor,
+    rest_base: String,
+    ws_base: String,
+    throttle: HistoryThrottle,
+    live: LiveAggregator,
+}
+
+impl BinanceAdapter {
+    /// Creates the adapter with Binance's production keyless endpoints.
+    ///
+    /// # Errors
+    ///
+    /// Returns an adapter error when built-in descriptor metadata fails validation.
+    pub fn new() -> Result<Self, AdapterError> {
+        Self::with_endpoints(REST_BASE, WS_BASE)
+    }
+
+    /// Creates the adapter against custom REST and WebSocket base URLs.
+    ///
+    /// Intended for local mock servers in tests and for diagnostics; production callers use
+    /// [BinanceAdapter::new].
+    ///
+    /// # Errors
+    ///
+    /// Returns an adapter error when a base URL is invalid or uses the wrong scheme.
+    pub fn with_endpoints(rest_base: &str, ws_base: &str) -> Result<Self, AdapterError> {
+        let descriptor = build_descriptor()?;
+        let rest_base = validate_rest_base(rest_base, ID)?;
+        let ws_base = validate_ws_base(ws_base, ID)?;
+        let throttle = HistoryThrottle::new(ID, descriptor.primary_rate_limit()?)?;
+        Ok(Self {
+            descriptor,
+            rest_base,
+            ws_base,
+            throttle,
+            live: LiveAggregator::new(ID),
+        })
+    }
+
+    fn parse_kline_row(row: &Value) -> Result<RawBar, AdapterError> {
+        let Some(fields) = row.as_array() else {
+            return Err(err("kline row is not an array"));
+        };
+        let [open_time, open, high, low, close, volume, ..] = fields.as_slice() else {
+            return Err(err("kline row has fewer than 6 fields"));
+        };
+        let time = value_i64(open_time, ID, "kline open time")?;
+        let open = value_f64(open, ID, "kline open")?;
+        let high = value_f64(high, ID, "kline high")?;
+        let low = value_f64(low, ID, "kline low")?;
+        let close = value_f64(close, ID, "kline close")?;
+        let volume = value_f64(volume, ID, "kline volume")?;
+        raw_bar_from_fields(
+            time,
+            [open, high, low, close, volume],
+            BarStatus::Closed,
+            ID,
+            "kline",
+        )
+    }
+
+    fn parse_klines(body: &[u8]) -> Result<Vec<RawBar>, AdapterError> {
+        let value = parse_json_value(body, ID, "klines")?;
+        let rows = as_array(&value, ID, "klines")?;
+        let mut bars = Vec::with_capacity(rows.len());
+        for row in rows {
+            bars.push(Self::parse_kline_row(row)?);
+        }
+        Ok(bars)
+    }
+}
+
+impl VenueAdapter for BinanceAdapter {
+    fn descriptor(&self) -> &VenueDescriptor {
+        &self.descriptor
+    }
+
+    fn default_symbols(&self) -> Vec<CanonicalSymbol> {
+        default_symbols_from_table(VENUE, DEFAULT_SYMBOLS)
+    }
+
+    fn canonical_symbol(&self, input: &str) -> Option<CanonicalSymbol> {
+        if let Some(found) = find_default_symbol(VENUE, DEFAULT_SYMBOLS, input) {
+            return Some(found);
+        }
+        let trimmed = input.trim();
+        let compact: String = trimmed
+            .chars()
+            .filter(|character| *character != '/' && *character != '-')
+            .collect::<String>()
+            .to_ascii_uppercase();
+        if !has_valid_identifier_characters(&compact, &[]) || compact.len() < 3 {
+            return None;
+        }
+        let (base, quote) = split_quote_suffix(&compact, QUOTE_ASSETS)
+            .unwrap_or_else(|| (compact.clone(), String::new()));
+        let display = if quote.is_empty() {
+            compact.clone()
+        } else {
+            format!("{base}/{quote}")
+        };
+        Some(CanonicalSymbol::builtin(
+            VENUE, &compact, &compact, &display, &base, &quote,
+        ))
+    }
+
+    fn max_history_bars(&self, timeframe: Timeframe) -> usize {
+        let Some(support) = self.descriptor.interval(timeframe) else {
+            return 0;
+        };
+        history_cap_for(BASE_BAR_BUDGET, support.base_timeframe(), timeframe)
+    }
+
+    fn history_request(
+        &self,
+        series: &SeriesKey,
+        limit: usize,
+        end_time: Option<Time>,
+    ) -> Result<HttpRequest, AdapterError> {
+        let plan = plan_series(self, series)?;
+        if limit == 0 {
+            return Err(err("history limit must be at least 1"));
+        }
+        let cap = self.max_history_bars(series.timeframe());
+        if limit > cap {
+            return Err(err(format!(
+                "requested {limit} bars for {} but Binance can fetch at most {cap} bars for {}",
+                series,
+                series.timeframe().code()
+            )));
+        }
+        let count = page_base_count(limit, plan.base_timeframe, plan.target_timeframe, PAGE_MAX);
+        let mut url = format!(
+            "{}/api/v3/klines?symbol={}&interval={}&limit={count}",
+            self.rest_base,
+            plan.canonical.venue_symbol(),
+            plan.support.venue_interval()
+        );
+        if let Some(end) = end_time {
+            url.push_str(&format!("&endTime={end}"));
+        }
+        let url: Url = endpoint_url(url, ID, "klines")?;
+        Ok(history_get(url, ID))
+    }
+
+    fn parse_history(
+        &self,
+        series: &SeriesKey,
+        body: &[u8],
+    ) -> Result<Vec<BarUpdate>, AdapterError> {
+        let plan = plan_series(self, series)?;
+        let bars = Self::parse_klines(body)?;
+        updates_from_base(series, plan.base_timeframe, plan.target_timeframe, bars, ID)
+    }
+
+    fn live_subscription(&self, series: &SeriesKey) -> Result<LiveSubscription, AdapterError> {
+        let plan = plan_series(self, series)?;
+        let stream = format!(
+            "{}@kline_{}",
+            plan.canonical.venue_symbol().to_ascii_lowercase(),
+            plan.support.venue_interval()
+        );
+        let url = endpoint_url(format!("{}/ws/{stream}", self.ws_base), ID, "ws")?;
+        Ok(LiveSubscription::new(url, Vec::new(), Vec::new(), None))
+    }
+
+    fn handle_ws_message(
+        &self,
+        series: &SeriesKey,
+        message: &str,
+    ) -> Result<Vec<BarUpdate>, AdapterError> {
+        let plan = plan_series(self, series)?;
+        let value = parse_json_text(message, ID, "ws")?;
+        let object = as_object(&value, ID, "ws")?;
+        let event = value_str(field(object, "e", ID, "ws")?, ID, "ws event type")?;
+        if event == "error" {
+            let detail = object
+                .get("m")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown error");
+            return Err(err(format!("venue error frame: {detail}")));
+        }
+        if event != "kline" {
+            return Ok(Vec::new());
+        }
+        let symbol = value_str(field(object, "s", ID, "ws kline")?, ID, "ws kline symbol")?;
+        let kline = field(object, "k", ID, "ws kline")?;
+        let kline = as_object(kline, ID, "ws kline")?;
+        let interval = value_str(field(kline, "i", ID, "ws kline")?, ID, "ws kline interval")?;
+        if symbol != plan.canonical.venue_symbol() || interval != plan.support.venue_interval() {
+            return Ok(Vec::new());
+        }
+        let time = value_i64(field(kline, "t", ID, "ws kline")?, ID, "ws kline open time")?;
+        let open = value_f64(field(kline, "o", ID, "ws kline")?, ID, "ws kline open")?;
+        let high = value_f64(field(kline, "h", ID, "ws kline")?, ID, "ws kline high")?;
+        let low = value_f64(field(kline, "l", ID, "ws kline")?, ID, "ws kline low")?;
+        let close = value_f64(field(kline, "c", ID, "ws kline")?, ID, "ws kline close")?;
+        let volume = value_f64(field(kline, "v", ID, "ws kline")?, ID, "ws kline volume")?;
+        let closed = value_bool(field(kline, "x", ID, "ws kline")?, ID, "ws kline x")?;
+        let status = if closed {
+            BarStatus::Closed
+        } else {
+            BarStatus::Forming
+        };
+        let raw = raw_bar_from_fields(
+            time,
+            [open, high, low, close, volume],
+            status,
+            ID,
+            "ws kline",
+        )?;
+        dispatch_live(
+            &self.live,
+            series,
+            plan.base_timeframe,
+            plan.target_timeframe,
+            raw,
+        )
+    }
+
+    fn throttle_history_request(&self, cancel: &CancelToken) -> Result<(), AdapterError> {
+        self.throttle.acquire(cancel)
+    }
+
+    fn fetch_history(
+        &self,
+        client: &HttpClient,
+        series: &SeriesKey,
+        limit: usize,
+        end_time: Option<Time>,
+        cancel: &CancelToken,
+    ) -> Result<Vec<BarUpdate>, AdapterError> {
+        fetch_history_shared(self, client, series, limit, end_time, cancel)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse::MAX_HISTORY_BODY_BYTES;
+    use ochart_core::Timeframe;
+
+    const T0: i64 = 1_767_225_600_000;
+    const MINUTE: i64 = 60_000;
+    const DAY: i64 = 86_400_000;
+
+    fn adapter() -> BinanceAdapter {
+        BinanceAdapter::new().expect("binance adapter")
+    }
+
+    fn key(timeframe: Timeframe) -> SeriesKey {
+        SeriesKey::new("BINANCE", "BTCUSDT", timeframe).expect("series")
+    }
+
+    fn history_fixture() -> &'static str {
+        include_str!("../../../fixtures/providers/binance/history.json")
+    }
+
+    fn ws_kline_fixture() -> &'static str {
+        include_str!("../../../fixtures/providers/binance/ws_kline.json")
+    }
+
+    fn ws_trade_fixture() -> &'static str {
+        include_str!("../../../fixtures/providers/binance/ws_trade.json")
+    }
+
+    fn kline_row(time: i64, open: f64, high: f64, low: f64, close: f64, volume: f64) -> Value {
+        serde_json::json!([
+            time,
+            format!("{open}"),
+            format!("{high}"),
+            format!("{low}"),
+            format!("{close}"),
+            format!("{volume}"),
+            time + MINUTE - 1,
+            "0",
+            1,
+            "0",
+            "0",
+            "0"
+        ])
+    }
+
+    fn daily_history(days: usize) -> Vec<u8> {
+        let mut rows = Vec::new();
+        for day in 0..days {
+            let time = T0 + day as i64 * DAY;
+            let open = 100.0 + day as f64;
+            rows.push(kline_row(
+                time,
+                open,
+                open + 2.0,
+                open - 1.0,
+                open + 0.5,
+                1.0,
+            ));
+        }
+        serde_json::to_vec(&Value::Array(rows)).expect("json")
+    }
+
+    fn daily_ws_event(day: i64, closed: bool) -> String {
+        let time = T0 + day * DAY;
+        let open = 100.0 + day as f64;
+        serde_json::json!({
+            "e": "kline",
+            "E": time + DAY - 1,
+            "s": "BTCUSDT",
+            "k": {
+                "t": time,
+                "T": time + DAY - 1,
+                "s": "BTCUSDT",
+                "i": "1d",
+                "o": format!("{open}"),
+                "c": format!("{}", open + 0.5),
+                "h": format!("{}", open + 2.0),
+                "l": format!("{}", open - 1.0),
+                "v": "1.0",
+                "x": closed
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn history_fixture_parses_closed_klines() {
+        let updates = adapter()
+            .parse_history(&key(Timeframe::M1), history_fixture().as_bytes())
+            .expect("parse history");
+        assert_eq!(updates.len(), 10);
+        for (index, update) in updates.iter().enumerate() {
+            match update {
+                BarUpdate::Closed(series, bar) => {
+                    assert_eq!(series.venue(), "BINANCE");
+                    assert_eq!(series.symbol(), "BTCUSDT");
+                    assert_eq!(bar.time(), T0 + index as i64 * MINUTE);
+                    assert_eq!(bar.open(), 100.0 + index as f64);
+                    assert_eq!(bar.high(), 102.5 + index as f64);
+                    assert_eq!(bar.low(), 98.5 + index as f64);
+                    assert_eq!(bar.close(), 100.75 + index as f64);
+                    assert_eq!(bar.volume(), 10.0 + index as f64);
+                }
+                other => panic!("expected closed, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn ws_kline_fixture_forms_and_closed_variant_closes() {
+        let series = key(Timeframe::M1);
+        let forming = adapter()
+            .handle_ws_message(&series, ws_kline_fixture())
+            .expect("ws forming");
+        assert_eq!(forming.len(), 1);
+        match &forming[0] {
+            BarUpdate::Forming(series, bar) => {
+                assert_eq!(series.venue(), "BINANCE");
+                assert_eq!(bar.time(), T0 + 9 * MINUTE);
+                assert_eq!(bar.open(), 109.0);
+                assert_eq!(bar.high(), 111.5);
+                assert_eq!(bar.low(), 107.5);
+                assert_eq!(bar.close(), 109.75);
+                assert_eq!(bar.volume(), 19.0);
+            }
+            other => panic!("expected forming, got {other:?}"),
+        }
+
+        let closed_text = ws_kline_fixture().replace("\"x\": false", "\"x\": true");
+        assert_ne!(closed_text, ws_kline_fixture());
+        let closed = adapter()
+            .handle_ws_message(&series, &closed_text)
+            .expect("ws closed");
+        assert!(matches!(&closed[0], BarUpdate::Closed(_, bar) if bar.time() == T0 + 9 * MINUTE));
+    }
+
+    #[test]
+    fn ws_trade_fixture_is_ignored() {
+        let updates = adapter()
+            .handle_ws_message(&key(Timeframe::M1), ws_trade_fixture())
+            .expect("trade ignored");
+        assert!(updates.is_empty());
+    }
+
+    #[test]
+    fn malformed_history_and_ws_payloads_are_rejected() {
+        let adapter = adapter();
+        let series = key(Timeframe::M1);
+        for body in [
+            &b""[..],
+            b"not json",
+            b"{}",
+            b"[1]",
+            b"[[]]",
+            br#"[["x","1","2","1","1","1"]]"#,
+            br#"[["10","1","0.5","0.2","0.4","1"]]"#,
+            br#"[["10","NaN","2","0.5","1","1"]]"#,
+            br#"[["10","1","2","0.5","-1","1"]]"#,
+        ] {
+            assert!(adapter.parse_history(&series, body).is_err(), "{body:?}");
+        }
+        let huge = vec![b' '; MAX_HISTORY_BODY_BYTES + 1];
+        assert!(adapter.parse_history(&series, &huge).is_err());
+
+        for message in [
+            "",
+            "not json",
+            "{}",
+            r#"{"e":"kline","s":"BTCUSDT","k":{}}"#,
+            r#"{"e":"kline","s":"BTCUSDT","k":{"i":"1m","t":1,"o":"1","h":"2","l":"0.5","c":"1","v":"1","x":"yes"}}"#,
+            r#"{"e":"kline","s":"BTCUSDT","k":{"i":"1m","t":1,"o":"1","h":"0.5","l":"2","c":"1","v":"1","x":false}}"#,
+            r#"{"e":"error","m":"bad"}"#,
+        ] {
+            assert!(
+                adapter.handle_ws_message(&series, message).is_err(),
+                "{message}"
+            );
+        }
+        let other_symbol = r#"{"e":"kline","s":"ETHUSDT","k":{"i":"1m","t":1,"o":"1","h":"2","l":"0.5","c":"1","v":"1","x":false}}"#;
+        assert!(
+            adapter
+                .handle_ws_message(&series, other_symbol)
+                .expect("unrelated")
+                .is_empty()
+        );
+        let other_interval = r#"{"e":"kline","s":"BTCUSDT","k":{"i":"5m","t":1,"o":"1","h":"2","l":"0.5","c":"1","v":"1","x":false}}"#;
+        assert!(
+            adapter
+                .handle_ws_message(&series, other_interval)
+                .expect("unrelated")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn symbol_mapping_and_validation() {
+        let adapter = adapter();
+        let btc = adapter.canonical_symbol("btc/usdt").expect("default");
+        assert_eq!(btc.symbol(), "BTCUSDT");
+        assert_eq!(btc.venue(), "BINANCE");
+        assert_eq!(btc.display_name(), "BTC/USDT");
+        assert_eq!(btc.base(), "BTC");
+        assert_eq!(btc.quote(), "USDT");
+        let generic = adapter.canonical_symbol("pepeusdt").expect("generic");
+        assert_eq!(generic.symbol(), "PEPEUSDT");
+        assert_eq!(generic.base(), "PEPE");
+        assert_eq!(generic.quote(), "USDT");
+        assert!(adapter.canonical_symbol("?bad").is_none());
+        let lowercase = SeriesKey::new("BINANCE", "btcusdt", Timeframe::M1).expect("key");
+        assert!(adapter.validate_series(&lowercase).is_err());
+        let other_venue = SeriesKey::new("BYBIT", "BTCUSDT", Timeframe::M1).expect("key");
+        assert!(adapter.validate_series(&other_venue).is_err());
+        for symbol in adapter.default_symbols() {
+            let series = symbol.series_key(Timeframe::H1).expect("series");
+            adapter.validate_series(&series).expect("valid default");
+        }
+    }
+
+    #[test]
+    fn weekly_history_is_aggregated_from_native_days() {
+        let adapter = adapter();
+        let updates = adapter
+            .parse_history(&key(Timeframe::W1), &daily_history(14))
+            .expect("weekly history");
+        assert_eq!(updates.len(), 2);
+        match &updates[0] {
+            BarUpdate::Closed(series, bar) => {
+                assert_eq!(series.timeframe(), Timeframe::W1);
+                assert_eq!(bar.time(), T0);
+                assert_eq!(Timeframe::W1.bucket_start(bar.time()), Some(bar.time()));
+                assert_eq!(bar.open(), 100.0);
+                assert_eq!(bar.high(), 108.0);
+                assert_eq!(bar.low(), 99.0);
+                assert_eq!(bar.close(), 106.5);
+                assert_eq!(bar.volume(), 7.0);
+            }
+            other => panic!("expected closed week, got {other:?}"),
+        }
+        match &updates[1] {
+            BarUpdate::Closed(_, bar) => {
+                assert_eq!(bar.time(), T0 + 7 * DAY);
+                assert_eq!(bar.open(), 107.0);
+                assert_eq!(bar.close(), 113.5);
+            }
+            other => panic!("expected closed week, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn weekly_live_updates_aggregate_closed_days_and_gap_drops_partial() {
+        let adapter = adapter();
+        let series = key(Timeframe::W1);
+        let mut all = Vec::new();
+        for day in 0..7 {
+            all.extend(
+                adapter
+                    .handle_ws_message(&series, &daily_ws_event(day, true))
+                    .expect("daily event"),
+            );
+        }
+        let closed: Vec<_> = all
+            .iter()
+            .filter_map(|update| match update {
+                BarUpdate::Closed(_, bar) => Some(*bar),
+                BarUpdate::Forming(..) => None,
+            })
+            .collect();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].time(), T0);
+        assert_eq!(closed[0].close(), 106.5);
+        assert_eq!(closed[0].volume(), 7.0);
+
+        let forming = adapter
+            .handle_ws_message(&series, &daily_ws_event(7, false))
+            .expect("forming day");
+        assert_eq!(forming.len(), 1);
+        match &forming[0] {
+            BarUpdate::Forming(_, bar) => {
+                assert_eq!(bar.time(), T0 + 7 * DAY);
+                assert_eq!(bar.open(), 107.0);
+                assert_eq!(bar.volume(), 1.0);
+            }
+            other => panic!("expected forming week, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn history_request_builds_bounded_url_and_caps() {
+        let adapter = BinanceAdapter::with_endpoints("http://127.0.0.1:9", "ws://127.0.0.1:9")
+            .expect("endpoints");
+        let series = key(Timeframe::M1);
+        let request = adapter
+            .history_request(&series, 5, Some(123))
+            .expect("request");
+        assert_eq!(
+            request.url().to_string(),
+            "http://127.0.0.1:9/api/v3/klines?symbol=BTCUSDT&interval=1m&limit=6&endTime=123"
+        );
+        assert_eq!(request.timeout_ms(), crate::history::HISTORY_TIMEOUT_MS);
+        assert_eq!(request.max_response_bytes(), MAX_HISTORY_BODY_BYTES);
+        let latest = adapter.history_request(&series, 1, None).expect("latest");
+        assert!(latest.url().to_string().ends_with("limit=2"));
+        assert!(!latest.url().to_string().contains("endTime="));
+
+        let weekly = adapter
+            .history_request(&key(Timeframe::W1), 1, None)
+            .expect("weekly request");
+        assert!(weekly.url().to_string().contains("interval=1d"));
+        assert!(weekly.url().to_string().contains("limit=15"));
+
+        assert!(adapter.history_request(&series, 0, None).is_err());
+        assert!(adapter.history_request(&series, 10_001, None).is_err());
+        assert!(
+            adapter
+                .history_request(&key(Timeframe::W1), 1_429, None)
+                .is_err()
+        );
+        assert!(
+            adapter
+                .history_request(&key(Timeframe::W1), 1_428, None)
+                .is_ok()
+        );
+        assert_eq!(adapter.max_history_bars(Timeframe::M1), 10_000);
+        assert_eq!(adapter.max_history_bars(Timeframe::W1), 1_428);
+
+        let subscription = adapter.live_subscription(&series).expect("ws");
+        assert_eq!(
+            subscription.ws_url.to_string(),
+            "ws://127.0.0.1:9/ws/btcusdt@kline_1m"
+        );
+        assert!(subscription.subscribe_messages.is_empty());
+        assert!(subscription.headers.is_empty());
+        let weekly_sub = adapter
+            .live_subscription(&key(Timeframe::W1))
+            .expect("weekly ws");
+        assert_eq!(
+            weekly_sub.ws_url.to_string(),
+            "ws://127.0.0.1:9/ws/btcusdt@kline_1d"
+        );
+        assert!(BinanceAdapter::with_endpoints("ftp://x", "ws://x").is_err());
+        assert!(BinanceAdapter::with_endpoints("http://x", "http://x").is_err());
+    }
+}

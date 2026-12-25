@@ -1,0 +1,16 @@
+{
+  "arg": {
+    "channel": "trades",
+    "instId": "BTC-USDT"
+  },
+  "data": [
+    {
+      "instId": "BTC-USDT",
+      "tradeId": "1",
+      "px": "109.5",
+      "sz": "0.1",
+      "side": "buy",
+      "ts": "1767226170000"
+    }
+  ]
+}

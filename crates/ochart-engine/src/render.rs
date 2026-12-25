@@ -1,0 +1,1559 @@
+//! Deterministic display-list emission from chart state.
+//!
+//! [`Chart::build_display_list`] is pure: it reads chart state and emits [`DisplayList`] items in
+//! window physical pixels without measuring text. Axis labels and tags use fixed alignments and
+//! approximate widths; text is rasterized later by the renderer.
+
+use ochart_core::civil::TimeZone;
+use ochart_core::format::{decimals_for_range, format_price};
+use ochart_render::{Border, Color, DisplayList, Point, Rect, TextAlign, TextStyle};
+
+use crate::chart::{Chart, CrosshairState, PendingCreate};
+use crate::drawing::{
+    Drawing, DrawingTool, FIBONACCI_LEVELS, HANDLE_RADIUS, PlotTransform, fibonacci_level_label,
+    fibonacci_level_price, handle_positions, ray_endpoint, text_bounds,
+};
+use crate::layout::{
+    ChartLayout, PaneLayout, StudyPaneLayout, compute_layout, effective_price_scale,
+};
+use crate::model::{
+    BarData, PaneModel, PlotKind, PlotPlacement, SeriesData, SeriesKind, StudyPlot,
+};
+use crate::scale::PriceScale;
+use crate::theme::ChartTheme;
+use crate::ticks::{TimeTick, price_ticks, time_ticks};
+
+const AXIS_TAG_HEIGHT: f32 = 18.0;
+const HANDLE_SIZE: f32 = HANDLE_RADIUS * 2.0;
+
+impl Chart {
+    /// Builds the display list for the current chart state in window physical pixels.
+    ///
+    /// The output is deterministic for identical state: pane backgrounds, grid, series, overlay
+    /// and own-pane study plots, last-price line and tag, drawings (bodies clipped to the primary
+    /// pane's main plot, selection handles on top), crosshair with axis tags, active tool
+    /// preview, pane splitters and the active pane outline. Text is never measured here.
+    pub fn build_display_list(&self) -> DisplayList {
+        build_display_list(self)
+    }
+}
+
+pub(crate) fn build_display_list(chart: &Chart) -> DisplayList {
+    let mut list = DisplayList::new();
+    let theme = &chart.theme;
+    let layout = compute_layout(chart);
+    if layout.area.is_empty() {
+        return list;
+    }
+    let tz = chart.resolved_timezone();
+    list.fill_rect(layout.area, theme.background);
+    if !layout.time_axis.is_empty() {
+        list.fill_rect(layout.time_axis, theme.axis_background);
+    }
+    let axis_style = theme.axis_style();
+    let label_style = theme.label_style();
+
+    let mut pane_scales: Vec<PriceScale> = Vec::with_capacity(chart.panes.len());
+    let mut pane_ticks: Vec<Vec<TimeTick>> = Vec::with_capacity(chart.panes.len());
+    for (index, pane) in chart.panes.iter().enumerate() {
+        let Some(pane_layout) = layout.plots.get(index) else {
+            continue;
+        };
+        let scale = effective_price_scale(pane, pane_layout.main_plot);
+        let ticks = time_ticks(
+            &pane.time_scale,
+            &pane.series,
+            pane_layout.main_plot.x,
+            pane_layout.main_plot.w,
+            tz,
+            12,
+        );
+        render_pane(
+            &mut list,
+            index,
+            pane,
+            pane_layout,
+            &scale,
+            &ticks,
+            theme,
+            &axis_style,
+            &label_style,
+        );
+        pane_scales.push(scale);
+        pane_ticks.push(ticks);
+    }
+
+    // The shared time axis uses the bottom-most pane that actually has bars, so an empty bottom
+    // pane does not blank the axis while upper panes show data.
+    let axis_ticks: Vec<TimeTick> = pane_ticks
+        .iter()
+        .rev()
+        .find(|ticks| !ticks.is_empty())
+        .cloned()
+        .unwrap_or_default();
+    render_time_axis(&mut list, &layout, &axis_ticks, theme, &axis_style);
+
+    // Drawings and the tool preview belong to the primary pane's main plot. The pending preview
+    // is painted on top of existing drawings and handles.
+    if let (Some(pane), Some(pane_layout)) = (chart.panes.first(), layout.plots.first()) {
+        let scale = pane_scales
+            .first()
+            .cloned()
+            .unwrap_or_else(|| effective_price_scale(pane, pane_layout.main_plot));
+        let tf = PlotTransform::new(pane_layout.main_plot, pane.time_scale, scale, &pane.series);
+        render_drawings(&mut list, chart, &tf, theme);
+        if let Some(pending) = &chart.pending {
+            render_pending(&mut list, pending, &tf, pane, theme);
+        }
+    }
+
+    if let Some(crosshair) = &chart.crosshair
+        && let (Some(pane), Some(pane_layout)) = (
+            chart.panes.get(crosshair.pane),
+            layout.plots.get(crosshair.pane),
+        )
+    {
+        let scale = pane_scales
+            .get(crosshair.pane)
+            .cloned()
+            .unwrap_or_else(|| effective_price_scale(pane, pane_layout.main_plot));
+        render_crosshair(
+            &mut list,
+            crosshair,
+            pane,
+            pane_layout,
+            &scale,
+            &layout,
+            tz,
+            theme,
+            &axis_style,
+        );
+    }
+
+    for splitter in &layout.splitters {
+        render_splitter(&mut list, splitter, theme);
+    }
+    if let Some(active) = chart.active_pane_index()
+        && let Some(pane_layout) = layout.plots.get(active)
+    {
+        list.rect(
+            pane_layout.bounds,
+            None,
+            Some(Border::new(1.0, theme.selection)),
+        );
+    }
+    list
+}
+
+fn max_price_ticks(height: f32) -> usize {
+    if !height.is_finite() || height <= 0.0 {
+        return 2;
+    }
+    ((height / 28.0).floor() as i32).clamp(2, 10) as usize
+}
+
+fn snap_half(value: f32) -> f32 {
+    if value.is_finite() {
+        value.floor() + 0.5
+    } else {
+        0.5
+    }
+}
+
+fn last_price_color(bar: BarData, theme: &ChartTheme) -> Color {
+    if bar.close > bar.open {
+        theme.bullish
+    } else if bar.close < bar.open {
+        theme.bearish
+    } else {
+        theme.neutral
+    }
+}
+
+fn last_price_label_color(bar: BarData, theme: &ChartTheme) -> Color {
+    if bar.close > bar.open {
+        theme.bullish_label
+    } else if bar.close < bar.open {
+        theme.bearish_label
+    } else {
+        theme.crosshair_label_text
+    }
+}
+
+fn dash_line(
+    list: &mut DisplayList,
+    from: Point,
+    to: Point,
+    color: Color,
+    width: f32,
+    dash: f32,
+    gap: f32,
+) {
+    if !from.is_finite() || !to.is_finite() {
+        return;
+    }
+    let dx = to.x - from.x;
+    let dy = to.y - from.y;
+    let length = (dx * dx + dy * dy).sqrt();
+    if !length.is_finite() || length <= 0.0 {
+        return;
+    }
+    if !dash.is_finite() || dash <= 0.0 || !gap.is_finite() || gap < 0.0 {
+        list.line(from, to, color, width);
+        return;
+    }
+    let ux = dx / length;
+    let uy = dy / length;
+    let period = dash + gap;
+    let mut position = 0.0f32;
+    let mut guard = 0;
+    while position < length && guard < 2048 {
+        guard += 1;
+        let end = (position + dash).min(length);
+        list.line(
+            Point::new(from.x + ux * position, from.y + uy * position),
+            Point::new(from.x + ux * end, from.y + uy * end),
+            color,
+            width,
+        );
+        position += period;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_label(
+    list: &mut DisplayList,
+    rect: Rect,
+    y_top: f32,
+    height: f32,
+    text: &str,
+    style: &TextStyle,
+    color: Color,
+    align: TextAlign,
+) {
+    if !rect.is_finite_non_empty() || !y_top.is_finite() || !height.is_finite() || height <= 0.0 {
+        return;
+    }
+    let width = rect.w - 8.0;
+    if width <= 0.0 {
+        return;
+    }
+    let y = y_top + ((height - style.size_px * 1.2) * 0.5).max(0.0);
+    list.text_with(
+        rect.x + 2.0,
+        y,
+        Some(width),
+        text.to_owned(),
+        style.clone(),
+        color,
+        align,
+        false,
+        true,
+    );
+}
+
+fn axis_tag_rect(price_axis: Rect, plot: Rect, y: f32) -> Rect {
+    let height = AXIS_TAG_HEIGHT
+        .min(plot.h.max(0.0))
+        .min(price_axis.h.max(0.0));
+    if height <= 0.0 || !price_axis.w.is_finite() || price_axis.w <= 0.0 {
+        return Rect::new(price_axis.x, plot.y, 0.0, 0.0);
+    }
+    let top = (y - height * 0.5).clamp(plot.y, (plot.bottom() - height).max(plot.y));
+    Rect::new(price_axis.x, top, price_axis.w, height)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_pane(
+    list: &mut DisplayList,
+    _index: usize,
+    pane: &PaneModel,
+    pane_layout: &PaneLayout,
+    scale: &PriceScale,
+    time_tick_list: &[TimeTick],
+    theme: &ChartTheme,
+    axis_style: &TextStyle,
+    label_style: &TextStyle,
+) {
+    let bounds = pane_layout.bounds;
+    let plot = pane_layout.main_plot;
+    if !bounds.is_finite_non_empty() {
+        return;
+    }
+    if pane_layout.price_axis.is_finite_non_empty() {
+        list.fill_rect(
+            Rect::new(
+                pane_layout.price_axis.x,
+                bounds.y,
+                pane_layout.price_axis.w,
+                bounds.h,
+            ),
+            theme.axis_background,
+        );
+    }
+    list.fill_rect(plot, theme.pane_background);
+
+    let total = pane.series.total_slots();
+    let has_series = !pane.series.is_empty() || pane.series.forming.is_some();
+    let has_overlay = pane.studies.iter().any(|plot| {
+        plot.visible
+            && plot.placement == PlotPlacement::Overlay
+            && plot.values.iter().any(|value| value.is_finite())
+    });
+    let has_data = (has_series && pane.series.visible) || has_overlay;
+    let visible = if total == 0 {
+        None
+    } else {
+        pane.time_scale
+            .data_range(plot.w, total)
+            .map(|(first, last)| {
+                (
+                    first.saturating_sub(1),
+                    last.saturating_add(1).min(total - 1),
+                )
+            })
+    };
+
+    if has_data && plot.is_finite_non_empty() {
+        let price_tick_list = price_ticks(scale, plot.y, plot.h, max_price_ticks(plot.h));
+        // Vertical time grid.
+        if theme.grid_minor != theme.pane_background {
+            for tick in time_tick_list {
+                if tick.x >= plot.x && tick.x <= plot.right() {
+                    let x = snap_half(tick.x);
+                    list.line(
+                        Point::new(x, plot.y),
+                        Point::new(x, plot.bottom()),
+                        theme.grid_minor,
+                        theme.grid_width,
+                    );
+                }
+            }
+        }
+        // Horizontal price grid.
+        for tick in &price_tick_list {
+            if tick.y >= plot.y - 0.5 && tick.y <= plot.bottom() + 0.5 {
+                let y = snap_half(tick.y);
+                list.line(
+                    Point::new(plot.x, y),
+                    Point::new(plot.right(), y),
+                    theme.grid_major,
+                    theme.grid_width,
+                );
+            }
+        }
+
+        let last_bar = pane.series.last_sample().filter(|_| pane.series.visible);
+        list.push_clip(plot);
+        if pane.series.visible {
+            render_series(
+                list,
+                &pane.series,
+                &pane.time_scale,
+                plot,
+                scale,
+                visible,
+                theme,
+            );
+        }
+        if let Some((first, last)) = visible {
+            for study in &pane.studies {
+                if study.visible && study.placement == PlotPlacement::Overlay {
+                    draw_plot(
+                        list,
+                        study,
+                        plot,
+                        scale,
+                        &pane.time_scale,
+                        total,
+                        first,
+                        last,
+                        theme,
+                    );
+                }
+            }
+        }
+        if let Some(bar) = last_bar {
+            let y = scale.price_to_y(bar.close, plot.y, plot.h);
+            if y.is_finite() && y >= plot.y - 0.5 && y <= plot.bottom() + 0.5 {
+                let y = snap_half(y);
+                dash_line(
+                    list,
+                    Point::new(plot.x, y),
+                    Point::new(plot.right(), y),
+                    last_price_color(bar, theme),
+                    1.0,
+                    4.0,
+                    3.0,
+                );
+            }
+        }
+        list.pop_clip();
+
+        let decimals = decimals_for_range(scale.sanitized().0, scale.sanitized().1);
+        let tag_position = last_bar.map(|bar| (bar, scale.price_to_y(bar.close, plot.y, plot.h)));
+        for tick in &price_tick_list {
+            if tick.y < plot.y - 2.0 || tick.y > plot.bottom() + 2.0 || !tick.y.is_finite() {
+                continue;
+            }
+            if let Some((_, tag_y)) = tag_position
+                && (tick.y - tag_y).abs() < 13.0
+            {
+                continue;
+            }
+            push_label(
+                list,
+                pane_layout.price_axis,
+                tick.y - 8.0,
+                16.0,
+                &tick.label,
+                axis_style,
+                theme.axis_text,
+                TextAlign::Right,
+            );
+        }
+        if let Some((bar, tag_y)) = tag_position
+            && tag_y.is_finite()
+        {
+            let tag_rect = axis_tag_rect(pane_layout.price_axis, plot, tag_y);
+            if tag_rect.is_finite_non_empty() {
+                list.rounded_rect(tag_rect, 2.0, Some(last_price_color(bar, theme)), None);
+                let label = format_price(bar.close, decimals);
+                push_label(
+                    list,
+                    tag_rect,
+                    tag_rect.y + 1.0,
+                    (tag_rect.h - 2.0).max(0.0),
+                    &label,
+                    axis_style,
+                    last_price_label_color(bar, theme),
+                    TextAlign::Right,
+                );
+            }
+        }
+    }
+
+    // Vertical axis rule between plot and price axis.
+    if plot.is_finite_non_empty() {
+        let x = snap_half(plot.right() - 0.5);
+        list.line(
+            Point::new(x, bounds.y),
+            Point::new(x, bounds.bottom()),
+            theme.axis_line,
+            theme.grid_width,
+        );
+    }
+
+    // Own-pane study sub-plots.
+    for sub in &pane_layout.sub_plots {
+        render_sub_plot(list, pane, pane_layout, sub, axis_style, label_style, theme);
+    }
+
+    // Pane separator.
+    if bounds.is_finite_non_empty() {
+        let y = snap_half(bounds.bottom() - 0.5);
+        list.line(
+            Point::new(bounds.x, y),
+            Point::new(bounds.right(), y),
+            theme.axis_line,
+            theme.grid_width,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_sub_plot(
+    list: &mut DisplayList,
+    pane: &PaneModel,
+    pane_layout: &PaneLayout,
+    sub: &StudyPaneLayout,
+    axis_style: &TextStyle,
+    label_style: &TextStyle,
+    theme: &ChartTheme,
+) {
+    let rect = sub.rect;
+    if !rect.is_finite_non_empty() {
+        return;
+    }
+    let axis_x = pane_layout.price_axis.x;
+    let axis_width = pane_layout.price_axis.w;
+    let axis_rect = Rect::new(axis_x, rect.y, axis_width, rect.h);
+    if axis_rect.is_finite_non_empty() {
+        list.fill_rect(axis_rect, theme.axis_background);
+    }
+    list.fill_rect(rect, theme.pane_background);
+    let total = pane.series.total_slots();
+    let ticks = price_ticks(&sub.scale, rect.y, rect.h, max_price_ticks(rect.h).min(4));
+    list.push_clip(rect);
+    for tick in &ticks {
+        if tick.y >= rect.y - 0.5 && tick.y <= rect.bottom() + 0.5 {
+            let y = snap_half(tick.y);
+            list.line(
+                Point::new(rect.x, y),
+                Point::new(rect.right(), y),
+                theme.grid_major,
+                theme.grid_width,
+            );
+        }
+    }
+    if let Some((first, last)) = pane
+        .time_scale
+        .data_range(rect.w, total)
+        .map(|(first, last)| {
+            (
+                first.saturating_sub(1),
+                last.saturating_add(1).min(total.max(1) - 1),
+            )
+        })
+    {
+        for study in &pane.studies {
+            if study.visible
+                && study.placement == PlotPlacement::OwnPane
+                && study.study_id == sub.study_id
+            {
+                draw_plot(
+                    list,
+                    study,
+                    rect,
+                    &sub.scale,
+                    &pane.time_scale,
+                    total,
+                    first,
+                    last,
+                    theme,
+                );
+            }
+        }
+    }
+    list.pop_clip();
+    // Study title inside the sub-plot corner.
+    let title_rect = Rect::new(rect.x + 6.0, rect.y + 4.0, (rect.w - 12.0).max(0.0), 18.0);
+    if title_rect.is_finite_non_empty() {
+        list.text_with(
+            title_rect.x,
+            title_rect.y,
+            Some(title_rect.w.min(180.0)),
+            sub.study_id.clone(),
+            label_style.clone(),
+            theme.text_secondary,
+            TextAlign::Left,
+            false,
+            true,
+        );
+    }
+    for tick in &ticks {
+        if tick.y < rect.y - 2.0 || tick.y > rect.bottom() + 2.0 {
+            continue;
+        }
+        push_label(
+            list,
+            axis_rect,
+            tick.y - 7.0,
+            14.0,
+            &tick.label,
+            axis_style,
+            theme.axis_text,
+            TextAlign::Right,
+        );
+    }
+    let x = snap_half(rect.right() - 0.5);
+    list.line(
+        Point::new(x, rect.y),
+        Point::new(x, rect.bottom()),
+        theme.axis_line,
+        theme.grid_width,
+    );
+}
+
+fn render_time_axis(
+    list: &mut DisplayList,
+    layout: &ChartLayout,
+    ticks: &[TimeTick],
+    theme: &ChartTheme,
+    axis_style: &TextStyle,
+) {
+    let axis = layout.time_axis;
+    if !axis.is_finite_non_empty() {
+        return;
+    }
+    let top = snap_half(axis.y);
+    list.line(
+        Point::new(axis.x, top),
+        Point::new(axis.right(), top),
+        theme.axis_line,
+        theme.grid_width,
+    );
+    let divider = snap_half(axis.right() - 0.5);
+    list.line(
+        Point::new(divider, axis.y),
+        Point::new(divider, axis.bottom()),
+        theme.axis_line,
+        theme.grid_width,
+    );
+    for tick in ticks {
+        if !tick.x.is_finite() || tick.x < axis.x || tick.x > axis.right() {
+            continue;
+        }
+        let x = snap_half(tick.x);
+        list.line(
+            Point::new(x, axis.y + 1.0),
+            Point::new(x, axis.y + 5.0),
+            theme.axis_line,
+            theme.grid_width,
+        );
+        // Labels are centred on the tick; ticks too close to a plot edge keep only their mark
+        // so the text never overlaps the neighbouring label or leaves the plot.
+        if tick.x < axis.x + 24.0 || tick.x > axis.right() - 24.0 {
+            continue;
+        }
+        let label_width = 120.0f32;
+        let left = tick.x - label_width * 0.5;
+        let y = axis.y + ((axis.h - axis_style.size_px * 1.2) * 0.5).max(2.0);
+        list.text_with(
+            left,
+            y,
+            Some(label_width),
+            tick.label.clone(),
+            axis_style.clone(),
+            theme.axis_text,
+            TextAlign::Center,
+            false,
+            true,
+        );
+    }
+}
+
+fn render_series(
+    list: &mut DisplayList,
+    series: &SeriesData,
+    time: &crate::scale::TimeScale,
+    plot: Rect,
+    scale: &PriceScale,
+    visible: Option<(usize, usize)>,
+    theme: &ChartTheme,
+) {
+    let Some((first, last)) = visible else {
+        return;
+    };
+    let total = series.total_slots();
+    if total == 0 {
+        return;
+    }
+    if series.show_volume {
+        draw_volume(list, series, time, plot, first, last, theme);
+    }
+    match series.kind {
+        SeriesKind::Candles => draw_candles(list, series, time, plot, scale, first, last, theme),
+        SeriesKind::Ohlc => draw_ohlc_bars(list, series, time, plot, scale, first, last, theme),
+        SeriesKind::Line => {
+            let color = series.color.unwrap_or(theme.series[0]);
+            let points = close_points(series, time, plot, scale, first, last);
+            if points.len() >= 2 {
+                list.polyline(points, color, theme.stroke_width, false);
+            } else if let Some(point) = points.first() {
+                list.fill_rect(Rect::new(point.x - 1.5, point.y - 1.5, 3.0, 3.0), color);
+            }
+        }
+        SeriesKind::Area => {
+            let color = series.color.unwrap_or(theme.series[0]);
+            let points = close_points(series, time, plot, scale, first, last);
+            if points.len() >= 2 {
+                let first_point = points[0];
+                let last_point = *points.last().unwrap_or(&first_point);
+                let mut polygon = points.clone();
+                polygon.push(Point::new(last_point.x, plot.bottom()));
+                polygon.push(Point::new(first_point.x, plot.bottom()));
+                list.polygon(polygon, Some(color.with_alpha(0x30)), None);
+                list.polyline(points, color, theme.stroke_width, false);
+            } else if let Some(point) = points.first() {
+                list.fill_rect(Rect::new(point.x - 1.5, point.y - 1.5, 3.0, 3.0), color);
+            }
+        }
+    }
+}
+
+fn close_points(
+    series: &SeriesData,
+    time: &crate::scale::TimeScale,
+    plot: Rect,
+    scale: &PriceScale,
+    first: usize,
+    last: usize,
+) -> Vec<Point> {
+    let total = series.total_slots();
+    let mut points = Vec::new();
+    for index in first..=last.min(total.saturating_sub(1)) {
+        let Some(bar) = series.sample_at(index) else {
+            continue;
+        };
+        if !bar.close.is_finite() {
+            continue;
+        }
+        let x = time.index_to_x(index as f32, plot.x, plot.w, total);
+        let y = scale.price_to_y(bar.close, plot.y, plot.h);
+        if x.is_finite() && y.is_finite() {
+            points.push(Point::new(x, y));
+        }
+    }
+    points
+}
+
+fn draw_volume(
+    list: &mut DisplayList,
+    series: &SeriesData,
+    time: &crate::scale::TimeScale,
+    plot: Rect,
+    first: usize,
+    last: usize,
+    theme: &ChartTheme,
+) {
+    let volume_height = plot.h * 0.2;
+    if !volume_height.is_finite() || volume_height <= 1.0 {
+        return;
+    }
+    let total = series.total_slots();
+    let mut max_volume = 0.0f64;
+    for index in first..=last.min(total.saturating_sub(1)) {
+        if let Some(bar) = series.sample_at(index)
+            && bar.volume.is_finite()
+        {
+            max_volume = max_volume.max(bar.volume);
+        }
+    }
+    if max_volume <= 0.0 {
+        return;
+    }
+    let bar_width = time.safe_bar_width();
+    let column_width = (bar_width * 0.7).clamp(1.0, bar_width.max(1.0));
+    let base_y = plot.bottom();
+    let top_limit = plot.bottom() - volume_height;
+    for index in first..=last.min(total.saturating_sub(1)) {
+        let Some(bar) = series.sample_at(index) else {
+            continue;
+        };
+        if !bar.volume.is_finite() || bar.volume <= 0.0 {
+            continue;
+        }
+        let x = time.index_to_x(index as f32, plot.x, plot.w, total);
+        if !x.is_finite() || x < plot.x - bar_width || x > plot.right() + bar_width {
+            continue;
+        }
+        let raw_height = (bar.volume / max_volume) as f32 * (volume_height - 2.0);
+        let height = raw_height.clamp(1.0, volume_height);
+        let rect = Rect::new(
+            (x - column_width * 0.5).round(),
+            (base_y - height).max(top_limit),
+            column_width.round().max(1.0),
+            height,
+        );
+        let color = if bar.close >= bar.open {
+            theme.volume_up
+        } else {
+            theme.volume_down
+        };
+        list.fill_rect(rect, color);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_candles(
+    list: &mut DisplayList,
+    series: &SeriesData,
+    time: &crate::scale::TimeScale,
+    plot: Rect,
+    scale: &PriceScale,
+    first: usize,
+    last: usize,
+    theme: &ChartTheme,
+) {
+    let total = series.total_slots();
+    let bar_width = time.safe_bar_width();
+    let body_width = (bar_width * 0.7).max(1.0).round();
+    let stroke = theme.candle_stroke_width;
+    let wick_width = if theme.high_contrast { 2.0 } else { 1.0 };
+    for index in first..=last.min(total.saturating_sub(1)) {
+        let Some(bar) = series.sample_at(index) else {
+            continue;
+        };
+        if !(bar.high.is_finite()
+            && bar.low.is_finite()
+            && bar.open.is_finite()
+            && bar.close.is_finite())
+        {
+            continue;
+        }
+        let x = time.index_to_x(index as f32, plot.x, plot.w, total);
+        if !x.is_finite() || x < plot.x - bar_width || x > plot.right() + bar_width {
+            continue;
+        }
+        let y_high = scale.price_to_y(bar.high, plot.y, plot.h);
+        let y_low = scale.price_to_y(bar.low, plot.y, plot.h);
+        let y_open = scale.price_to_y(bar.open, plot.y, plot.h);
+        let y_close = scale.price_to_y(bar.close, plot.y, plot.h);
+        if !(y_high.is_finite() && y_low.is_finite() && y_open.is_finite() && y_close.is_finite()) {
+            continue;
+        }
+        let center_x = snap_half(x);
+        let is_doji = (bar.close - bar.open).abs() <= f64::EPSILON * bar.close.abs().max(1.0);
+        if is_doji {
+            list.line(
+                Point::new(center_x, y_high),
+                Point::new(center_x, y_low),
+                theme.neutral,
+                wick_width,
+            );
+            let half = (body_width * 0.5).max(1.0);
+            list.fill_rect(
+                Rect::new(x - half, (y_close - 0.5).floor(), half * 2.0, 1.0),
+                theme.neutral,
+            );
+            continue;
+        }
+        let up = bar.close > bar.open;
+        let (wick_color, fill_color, border_color) = if up {
+            (theme.wick_up, theme.pane_background, theme.bullish)
+        } else {
+            (theme.wick_down, theme.bearish, theme.bearish)
+        };
+        list.line(
+            Point::new(center_x, y_high.floor()),
+            Point::new(center_x, y_low.ceil()),
+            wick_color,
+            wick_width,
+        );
+        let top = y_open.min(y_close).round();
+        let bottom = y_open.max(y_close).round();
+        let height = (bottom - top).max(1.0);
+        let body = Rect::new(
+            (x - body_width * 0.5).round(),
+            top,
+            body_width.max(1.0),
+            height,
+        );
+        list.rect(
+            body,
+            Some(fill_color),
+            Some(Border::new(stroke, border_color)),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_ohlc_bars(
+    list: &mut DisplayList,
+    series: &SeriesData,
+    time: &crate::scale::TimeScale,
+    plot: Rect,
+    scale: &PriceScale,
+    first: usize,
+    last: usize,
+    theme: &ChartTheme,
+) {
+    let total = series.total_slots();
+    let bar_width = time.safe_bar_width();
+    let tick_width = (bar_width * 0.3).clamp(1.5, 6.0);
+    let stroke = theme.candle_stroke_width;
+    for index in first..=last.min(total.saturating_sub(1)) {
+        let Some(bar) = series.sample_at(index) else {
+            continue;
+        };
+        if !(bar.high.is_finite()
+            && bar.low.is_finite()
+            && bar.open.is_finite()
+            && bar.close.is_finite())
+        {
+            continue;
+        }
+        let x = time.index_to_x(index as f32, plot.x, plot.w, total);
+        if !x.is_finite() || x < plot.x - bar_width || x > plot.right() + bar_width {
+            continue;
+        }
+        let y_high = scale.price_to_y(bar.high, plot.y, plot.h);
+        let y_low = scale.price_to_y(bar.low, plot.y, plot.h);
+        let y_open = scale.price_to_y(bar.open, plot.y, plot.h);
+        let y_close = scale.price_to_y(bar.close, plot.y, plot.h);
+        if !(y_high.is_finite() && y_low.is_finite() && y_open.is_finite() && y_close.is_finite()) {
+            continue;
+        }
+        let color = if bar.close > bar.open {
+            theme.bullish
+        } else if bar.close < bar.open {
+            theme.bearish
+        } else {
+            theme.neutral
+        };
+        let center_x = snap_half(x);
+        list.line(
+            Point::new(center_x, y_high),
+            Point::new(center_x, y_low),
+            color,
+            stroke,
+        );
+        let y_open_line = snap_half(y_open);
+        let y_close_line = snap_half(y_close);
+        list.line(
+            Point::new(x - tick_width, y_open_line),
+            Point::new(x, y_open_line),
+            color,
+            stroke,
+        );
+        list.line(
+            Point::new(x, y_close_line),
+            Point::new(x + tick_width, y_close_line),
+            color,
+            stroke,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_plot(
+    list: &mut DisplayList,
+    plot: &StudyPlot,
+    rect: Rect,
+    scale: &PriceScale,
+    time: &crate::scale::TimeScale,
+    total_bars: usize,
+    first: usize,
+    last: usize,
+    theme: &ChartTheme,
+) {
+    if !plot.visible || !rect.is_finite_non_empty() || plot.values.is_empty() {
+        return;
+    }
+    let last = last.min(plot.values.len() - 1);
+    if first > last {
+        return;
+    }
+    let width = theme.stroke_width;
+    let bar_width = time.safe_bar_width();
+    match plot.kind {
+        PlotKind::Line => {
+            for segment in plot_segments(plot, time, rect, scale, total_bars, first, last) {
+                if segment.len() >= 2 {
+                    list.polyline(segment, plot.color, width, false);
+                } else if let Some(point) = segment.first() {
+                    list.fill_rect(
+                        Rect::new(point.x - 1.5, point.y - 1.5, 3.0, 3.0),
+                        plot.color,
+                    );
+                }
+            }
+        }
+        PlotKind::Dots => {
+            for index in first..=last {
+                let Some(value) = plot.value_at(index) else {
+                    continue;
+                };
+                let x = time.index_to_x(index as f32, rect.x, rect.w, total_bars);
+                let y = scale.price_to_y(value, rect.y, rect.h);
+                if x.is_finite() && y.is_finite() {
+                    list.fill_rect(Rect::new(x - 1.5, y - 1.5, 3.0, 3.0), plot.color);
+                }
+            }
+        }
+        PlotKind::Histogram => {
+            let zero_y = scale.price_to_y(0.0, rect.y, rect.h);
+            if !zero_y.is_finite() {
+                return;
+            }
+            let column_width = (bar_width * 0.7)
+                .clamp(1.0, bar_width.max(1.0))
+                .round()
+                .max(1.0);
+            for index in first..=last {
+                let Some(value) = plot.value_at(index) else {
+                    continue;
+                };
+                let x = time.index_to_x(index as f32, rect.x, rect.w, total_bars);
+                let y = scale.price_to_y(value, rect.y, rect.h);
+                if !x.is_finite()
+                    || !y.is_finite()
+                    || x < rect.x - bar_width
+                    || x > rect.right() + bar_width
+                {
+                    continue;
+                }
+                let top = y.min(zero_y);
+                let height = (y - zero_y).abs().max(1.0);
+                list.fill_rect(
+                    Rect::new((x - column_width * 0.5).round(), top, column_width, height),
+                    plot.color,
+                );
+            }
+        }
+        PlotKind::Area => {
+            let base_y = if plot.placement == PlotPlacement::Overlay {
+                rect.bottom()
+            } else {
+                scale
+                    .price_to_y(0.0, rect.y, rect.h)
+                    .clamp(rect.y, rect.bottom())
+            };
+            for segment in plot_segments(plot, time, rect, scale, total_bars, first, last) {
+                if segment.len() >= 2 {
+                    let first_point = segment[0];
+                    let last_point = *segment.last().unwrap_or(&first_point);
+                    let mut polygon = segment.clone();
+                    polygon.push(Point::new(last_point.x, base_y));
+                    polygon.push(Point::new(first_point.x, base_y));
+                    list.polygon(polygon, Some(plot.color.with_alpha(0x30)), None);
+                    list.polyline(segment, plot.color, width, false);
+                } else if let Some(point) = segment.first() {
+                    list.fill_rect(
+                        Rect::new(point.x - 1.5, point.y - 1.5, 3.0, 3.0),
+                        plot.color,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn plot_segments(
+    plot: &StudyPlot,
+    time: &crate::scale::TimeScale,
+    rect: Rect,
+    scale: &PriceScale,
+    total_bars: usize,
+    first: usize,
+    last: usize,
+) -> Vec<Vec<Point>> {
+    let mut segments: Vec<Vec<Point>> = Vec::new();
+    let mut current: Vec<Point> = Vec::new();
+    for index in first..=last {
+        match plot.value_at(index) {
+            Some(value) => {
+                let x = time.index_to_x(index as f32, rect.x, rect.w, total_bars);
+                let y = scale.price_to_y(value, rect.y, rect.h);
+                if x.is_finite() && y.is_finite() {
+                    current.push(Point::new(x, y));
+                } else if !current.is_empty() {
+                    segments.push(std::mem::take(&mut current));
+                }
+            }
+            None => {
+                if !current.is_empty() {
+                    segments.push(std::mem::take(&mut current));
+                }
+            }
+        }
+    }
+    if !current.is_empty() {
+        segments.push(current);
+    }
+    segments
+}
+
+fn rect_from_points(a: Point, b: Point) -> Rect {
+    Rect::new(
+        a.x.min(b.x),
+        a.y.min(b.y),
+        (a.x - b.x).abs(),
+        (a.y - b.y).abs(),
+    )
+}
+
+fn render_drawings(list: &mut DisplayList, chart: &Chart, tf: &PlotTransform, theme: &ChartTheme) {
+    let plot = tf.plot;
+    if !plot.is_finite_non_empty() {
+        return;
+    }
+    list.push_clip(plot);
+    for drawing in &chart.drawings {
+        if drawing.visible {
+            render_drawing_body(
+                list,
+                drawing,
+                chart.selection == Some(drawing.id),
+                tf,
+                plot,
+                theme,
+            );
+        }
+    }
+    list.pop_clip();
+    if let Some(selected) = chart.selection.and_then(|id| chart.drawing(id))
+        && selected.visible
+        && !selected.locked
+    {
+        for point in handle_positions(selected, tf) {
+            if point.x >= plot.x - 8.0
+                && point.x <= plot.right() + 8.0
+                && point.y >= plot.y - 8.0
+                && point.y <= plot.bottom() + 8.0
+            {
+                let handle = Rect::new(
+                    (point.x - HANDLE_RADIUS).round(),
+                    (point.y - HANDLE_RADIUS).round(),
+                    HANDLE_SIZE,
+                    HANDLE_SIZE,
+                );
+                list.rect(
+                    handle,
+                    Some(theme.handle_fill),
+                    Some(Border::new(1.5, theme.selection)),
+                );
+            }
+        }
+    }
+}
+
+fn render_drawing_body(
+    list: &mut DisplayList,
+    drawing: &Drawing,
+    selected: bool,
+    tf: &PlotTransform,
+    plot: Rect,
+    theme: &ChartTheme,
+) {
+    let points: Vec<Point> = drawing
+        .anchors
+        .iter()
+        .map(|anchor| tf.anchor_to_point(anchor))
+        .collect();
+    if points.is_empty() || points.iter().any(|point| !point.is_finite()) {
+        return;
+    }
+    let base_color = drawing.style.color.unwrap_or(theme.drawing);
+    let width = drawing
+        .style
+        .stroke_width()
+        .max(if theme.high_contrast { 2.0 } else { 0.0 });
+    let selection_color = theme.selection;
+    let main_color = if selected {
+        selection_color
+    } else {
+        base_color
+    };
+    match drawing.tool {
+        DrawingTool::Select => {}
+        DrawingTool::Trendline => {
+            if points.len() >= 2 {
+                list.line(points[0], points[1], main_color, width);
+            }
+        }
+        DrawingTool::Ray => {
+            if points.len() >= 2 {
+                let far = ray_endpoint(points[0], points[1], plot);
+                list.line(points[0], far, main_color, width);
+            }
+        }
+        DrawingTool::HorizontalLine => {
+            let y = snap_half(points[0].y);
+            list.line(
+                Point::new(plot.x, y),
+                Point::new(plot.right(), y),
+                main_color,
+                width,
+            );
+        }
+        DrawingTool::VerticalLine => {
+            let x = snap_half(points[0].x);
+            list.line(
+                Point::new(x, plot.y),
+                Point::new(x, plot.bottom()),
+                main_color,
+                width,
+            );
+        }
+        DrawingTool::Rectangle => {
+            if points.len() < 2 {
+                return;
+            }
+            let rect = rect_from_points(points[0], points[1]);
+            if rect.is_finite_non_empty() {
+                let fill = base_color.with_alpha(drawing.style.fill_alpha);
+                list.rect(
+                    rect,
+                    Some(fill),
+                    Some(Border::new(width.max(1.0), main_color)),
+                );
+            }
+        }
+        DrawingTool::Fibonacci => {
+            if points.len() < 2 {
+                return;
+            }
+            let rect = rect_from_points(points[0], points[1]);
+            if rect.is_finite_non_empty() {
+                list.fill_rect(
+                    rect,
+                    base_color.with_alpha(drawing.style.fill_alpha.min(24)),
+                );
+            }
+            let x_left = rect.x;
+            let x_right = rect.right().max(rect.x + 1.0);
+            let decimals = tf.price.decimals_hint();
+            let label_style = theme.axis_style();
+            for &level in &FIBONACCI_LEVELS {
+                let Some(price) = fibonacci_level_price(drawing, level) else {
+                    continue;
+                };
+                let y = snap_half(tf.price_to_y(price));
+                if !y.is_finite() {
+                    continue;
+                }
+                let line_width = if (level - 0.5).abs() < 1e-9 {
+                    width.max(1.5)
+                } else {
+                    (width * 0.75).max(1.0)
+                };
+                list.line(
+                    Point::new(x_left, y),
+                    Point::new(x_right, y),
+                    main_color,
+                    line_width,
+                );
+                let label = format!(
+                    "{} {}",
+                    fibonacci_level_label(level),
+                    format_price(price, decimals)
+                );
+                let text_width = 140.0f32;
+                let text_x = (x_right - text_width - 4.0).max(plot.x + 2.0);
+                list.text_with(
+                    text_x,
+                    y - 15.0,
+                    Some(text_width),
+                    label,
+                    label_style.clone(),
+                    main_color,
+                    TextAlign::Right,
+                    false,
+                    true,
+                );
+            }
+            if selected && rect.is_finite_non_empty() {
+                list.rect(rect, None, Some(Border::new(1.0, selection_color)));
+            }
+        }
+        DrawingTool::Text => {
+            let bounds =
+                text_bounds(drawing, tf).unwrap_or(Rect::new(points[0].x, points[0].y, 80.0, 20.0));
+            if selected {
+                list.rect(bounds, None, Some(Border::new(1.0, selection_color)));
+            }
+            let font = theme.text_style(drawing.style.font_size_px);
+            let color = drawing.style.color.unwrap_or(theme.text);
+            let (text, text_color) = match drawing.text.as_deref() {
+                Some(value) if !value.is_empty() => (value.to_owned(), color),
+                _ => (String::from("(text)"), theme.text_muted),
+            };
+            list.text_with(
+                bounds.x + 4.0,
+                bounds.y + 3.0,
+                Some((bounds.w - 8.0).max(1.0)),
+                text,
+                font,
+                text_color,
+                TextAlign::Left,
+                true,
+                false,
+            );
+        }
+        DrawingTool::Measure => {
+            if points.len() < 2 {
+                return;
+            }
+            let a = points[0];
+            let b = points[1];
+            let rect = rect_from_points(a, b);
+            if rect.is_finite_non_empty() {
+                list.fill_rect(rect, theme.measure_fill);
+                list.rect(rect, None, Some(Border::new(1.0, main_color)));
+            }
+            let y1 = snap_half(a.y);
+            let y2 = snap_half(b.y);
+            list.line(
+                Point::new(rect.x, y1),
+                Point::new(rect.right(), y1),
+                main_color,
+                1.0,
+            );
+            list.line(
+                Point::new(rect.x, y2),
+                Point::new(rect.right(), y2),
+                main_color,
+                1.0,
+            );
+            if let Some(stats) = tf.measure_stats(drawing) {
+                let decimals = tf.price.decimals_hint();
+                let delta_text = if stats.price_delta >= 0.0 {
+                    format!("+{}", format_price(stats.price_delta, decimals))
+                } else {
+                    format_price(stats.price_delta, decimals)
+                };
+                let percent_text = format!("{:+.2}%", stats.percent);
+                let first_line = format!("{delta_text} ({percent_text})");
+                let second_line = format!(
+                    "{} bars · {}",
+                    stats.bars,
+                    format_duration(stats.duration_ms)
+                );
+                let direction_color = if stats.rising {
+                    theme.bullish
+                } else {
+                    theme.bearish
+                };
+                let font = theme.text_style(drawing.style.font_size_px);
+                let box_width = 208.0f32.min(plot.w.max(0.0));
+                let box_height = font.size_px * 2.5 + 8.0;
+                let top = if rect.y - box_height - 8.0 >= plot.y {
+                    rect.y - box_height - 8.0
+                } else {
+                    (rect.y + 6.0)
+                        .min((plot.bottom() - box_height - 2.0).max(plot.y + 2.0))
+                        .max(plot.y + 2.0)
+                };
+                let left = rect
+                    .x
+                    .min((plot.right() - box_width - 2.0).max(plot.x + 2.0))
+                    .max(plot.x + 2.0);
+                let label_rect = Rect::new(left, top, box_width, box_height);
+                if label_rect.is_finite_non_empty() {
+                    list.rounded_rect(
+                        label_rect,
+                        3.0,
+                        Some(theme.axis_background.with_alpha(230)),
+                        Some(Border::new(1.0, main_color)),
+                    );
+                    let text_width = Some((box_width - 12.0).max(1.0));
+                    list.text_with(
+                        left + 6.0,
+                        top + 3.0,
+                        text_width,
+                        first_line,
+                        font.clone(),
+                        direction_color,
+                        TextAlign::Left,
+                        false,
+                        true,
+                    );
+                    list.text_with(
+                        left + 6.0,
+                        top + 5.0 + font.size_px * 1.25,
+                        text_width,
+                        second_line,
+                        theme.axis_style(),
+                        theme.text_secondary,
+                        TextAlign::Left,
+                        false,
+                        true,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn format_duration(ms: i64) -> String {
+    let negative = ms < 0;
+    let total = ms.unsigned_abs();
+    let seconds = total / 1000;
+    let minutes = seconds / 60;
+    let hours = minutes / 60;
+    let days = hours / 24;
+    let text = if days > 0 {
+        format!("{}d {}h", days, hours % 24)
+    } else if hours > 0 {
+        format!("{}h {}m", hours, minutes % 60)
+    } else if minutes > 0 {
+        format!("{}m", minutes)
+    } else {
+        format!("{}s", seconds)
+    };
+    if negative { format!("-{text}") } else { text }
+}
+
+fn render_pending(
+    list: &mut DisplayList,
+    pending: &PendingCreate,
+    tf: &PlotTransform,
+    pane: &PaneModel,
+    theme: &ChartTheme,
+) {
+    let plot = tf.plot;
+    if !plot.is_finite_non_empty() {
+        return;
+    }
+    let start = tf.anchor_to_point(&pending.start);
+    let end = tf.anchor_to_point(&pending.current);
+    if !start.is_finite() || !end.is_finite() {
+        return;
+    }
+    let color = theme.selection;
+    list.push_clip(plot);
+    match pending.tool {
+        DrawingTool::Trendline => list.line(start, end, color, 1.5),
+        DrawingTool::Ray => {
+            let far = ray_endpoint(start, end, plot);
+            list.line(start, far, color, 1.5);
+        }
+        DrawingTool::Rectangle => {
+            let rect = rect_from_points(start, end);
+            if rect.is_finite_non_empty() {
+                list.rect(
+                    rect,
+                    Some(color.with_alpha(30)),
+                    Some(Border::new(1.0, color)),
+                );
+            }
+        }
+        DrawingTool::Fibonacci => {
+            let rect = rect_from_points(start, end);
+            if rect.is_finite_non_empty() {
+                list.rect(
+                    rect,
+                    Some(color.with_alpha(18)),
+                    Some(Border::new(1.0, color)),
+                );
+            }
+            let mid_y = (start.y + end.y) * 0.5;
+            let x_left = start.x.min(end.x);
+            let x_right = start.x.max(end.x).max(x_left + 1.0);
+            for y in [snap_half(start.y), snap_half(mid_y), snap_half(end.y)] {
+                list.line(Point::new(x_left, y), Point::new(x_right, y), color, 1.0);
+            }
+        }
+        DrawingTool::Measure => {
+            let rect = rect_from_points(start, end);
+            if rect.is_finite_non_empty() {
+                list.rect(
+                    rect,
+                    Some(theme.measure_fill),
+                    Some(Border::new(1.0, color)),
+                );
+            }
+            list.line(start, end, color, 1.0);
+        }
+        _ => {
+            let _ = pane;
+        }
+    }
+    list.pop_clip();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_crosshair(
+    list: &mut DisplayList,
+    crosshair: &CrosshairState,
+    pane: &PaneModel,
+    pane_layout: &PaneLayout,
+    scale: &PriceScale,
+    layout: &ChartLayout,
+    tz: &TimeZone,
+    theme: &ChartTheme,
+    axis_style: &TextStyle,
+) {
+    let plot = pane_layout.main_plot;
+    if !plot.is_finite_non_empty() {
+        return;
+    }
+    let total = pane.series.total_slots();
+    let raw_x = match crosshair.bar_index {
+        Some(index) => pane
+            .time_scale
+            .index_to_x(index as f32, plot.x, plot.w, total),
+        None => crosshair.x,
+    };
+    let raw_y = scale.price_to_y(crosshair.price, plot.y, plot.h);
+    if !raw_x.is_finite() || !raw_y.is_finite() {
+        return;
+    }
+    let x = raw_x.clamp(plot.x, plot.right());
+    let y = raw_y.clamp(plot.y, plot.bottom());
+    let line_x = snap_half(x);
+    let line_y = snap_half(y);
+    dash_line(
+        list,
+        Point::new(line_x, plot.y),
+        Point::new(line_x, plot.bottom()),
+        theme.crosshair,
+        theme.crosshair_width,
+        4.0,
+        3.0,
+    );
+    dash_line(
+        list,
+        Point::new(plot.x, line_y),
+        Point::new(plot.right(), line_y),
+        theme.crosshair,
+        theme.crosshair_width,
+        4.0,
+        3.0,
+    );
+    // Price tag on this pane's price axis.
+    let decimals = decimals_for_range(scale.sanitized().0, scale.sanitized().1);
+    let price_tag = axis_tag_rect(pane_layout.price_axis, plot, y);
+    if price_tag.is_finite_non_empty() {
+        list.rounded_rect(price_tag, 2.0, Some(theme.crosshair_label_bg), None);
+        push_label(
+            list,
+            price_tag,
+            price_tag.y + 1.0,
+            (price_tag.h - 2.0).max(0.0),
+            &format_price(crosshair.price, decimals),
+            axis_style,
+            theme.crosshair_label_text,
+            TextAlign::Right,
+        );
+    }
+    // Time tag on the shared time axis.
+    let axis = layout.time_axis;
+    if axis.is_finite_non_empty() && x >= axis.x - 0.5 && x <= axis.right() + 0.5 {
+        let tf = PlotTransform::new(plot, pane.time_scale, scale.clone(), &pane.series);
+        let time_ms = crosshair
+            .bar_index
+            .and_then(|index| pane.series.sample_at(index))
+            .map(|bar| bar.time)
+            .unwrap_or_else(|| tf.x_to_time(crosshair.x));
+        let label = if tf.bar_step_ms < 86_400_000 {
+            tz.format(time_ms, "%Y-%m-%d %H:%M")
+        } else {
+            tz.format(time_ms, "%Y-%m-%d")
+        };
+        let width = (label.chars().count() as f32 * (axis_style.size_px * 0.72) + 20.0)
+            .max(52.0)
+            .min(axis.w.max(0.0));
+        if width > 0.0 {
+            let left = (x - width * 0.5).clamp(axis.x, (axis.right() - width).max(axis.x));
+            let height = (axis.h - 4.0).max(0.0);
+            let tag = Rect::new(left, axis.y + 2.0, width, height);
+            if tag.is_finite_non_empty() {
+                list.rounded_rect(tag, 2.0, Some(theme.crosshair_label_bg), None);
+                push_label(
+                    list,
+                    tag,
+                    tag.y + 1.0,
+                    (tag.h - 2.0).max(0.0),
+                    &label,
+                    axis_style,
+                    theme.crosshair_label_text,
+                    TextAlign::Center,
+                );
+            }
+        }
+    }
+}
+
+fn render_splitter(list: &mut DisplayList, splitter: &Rect, theme: &ChartTheme) {
+    if !splitter.is_finite_non_empty() {
+        return;
+    }
+    let grip_width = 24.0f32.min(splitter.w);
+    let grip_height = 4.0f32.min(splitter.h);
+    let center_x = splitter.x + splitter.w * 0.5;
+    let center_y = splitter.y + splitter.h * 0.5;
+    list.rounded_rect(
+        Rect::new(
+            center_x - grip_width * 0.5,
+            center_y - grip_height * 0.5,
+            grip_width,
+            grip_height,
+        ),
+        2.0,
+        Some(theme.border),
+        None,
+    );
+}

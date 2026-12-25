@@ -1,0 +1,717 @@
+# OChart engine and replay: public API guide
+
+Status: M2 chart engine core (issue #17) and M7 replay primitives (issue #25). This document is
+the reference for `ochart-engine`, `ochart-replay` and the additive `ochart-core::civil` /
+`ochart-core::format` modules. It covers coordinates, data-space semantics, interaction, drawing
+tools, golden snapshots, replay behaviour and recorded benchmark numbers.
+
+```text
+ochart-core  (std only)          bars, timeframes, civil time + IANA TZif, numeric formatting
+   ^
+   +-- ochart-replay             ReplayView, ReplayCursor, Speed, ReplayScheduler
+   |
+   +-- ochart-render             DisplayList, Color/Point/Rect, TextStyle, Renderer, CPU raster
+          ^
+          |
+       ochart-engine             Chart, panes, scales, ticks, renderers, interaction, drawings
+```
+
+## 1. Crate boundaries
+
+| Crate | Dependencies | Role |
+|---|---|---|
+| `ochart-core` | none (std) | Bars/timeframes/keys; added `civil` (calendar math, TZif v2+ parser, POSIX TZ footer rules, bundled timezones, formatting) and `format` (prices, volumes, time helpers). Existing APIs and tests are unchanged. |
+| `ochart-replay` | `ochart-core` | `ReplayView`, `ReplayCursor`, `Speed`, `ReplayScheduler`. No clock, thread or IO calls: callers pass monotonic millisecond readings. |
+| `ochart-engine` | `ochart-core`, `ochart-render` | Chart model, scales, ticks, series and study renderers, crosshair, interaction, drawing geometry, display-list emission. No IO, OS, storage, network, UI or serde dependency. |
+
+All three crates use `#![forbid(unsafe_code)]` and deny `missing_docs` through the workspace lints.
+Engine types are plain Rust with public fields and constructors; the app/storage layers map
+drawings and settings to their own serialized DTOs.
+
+## 2. Coordinates and units
+
+- **Display list / pixels:** window physical pixels, origin at the top-left, `x` right, `y` down.
+  The engine never applies DPI scaling; the app passes physical-pixel bounds in `Chart::area` and
+  physical-pixel pointer coordinates to every input method.
+- **Chart area:** `chart.area` is the chart widget rectangle in window pixels. All display-list
+  items are emitted in the same window coordinate space, so a chart placed at `Rect::new(260, 40,
+  1200, 700)` renders at that offset and receives pointer events in window coordinates directly.
+  A zero-width/height or non-finite area produces an empty display list.
+- **Data space:** UTC epoch milliseconds (`i64`, bar open time) and prices (`f64`). Everything the
+  user creates (drawings, crosshair readouts, legends) is expressed in data space; pixel
+  coordinates are derived through a `PlotTransform`.
+- **Pane layout:** `Chart::layout()` splits the area into top-level panes (see `4.2`). Inside a
+  pane the right column is the price axis (`theme.axis_width`, default 68 px), the main plot is
+  everything left of it, and the bottom-most pane reserves the shared time axis
+  (`theme.time_axis_height`, default 24 px) across the plot columns. Adjacent panes are separated
+  by `theme.pane_gap` (6 px) drag strips. The active pane is outlined in `theme.selection`.
+- **Index space:** bar slot `i` covers the slot of width `bar_width` whose centre is
+  `index_to_x(i)`. Closed bars occupy slots `0..n-1`; an optional forming bar occupies slot `n`.
+  Fractional and out-of-range indices are valid and extrapolate linearly for drawings.
+- **Time scale formula** (`total = total bar slots`, `last = total - 1`, `R = plot_left +
+  plot_width`):
+
+  ```text
+  x(i)      = R - (right_offset + (last - i) + 0.5) * bar_width
+  x_left(i) = R - (right_offset + (last - i) + 1.0) * bar_width
+  i(x)      = last - ((R - x) / bar_width - right_offset - 0.5)
+  ```
+
+  `right_offset` is measured in bar slots: the newest bar slot ends `right_offset * bar_width`
+  pixels left of the plot's right edge (default 6 slots). For an empty series `last = -1` so the
+  mapping is still invertible. `bar_width` is clamped to `0.5..=80` px.
+- **Time extrapolation for drawings:** `PlotTransform::time_to_index` maps a UTC time with
+  `reference_index + (time - reference_time) / bar_step_ms`, where `reference_time` is the last
+  bar slot's open time and `bar_step_ms` is the spacing of the last two bar slots (60 s fallback).
+  `index_to_time` is the inverse (rounded to the nearest millisecond). This is how trendlines and
+  rays extend into the right margin or before the first bar.
+- **Data/time/pixel helpers:** `Chart::data_to_pixel`, `Chart::pixel_to_data`,
+  `Chart::transform(pane)`; `PlotTransform` exposes `index_to_x`, `x_to_index`, `time_to_index`,
+  `index_to_time`, `time_to_x`, `x_to_time`, `price_to_y`, `y_to_price`, `anchor_to_point` and
+  `point_to_anchor`.
+
+## 3. Quick start
+
+```rust
+use ochart_core::ClosedBar;
+use ochart_engine::{
+    Chart, ChartTheme, DrawingTool, InputModifiers, PlotKind, SeriesData, SeriesKind, StudyPlot,
+};
+use ochart_render::{Point, Rect, Renderer};
+
+// 1. Build a series: closed bars plus an optional forming bar (provisional last slot).
+let bars: Vec<ClosedBar> = load_bars();
+let mut chart = Chart::new(
+    Rect::new(0.0, 0.0, 1280.0, 720.0),
+    SeriesData::new("BINANCE:BTCUSDT", SeriesKind::Candles, bars.clone()),
+)
+.with_theme(ChartTheme::dark());
+chart.set_timezone("America/New_York"); // display only; stored times stay UTC
+
+// 2. Add a study plot: Overlay draws in the price plot, OwnPane gets its own sub-plot.
+let closes: Vec<f64> = bars.iter().map(ClosedBar::close).collect();
+chart.panes[0].add_study(StudyPlot::overlay(
+    "sma", "sma20", "SMA 20", PlotKind::Line, chart.theme.series[1], sma(&closes, 20),
+));
+chart.panes[0].add_study(StudyPlot::own_pane(
+    "rsi", "rsi", "RSI", PlotKind::Line, chart.theme.series[2], rsi(&closes, 14),
+));
+
+// 3. Fit the view; replace calls to reset_view() with refresh_scales() when keeping zoom/pan.
+chart.reset_view();
+
+// 4. Feed pointer/wheel events (physical pixels) and react to returned events.
+let event = chart.pointer_move(Point::new(640.0, 300.0), InputModifiers::NONE);
+if let Some(info) = chart.crosshair_info() {
+    println!("{:?} @ {:.2}", info.bar, info.price);
+}
+chart.set_drawing_tool(DrawingTool::Trendline);
+chart.pointer_down(Point::new(200.0, 420.0), InputModifiers::NONE);
+chart.pointer_down(Point::new(520.0, 260.0), InputModifiers::NONE); // trendline created + selected
+
+// 5. Emit the display list and hand it to ochart-render.
+let list = chart.build_display_list();
+let mut renderer = Renderer::new();
+let mut text = app_text_rasterizer(); // e.g. DirectWriteRasterizer bridged to TextRasterizer
+let frame = renderer.build_frame(&list, 1280, 720, chart.theme.background, &mut text);
+```
+
+### Data updates and auto-fit
+
+Auto price scales are fitted from **visible** bars (plus visible overlay study values) every time
+the chart is laid out or a transform is built, so zooming in, panning, or appending bars never
+needs a manual re-fit. `Chart::refresh_scales()` writes those fitted bounds back into each
+auto-scale pane's `price_scale.min/max` (useful for tests or for app UI that shows the range).
+Manual scales (`price_scale.auto == false`, set through `PriceScale::set_manual`, ctrl+wheel or
+`PriceScale::zoom_at`/`pan_pixels`) are never overwritten. After replacing `pane.series.bars` the
+app should call `refresh_scales()` (or simply rebuild) so stored bounds stay in sync; the rendered
+output is correct even without it because layout re-fits ephemeral scales.
+
+A forming bar (`SeriesData::forming`) is rendered as the last slot after closed bars, feeds the
+last price, the crosshair, auto-fit and time axis, and never enters `bars`. When it closes, the
+app pushes the closed bar and clears `forming`.
+
+## 4. Model reference
+
+### 4.1 Data types
+
+| Type | Key API |
+|---|---|
+| `SeriesKind` | `Candles` (default), `Ohlc`, `Line`, `Area`; `label()`, `default_volume()` (true for Candles/OHLC). |
+| `SeriesData` | `new(key, kind, bars)`, `with_color`, `with_volume`, `with_forming`; fields `key`, `kind`, `bars`, `forming`, `color: Option<Color>`, `show_volume`, `visible`; helpers `len`, `is_empty`, `total_slots`, `sample_at(index)`, `last_sample`, `last_price`, `last_time`. |
+| `BarData` | Flattened bar slot: `time`, `open`, `high`, `low`, `close`, `volume`, `forming`; `is_up()`, `nearest_ohlc(price)`. |
+| `StudyPlot` | `new(study_id, plot_id, label, placement, kind, color, values)` plus `overlay(..)` / `own_pane(..)` convenience constructors and `with_visible`. `values` aligns with closed bars by index; NaN or missing entries mean "no value". `value_at(index)` returns only finite values. |
+| `PlotPlacement` | `Overlay` (price plot, price scale) or `OwnPane` (sub-plot below the main plot grouped by `study_id`). |
+| `PlotKind` | `Line`, `Histogram` (bars from zero), `Area` (line + translucent fill), `Dots` (3x3 px markers). |
+| `PaneModel` | `new(id, title, series)`; fields `id: PaneId`, `title`, `series`, `studies`, `price_scale`, `time_scale`, `height_weight` (default 1.0); `add_study`, `remove_study(study_id) -> usize`, `own_pane_study_ids()`. |
+
+### 4.2 Panes, own-pane sub-plots and layout
+
+`Chart` owns `panes: Vec<PaneModel>`. Top-level panes stack vertically and split the available
+height (area minus time axis and splitters) proportionally to `height_weight`. A water-filling
+split pins panes below `MIN_PANE_HEIGHT` (72 px) to the minimum and redistributes the rest; when
+the area is too short for every minimum the panes split equally.
+
+Every pane is split internally like this:
+
+- `main_plot`: full pane height when the pane has no own-pane studies; 65% with one own-pane
+  study group; 55% with two or more groups (remaining height split equally).
+- An **own-pane group** is the set of visible `OwnPane` plots sharing a `study_id`, in order of
+  first appearance. Each group gets its own automatically fitted linear `PriceScale` (computed
+  from its visible values; histogram/area groups include the zero baseline) and shares the pane's
+  time scale. A study title (`study_id`) is drawn in the top-left corner of its sub-plot and its
+  price axis column gets the same tick treatment as the main scale (up to 4 ticks). Hiding every
+  own-pane plot of a study releases its sub-pane immediately and the main plot regains the
+  height (`PaneModel::own_pane_study_ids` lists only visible own-pane plots).
+- `price_axis` is the right column (`area.right - axis_width .. area.right`) of the main plot.
+- `time_axis` is only attached to the bottom-most pane; it spans the plot columns.
+
+`Chart::layout()` returns a `ChartLayout`:
+
+```rust
+pub struct ChartLayout {
+    pub area: Rect,
+    pub plots: Vec<PaneLayout>,   // one per pane, in order
+    pub time_axis: Rect,          // bottom strip (plot width x 24 px)
+    pub splitters: Vec<Rect>,     // panes - 1 drag strips
+}
+pub struct PaneLayout {
+    pub pane_index: usize,
+    pub pane_id: PaneId,
+    pub bounds: Rect,               // full pane incl. axis column
+    pub main_plot: Rect,            // excludes axis column and sub-plots
+    pub price_axis: Rect,           // main plot's axis column
+    pub sub_plots: Vec<StudyPaneLayout>, // { study_id, rect, scale }
+    pub time_axis: Option<Rect>,
+}
+```
+
+Helpers: `ChartLayout::pane_at(pixel)`, `main_plot_at(pixel)`, `plot_rect(index)`,
+`splitter_at(pixel, tolerance)`, `in_plot_region(index, pixel)`. `Chart` mirrors the common ones
+as `pane_at`, `splitter_at(pixel)` (3 px tolerance), `plot_rect`.
+
+### 4.3 Time-scale synchronization
+
+When `chart.sync_time` is true (default), wheel zoom, keyboard zoom, pan, `fit_time_all` and
+splitter-independent time operations apply to every pane, and `with_panes` / `add_pane` copy the
+primary pane's `TimeScale` into the others. Setting `sync_time = false` lets the active pane pan
+and zoom independently (wheel over a pane zooms that pane). Time scales are plain values copied
+between panes, not shared handles; mutating `pane.time_scale` directly is always allowed.
+
+## 5. Scales, ticks and timezones
+
+### 5.1 `PriceScale`
+
+Fields: `auto` (default true), `min`, `max`, `log` (default false), `padding` (default 0.08, the
+fraction of the data range added on each side; clamped to `0..=0.5` when fitting).
+
+- `PriceScale::new()`: auto, linear, `0.0..=1.0` placeholder until fitted.
+- `PriceScale::manual(min, max) -> Option<Self>`: manual linear scale if finite and `max > min`.
+- `set_manual(min, max) -> bool`: validates, sets `auto = false`; failure leaves the scale intact.
+- `enable_auto()`: re-enables auto-fitting from visible data.
+- `auto_fit(low, high)`: orders bounds, widens flat ranges, applies padding (in log space when
+  `log` is set). Non-finite bounds reset to `0.0..=1.0`. With `log = true`, a low ≤ 0 is clamped
+  to `high * 1e-3`; a range with `high <= 0` falls back to `0.01..=1.0`.
+- `sanitized() -> (f64, f64)`: finite bounds with `max > min` (degenerate bounds are widened).
+- `price_to_y(price, top, height) -> f32` / `y_to_price(y, top, height) -> f64`: higher prices map
+  to smaller y; prices outside the range extrapolate beyond the plot. Non-finite prices map to
+  the vertical midpoint. On a log scale non-positive prices map to the bottom edge (linear
+  fallback whenever the effective bounds are not positive). Non-finite `top` is treated as 0;
+  `height <= 0` returns `top` from `price_to_y` and the midpoint price from `y_to_price`.
+- `zoom_at(anchor_y, factor, top, height) -> bool`: zooms around the price under `anchor_y`
+  (`factor > 1` zooms in), and switches to manual mode. Works in log space for log scales.
+- `pan_pixels(delta_y, top, height) -> bool`: drags the content by `delta_y` px (positive = down)
+  and switches to manual; correct for log scales because it converts through `y_to_price`.
+- `decimals_hint() -> u32`: `ochart_core::format::decimals_for_range(min, max)`.
+
+Auto-fit range: visible bars (`TimeScale::data_range`) use `low/high` of each sample (forming
+included); visible, finite `Overlay` study values extend the range. If no bar is visible (panned
+past the data) the last bar's range is used; with no data the scale is left at its placeholder
+range. Overlay values can therefore expand the scale; own-pane values never affect the main
+scale.
+
+### 5.2 `TimeScale`
+
+Fields: `bar_width` (default 8 px, used clamped to `0.5..=80`), `right_offset` (default 6 slots,
+used finite).
+
+- `new()`, `with_bar_width(w)`, `safe_bar_width()`, `safe_right_offset()`, `visible_bars(w)`.
+- `index_to_x(index, plot_left, plot_width, total_bars)`, `x_to_index(x, ..)`, `bar_left(i, ..)`.
+- `visible_index_range(plot_width, total) -> (f32, f32)` (fractional indices at the plot edges)
+  and `data_range(plot_width, total) -> Option<(usize, usize)>` (inclusive integer range of bar
+  slots that intersect the plot, clamped to the series).
+- `zoom_at(anchor_x, factor, plot_left, plot_width, total_bars) -> bool`: zooms around the bar
+  under the cursor so the anchored index stays under `anchor_x` (unless clamped); returns false
+  at the bar-width limits or for invalid input.
+- `pan_pixels(delta_x, plot_width, total)` (drag right = older bars), `pan_bars(delta_bars, ..)`
+  (positive = newer bars), `set_right_offset(offset, ..)`.
+- **Right-offset bounds** (`offset_bounds`): when the series fills or overflows the plot the
+  lower bound puts the oldest bar at the plot's left edge (`right_offset = visible - total`);
+  when every bar fits with room to spare the oldest bar can be dragged to the right edge
+  (`right_offset = -(total - 1)`). The upper bound pushes the newest bar to the left edge
+  (`right_offset = visible - 1`). `fit_all(plot_width, total)` fits all bars to the width (clamped
+  to the bar-width limits) and restores the default right margin.
+- `TimeScale::data_range` returns `None` when no bar intersects the plot.
+
+### 5.3 Ticks
+
+`ochart-engine::ticks` exposes:
+
+- `nice_step(raw) -> f64`: rounds up to `1`, `2`, `2.5` or `5` times a power of ten (non-positive
+  or non-finite input returns `1.0`).
+- `price_ticks(scale, top, height, max_ticks) -> Vec<PriceTick>` with `price`, `label` and `y`.
+  Linear scales use nice steps with target count `max_ticks` (clamped to `2..=16`). If the
+  coarse step would produce fewer than two ticks in range (common for tight ranges straddling
+  zero) the density is doubled. Labels use `decimals_for_step(step)` (`"2.5"` has one decimal,
+  `"100"` none) and grouped thousands. Log scales prefer `1/2/5` multiples per decade when
+  between 2 and `max_ticks` fit (label decimals derived from the power of ten), otherwise fall
+  back to linear nice steps positioned through the log mapping. The renderer asks for
+  `floor(height / 28)` ticks clamped to `2..=10` (own-pane sub-plots use at most 4).
+- `time_ticks(time, series, plot_left, plot_width, tz, max_ticks) -> Vec<TimeTick>` with `index`,
+  `time` (UTC ms), `x` and `label`. The granularity is the smallest of
+  `Second(1,5,15,30)`, `Minute(1,5,15,30)`, `Hour(1,2,4,6,12)`, `Day`, `Week`, `Month(1,3)`,
+  `Year(1,2,5,10)` whose nominal duration is at least `max(bar_step, 48 px / bar_width * bar_step)`.
+  Ticks do not require a bar to open exactly on a local boundary. Each local wall-clock reading
+  is mapped to a bucket ordinal (`TimeGranularity::bucket_index`: calendar day/week/month/year
+  or clock second/minute/hour in `tz`), and a tick is emitted on the first visible bar whose
+  local time enters a new bucket compared with the previous bar (or one bar interval earlier for
+  the first slot). This works for any display timezone offset, including half-hour offsets and
+  DST shifts, and for bars opened at 00:00 UTC viewed in New York: daily bars get local-date
+  labels, weekly buckets tick on the first bar whose local open is Monday, hourly bars in Tokyo
+  or Kolkata tick on the bars entering each 6-hour local bucket, and intraday data with gaps
+  across local days labels the first tick of the new day with a date prefix
+  (`Mar 10 09:30`), replacing an adjacent last tick when needed. Labels: `HH:MM:SS` for seconds,
+  `HH:MM` for minutes/hours, `%b %d` for days/weeks, `%b` (or `%b %Y` when the visible span is at
+  least 300 days) for months and `%Y` for years. Ticks closer than 36 px to the previous tick
+  are skipped as a safety net. `TimeGranularity` is public and unit tested directly (including
+  `is_boundary`, which guards invalid hand-built months).
+
+### 5.4 Civil time and bundled timezones (`ochart-core::civil`)
+
+All timestamps stored anywhere remain UTC epoch milliseconds. Timezones are view-only and never
+mutate data.
+
+- Calendar math: `days_from_civil(year, month, day) -> i64`, `civil_from_days(days) -> (i64, u32,
+  u32)` (Howard Hinnant's proleptic Gregorian algorithm, valid across eras), `is_leap_year`,
+  `days_in_month`, `Weekday` (`Monday..=`Sunday`, `short_name`, `long_name`, `from_days`),
+  `weekday_from_days`, `utc_parts(utc_ms) -> DateTime`, `DateTime` fields (`year`, `month`,
+  `day`, `hour`, `minute`, `second`, `millisecond`, `weekday`).
+- Pattern formatting: `DateTime::format(pattern)` / `format_datetime(&parts, pattern)` support
+  `%Y %y %m %d %H %M %S %f %a %A %b %B %%`; `%z`, `%:z` and `%Z` expand to nothing without zone
+  context. `TimeZone::format(utc_ms, pattern)` adds those tokens.
+- `TimeZone`: `from_tzif(bytes)` parses TZif v1 (32-bit) and v2+ (64-bit second block) files with
+  strict bounds checks, a binary search over transitions, the RFC 8536 initial-type rule, and a
+  POSIX TZ footer parser/evaluator (`STDoffset[DST[offset],start[/time],end[/time]]`, `Mm.w.d`,
+  `Jn`, `n` rules) for instants after the last explicit transition. Leap-second records are
+  skipped (POSIX timestamps). An unparseable footer is ignored. `TimeZoneError` covers short
+  data, bad magic, unsupported versions, invalid layout/type indices and bad abbreviations.
+- `TimeZone::offset_at(utc_ms) -> i32` (seconds east of UTC), `abbreviation_at(utc_ms) -> &str`,
+  `local_parts(utc_ms) -> DateTime`, `format(utc_ms, pattern)`.
+- Bundled zones (public-domain IANA tzdata 2026f, compiled with upstream `zic -b fat`; see
+  `crates/ochart-core/tzdata/README.md` for provenance and SHA-256 digests):
+  `UTC`, `America/New_York`, `America/Chicago`, `America/Los_Angeles`, `Europe/London`,
+  `Europe/Berlin`, `Asia/Tokyo`, `Asia/Shanghai`, `Asia/Kolkata`, `Australia/Sydney`.
+  `TimeZone::bundled(name) -> Option<&'static TimeZone>` parses lazily once per process via
+  `OnceLock`; `TimeZone::available()` lists the names; `TimeZone::utc()` is always available.
+  `Chart::set_timezone` only accepts bundled names and `Chart::resolved_timezone` falls back to
+  UTC for an unknown `chart.timezone` string.
+
+### 5.5 Numeric formatting (`ochart-core::format`)
+
+- `format_price(value, decimals)`: fixed decimals, comma grouping, half-to-even rounding, no
+  negative zero, em dash `—` for non-finite values.
+- `decimals_for_range(low, high)`: range `|high - low|` ≥ 100 → 2, ≥ 10 → 3, ≥ 1 → 4,
+  ≥ 0.1 → 5, ≥ 0.01 → 6, ≥ 0.001 → 7, positive smaller → 8; reversed bounds are ordered
+  automatically, and a zero or non-finite range falls back to 2.
+- `decimals_for_step(step)`: minimal decimals that print the step exactly (up to 10).
+- `format_volume(value)`: two decimals with `K/M/B/T` suffix at 1e3/1e6/1e9/1e12.
+- `format_time_short(utc_ms, tz)` (`HH:MM`), `format_time_long(utc_ms, tz)` (`YYYY-MM-DD
+  HH:MM`), `format_date(utc_ms, tz)` (`YYYY-MM-DD`).
+
+## 6. Rendering and the display list
+
+`Chart::build_display_list(&self) -> DisplayList` is pure and deterministic: the same chart state
+produces the same item list, byte for byte. The engine never measures text; labels are aligned
+with `TextAlign::Right/Center` inside fixed-width boxes and approximate widths are used only for
+tag backgrounds and drawing hit-test boxes (`0.72 * font_px` per character). Text styles use
+family `"Segoe UI"` with `theme.axis_font_px` (11 px) or the drawing's font size.
+
+Paint order:
+
+1. Chart background over `area`; time-axis background.
+2. For each pane: axis-column background, main plot background, vertical time grid
+   (`theme.grid_minor`, skipped when equal to the plot background as in HC themes), horizontal
+   price grid (`theme.grid_major`, 1 px snapped to half-pixel coordinates).
+3. Clipped to the main plot: volume histogram, price series, overlay studies, last-price dashed
+   line.
+4. Price axis labels for the ticks (skipping labels within 13 px of the last-price tag), the
+   last-price tag (`theme.bullish/bearish/neutral` fill with matching label colours), the axis
+   rule, own-pane sub-plots (background, horizontal grid, plots, study title, up-to-4 axis
+   labels, axis rule) and the pane separator.
+5. Time axis: top rule, divider, tick marks and centered labels (`HH:MM` etc. formatted in the
+   display timezone). Ticks come from the bottom-most pane that has bars, so an empty bottom pane
+   does not blank the shared axis while upper panes show data. Labels within 24 px of a plot edge
+   keep only their tick mark so centered text never overlaps its neighbour.
+6. Drawings of the primary pane (bodies clipped to the main plot) and the selected drawing's
+   8x8 handles (drawn unclipped when within 8 px of the plot), then the pending creation preview
+   on top of existing drawings.
+7. Crosshair: 4-3 dashed vertical/horizontal lines snapped to the bar centre and price, a price
+   tag on the pane's axis column and a time tag (`YYYY-MM-DD HH:MM` for intraday bars,
+   `YYYY-MM-DD` otherwise) on the shared time axis.
+8. Pane splitter grips (24x4 rounded) and the active pane outline (`theme.selection`, 1 px inset
+   rect).
+
+Series rendering rules (design tokens in `docs/design/tokens.md`):
+
+| Kind | Rendering |
+|---|---|
+| `Candles` | Body width `0.7 * bar_width` (≥ 1 px). Up (close > open): hollow body (`pane_background` fill) with 1 px border, wick in `bullish`. Down: solid `bearish` body + border, `bearish` wick. Doji (close == open): neutral wick + 1 px horizontal tick. High-contrast themes use 2 px candle strokes. |
+| `Ohlc` | Vertical high-low bar with left open tick and right close tick (length `0.3 * bar_width` clamped to `1.5..=6` px), bullish/bearish/neutral colour. |
+| `Line` | Polyline through closes (and forming close) in `series.color` or `theme.series[0]`, width `theme.stroke_width` (1.5 px, 2 px HC). |
+| `Area` | Same line plus a polygon filled down to the plot bottom with the line colour at alpha `0x30`. |
+| Volume | When `show_volume` (default for Candles/OHLC): columns in the bottom 20% of the main plot, width `0.7 * bar_width`, scaled to the largest visible volume, `theme.volume_up` / `theme.volume_down` (`close >= open`). |
+| `Line` plot | Polyline segments split at non-finite values; single visible points draw a 3x3 marker. |
+| `Histogram` plot | Columns from the zero line (if zero is off-scale the renderer clips). |
+| `Area` plot | Line plus translucent fill to the zero line clamped into the plot for own-pane plots, or to the plot bottom for overlays. |
+| `Dots` plot | 3x3 px squares at finite values. |
+
+Rendering is culled to the visible index range padded by one bar on each side, so the emitted item
+count depends on the visible range rather than the series length. Non-finite coordinates and
+degenerate rectangles are never emitted; the interpreter and rasterizer tolerate any remaining
+degenerate geometry. Colours, metrics and styles come from `ChartTheme` (`dark()`, `light()`,
+`high_contrast_dark()`, `high_contrast_light()`, `ThemeKind`), which mirrors the design tokens:
+canvas/pane/axis backgrounds, borders, grid major/minor, axis/text colours, bullish/bearish/
+neutral, last-price label colours, wick colours, volume colours, crosshair and label colours,
+selection, handle fill, measure fill, drawing default, alert colours and an 8-slot study palette
+(`series_color(slot)` wraps). Typography/metrics: `axis_font_px` 11, `label_font_px` 12, fixed
+`axis_width` 68, `time_axis_height` 24, `pane_gap` 6, `stroke_width` 1.5 (2.0 HC),
+`candle_stroke_width` 1.0 (2.0 HC), `grid_width` 1.0, `crosshair_width` 1.0.
+
+## 7. Interaction and `Chart` state
+
+`Chart` public fields: `panes`, `active_pane`, `area`, `theme`, `drawings`, `selection`
+(`Option<DrawingId>`), `drawing_tool`, `magnet`, `timezone`, `sync_time`. Input methods return
+`Option<ChartEvent>`:
+
+| Event | When |
+|---|---|
+| `ActivePaneChanged(usize)` | A pointer press activated another pane. |
+| `DrawingCreated(DrawingId)` | The active drawing tool completed a new drawing (already selected). |
+| `DrawingSelected(Option<DrawingId>)` | Selection changed (clicking a drawing, clicking empty space, hiding the selected drawing). |
+| `DrawingModified(DrawingId)` | A drawing moved/resized during pointer moves, and on pointer-up when the drag changed it. |
+| `ViewChanged` | Drag pan, splitter drag, wheel zoom or ctrl+wheel price zoom changed the view. |
+
+### 7.1 Pointer and wheel state machine
+
+- `pointer_move(pixel, modifiers)`: while dragging, applies the drag (pan, splitter, move or
+  resize a drawing). While a two-click tool has a pending start, updates the preview anchor
+  (Shift constrains trendline/ray to 45°). Otherwise updates the hover crosshair.
+- `pointer_down(pixel, modifiers)`:
+  1. Splitter hit (3 px tolerance) starts a splitter drag.
+  2. Otherwise the pane under the pixel becomes active (`ActivePaneChanged` if it changed).
+  3. Drawing tools act only inside the primary pane's main plot. One-click tools
+     (`HorizontalLine`, `VerticalLine`, `Text`) create immediately and return
+     `DrawingCreated`. Two-click tools (`Trendline`, `Ray`, `Rectangle`, `Fibonacci`,
+     `Measure`): the first click arms a pending preview; the next click with the same tool
+     completes the drawing (Shift constrains trendline/ray angles); clicking with a different
+     tool restarts the preview. The tool stays active after creating a drawing so several can
+     be drawn; switch to `Select` explicitly (or let the app do so on `DrawingCreated`).
+  4. `Select`: first checks the selected drawing's anchor handles (radius 7 px), then hit-tests
+     drawings from front to back (handle radius 7 px, body tolerance 6 px). A hit selects the
+     drawing and starts a resize (handle) or move (body) drag. A miss clears the selection and
+     starts a pan drag when the pixel is in the main plot or an own-pane sub-plot.
+- `pointer_up(pixel, modifiers)`: ends the drag, returns `DrawingModified` if a drawing actually
+  moved/resized, and refreshes the hover crosshair at the release pixel.
+- `pointer_leave()`: clears the crosshair; active drags and pending previews survive so pointer
+  capture outside the widget keeps working. `cancel_pending()` discards a pending two-click
+  preview (Escape); `cancel_interaction()` also cancels drags and the crosshair.
+- `wheel(pixel, delta_y, modifiers)`: `factor = 1.1^(clamp(delta_y / 100, -5, 5))`. Without Ctrl
+  the time scale zooms around the cursor x (clamped to the pane's plot) on the pane under the
+  cursor, and on every pane when `sync_time` is set; the bar under the cursor stays under it.
+  With Ctrl the price axis of the pane under the cursor zooms around the cursor y (inside the
+  plot) and switches to a manual scale.
+- Drag pan (`Select` on empty plot space) and `pan_by_pixels`: positive delta_x (drag right)
+  moves the content right and reveals older bars. `pan_by_bars(delta)`: positive moves forward
+  to newer bars. `zoom_by(factor)` zooms around the active pane's plot centre; `zoom_in` /
+  `zoom_out` are 1.25 / 0.8 helpers for keyboard shortcuts.
+- `fit_time_all()` fits all bars in every pane (copying the primary scale when `sync_time`);
+  `reset_view()` also re-enables auto price scales and refreshes them.
+- **Splitter drag:** `drag_splitter` converts the vertical pixel delta into new height weights
+  for the two adjacent panes, keeping the lower pane at least `min(72 px, half the combined
+  height)` and preserving the sum of their weights.
+
+**Undo pattern for drawings:** call `let before = chart.snapshot_drawings();` before an
+interaction, pass the returned `ChartEvent`s to the app, and push `(before, chart.snapshot_drawings())`
+onto the undo stack when `DrawingCreated` / `DrawingModified` / `DrawingSelected` reports a
+change. Undo/redo calls `chart.restore_drawings(snapshot)`; ids are preserved and the id
+allocator advances past the highest restored id, so new drawings never collide with redo
+snapshots. `delete_drawing` returns the removed `Drawing` as a convenience.
+
+### 7.2 Crosshair and legends
+
+- The crosshair is active while the pointer is inside a pane's **main plot**. X snaps to the
+  nearest bar slot; when `magnet` is on and a bar exists, the price snaps to the nearest of its
+  open/high/low/close (otherwise the price at the cursor y).
+- `Chart::crosshair_info() -> Option<CrosshairInfo>` returns `pane`, `bar_index`, `time` (bar
+  time, or the time at the cursor x when no bar is under it), `price`, `bar: Option<BarData>`
+  and `snapped_to_ohlc`.
+- `Chart::legend_info(pane_index) -> Option<LegendInfo>` returns the pane title/key, the hovered
+  bar when the crosshair is over that pane or the last bar otherwise, `change = close - open`,
+  `change_percent` and every visible study plot with its value at that bar index
+  (`LegendPlot`: study/plot ids, label, value, colour, placement, kind).
+
+## 8. Drawing tools
+
+`DrawingTool`: `Select`, `Trendline`, `Ray`, `HorizontalLine`, `VerticalLine`, `Rectangle`,
+`Fibonacci`, `Text`, `Measure` (`ALL`, `DRAWING_TOOLS`, `is_drawing`, `requires_two_clicks`,
+`is_one_click`, `anchor_count`, `label`).
+
+| Tool | Clicks | Anchors | Geometry and hit testing |
+|---|---|---|---|
+| `Trendline` | 2 | 2 | Segment between anchors; body within 6 px. Shift snaps the angle to 45° increments around the other anchor while creating/resizing. |
+| `Ray` | 2 | 2 | Starts at anchor 0, passes through anchor 1 and extends past the plot (`ray_endpoint`); same Shift constraint. |
+| `HorizontalLine` | 1 | 1 | Full-width line at the anchor price (hit within 6 px vertically and across the plot). Resizing changes only the price. |
+| `VerticalLine` | 1 | 1 | Full-height line at the anchor time. Resizing changes only the time. |
+| `Rectangle` | 2 | 2 | Opposite corners; filled with `style.fill_alpha`, bordered; hit inside or within tolerance of the edges. |
+| `Fibonacci` | 2 | 2 | Retracement box between the anchors. Levels `0, 0.236, 0.382, 0.5, 0.618, 0.786, 1` (`FIBONACCI_LEVELS`) at `start + (end - start) * level`; horizontal lines across the anchor x-range (0.5 emphasised), labels `"<level> <price>"` right-aligned inside the box. Body hit inside the box or near the diagonal. `fibonacci_levels`, `fibonacci_price`, `fibonacci_level_price`, `fibonacci_prices`, `fibonacci_level_label`. |
+| `Text` | 1 | 1 | Top-left anchored label. `text_bounds` estimates `(0.72 * font_px * max_chars + 10, font_px * 1.35 * lines + 6)`; empty text renders a muted `"(text)"` placeholder. `set_drawing_text` updates the content. |
+| `Measure` | 2 | 2 | Box between anchors filled with `theme.measure_fill` plus a label with price delta, percent change, bar count and duration (`MeasureStats`, `measure_stats(drawing, bar_step_ms)` or `PlotTransform::measure_stats`). Rising moves use `theme.bullish`, falling moves `theme.bearish`. |
+
+Shared drawing behaviour:
+
+- `Drawing` fields: `id`, `tool`, `anchors: Vec<DataAnchor>`, `style: DrawingStyle`,
+  `text: Option<String>`, `locked`, `visible`. `Drawing::is_valid()` requires the tool's anchor
+  count and finite prices. `DrawingStyle`: `color: Option<Color>` (None = theme drawing/text
+  colour), `width` (`0.5..=8.0`, default 1.5; HC forces at least 2), `fill_alpha` (default 46),
+  `font_size_px` (`8..=48`, default 12) and builder methods.
+- `DataAnchor { time, price }` is always in data space; drawings never store pixels. Moving and
+  resizing go through the transform, so drawings survive pan, zoom, scale changes, window
+  resizes and log scales. `translate_drawing` converts each anchor through the pixel delta so a
+  vertical drag on a log scale scales prices correctly.
+- `PlotTransform` is the geometry context: `plot`, `time`, `price`, `total_bars`,
+  `reference_time`, `bar_step_ms`.
+- Hit testing (`hit_test`): hidden or locked drawings return `None`; handles are checked first
+  (radius `max(7 px, tolerance)`), then the body with `tolerance`. `hit_handle` returns the
+  nearest handle within a radius. The chart checks the selected drawing's handles before
+  front-to-back body testing so overlapping drawings remain editable.
+- Editing helpers: `resize_drawing_handle(drawing, tf, handle, pixel, constrain_angle)`,
+  `handle_positions`, `snap_anchor(series, tf, pixel, magnet)` (nearest bar time + nearest OHLC
+  when magnet is on; free conversion otherwise), `constrain_angle(origin, target, 45.0)`.
+- Selection rendering: the selected drawing's stroke (or rectangle/fib outline) uses
+  `theme.selection`, and 8x8 handles (fill `theme.handle_fill`, border `theme.selection`) are
+  drawn at its anchors when it is visible and unlocked. Unselected locked drawings render with
+  their own colour. A drawing that is locked while still selected keeps its selection colour
+  but loses its handles; locking keeps the selection, and locked drawings cannot be hit-tested
+  or modified. Hiding the selected drawing clears the selection. Hidden drawings are skipped
+  entirely.
+- `Chart` drawing API: `create_drawing(tool, anchors) -> Option<DrawingId>`,
+  `add_drawing(Drawing) -> Option<DrawingId>` (validates, assigns a fresh id),
+  `restore_drawings(Vec<Drawing>)`, `snapshot_drawings() -> Vec<Drawing>`, `delete_drawing(id)
+  -> Option<Drawing>`, `duplicate_drawing(id) -> Option<DrawingId>` (fresh id, unlocked, anchors
+  shifted one bar later, placed on top and selected), `set_drawing_locked`,
+  `set_drawing_visible` (hiding the selected drawing clears the selection),
+  `set_drawing_anchors`, `set_drawing_style`, `set_drawing_text`, `bring_to_front`,
+  `send_to_back`, `raise_drawing`, `lower_drawing`, `nudge_drawing(id, dx, dy)` (keyboard
+  arrows), `select_drawing(Option<DrawingId>)`, `drawing(id)`, `drawing_index(id)`,
+  `selected_drawing()`. Z-order is vector order: later entries draw on top and win hit tests.
+- **Scope:** drawings belong to the primary pane's main plot (pane index 0). Multi-pane
+  layouts currently show the shared drawing set on pane 0 only; per-pane drawing sets are an
+  app-level concern (separate `Chart` instances or future engine field).
+
+## 9. Replay (`ochart-replay`)
+
+`ochart-replay` is independent of the engine and depends only on `ochart-core`.
+
+- `ReplayView<'a>`: read-only window over closed bars exposing **only** `bars[..revealed]`.
+  `len()`, `is_empty()`, `bars() -> &[ClosedBar]`, `iter()`, `get(index)` (None past the
+  cursor), `first()`, `last()` (the cursor bar, treated as closed), `total()` (series length for
+  progress display), `remaining()`, `at_end()`, `cursor_time()`; implements `IntoIterator` for
+  both values and references. No method can reach a bar after the cursor, and forming bars are
+  not represented at all, so studies/alerts written against the view cannot look ahead.
+- `Speed`: `X1, X2, X5, X10, X50` (default `X1`) with `multiplier()` (1/2/5/10/50), `label()`
+  (`"1x"`..`"50x"`), `Display`, `ALL`, `next()`/`previous()` (saturating).
+- `ReplayCursor`: `revealed`, `total`, `playing`, `speed`, `buffering` (public fields, `Default`)
+  plus `cursor_index()`, `at_end()`, `progress()` and `view(&bars)`.
+- `ReplayScheduler`: pure state machine; every mutating call takes the caller's monotonic clock
+  reading in milliseconds (`u64`) and no clock/thread/timer calls are made internally.
+  - `new(total)` (1 bar per second at 1x, all bars available), `with_timing(total,
+    base_interval_ms)` (intervals below 1 ms clamp to 1 ms), `with_availability(total,
+    available, base_interval_ms)`.
+  - `play(now)` anchors a timing segment at the current cursor. Calling `play` while already
+    playing is a true no-op: it returns immediately without touching `playing`, `buffering`, the
+    cursor or the anchor (so a later `advance` still counts bars from the original anchor).
+    Calling `play` at the end is a no-op and leaves the scheduler paused. If the cursor has
+    caught up with `available < total`, playback starts in `buffering` state.
+  - `advance(now) -> usize` computes
+    `target = anchor_revealed + floor((now - anchor_ms) * speed / base_interval_ms)` capped at
+    `min(available, total)` and returns the number of newly revealed bars. The anchor is kept
+    while the target is below the cap, so timing is independent of how often the app ticks:
+    stall/sleep catch-up reveals exactly the due bars once, repeated calls for the same instant
+    are idempotent, and a backwards clock reading is ignored. When capped by `available` the
+    scheduler sets `buffering = true` (keeping `playing = true`) and re-anchors at `now` so
+    later-arriving data resumes at the normal rate instead of bursting; when the cursor reaches
+    `total` it clears `playing` and `buffering` (auto-pause at end).
+  - `pause()` stops immediately (subsequent `advance` calls return 0). `toggle(now)` switches.
+    `set_speed(speed, now)` first reveals anything due under the old speed up to `now`, then
+    anchors the new speed at `now`.
+  - `step(now)` reveals at most one bar regardless of play state (returns `bool`) and
+    re-anchors the timer at `now`. `seek(revealed, now)` jumps (clamped to available/total): while
+    playing, reaching or passing the loaded edge (`revealed >= available < total`) sets
+    `buffering` immediately, before the next timing interval elapses, and seeking back below
+    `available` clears it; while paused, `buffering` stays false until `play` is called.
+    `reset()` returns to zero revealed and paused. `set_available(available, now)` updates the
+    loaded count. `set_total(total, now)` updates the series length: if the series was fully
+    loaded before the update (`available == total`), `available` mirrors the new `total`
+    (appended bars are treated as loaded); if only part was available, `available` is kept and
+    clamped to the new `total`. Both re-anchor at `now`.
+  - Accessors: `revealed()`, `total()`, `available()`, `playing()`, `buffering()`, `speed()`,
+    `base_interval_ms()`, `cursor()`, `view(&bars)`.
+
+### App integration sketch
+
+```rust
+use ochart_replay::{ReplayScheduler, Speed};
+
+// Starting replay at bar 500 of a loaded series:
+let mut scheduler = ReplayScheduler::with_timing(series_len, 1_000);
+scheduler.set_available(loaded_len, now_ms);
+scheduler.seek(500, now_ms);
+scheduler.set_speed(Speed::X5, now_ms);
+scheduler.play(now_ms);
+
+// On a timer tick (the timer only wakes the app; it never drives the count):
+let revealed_before = scheduler.revealed();
+let delta = scheduler.advance(now_ms);
+if delta > 0 {
+    // Rebuild the chart with bars[..scheduler.revealed()] (cursor bar is closed).
+    let view = scheduler.view(&all_closed_bars);
+    chart.panes[0].series.bars = view.bars().to_vec();
+    chart.panes[0].series.forming = None; // forming/live updates stay buffered elsewhere
+    chart.refresh_scales();
+}
+let cursor = scheduler.cursor(); // { revealed, total, playing, speed, buffering }
+```
+
+Studies and alerts should be computed from `view.bars()` and rebuilt/cached by revealed count;
+forming or live feed updates never enter the replay view. The scheduler reports `buffering` when
+the cursor catches up with not-yet-loaded history so the app can show a buffering indicator and
+call `set_available` as pages arrive.
+
+## 10. Golden snapshots
+
+Ten CPU snapshots live under `crates/ochart-engine/tests/goldens/*.png` (600x380, RGBA). They are
+rendered through `ochart_render::Renderer` and the CPU reference rasterizer using a deterministic
+test-only bitmap `TextRasterizer` (3x5 glyphs at 2x scale, so glyph shapes differ from DirectWrite
+in production). Each image is compared pixel-for-pixel with the committed PNG (stored-deflate
+PNG encoder from `ochart-render`, so each file is ~912 KB).
+
+| File | What it shows |
+|---|---|
+| `candles_dark.png` | 80 one-minute candles, volume histogram, SMA 5 overlay, last-price line + tag, dark theme, UTC axis. |
+| `candles_light.png` | Same data in the light theme with `America/New_York` display timezone: axis labels shift to 09:45–10:45 local (view-only). |
+| `high_contrast_dark.png` | High-contrast dark palette: 2 px candle strokes, no vertical grid lines, bright direction colours and labels. |
+| `series_types.png` | Three stacked panes (equal weights, two splitters): OHLC + volume, Line (series[1]), Area (series[2]) with the shared time axis on the bottom pane. |
+| `studies_overlay_own_pane.png` | Candles + SMA overlay + two own-pane groups (RSI with two line plots, MACD histogram), showing sub-plot titles, own scales and tick labels. |
+| `drawings_all_tools.png` | All eight drawing tools in one view: trendline, ray, horizontal line, vertical line, rectangle, selected Fibonacci (handles + seven labelled levels), text label and measure box with statistics label. |
+| `drawing_edit_state.png` | Zoomed-in edit state (12 px bars): selected trendline with handles, measure box with stats, text label and a pending Fibonacci creation preview. |
+| `crosshair.png` | Magnet crosshair snapped to bar 42: 4-3 dashed lines, price tag `107.420` and time tag `2026-03-02 15:12`. |
+| `own_pane_oscillators.png` | Light theme Line series with a Dots overlay plus RSI and MACD own-pane groups; exercises `Dots`, `Histogram` and line plots. |
+| `empty_chart.png` | Empty candle series: background, axis columns, rules and active-pane outline only, proving empty-state safety. |
+
+Additional tests (`themes_are_distinct_and_rendering_is_deterministic`,
+`zoom_levels_and_dpi_scaled_areas_render`) verify all four themes produce distinct deterministic
+frames, the background fill is the first display item, and zoom levels (1 px, 24 px bars) and a
+2x-DPI 1200x760 canvas render safely.
+
+Regenerate after an intentional visual change (then inspect every PNG before committing):
+
+```powershell
+$env:UPDATE_GOLDENS = "1"; cargo test -p ochart-engine --test goldens
+Remove-Item Env:UPDATE_GOLDENS
+cargo test -p ochart-engine --test goldens
+```
+
+## 11. Benchmarks
+
+The engine test suite includes ignored release benchmarks in `crates/ochart-engine/tests/perf.rs`:
+
+```powershell
+cargo test -p ochart-engine --release --test perf -- --ignored --nocapture
+```
+
+Recorded 2026-12-26 on the development machine (AMD Ryzen 5 2600, 6 cores / 12 threads, Windows 10
+Pro 19045, rustc 1.100.1, release profile, 1920x1080, debug-free deterministic dataset, 100,000
+one-minute candles + 3 overlay line studies, 8% auto padding):
+
+| Workload | Display items | p50 | p95 | p99 | max |
+|---|---:|---:|---:|---:|---:|
+| `build_display_list` 100k bars, single pane, 3 overlays (40 runs) | 1,012 | 0.212 ms | 0.401 ms | 0.492 ms | 0.492 ms |
+| `build_display_list` 4 panes x 10k bars, 1 overlay each (40 runs) | 2,582 | 0.296 ms | 0.381 ms | 0.646 ms | 0.646 ms |
+| `build_display_list` 100k bars at maximum zoom-out (0.5 px bars, 20 runs) | 11,433 | 2.008 ms | 2.972 ms | 4.507 ms | 4.507 ms |
+| `Renderer::build_frame` on the 1,012-item list, CPU-only, mock text rasterizer (12 runs) | 35 batches | 1.218 ms | 1.652 ms | 2.335 ms | 2.335 ms |
+| CPU reference `rasterize` of that frame at 1920x1080 (8 runs) | — | 793.072 ms | 841.414 ms | 841.414 ms | 841.414 ms |
+
+The reference rasterizer is a correctness oracle, not a performance path; the GPU backend is
+measured in the app/renderer workstream. Display-list build stays well inside the 16.7 ms frame
+budget for 100k bars because items are emitted only for the visible index range (about 230 bars at
+8 px/bar on a 1920 px canvas) plus overlays and axes.
+
+## 12. Test inventory and known gaps
+
+Unit tests (all in-crate, deterministic, no network or OS services):
+
+- `ochart-core`: 32 unit tests - 13 pre-existing bar/series/timeframe tests, 13 civil-time
+  tests (calendar round-trips across eras, leap years, weekdays, negative epoch milliseconds,
+  pattern tokens, exact New York/London/Berlin/Sydney DST transitions, Asian offsets, all bundled
+  zones parse, malformed TZif errors, a synthetic 32-bit TZif v1 fixture, far-future POSIX footer
+  rules at year 2400, extreme instants) and 6 format tests; 2 doctests.
+- `ochart-replay`: 19 tests including 10,000-bar determinism across all five speeds, two tick
+  granularities and repeated runs (each bar revealed exactly once, identical checkpoints), stalls,
+  pause/resume, auto-pause, buffering/availability/extension, seek/step clamping, speed change,
+  no-lookahead canary, empty/degenerate inputs, `play` called while already playing/at end/while
+  buffering, seeking to the loaded edge while playing, and `set_total` growing `available` when
+  the series was fully loaded; 1 doctest.
+- `ochart-engine`: 59 unit tests across themes, model, scales, ticks (including D1 UTC bars in
+  New York, hourly bars in Tokyo/Kolkata and session-gapped intraday data), drawing
+  geometry/hit testing for all eight tools, Fibonacci levels, measure statistics, magnet
+  snapping, angle constraints, layout/splitter math, own-pane collapse when hidden, shared time
+  axis with an empty bottom pane, interaction, crosshair/legend, drawing management and
+  empty/degenerate safety; 12 golden tests, 2 performance guard tests (ignored release
+  benchmarks), 1 doctest.
+
+Documented limitations and deviations:
+
+- **No serde in engine types** (dependency policy): `Drawing`, `DataAnchor`, `DrawingStyle` and
+  settings are plain public Rust types; the app/storage map them to versioned DTOs.
+- **Drawings render only in pane 0.** Multi-pane charts share one drawing list in the primary
+  pane; per-pane drawing sets are not modelled.
+- **No text measurement.** Axis width is fixed at 68 px (rather than growing to the widest
+  label), time labels near plot edges keep only their tick mark, and label/tag widths use the
+  0.72 em estimate. The real DirectWrite font may leave slightly different spacing inside tags.
+- **No damage regions / static history layers.** The display list is rebuilt per call and carries
+  no dirty-rectangle hints; the app/renderer decide repaint granularity. This is deferred beyond
+  this workstream.
+- **Price axis pointer drag** is exposed as `PriceScale::pan_pixels`/`zoom_at` but the chart does
+  not start a price-scale drag on axis-column pointer input (ctrl+wheel zoom is wired).
+  Crosshair is only active over the main plot, not over axis columns or own-pane sub-plots.
+- **Per-pane time scales** are supported with `sync_time = false`, but there is no UI for it in
+  the engine; top-level own-pane groups always share their pane's time scale.
+- **Log scales with non-positive data** clamp the low bound (`high * 1e-3`) or fall back to
+  `0.01..=1.0` when no positive high exists; non-positive prices map to the plot bottom.
+- **Tick density heuristics** (28 px per price label, 48 px minimum time-label spacing, 24 px
+  edge margin) are fixed and documented above rather than measured from real glyphs.
+- **Time ticks sit on bar slots, not between them.** A tick is placed on the first bar whose
+  local time enters a new granularity bucket; with bars coarser than the local boundary the tick
+  can sit up to one bar away from the exact boundary instant, and gaps spanning several buckets
+  produce a single tick at the first bar after the gap.
+- **Golden PNG size:** `ochart-render`'s encoder uses stored (uncompressed) deflate, so each
+  600x380 golden is ~912 KB. Golden text uses the test bitmap rasterizer, not DirectWrite.
+- **Benchmarks** cover display-list emission and CPU interpreter/rasterization only; GC-free GPU
+  presentation, device loss, multi-threaded UI integration and memory ceilings are verified in
+  the renderer/app workstreams. The 100k fixture is generated in-process rather than loaded from
+  disk fixtures.
+- **Replay clock:** `ReplayScheduler` expects a monotonic millisecond clock supplied by the app;
+  backward readings are ignored rather than panicking. `ReplayView::total()` exposes the full
+  series length for progress display only.
+- Bundled timezones are a 10-zone subset of tzdata 2026f; running the full IANA database is not
+  included. Zones outside the subset fall back to UTC in the chart.
