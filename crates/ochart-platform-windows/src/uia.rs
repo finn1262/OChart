@@ -15,7 +15,14 @@
 //!   runtime plus a node id. Every property is read from the current tree, so a provider
 //!   obtained before an update observes the update and a removed node reports
 //!   UIA_E_ELEMENTNOTAVAILABLE.
-//! * All vtable entry points catch panics and never unwind into UIA; unknown interfaces return
+//! * Every HRESULT-returning vtable entry point (including IUnknown::QueryInterface) wraps its
+//!   body in catch_unwind and returns E_FAIL on panic; IUnknown::AddRef and Release return u32,
+//!   cannot report E_FAIL and are panic-free by construction (null check, atomic refcount update
+//!   and Box deallocation when the last reference is released). Unknown interfaces return
+//!   E_NOINTERFACE.
+//! * After the window is destroyed, providers stay valid COM objects for IUnknown,
+//!   IRawElementProviderSimple and IRawElementProviderFragment, but every data/pattern call
+//!   reports UIA_E_ELEMENTNOTAVAILABLE and pattern/FragmentRoot QueryInterface calls return
 //!   E_NOINTERFACE.
 
 use std::collections::{HashMap, VecDeque};
@@ -23,7 +30,7 @@ use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock};
 
 use ochart_platform::uia::{UiaAction, UiaActionRequest, UiaNode, UiaRole, UiaTree};
@@ -86,6 +93,9 @@ const MAX_SET_VALUE_UNITS: usize = 16 * 1024;
 /// State shared by one bridge and every COM provider object created for it.
 struct UiaRuntime {
     hwnd: isize,
+    /// Set by WM_NCDESTROY (on_window_destroyed). Once set, providers never treat the runtime as
+    /// alive again, even if Windows later reuses the same HWND value for a new window.
+    destroyed: AtomicBool,
     tree: RwLock<Option<UiaTree>>,
     actions: Mutex<VecDeque<UiaActionRequest>>,
 }
@@ -94,13 +104,23 @@ impl UiaRuntime {
     fn new(hwnd: isize) -> Self {
         Self {
             hwnd,
+            destroyed: AtomicBool::new(false),
             tree: RwLock::new(None),
             actions: Mutex::new(VecDeque::new()),
         }
     }
 
-    /// Returns the live window handle, or None once the window has been destroyed.
+    /// Marks the runtime destroyed (called from WM_NCDESTROY).
+    fn mark_destroyed(&self) {
+        self.destroyed.store(true, Ordering::Release);
+    }
+
+    /// Returns the live window handle, or None once the window has been destroyed or hidden
+    /// from the registry by WM_NCDESTROY. The destroyed flag guards against HWND reuse.
     fn hwnd(&self) -> Option<HWND> {
+        if self.destroyed.load(Ordering::Acquire) {
+            return None;
+        }
         let handle = HWND(self.hwnd as *mut c_void);
         // SAFETY: IsWindow accepts any handle value and returns FALSE for destroyed windows.
         unsafe { IsWindow(Some(handle)) }
@@ -211,10 +231,16 @@ fn answer_uia_root_request(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> Option
 }
 
 /// Called from the window procedure on WM_NCDESTROY so a destroyed handle never resolves to a
-/// stale bridge if Windows reuses the handle value.
+/// stale bridge if Windows reuses the handle value, and so every provider still holding an Arc to
+/// the runtime observes the window as destroyed.
 pub(crate) fn on_window_destroyed(hwnd: HWND) {
-    let mut registry = REGISTRY.lock().unwrap_or_else(PoisonError::into_inner);
-    registry.remove(&(hwnd.0 as isize));
+    let removed = {
+        let mut registry = REGISTRY.lock().unwrap_or_else(PoisonError::into_inner);
+        registry.remove(&(hwnd.0 as isize))
+    };
+    if let Some(runtime) = removed.and_then(|weak| weak.upgrade()) {
+        runtime.mark_destroyed();
+    }
 }
 
 /// UI Automation bridge for one OChart window.
@@ -610,11 +636,13 @@ macro_rules! unknown_for_head {
         mod $module {
             use super::{ProviderObject, add_ref_impl, query_interface_impl, release_impl};
             use std::ffi::c_void;
+            use std::panic::{AssertUnwindSafe, catch_unwind};
+            use windows::Win32::Foundation::E_FAIL;
             use windows::core::{GUID, HRESULT};
 
             const OFFSET: usize = std::mem::offset_of!(ProviderObject, $field);
 
-            /// IUnknown::QueryInterface for this interface head.
+            /// IUnknown::QueryInterface for this interface head. Panics are converted to E_FAIL.
             ///
             /// # Safety
             ///
@@ -624,11 +652,17 @@ macro_rules! unknown_for_head {
                 iid: *const GUID,
                 ppv: *mut *mut c_void,
             ) -> HRESULT {
-                // SAFETY: forwarded COM call.
-                unsafe { query_interface_impl(this, iid, ppv, OFFSET) }
+                // Never let a panic unwind into COM; convert it to E_FAIL.
+                catch_unwind(AssertUnwindSafe(|| {
+                    // SAFETY: forwarded COM call.
+                    unsafe { query_interface_impl(this, iid, ppv, OFFSET) }
+                }))
+                .unwrap_or(E_FAIL)
             }
 
-            /// IUnknown::AddRef for this interface head.
+            /// IUnknown::AddRef for this interface head. Returns u32, cannot fail with an HRESULT
+            /// and is panic-free by construction (null check and atomic increment only), so it is
+            /// intentionally not wrapped in catch_unwind.
             ///
             /// # Safety
             ///
@@ -638,7 +672,9 @@ macro_rules! unknown_for_head {
                 unsafe { add_ref_impl(this, OFFSET) }
             }
 
-            /// IUnknown::Release for this interface head.
+            /// IUnknown::Release for this interface head. Returns u32, cannot fail with an HRESULT
+            /// and is panic-free by construction (null check, atomic decrement and Box drop with
+            /// no panicking fields), so it is intentionally not wrapped in catch_unwind.
             ///
             /// # Safety
             ///
@@ -1012,11 +1048,14 @@ unsafe extern "system" fn simple_host_raw_element_provider(
         let Some(object) = (unsafe { provider_from(this, SIMPLE_HEAD) }) else {
             return E_INVALIDARG;
         };
+        if !object.window_alive() {
+            return uia_hresult(UIA_E_ELEMENTNOTAVAILABLE);
+        }
         if !object.runtime.is_root(object.node_id) {
             return S_OK;
         }
         let Some(handle) = object.runtime.hwnd() else {
-            return S_OK;
+            return uia_hresult(UIA_E_ELEMENTNOTAVAILABLE);
         };
         // SAFETY: handle is a live window; the returned host provider owns one reference.
         if let Ok(provider) = unsafe { UiaHostProviderFromHwnd(handle) } {
@@ -1098,6 +1137,9 @@ unsafe extern "system" fn fragment_get_runtime_id(
         let Some(object) = (unsafe { provider_from(this, FRAGMENT_HEAD) }) else {
             return E_INVALIDARG;
         };
+        if !object.window_alive() {
+            return uia_hresult(UIA_E_ELEMENTNOTAVAILABLE);
+        }
         let array = runtime_id_array(object.node_id);
         if array.is_null() {
             return E_OUTOFMEMORY;
@@ -1120,6 +1162,9 @@ unsafe extern "system" fn fragment_bounding_rectangle(
         let Some(object) = (unsafe { provider_from(this, FRAGMENT_HEAD) }) else {
             return E_INVALIDARG;
         };
+        if !object.window_alive() {
+            return uia_hresult(UIA_E_ELEMENTNOTAVAILABLE);
+        }
         let Some(node) = object.node(|_, node| node.clone()) else {
             return uia_hresult(UIA_E_ELEMENTNOTAVAILABLE);
         };
@@ -1150,9 +1195,12 @@ unsafe extern "system" fn fragment_get_embedded_fragment_roots(
         // SAFETY: out was checked non-null above.
         unsafe { *out = ptr::null_mut() };
         // SAFETY: this is a live interface pointer supplied by COM.
-        let Some(_object) = (unsafe { provider_from(this, FRAGMENT_HEAD) }) else {
+        let Some(object) = (unsafe { provider_from(this, FRAGMENT_HEAD) }) else {
             return E_INVALIDARG;
         };
+        if !object.window_alive() {
+            return uia_hresult(UIA_E_ELEMENTNOTAVAILABLE);
+        }
         S_OK
     })
 }
@@ -1236,16 +1284,27 @@ unsafe extern "system" fn root_element_provider_from_point(
         let Some(root_id) = tree.root().map(|node| node.id) else {
             return uia_hresult(UIA_E_ELEMENTNOTAVAILABLE);
         };
-        // Saturating float-to-int casts keep non-finite coordinates harmless.
-        let mut point = POINT {
-            x: x as i32,
-            y: y as i32,
-        };
-        // SAFETY: handle is live and point is a valid in/out POINT.
-        let converted = unsafe { ScreenToClient(handle, &mut point) }.as_bool();
-        let target_id = if converted {
-            tree.hit_test(point.x as f32, point.y as f32)
-                .unwrap_or(root_id)
+        // Validate before any float-to-int cast: non-finite coordinates and values outside the
+        // i32 range fall back to the root provider without calling ScreenToClient.
+        let in_range = x.is_finite()
+            && y.is_finite()
+            && x >= f64::from(i32::MIN)
+            && x <= f64::from(i32::MAX)
+            && y >= f64::from(i32::MIN)
+            && y <= f64::from(i32::MAX);
+        let target_id = if in_range {
+            let mut point = POINT {
+                x: x as i32,
+                y: y as i32,
+            };
+            // SAFETY: handle is live and point is a valid in/out POINT.
+            let converted = unsafe { ScreenToClient(handle, &mut point) }.as_bool();
+            if converted {
+                tree.hit_test(point.x as f32, point.y as f32)
+                    .unwrap_or(root_id)
+            } else {
+                root_id
+            }
         } else {
             root_id
         };
@@ -1816,26 +1875,31 @@ mod tests {
         release: unsafe extern "system" fn(*mut c_void) -> u32,
     }
 
-    unsafe fn vtbl_of<'a, T>(pointer: *mut c_void) -> &'a T {
-        // SAFETY: pointer is a live COM interface pointer whose first word is a vtable pointer.
+    /// Returns the static vtable behind a live COM interface pointer handed out by the test's
+    /// providers. Only the first word (the vtable pointer) is read; the vtable itself is one of
+    /// the static vtables in the parent module, so the returned reference is 'static.
+    fn vtbl_of<T>(pointer: *mut c_void) -> &'static T {
+        // SAFETY: every pointer passed here is a live COM interface pointer returned by our own
+        // provider objects (or a provider held alive by a reference in the test); its first word
+        // is a pointer to the matching static vtable of type T.
         unsafe { &**(pointer as *const *const T) }
     }
 
     fn add_ref(pointer: *mut c_void) -> u32 {
-        let vtbl = unsafe { vtbl_of::<RawUnknownVtbl>(pointer) };
+        let vtbl = vtbl_of::<RawUnknownVtbl>(pointer);
         // SAFETY: pointer is a live COM interface pointer.
         unsafe { (vtbl.add_ref)(pointer) }
     }
 
     fn release(pointer: *mut c_void) -> u32 {
         assert!(!pointer.is_null(), "release of null interface");
-        let vtbl = unsafe { vtbl_of::<RawUnknownVtbl>(pointer) };
+        let vtbl = vtbl_of::<RawUnknownVtbl>(pointer);
         // SAFETY: pointer is a live COM interface pointer whose reference is being released.
         unsafe { (vtbl.release)(pointer) }
     }
 
     fn query(pointer: *mut c_void, iid: GUID) -> Result<*mut c_void, HRESULT> {
-        let vtbl = unsafe { vtbl_of::<RawUnknownVtbl>(pointer) };
+        let vtbl = vtbl_of::<RawUnknownVtbl>(pointer);
         let mut out: *mut c_void = ptr::null_mut();
         // SAFETY: pointer is a live COM interface pointer; iid and out are valid for the call.
         let hr = unsafe { (vtbl.query_interface)(pointer, &iid, &mut out) };
@@ -1852,7 +1916,7 @@ mod tests {
     }
 
     fn get_property(provider: *mut c_void, property: UIA_PROPERTY_ID) -> VARIANT {
-        let vtbl = unsafe { vtbl_of::<IRawElementProviderSimple_Vtbl>(provider) };
+        let vtbl = vtbl_of::<IRawElementProviderSimple_Vtbl>(provider);
         let mut variant = VARIANT::default();
         // SAFETY: provider is live; variant is a valid out pointer.
         let hr = unsafe { (vtbl.GetPropertyValue)(provider, property, &mut variant) };
@@ -1861,7 +1925,7 @@ mod tests {
     }
 
     fn get_pattern(provider: *mut c_void, pattern: UIA_PATTERN_ID) -> *mut c_void {
-        let vtbl = unsafe { vtbl_of::<IRawElementProviderSimple_Vtbl>(provider) };
+        let vtbl = vtbl_of::<IRawElementProviderSimple_Vtbl>(provider);
         let mut out: *mut c_void = ptr::null_mut();
         // SAFETY: provider is live; out is a valid out pointer.
         let hr = unsafe { (vtbl.GetPatternProvider)(provider, pattern, &mut out) };
@@ -1881,6 +1945,7 @@ mod tests {
     }
 
     fn take_i4(mut variant: VARIANT) -> i32 {
+        // SAFETY: the VARIANT was produced by our provider with vt == VT_I4, so lVal is the live union field.
         let value = unsafe { variant_inner(&variant).Anonymous.lVal };
         clear(&mut variant);
         value
@@ -1889,6 +1954,7 @@ mod tests {
     fn take_bool(mut variant: VARIANT) -> bool {
         let inner = variant_inner(&variant);
         assert!(inner.vt == VT_BOOL, "expected VT_BOOL, got {}", inner.vt.0);
+        // SAFETY: take_bool asserted vt == VT_BOOL above, so boolVal is the live union field.
         let raw = unsafe { inner.Anonymous.boolVal.0 };
         clear(&mut variant);
         raw != 0
@@ -1908,10 +1974,12 @@ mod tests {
     fn take_rect(mut variant: VARIANT) -> [f64; 4] {
         let inner = variant_inner(&variant);
         assert_eq!(inner.vt, VARENUM(VT_ARRAY.0 | VT_R8.0));
+        // SAFETY: take_rect asserted vt == VT_ARRAY | VT_R8 above, so parray is the live union field.
         let array = unsafe { inner.Anonymous.parray };
         assert!(!array.is_null());
         // SAFETY: array is a live one-dimensional VT_R8 SAFEARRAY.
         let lower = unsafe { SafeArrayGetLBound(array.cast_const(), 1) }.expect("lbound");
+        // SAFETY: array is the same live one-dimensional VT_R8 SAFEARRAY checked above.
         let upper = unsafe { SafeArrayGetUBound(array.cast_const(), 1) }.expect("ubound");
         assert_eq!((lower, upper), (0, 3));
         let mut values = [0.0f64; 4];
@@ -2043,17 +2111,17 @@ mod tests {
         assert!(unsafe { ClientToScreen(fixture.hwnd(), &mut screen_origin) }.as_bool());
         assert_eq!(bounds[0], f64::from(screen_origin.x));
         assert_eq!(bounds[1], f64::from(screen_origin.y));
-        let simple = unsafe { vtbl_of::<IRawElementProviderSimple_Vtbl>(root) };
+        let simple = vtbl_of::<IRawElementProviderSimple_Vtbl>(root);
         let mut options = ProviderOptions::default();
-        // SAFETY: root is live; options is a valid out pointer.
         assert_eq!(
+            // SAFETY: root is live; options is a valid out pointer.
             unsafe { (simple.ProviderOptions)(root, &mut options) },
             S_OK
         );
         assert_eq!(options, ProviderOptions_ServerSideProvider);
         let mut host: *mut c_void = ptr::null_mut();
-        // SAFETY: root is live; host is a valid out pointer.
         assert_eq!(
+            // SAFETY: root is live; host is a valid out pointer.
             unsafe { (simple.HostRawElementProvider)(root, &mut host) },
             S_OK
         );
@@ -2125,10 +2193,10 @@ mod tests {
         // BoundingRectangle also works through the Fragment interface.
         let fragment =
             query(save, <IRawElementProviderFragment as Interface>::IID).expect("fragment");
-        let fragment_vtbl = unsafe { vtbl_of::<IRawElementProviderFragment_Vtbl>(fragment) };
+        let fragment_vtbl = vtbl_of::<IRawElementProviderFragment_Vtbl>(fragment);
         let mut fragment_rect = WinUiaRect::default();
-        // SAFETY: fragment is live; fragment_rect is a valid out pointer.
         assert_eq!(
+            // SAFETY: fragment is live; fragment_rect is a valid out pointer.
             unsafe { (fragment_vtbl.BoundingRectangle)(fragment, &mut fragment_rect) },
             S_OK
         );
@@ -2274,7 +2342,7 @@ mod tests {
         assert!(!invoke.is_null());
         let queried = query(save, <IInvokeProvider as Interface>::IID).expect("invoke interface");
         assert!(!queried.is_null());
-        let invoke_vtbl = unsafe { vtbl_of::<IInvokeProvider_Vtbl>(invoke) };
+        let invoke_vtbl = vtbl_of::<IInvokeProvider_Vtbl>(invoke);
         // SAFETY: invoke is a live IInvokeProvider pointer.
         assert_eq!(unsafe { (invoke_vtbl.Invoke)(invoke) }, S_OK);
         assert_eq!(release(invoke), 0);
@@ -2291,9 +2359,9 @@ mod tests {
         let disabled = provider(&fixture, DISABLED);
         let invoke = get_pattern(disabled, UIA_InvokePatternId);
         assert!(!invoke.is_null());
-        let invoke_vtbl = unsafe { vtbl_of::<IInvokeProvider_Vtbl>(invoke) };
-        // SAFETY: invoke is a live IInvokeProvider pointer.
+        let invoke_vtbl = vtbl_of::<IInvokeProvider_Vtbl>(invoke);
         assert_eq!(
+            // SAFETY: invoke is a live IInvokeProvider pointer.
             unsafe { (invoke_vtbl.Invoke)(invoke) },
             uia_hresult(UIA_E_ELEMENTNOTENABLED)
         );
@@ -2317,9 +2385,9 @@ mod tests {
         let mut tree = sample_tree();
         tree.nodes[1].actions.clear();
         fixture.set(UiaTree::with_focused(tree.nodes, Some(SAVE)).expect("valid"));
-        let invoke_vtbl = unsafe { vtbl_of::<IInvokeProvider_Vtbl>(invoke) };
-        // SAFETY: invoke is a live IInvokeProvider pointer.
+        let invoke_vtbl = vtbl_of::<IInvokeProvider_Vtbl>(invoke);
         assert_eq!(
+            // SAFETY: invoke is a live IInvokeProvider pointer.
             unsafe { (invoke_vtbl.Invoke)(invoke) },
             uia_hresult(UIA_E_NOTSUPPORTED)
         );
@@ -2336,7 +2404,7 @@ mod tests {
         let symbol = provider(&fixture, SYMBOL);
         let value = get_pattern(symbol, UIA_ValuePatternId);
         assert!(!value.is_null());
-        let value_vtbl = unsafe { vtbl_of::<IValueProvider_Vtbl>(value) };
+        let value_vtbl = vtbl_of::<IValueProvider_Vtbl>(value);
 
         let mut text: *mut c_void = ptr::null_mut();
         // SAFETY: value is live; text is a valid out pointer for a BSTR.
@@ -2347,8 +2415,8 @@ mod tests {
         assert_eq!(current.display().to_string(), "BTCUSD");
 
         let mut read_only = BOOL(0);
-        // SAFETY: value is live; read_only is a valid out pointer.
         assert_eq!(
+            // SAFETY: value is live; read_only is a valid out pointer.
             unsafe { (value_vtbl.IsReadOnly)(value, &mut read_only) },
             S_OK
         );
@@ -2362,9 +2430,9 @@ mod tests {
             vec![UiaActionRequest::set_value(SYMBOL, "ETHUSDT")]
         );
 
-        // Null string is rejected as invalid input.
-        // SAFETY: value is live; a null PCWSTR is explicitly handled by the provider.
         assert_eq!(
+            // Null string is rejected as invalid input.
+            // SAFETY: value is live; a null PCWSTR is explicitly handled by the provider.
             unsafe { (value_vtbl.SetValue)(value, PCWSTR::null()) },
             E_INVALIDARG
         );
@@ -2374,8 +2442,8 @@ mod tests {
         let overlong: Vec<u16> = std::iter::repeat_n(u16::from(b'x'), MAX_SET_VALUE_UNITS + 500)
             .chain(std::iter::once(0))
             .collect();
-        // SAFETY: value is live; overlong is NUL-terminated.
         assert_eq!(
+            // SAFETY: value is live; overlong is NUL-terminated.
             unsafe { (value_vtbl.SetValue)(value, PCWSTR(overlong.as_ptr())) },
             S_OK
         );
@@ -2394,16 +2462,16 @@ mod tests {
         let locked = provider(&fixture, LOCKED);
         let value = get_pattern(locked, UIA_ValuePatternId);
         assert!(!value.is_null());
-        let value_vtbl = unsafe { vtbl_of::<IValueProvider_Vtbl>(value) };
+        let value_vtbl = vtbl_of::<IValueProvider_Vtbl>(value);
         let mut read_only = BOOL(0);
-        // SAFETY: value is live; read_only is a valid out pointer.
         assert_eq!(
+            // SAFETY: value is live; read_only is a valid out pointer.
             unsafe { (value_vtbl.IsReadOnly)(value, &mut read_only) },
             S_OK
         );
         assert!(read_only.as_bool());
-        // SAFETY: value is live; target is a valid NUL-terminated UTF-16 string.
         assert_eq!(
+            // SAFETY: value is live; target is a valid NUL-terminated UTF-16 string.
             unsafe { (value_vtbl.SetValue)(value, PCWSTR(target.as_ptr())) },
             uia_hresult(UIA_E_INVALIDOPERATION)
         );
@@ -2418,9 +2486,9 @@ mod tests {
         let symbol = provider(&fixture, SYMBOL);
         let value = get_pattern(symbol, UIA_ValuePatternId);
         assert!(!value.is_null());
-        let value_vtbl = unsafe { vtbl_of::<IValueProvider_Vtbl>(value) };
-        // SAFETY: value is live; target is a valid NUL-terminated UTF-16 string.
+        let value_vtbl = vtbl_of::<IValueProvider_Vtbl>(value);
         assert_eq!(
+            // SAFETY: value is live; target is a valid NUL-terminated UTF-16 string.
             unsafe { (value_vtbl.SetValue)(value, PCWSTR(target.as_ptr())) },
             uia_hresult(UIA_E_ELEMENTNOTENABLED)
         );
@@ -2446,10 +2514,10 @@ mod tests {
         let grid = provider(&fixture, GRID);
         let toggle = get_pattern(grid, UIA_TogglePatternId);
         assert!(!toggle.is_null());
-        let toggle_vtbl = unsafe { vtbl_of::<IToggleProvider_Vtbl>(toggle) };
+        let toggle_vtbl = vtbl_of::<IToggleProvider_Vtbl>(toggle);
         let mut state = ToggleState_Off;
-        // SAFETY: toggle is live; state is a valid out pointer.
         assert_eq!(
+            // SAFETY: toggle is live; state is a valid out pointer.
             unsafe { (toggle_vtbl.ToggleState)(toggle, &mut state) },
             S_OK
         );
@@ -2473,10 +2541,10 @@ mod tests {
             ToggleState_Off.0
         );
         let toggle = get_pattern(grid, UIA_TogglePatternId);
-        let toggle_vtbl = unsafe { vtbl_of::<IToggleProvider_Vtbl>(toggle) };
+        let toggle_vtbl = vtbl_of::<IToggleProvider_Vtbl>(toggle);
         let mut state = ToggleState_On;
-        // SAFETY: toggle is live; state is a valid out pointer.
         assert_eq!(
+            // SAFETY: toggle is live; state is a valid out pointer.
             unsafe { (toggle_vtbl.ToggleState)(toggle, &mut state) },
             S_OK
         );
@@ -2498,29 +2566,29 @@ mod tests {
         let row = provider(&fixture, ROW_A);
         let select = get_pattern(row, UIA_SelectionItemPatternId);
         assert!(!select.is_null());
-        let select_vtbl = unsafe { vtbl_of::<ISelectionItemProvider_Vtbl>(select) };
+        let select_vtbl = vtbl_of::<ISelectionItemProvider_Vtbl>(select);
         let mut selected = BOOL(0);
-        // SAFETY: select is live; selected is a valid out pointer.
         assert_eq!(
+            // SAFETY: select is live; selected is a valid out pointer.
             unsafe { (select_vtbl.IsSelected)(select, &mut selected) },
             S_OK
         );
         assert!(selected.as_bool());
         // SAFETY: select is live.
         assert_eq!(unsafe { (select_vtbl.Select)(select) }, S_OK);
-        // SAFETY: select is live; single-selection containers reject add/remove.
         assert_eq!(
+            // SAFETY: select is live; single-selection containers reject add/remove.
             unsafe { (select_vtbl.AddToSelection)(select) },
             uia_hresult(UIA_E_INVALIDOPERATION)
         );
-        // SAFETY: select is live.
         assert_eq!(
+            // SAFETY: select is live.
             unsafe { (select_vtbl.RemoveFromSelection)(select) },
             uia_hresult(UIA_E_INVALIDOPERATION)
         );
         let mut container: *mut c_void = ptr::null_mut();
-        // SAFETY: select is live; container is a valid out pointer.
         assert_eq!(
+            // SAFETY: select is live; container is a valid out pointer.
             unsafe { (select_vtbl.SelectionContainer)(select, &mut container) },
             S_OK
         );
@@ -2542,10 +2610,10 @@ mod tests {
         let tab = provider(&fixture, TAB_B);
         let select = get_pattern(tab, UIA_SelectionItemPatternId);
         assert!(!select.is_null());
-        let select_vtbl = unsafe { vtbl_of::<ISelectionItemProvider_Vtbl>(select) };
+        let select_vtbl = vtbl_of::<ISelectionItemProvider_Vtbl>(select);
         let mut selected = BOOL(1);
-        // SAFETY: select is live; selected is a valid out pointer.
         assert_eq!(
+            // SAFETY: select is live; selected is a valid out pointer.
             unsafe { (select_vtbl.IsSelected)(select, &mut selected) },
             S_OK
         );
@@ -2576,11 +2644,11 @@ mod tests {
         let root = provider(&fixture, ROOT);
         let fragment =
             query(root, <IRawElementProviderFragment as Interface>::IID).expect("fragment");
-        let fragment_vtbl = unsafe { vtbl_of::<IRawElementProviderFragment_Vtbl>(fragment) };
+        let fragment_vtbl = vtbl_of::<IRawElementProviderFragment_Vtbl>(fragment);
 
         let mut child: *mut c_void = ptr::null_mut();
-        // SAFETY: fragment is live; child is a valid out pointer.
         assert_eq!(
+            // SAFETY: fragment is live; child is a valid out pointer.
             unsafe { (fragment_vtbl.Navigate)(fragment, NavigateDirection_FirstChild, &mut child) },
             S_OK
         );
@@ -2598,35 +2666,35 @@ mod tests {
         let root = provider(&fixture, ROOT);
         let fragment =
             query(root, <IRawElementProviderFragment as Interface>::IID).expect("fragment");
-        let fragment_vtbl = unsafe { vtbl_of::<IRawElementProviderFragment_Vtbl>(fragment) };
+        let fragment_vtbl = vtbl_of::<IRawElementProviderFragment_Vtbl>(fragment);
 
         // Sibling walk: Save -> Symbol -> Save; first child has no previous sibling.
         let mut save: *mut c_void = ptr::null_mut();
-        // SAFETY: fragment is live; save is a valid out pointer.
         assert_eq!(
+            // SAFETY: fragment is live; save is a valid out pointer.
             unsafe { (fragment_vtbl.Navigate)(fragment, NavigateDirection_FirstChild, &mut save) },
             S_OK
         );
         assert_eq!(read_name(save), "Save");
-        let save_vtbl = unsafe { vtbl_of::<IRawElementProviderFragment_Vtbl>(save) };
+        let save_vtbl = vtbl_of::<IRawElementProviderFragment_Vtbl>(save);
         let mut next: *mut c_void = ptr::null_mut();
-        // SAFETY: save is live; next is a valid out pointer.
         assert_eq!(
+            // SAFETY: save is live; next is a valid out pointer.
             unsafe { (save_vtbl.Navigate)(save, NavigateDirection_NextSibling, &mut next) },
             S_OK
         );
         assert_eq!(read_name(next), "Symbol");
-        let next_vtbl = unsafe { vtbl_of::<IRawElementProviderFragment_Vtbl>(next) };
+        let next_vtbl = vtbl_of::<IRawElementProviderFragment_Vtbl>(next);
         let mut back: *mut c_void = ptr::null_mut();
-        // SAFETY: next is live; back is a valid out pointer.
         assert_eq!(
+            // SAFETY: next is live; back is a valid out pointer.
             unsafe { (next_vtbl.Navigate)(next, NavigateDirection_PreviousSibling, &mut back) },
             S_OK
         );
         assert_eq!(read_name(back), "Save");
         let mut none: *mut c_void = ptr::null_mut();
-        // SAFETY: save is live; none is a valid out pointer.
         assert_eq!(
+            // SAFETY: save is live; none is a valid out pointer.
             unsafe { (save_vtbl.Navigate)(save, NavigateDirection_PreviousSibling, &mut none) },
             S_OK
         );
@@ -2634,15 +2702,15 @@ mod tests {
 
         // Parent of Save is the root window; Parent of root is null.
         let mut parent: *mut c_void = ptr::null_mut();
-        // SAFETY: save is live; parent is a valid out pointer.
         assert_eq!(
+            // SAFETY: save is live; parent is a valid out pointer.
             unsafe { (save_vtbl.Navigate)(save, NavigateDirection_Parent, &mut parent) },
             S_OK
         );
         assert_eq!(read_name(parent), "UIA navigation test");
         let mut root_parent: *mut c_void = ptr::null_mut();
-        // SAFETY: fragment (root) is live; root_parent is a valid out pointer.
         assert_eq!(
+            // SAFETY: fragment (root) is live; root_parent is a valid out pointer.
             unsafe {
                 (fragment_vtbl.Navigate)(fragment, NavigateDirection_Parent, &mut root_parent)
             },
@@ -2652,15 +2720,15 @@ mod tests {
 
         // LastChild is Label; FragmentRoot of a child is the root.
         let mut last: *mut c_void = ptr::null_mut();
-        // SAFETY: fragment is live; last is a valid out pointer.
         assert_eq!(
+            // SAFETY: fragment is live; last is a valid out pointer.
             unsafe { (fragment_vtbl.Navigate)(fragment, NavigateDirection_LastChild, &mut last) },
             S_OK
         );
         assert_eq!(read_name(last), "Status");
         let mut root_again: *mut c_void = ptr::null_mut();
-        // SAFETY: save is live; root_again is a valid out pointer.
         assert_eq!(
+            // SAFETY: save is live; root_again is a valid out pointer.
             unsafe { (save_vtbl.FragmentRoot)(save, &mut root_again) },
             S_OK
         );
@@ -2676,8 +2744,8 @@ mod tests {
 
         // Embedded fragment roots are empty.
         let mut embedded: *mut SAFEARRAY = ptr::null_mut();
-        // SAFETY: save is live; embedded is a valid out pointer.
         assert_eq!(
+            // SAFETY: save is live; embedded is a valid out pointer.
             unsafe { (save_vtbl.GetEmbeddedFragmentRoots)(save, &mut embedded) },
             S_OK
         );
@@ -2685,8 +2753,8 @@ mod tests {
 
         // Invalid direction is rejected.
         let mut bad: *mut c_void = ptr::null_mut();
-        // SAFETY: save is live; bad is a valid out pointer; 99 is not a NavigateDirection.
         assert_eq!(
+            // SAFETY: save is live; bad is a valid out pointer; 99 is not a NavigateDirection.
             unsafe { (save_vtbl.Navigate)(save, NavigateDirection(99), &mut bad) },
             E_INVALIDARG
         );
@@ -2695,10 +2763,10 @@ mod tests {
         // FragmentRoot root interface: GetFocus and ElementProviderFromPoint.
         let fragment_root = query(root, <IRawElementProviderFragmentRoot as Interface>::IID)
             .expect("fragment root interface");
-        let root_vtbl = unsafe { vtbl_of::<IRawElementProviderFragmentRoot_Vtbl>(fragment_root) };
+        let root_vtbl = vtbl_of::<IRawElementProviderFragmentRoot_Vtbl>(fragment_root);
         let mut focused: *mut c_void = ptr::null_mut();
-        // SAFETY: fragment_root is live; focused is a valid out pointer.
         assert_eq!(
+            // SAFETY: fragment_root is live; focused is a valid out pointer.
             unsafe { (root_vtbl.GetFocus)(fragment_root, &mut focused) },
             S_OK
         );
@@ -2711,8 +2779,8 @@ mod tests {
         // SAFETY: fixture window is live; point is a valid in/out POINT.
         assert!(unsafe { ClientToScreen(fixture.hwnd(), &mut point) }.as_bool());
         let mut hit: *mut c_void = ptr::null_mut();
-        // SAFETY: fragment_root is live; hit is a valid out pointer.
         assert_eq!(
+            // SAFETY: fragment_root is live; hit is a valid out pointer.
             unsafe {
                 (root_vtbl.ElementProviderFromPoint)(
                     fragment_root,
@@ -2731,8 +2799,8 @@ mod tests {
         // SAFETY: fixture window is live; point is a valid in/out POINT.
         assert!(unsafe { ClientToScreen(fixture.hwnd(), &mut point) }.as_bool());
         let mut hit: *mut c_void = ptr::null_mut();
-        // SAFETY: fragment_root is live; hit is a valid out pointer.
         assert_eq!(
+            // SAFETY: fragment_root is live; hit is a valid out pointer.
             unsafe {
                 (root_vtbl.ElementProviderFromPoint)(
                     fragment_root,
@@ -2748,8 +2816,8 @@ mod tests {
 
         // Hit test outside every node falls back to the root provider.
         let mut hit: *mut c_void = ptr::null_mut();
-        // SAFETY: fragment_root is live; hit is a valid out pointer.
         assert_eq!(
+            // SAFETY: fragment_root is live; hit is a valid out pointer.
             unsafe { (root_vtbl.ElementProviderFromPoint)(fragment_root, 1.0e9, 1.0e9, &mut hit) },
             S_OK
         );
@@ -2770,16 +2838,16 @@ mod tests {
             vec![UiaActionRequest::focus(SAVE)]
         );
         let disabled = create_provider(fixture.runtime(), DISABLED, FRAGMENT_HEAD);
-        let disabled_vtbl = unsafe { vtbl_of::<IRawElementProviderFragment_Vtbl>(disabled) };
-        // SAFETY: disabled is live.
+        let disabled_vtbl = vtbl_of::<IRawElementProviderFragment_Vtbl>(disabled);
         assert_eq!(
+            // SAFETY: disabled is live.
             unsafe { (disabled_vtbl.SetFocus)(disabled) },
             uia_hresult(UIA_E_ELEMENTNOTENABLED)
         );
         let label = create_provider(fixture.runtime(), LABEL, FRAGMENT_HEAD);
-        let label_vtbl = unsafe { vtbl_of::<IRawElementProviderFragment_Vtbl>(label) };
-        // SAFETY: label is live.
+        let label_vtbl = vtbl_of::<IRawElementProviderFragment_Vtbl>(label);
         assert_eq!(
+            // SAFETY: label is live.
             unsafe { (label_vtbl.SetFocus)(label) },
             uia_hresult(UIA_E_NOTSUPPORTED)
         );
@@ -2803,11 +2871,11 @@ mod tests {
         let save = provider(&fixture, SAVE);
         let fragment =
             query(save, <IRawElementProviderFragment as Interface>::IID).expect("fragment");
-        let fragment_vtbl = unsafe { vtbl_of::<IRawElementProviderFragment_Vtbl>(fragment) };
+        let fragment_vtbl = vtbl_of::<IRawElementProviderFragment_Vtbl>(fragment);
         let read_runtime_id = || {
             let mut array: *mut SAFEARRAY = ptr::null_mut();
-            // SAFETY: fragment is live; array is a valid out pointer.
             assert_eq!(
+                // SAFETY: fragment is live; array is a valid out pointer.
                 unsafe { (fragment_vtbl.GetRuntimeId)(fragment, &mut array) },
                 S_OK
             );
@@ -2879,10 +2947,10 @@ mod tests {
         let root = provider(&fixture, ROOT);
         let fragment_root = query(root, <IRawElementProviderFragmentRoot as Interface>::IID)
             .expect("fragment root");
-        let root_vtbl = unsafe { vtbl_of::<IRawElementProviderFragmentRoot_Vtbl>(fragment_root) };
+        let root_vtbl = vtbl_of::<IRawElementProviderFragmentRoot_Vtbl>(fragment_root);
         let mut focused: *mut c_void = ptr::null_mut();
-        // SAFETY: fragment_root is live; focused is a valid out pointer.
         assert_eq!(
+            // SAFETY: fragment_root is live; focused is a valid out pointer.
             unsafe { (root_vtbl.GetFocus)(fragment_root, &mut focused) },
             S_OK
         );
@@ -2904,23 +2972,23 @@ mod tests {
         tree.nodes.retain(|node| node.id != ROW_B);
         fixture.set(UiaTree::with_focused(tree.nodes, Some(SAVE)).expect("valid"));
 
-        let simple = unsafe { vtbl_of::<IRawElementProviderSimple_Vtbl>(row) };
+        let simple = vtbl_of::<IRawElementProviderSimple_Vtbl>(row);
         let mut variant = VARIANT::default();
-        // SAFETY: row is a live provider object; variant is a valid out pointer.
         assert_eq!(
+            // SAFETY: row is a live provider object; variant is a valid out pointer.
             unsafe { (simple.GetPropertyValue)(row, UIA_NamePropertyId, &mut variant) },
             uia_hresult(UIA_E_ELEMENTNOTAVAILABLE)
         );
-        // SAFETY: row is a live provider object; variant is a valid out pointer.
         assert_eq!(
+            // SAFETY: row is a live provider object; variant is a valid out pointer.
             unsafe {
                 (simple.GetPropertyValue)(row, UIA_IsInvokePatternAvailablePropertyId, &mut variant)
             },
             uia_hresult(UIA_E_ELEMENTNOTAVAILABLE)
         );
         let mut pattern: *mut c_void = ptr::null_mut();
-        // SAFETY: row is live; pattern is a valid out pointer.
         assert_eq!(
+            // SAFETY: row is live; pattern is a valid out pointer.
             unsafe { (simple.GetPatternProvider)(row, UIA_SelectionItemPatternId, &mut pattern) },
             uia_hresult(UIA_E_ELEMENTNOTAVAILABLE)
         );
@@ -2929,9 +2997,9 @@ mod tests {
             query(row, <ISelectionItemProvider as Interface>::IID),
             Err(E_NOINTERFACE)
         );
-        let select_vtbl = unsafe { vtbl_of::<ISelectionItemProvider_Vtbl>(select) };
-        // SAFETY: select remains a live provider object while row holds a reference.
+        let select_vtbl = vtbl_of::<ISelectionItemProvider_Vtbl>(select);
         assert_eq!(
+            // SAFETY: select remains a live provider object while row holds a reference.
             unsafe { (select_vtbl.Select)(select) },
             uia_hresult(UIA_E_ELEMENTNOTAVAILABLE)
         );
@@ -2951,9 +3019,9 @@ mod tests {
             .expect("save node");
         node.enabled = false;
         fixture.set(UiaTree::with_focused(tree.nodes, Some(SAVE)).expect("valid"));
-        let invoke_vtbl = unsafe { vtbl_of::<IInvokeProvider_Vtbl>(invoke) };
-        // SAFETY: invoke is live.
+        let invoke_vtbl = vtbl_of::<IInvokeProvider_Vtbl>(invoke);
         assert_eq!(
+            // SAFETY: invoke is live.
             unsafe { (invoke_vtbl.Invoke)(invoke) },
             uia_hresult(UIA_E_ELEMENTNOTENABLED)
         );
@@ -2982,9 +3050,9 @@ mod tests {
         assert_eq!(query(provider, bogus), Err(E_NOINTERFACE));
 
         // QueryInterface with a null out pointer returns E_POINTER.
-        let vtbl = unsafe { vtbl_of::<IRawElementProviderSimple_Vtbl>(provider) };
-        // SAFETY: provider is live; a null out pointer is explicitly rejected.
+        let vtbl = vtbl_of::<IRawElementProviderSimple_Vtbl>(provider);
         assert_eq!(
+            // SAFETY: provider is live; a null out pointer is explicitly rejected.
             unsafe {
                 (vtbl.base__.QueryInterface)(
                     provider,
@@ -3017,28 +3085,28 @@ mod tests {
         assert_eq!(release(provider), 1);
         assert_eq!(release(provider), 0);
 
-        // Null this pointers never dereference and return E_INVALIDARG or E_POINTER.
-        // SAFETY: null interface pointers are explicitly handled.
         assert_eq!(
+            // Null this pointers never dereference and return E_INVALIDARG or E_POINTER.
+            // SAFETY: null interface pointers are explicitly handled.
             unsafe {
                 (vtbl.GetPropertyValue)(ptr::null_mut(), UIA_NamePropertyId, ptr::null_mut())
             },
             E_POINTER
         );
         let mut variant = VARIANT::default();
-        // SAFETY: null this pointer is explicitly handled; variant is valid.
         assert_eq!(
+            // SAFETY: null this pointer is explicitly handled; variant is valid.
             unsafe { (vtbl.GetPropertyValue)(ptr::null_mut(), UIA_NamePropertyId, &mut variant) },
             E_INVALIDARG
         );
-        // SAFETY: null this pointer is explicitly handled.
         assert_eq!(
+            // SAFETY: null this pointer is explicitly handled.
             unsafe { (vtbl.ProviderOptions)(ptr::null_mut(), ptr::null_mut()) },
             E_POINTER
         );
         let mut options = ProviderOptions::default();
-        // SAFETY: null this pointer is explicitly handled; options is valid.
         assert_eq!(
+            // SAFETY: null this pointer is explicitly handled; options is valid.
             unsafe { (vtbl.ProviderOptions)(ptr::null_mut(), &mut options) },
             E_INVALIDARG
         );
@@ -3080,6 +3148,8 @@ mod tests {
     fn providers_report_element_not_available_after_window_destroyed() {
         let fixture = Fixture::new("UIA destroyed test", sample_tree());
         let save = provider(&fixture, SAVE);
+        let invoke = get_pattern(save, UIA_InvokePatternId);
+        assert!(!invoke.is_null());
         let Fixture {
             bridge,
             window,
@@ -3088,7 +3158,38 @@ mod tests {
         drop(bridge);
         drop(window);
 
-        let simple = unsafe { vtbl_of::<IRawElementProviderSimple_Vtbl>(save) };
+        // The object remains a valid COM object for the three base interfaces so UIA can release
+        // it cleanly after the window is gone.
+        let fragment = query(save, <IRawElementProviderFragment as Interface>::IID)
+            .expect("fragment QI still succeeds after window destruction");
+        assert!(!fragment.is_null());
+        let same_simple = query(save, <IRawElementProviderSimple as Interface>::IID)
+            .expect("simple QI still succeeds after window destruction");
+        assert_eq!(same_simple, save);
+        let unknown = query(save, <IUnknown as Interface>::IID)
+            .expect("IUnknown QI still succeeds after window destruction");
+        assert_eq!(unknown, save);
+        // Pattern and FragmentRoot QueryInterface refuse a destroyed window.
+        assert_eq!(
+            query(save, <IInvokeProvider as Interface>::IID),
+            Err(E_NOINTERFACE)
+        );
+        assert_eq!(
+            query(save, <IRawElementProviderFragmentRoot as Interface>::IID),
+            Err(E_NOINTERFACE)
+        );
+
+        // ProviderOptions is static provider metadata and keeps answering.
+        let simple = vtbl_of::<IRawElementProviderSimple_Vtbl>(save);
+        let mut options = ProviderOptions::default();
+        // SAFETY: save is a live provider object held by this test's reference; options is a valid out pointer.
+        assert_eq!(
+            unsafe { (simple.ProviderOptions)(save, &mut options) },
+            S_OK
+        );
+        assert_eq!(options, ProviderOptions_ServerSideProvider);
+
+        // Every simple data call reports UIA_E_ELEMENTNOTAVAILABLE.
         let mut variant = VARIANT::default();
         // SAFETY: save is a live provider object; variant is a valid out pointer.
         assert_eq!(
@@ -3102,10 +3203,125 @@ mod tests {
             uia_hresult(UIA_E_ELEMENTNOTAVAILABLE)
         );
         assert!(pattern.is_null());
+        let mut host: *mut c_void = ptr::null_mut();
+        // SAFETY: save is live; host is a valid out pointer.
         assert_eq!(
-            query(save, <IInvokeProvider as Interface>::IID),
-            Err(E_NOINTERFACE)
+            unsafe { (simple.HostRawElementProvider)(save, &mut host) },
+            uia_hresult(UIA_E_ELEMENTNOTAVAILABLE)
         );
+        assert!(host.is_null());
+
+        // Every fragment data call reports UIA_E_ELEMENTNOTAVAILABLE too.
+        let fragment_vtbl = vtbl_of::<IRawElementProviderFragment_Vtbl>(fragment);
+        let mut child: *mut c_void = ptr::null_mut();
+        // SAFETY: fragment is a live interface pointer held by this test; child is a valid out pointer.
+        assert_eq!(
+            unsafe { (fragment_vtbl.Navigate)(fragment, NavigateDirection_FirstChild, &mut child) },
+            uia_hresult(UIA_E_ELEMENTNOTAVAILABLE)
+        );
+        assert!(child.is_null());
+        let mut array: *mut SAFEARRAY = ptr::null_mut();
+        // SAFETY: fragment is live; array is a valid out pointer.
+        assert_eq!(
+            unsafe { (fragment_vtbl.GetRuntimeId)(fragment, &mut array) },
+            uia_hresult(UIA_E_ELEMENTNOTAVAILABLE)
+        );
+        assert!(array.is_null());
+        let mut rect = WinUiaRect::default();
+        // SAFETY: fragment is live; rect is a valid out pointer.
+        assert_eq!(
+            unsafe { (fragment_vtbl.BoundingRectangle)(fragment, &mut rect) },
+            uia_hresult(UIA_E_ELEMENTNOTAVAILABLE)
+        );
+        let mut roots: *mut SAFEARRAY = ptr::null_mut();
+        // SAFETY: fragment is live; roots is a valid out pointer.
+        assert_eq!(
+            unsafe { (fragment_vtbl.GetEmbeddedFragmentRoots)(fragment, &mut roots) },
+            uia_hresult(UIA_E_ELEMENTNOTAVAILABLE)
+        );
+        assert!(roots.is_null());
+        // SAFETY: fragment is a live interface pointer held by this test.
+        assert_eq!(
+            unsafe { (fragment_vtbl.SetFocus)(fragment) },
+            uia_hresult(UIA_E_ELEMENTNOTAVAILABLE)
+        );
+        let mut root: *mut c_void = ptr::null_mut();
+        // SAFETY: fragment is live; root is a valid out pointer.
+        assert_eq!(
+            unsafe { (fragment_vtbl.FragmentRoot)(fragment, &mut root) },
+            uia_hresult(UIA_E_ELEMENTNOTAVAILABLE)
+        );
+        assert!(root.is_null());
+
+        // A pattern interface obtained before destruction also reports the element as gone.
+        let invoke_vtbl = vtbl_of::<IInvokeProvider_Vtbl>(invoke);
+        // SAFETY: invoke is a live IInvokeProvider pointer held by this test.
+        assert_eq!(
+            unsafe { (invoke_vtbl.Invoke)(invoke) },
+            uia_hresult(UIA_E_ELEMENTNOTAVAILABLE)
+        );
+        assert_eq!(release(invoke), 0);
+        assert_eq!(release(unknown), 3);
+        assert_eq!(release(same_simple), 2);
+        assert_eq!(release(fragment), 1);
         assert_eq!(release(save), 0);
+    }
+
+    #[test]
+    fn element_provider_from_point_falls_back_to_root_for_invalid_coordinates() {
+        let fixture = Fixture::new("UIA point test", sample_tree());
+        let root = provider(&fixture, ROOT);
+        let fragment_root = query(root, <IRawElementProviderFragmentRoot as Interface>::IID)
+            .expect("fragment root interface");
+        let root_vtbl = vtbl_of::<IRawElementProviderFragmentRoot_Vtbl>(fragment_root);
+
+        // Non-finite coordinates and values outside the i32 range must return the root provider
+        // without being cast or passed to ScreenToClient.
+        let cases = [
+            (f64::NAN, 10.0),
+            (10.0, f64::NAN),
+            (f64::INFINITY, 10.0),
+            (10.0, f64::NEG_INFINITY),
+            (1.0e20, 10.0),
+            (10.0, -1.0e20),
+            (f64::from(i32::MAX) + 1.0, 10.0),
+            (10.0, f64::from(i32::MIN) - 1.0),
+        ];
+        for (x, y) in cases {
+            let mut hit: *mut c_void = ptr::null_mut();
+            // SAFETY: fragment_root is live and hit is a valid out pointer; the provider must
+            // answer with the root fallback for these invalid coordinates.
+            assert_eq!(
+                unsafe { (root_vtbl.ElementProviderFromPoint)(fragment_root, x, y, &mut hit) },
+                S_OK,
+                "case ({x}, {y})"
+            );
+            assert!(!hit.is_null(), "case ({x}, {y})");
+            assert_eq!(read_name(hit), "UIA point test", "case ({x}, {y})");
+            assert_eq!(release(hit), 0, "case ({x}, {y})");
+        }
+
+        // A valid in-range point still resolves to the child node (no over-eager fallback).
+        let mut point = POINT { x: 120, y: 20 };
+        // SAFETY: the fixture window is live and point is a valid in/out POINT.
+        assert!(unsafe { ClientToScreen(fixture.hwnd(), &mut point) }.as_bool());
+        let mut hit: *mut c_void = ptr::null_mut();
+        // SAFETY: fragment_root is live and hit is a valid out pointer.
+        assert_eq!(
+            unsafe {
+                (root_vtbl.ElementProviderFromPoint)(
+                    fragment_root,
+                    f64::from(point.x),
+                    f64::from(point.y),
+                    &mut hit,
+                )
+            },
+            S_OK
+        );
+        assert_eq!(read_name(hit), "Symbol");
+        assert_eq!(release(hit), 0);
+
+        assert_eq!(release(fragment_root), 1);
+        assert_eq!(release(root), 0);
     }
 }
