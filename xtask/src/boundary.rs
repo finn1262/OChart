@@ -333,7 +333,7 @@ fn scan_sources(root: &Path) -> Result<(), String> {
                 }
                 if !allows_windows && rule.package != "xtask" {
                     for token in PLATFORM_SOURCE_TOKENS {
-                        if code.contains(token) {
+                        if contains_platform_token(&code, token) {
                             return Err(format!(
                                 "platform API token '{token}' in '{}' at {}:{} is not allowed for this crate",
                                 rule.package,
@@ -382,6 +382,21 @@ fn collect_rust_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), String
     Ok(())
 }
 
+fn contains_platform_token(code: &str, token: &str) -> bool {
+    let bytes = code.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(offset) = code[search_from..].find(token) {
+        let start = search_from + offset;
+        let preceded_by_identifier =
+            start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+        if !preceded_by_identifier {
+            return true;
+        }
+        search_from = start + token.len();
+    }
+    false
+}
+
 fn contains_unsafe_code(text: &str) -> bool {
     text.lines()
         .map(code_without_comments_and_strings)
@@ -427,6 +442,26 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ochart-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn platform_tokens_do_not_match_approved_internal_crate_names() {
+        assert!(!contains_platform_token(
+            "use ochart_platform_windows::NativeWindow;",
+            "windows::"
+        ));
+        assert!(!contains_platform_token(
+            "let name = \"ochart_platform_windows::NativeWindow\";",
+            "windows::"
+        ));
+        assert!(contains_platform_token(
+            "use windows::Win32::Foundation::HWND;",
+            "windows::"
+        ));
+        assert!(contains_platform_token(
+            "let x = (windows::Win32::foo());",
+            "windows::"
+        ));
     }
 
     #[test]

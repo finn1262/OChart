@@ -2,12 +2,13 @@
 
 **Open-source, native, local-first charting workstation for Windows** - fast candlestick charts, indicators, drawings, alerts and leak-free bar replay, built from scratch in Rust. No browser, no WebView, no Electron, no account, no server, no lock-in.
 
-> **Status: M0 (started 2026-12-25) - foundations in progress.** The owner approved plan v2.0: Rust, our own Direct3D 11 renderer, chart engine and UI toolkit, and a from-scratch data stack. The Cargo workspace is scaffolded with crate boundary gates and a **placeholder information fetcher** that emits deterministic synthetic OHLCV bars as chart-ready CSV. The owner supplied the keyless public source research (2026-12-25): [ADR 0004](docs/adr/0004-keyless-data-sources.md) records the keyless-first policy and [docs/data-sources.md](docs/data-sources.md) the source catalogue. Real venue adapters arrive in M4; no live network fetching exists yet. Requires Rust 1.100.1 with the `x86_64-pc-windows-gnu` host (pinned in `rust-toolchain.toml`) and a GNU linker (`gcc`/`ld`) on `PATH`. OChart is not affiliated with or endorsed by TradingView.
+> **Status: M0 (started 2026-12-25) - foundations in progress.** The owner approved plan v2.0: Rust, our own Direct3D 11 renderer, chart engine and UI toolkit, and a from-scratch data stack. The Cargo workspace is scaffolded with crate boundary gates, the **placeholder information fetcher** (deterministic synthetic OHLCV bars as chart-ready CSV) and the **M0 spike A renderer**: `ochart spike-a` opens a native Win32 window with a Direct3D 11 flip-model swap chain, our own HLSL pipeline drawing 100,000 instanced candles with grid and DirectWrite axis labels, mouse-wheel zoom, drag pan, resize and a benchmark mode ([ADR 0002](docs/adr/0002-rendering-and-ui.md)). The owner supplied the keyless public source research (2026-12-25): [ADR 0004](docs/adr/0004-keyless-data-sources.md) records the keyless-first policy and [docs/data-sources.md](docs/data-sources.md) the source catalogue. Real venue adapters arrive in M4; no live network fetching exists yet. Requires Rust 1.100.1 with the `x86_64-pc-windows-gnu` host (pinned in `rust-toolchain.toml`) and a GNU linker (`gcc`/`ld`) on `PATH`. OChart is not affiliated with or endorsed by TradingView.
 
 ## What works today
 
 - **Placeholder information fetcher** - validated bar/series/timeframe types in `ochart-core`, the `DataAdapter` contract in `ochart-sdk`, deterministic normalization in `ochart-data`, and a deterministic synthetic `PlaceholderAdapter` in `ochart-adapters`.
 - **Runnable CLI** - `ochart fetch` prints chart-ready CSV (`time,open,high,low,close,volume,state`) from the placeholder source.
+- **Spike A Direct3D 11 renderer (M0 gate, issue #3)** - `ochart spike-a` renders 100,000 deterministic synthetic candles in one instanced draw call through our HLSL shader, with grid lines, DirectWrite price/time axis labels, mouse-wheel zoom anchored at the cursor, left-drag pan, window resize and an Esc/close exit. `--benchmark` measures frame time on the reference machine (release run at 1920x1080: frame p50 1.91 ms, p95 3.78 ms, p99 7.10 ms, max 12.12 ms; gap p95 3.85 ms, all below the 16.7 ms / 50 ms M0 budget). `--simulate-device-loss-at <frame>` rebuilds the device and swap chain mid-run. Details and caveats are in [ADR 0002](docs/adr/0002-rendering-and-ui.md).
 - **Quality gates** - `cargo xtask check` runs rustfmt, clippy (`-D warnings`), workspace tests, a `cargo metadata` + source-scan crate boundary check, `cargo deny` and gitleaks. CI runs `cargo xtask check` and `cargo xtask build`. `test-ui`, `bench`, `package` and `verify` exist, with honest M0 placeholders where later milestones own the work.
 - **Repository hygiene** - CI workflow on Windows, issue and PR templates, CODEOWNERS, ADR 0001 (architecture), ADR 0003 (license) and the DCO contribution workflow.
 
@@ -24,6 +25,23 @@ cargo run -p ochart -- fetch --help
 - Supported timeframes: `1m`, `5m`, `15m`, `30m`, `1h`, `4h`, `1d`, `1w`.
 - The output is deterministic synthetic demo data, not market data. When at least one bar is requested, the final row is the provisional forming bar (`state=forming`); closed history rows are `state=closed`.
 
+## Try the Spike A renderer
+
+Release build and run (Windows, Rust 1.100.1 `x86_64-pc-windows-gnu`, `gcc`/`ld` on `PATH`):
+
+```powershell
+cargo xtask check
+cargo xtask build
+cargo run --release -p ochart -- spike-a
+cargo run --release -p ochart -- spike-a --benchmark
+cargo run --release -p ochart -- spike-a --benchmark --frames 90 --simulate-device-loss-at 30
+```
+
+- Interactive controls: mouse wheel zooms around the cursor, left-drag pans, Esc or the window close button exits. The window opens at 1440x900 (fit-all 100,000 candles) and rescales its DirectWrite axis strips to the window's DPI scale.
+- `--benchmark` defaults to a 1920x1080 borderless window, 300 auto pan/zoom frames and uncapped presentation with a per-frame GPU event sync; use `--vsync` for sync interval 1, `--frames <n>` and `--size <WxH>` to override.
+- HLSL is compiled at runtime from the embedded `candle.hlsl` through the system `d3dcompiler_47.dll` with strictness, optimization level 3 and warnings-as-errors. No Windows SDK `fxc`/`dxc` is required.
+- The benchmark budget is evaluated in uncapped GPU-synced mode; vsync-mode cadence and its Windows scheduler jitter are recorded separately in ADR 0002.
+
 ## Repository layout
 
 | Path | Purpose |
@@ -32,10 +50,13 @@ cargo run -p ochart -- fetch --help
 | `crates/ochart-sdk` | Public extension contracts: `DataAdapter`, requests, sink, capability descriptor (Apache-2.0) |
 | `crates/ochart-data` | Normalization (sort, dedupe) and later aggregation, gap recovery, import and `.ochb` (Apache-2.0) |
 | `crates/ochart-adapters` | Data adapters; currently the deterministic `PlaceholderAdapter` (AGPL-3.0-only) |
-| `crates/ochart-*` | Remaining planned crates scaffolded as boundary-checked stubs (engine, gfx, text, render, platform, ui, storage, alerts, replay, indicators, net) |
-| `apps/ochart` | Composition root; currently the `ochart fetch` CLI (AGPL-3.0-only) |
+| `crates/ochart-gfx-d3d11` | M0 spike A Direct3D 11 + DXGI backend: flip-model swap chain, instanced candle/grid/text pipelines, runtime HLSL compile, resize and device-lost rebuild (AGPL-3.0-only) |
+| `crates/ochart-text-directwrite` | M0 spike A DirectWrite label rasterizer: glyph runs to an opaque BGRA axis strip at the window DPI scale (AGPL-3.0-only) |
+| `crates/ochart-platform-windows` | M0 spike A Win32 window and input message pump behind an opaque handle and translated events (AGPL-3.0-only) |
+| `crates/ochart-*` | Remaining planned contracts and crates scaffolded as boundary-checked stubs (engine, gfx, text, render, platform, ui, storage, alerts, replay, indicators, net) |
+| `apps/ochart` | Composition root; the `ochart fetch` CLI and spike A `ochart spike-a` renderer/benchmark (AGPL-3.0-only) |
 | `xtask` | Repository automation and gates; uses `serde_json` to read `cargo metadata` for the boundary check (AGPL-3.0-only) |
-| `docs/adr` | Architecture, keyless data sources and license decision records (ADRs 0001, 0003, 0004) |
+| `docs/adr` | Decision records: 0001 architecture, 0002 rendering/UI spikes (Spike A passed; B/C pending), 0003 license, 0004 keyless data sources |
 | `docs/data-sources.md` | Keyless-first source catalogue: classes, endpoints, limits, terms snapshot and delivery waves (2026-12-25) |
 | `fixtures/`, `bench/` | Planned deterministic fixtures and benchmark harness |
 
@@ -67,7 +88,7 @@ cargo run -p ochart -- fetch --help
 
 ## Roadmap
 
-- **Now:** M0 - foundations, toolchain, crate scaffold, gates, ADRs and the placeholder information fetcher are in place. Remaining M0 work is tracked in issues #3 (Spike A: Direct3D 11 renderer), #4 (Spike B: own UI primitives), #5 (Spike C: TLS WebSocket), #6 (fixture generator and benchmark harness) and #7 (UI design tokens and wireframes). The owner-directed keyless data policy is recorded in [ADR 0004](docs/adr/0004-keyless-data-sources.md); M4 wave-1 keyless crypto adapters are tracked in #9, with fast-follows in #10-#12.
+- **Now:** M0 - foundations, toolchain, crate scaffold, gates, ADRs, the placeholder information fetcher and Spike A (Direct3D 11 100k-candle renderer, issue #3) are in place. Remaining M0 work is tracked in issues #4 (Spike B: own UI primitives), #5 (Spike C: TLS WebSocket), #6 (fixture generator and benchmark harness) and #7 (UI design tokens and wireframes). The owner-directed keyless data policy is recorded in [ADR 0004](docs/adr/0004-keyless-data-sources.md); M4 wave-1 keyless crypto adapters are tracked in #9, with fast-follows in #10-#12.
 - **Then:** M1 platform/GPU/text -> M2 chart engine core -> M3 UI toolkit and app shell -> M4 data engine, live feeds and import -> M5 studies -> M6 drawings and alerts -> M7 replay, layouts and exports -> M8 SDK beta, docs, installer and public beta `v0.1.0-beta.1` -> M9 beta hardening and `v1.0.0`.
 
 ## Contributing
