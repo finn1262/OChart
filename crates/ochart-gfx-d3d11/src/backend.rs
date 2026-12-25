@@ -5,8 +5,11 @@
 //! created or refreshed from [`DrawFrame::textures`]. The pixel shader multiplies vertex alpha by
 //! the sampled coverage and outputs straight alpha, blended with `SRC_ALPHA / INV_SRC_ALPHA` for
 //! color and `ONE / INV_SRC_ALPHA` for alpha. Scissor rectangles come from each batch, the vertex
-//! buffer grows geometrically as needed, the swap chain is BGRA8 flip-discard, and every device
-//! call maps removed/reset results to [`GfxErrorKind::DeviceLost`].
+//! buffer grows geometrically as needed and the swap chain is BGRA8 flip-discard. Failed device
+//! calls are classified from their HRESULT (`DXGI_ERROR_DEVICE_REMOVED`, `DXGI_ERROR_DEVICE_RESET`,
+//! `DXGI_ERROR_DRIVER_INTERNAL_ERROR`) and the D3D11 removed reason (`GetDeviceRemovedReason`)
+//! as [`GfxErrorKind::DeviceLost`]; device-creation failures are classified from the creation
+//! HRESULT.
 
 use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
@@ -53,9 +56,26 @@ fn other(message: impl Into<String>) -> GfxError {
     GfxError::new(GfxErrorKind::Other, message)
 }
 
-fn map_device_error(error: DeviceError) -> GfxError {
+/// Maps a device/swap-chain creation failure, classifying device-lost HRESULTs.
+///
+/// Creation can fail before a device exists to query `GetDeviceRemovedReason`, so the operation
+/// HRESULT itself is classified (`REMOVED`, `RESET`, `DRIVER_INTERNAL_ERROR` -> `DeviceLost`).
+fn map_device_creation_error(error: DeviceError) -> GfxError {
     match error {
-        DeviceError::Windows(error) => other(format!("Direct3D device creation failed: {error}")),
+        DeviceError::Windows(error) => {
+            let code = error.code();
+            if device::is_device_lost_hresult(code) {
+                GfxError::new(
+                    GfxErrorKind::DeviceLost,
+                    format!(
+                        "Direct3D device creation failed with device-lost HRESULT 0x{:08x}: {error}",
+                        code.0 as u32
+                    ),
+                )
+            } else {
+                other(format!("Direct3D device creation failed: {error}"))
+            }
+        }
         DeviceError::Missing(what) => other(format!("Direct3D did not return {what}")),
     }
 }
@@ -71,9 +91,12 @@ fn device_lost_error(device: &ID3D11Device, operation: HRESULT) -> GfxError {
     )
 }
 
+/// Maps a failed Direct3D call, consulting both its HRESULT and the D3D11 removed reason.
 fn map_windows_error(device: &ID3D11Device, error: windows::core::Error) -> GfxError {
-    if device::is_device_lost_hresult(error.code()) {
-        device_lost_error(device, error.code())
+    let code = error.code();
+    let reason = device::device_removed_reason(device);
+    if device::is_device_lost(code, reason) {
+        device_lost_error(device, code)
     } else {
         other(format!("Direct3D call failed: {error}"))
     }
@@ -124,7 +147,9 @@ impl D3d11Backend {
     /// Creates the device, flip-discard swap chain, 2D pipeline, states and white fallback texture.
     ///
     /// `hwnd` is the raw Win32 window handle, `width`/`height` are physical pixels and `vsync`
-    /// selects a sync interval of 1 when presenting (0 means uncapped).
+    /// selects a sync interval of 1 when presenting (0 means uncapped). A creation failure whose
+    /// HRESULT is `DXGI_ERROR_DEVICE_REMOVED`, `DXGI_ERROR_DEVICE_RESET` or
+    /// `DXGI_ERROR_DRIVER_INTERNAL_ERROR` is returned as `GfxErrorKind::DeviceLost`.
     pub fn new(hwnd: isize, width: u32, height: u32, vsync: bool) -> Result<Self, GfxError> {
         if hwnd == 0 {
             return Err(other("window handle must be non-zero"));
@@ -132,13 +157,13 @@ impl D3d11Backend {
         if width == 0 || height == 0 {
             return Err(other("swap-chain dimensions must be non-zero"));
         }
-        let bundle =
-            device::create_device_and_swapchain(hwnd, width, height).map_err(map_device_error)?;
+        let bundle = device::create_device_and_swapchain(hwnd, width, height)
+            .map_err(map_device_creation_error)?;
         let device = bundle.device;
         let context = bundle.context;
         let swap_chain = bundle.swap_chain;
-        let render_target =
-            device::create_render_target(&device, &swap_chain).map_err(map_device_error)?;
+        let render_target = device::create_render_target(&device, &swap_chain)
+            .map_err(|error| map_windows_error(&device, error))?;
         let shaders = shader::compile_sprite()
             .map_err(|error| other(format!("sprite shader compilation failed: {error}")))?;
         let pipeline = create_pipeline(&device, &shaders)
@@ -231,7 +256,7 @@ impl D3d11Backend {
             return Err(map_windows_error(&self.device, error));
         }
         let render_target = device::create_render_target(&self.device, &self.swap_chain)
-            .map_err(map_device_error)?;
+            .map_err(|error| map_windows_error(&self.device, error))?;
         self.render_target = Some(render_target);
         self.width = width;
         self.height = height;
@@ -311,16 +336,25 @@ impl D3d11Backend {
     }
 
     /// Presents the rendered back buffer using the configured sync interval.
+    ///
+    /// Positive success codes such as `DXGI_STATUS_OCCLUDED` are treated as success; a failed
+    /// Present is classified as device-lost from its HRESULT or the D3D11 removed reason.
     pub fn present(&mut self) -> Result<(), GfxError> {
         let sync_interval = u32::from(self.vsync);
         // SAFETY: Present is called on the valid swap chain with sync interval 0 or 1.
         let result = unsafe { self.swap_chain.Present(sync_interval, DXGI_PRESENT(0)) };
-        if device::is_device_lost_hresult(result) {
+        if result.0 >= 0 {
+            return Ok(());
+        }
+        let reason = device::device_removed_reason(&self.device);
+        if device::is_device_lost(result, reason) {
             return Err(device_lost_error(&self.device, result));
         }
-        result
-            .ok()
-            .map_err(|error| map_windows_error(&self.device, error))
+        Err(other(format!(
+            "Direct3D Present failed (0x{:08x}): {}",
+            result.0 as u32,
+            windows::core::Error::from_hresult(result)
+        )))
     }
 
     /// Consumes this backend and rebuilds the device, swap chain, pipeline and caches.
@@ -917,6 +951,37 @@ mod tests {
         assert!(scissor_rect(None, 0, 0).is_none());
         assert!(scissor_rect(Some(Scissor::new(i32::MIN, i32::MIN, 5, 5)), 100, 80).is_none());
         assert!(scissor_rect(Some(Scissor::new(i32::MAX, i32::MAX, 5, 5)), 100, 80).is_none());
+    }
+
+    #[test]
+    fn device_creation_errors_classify_device_lost_hresults() {
+        use windows::Win32::Graphics::Dxgi::{
+            DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+        };
+        for code in [
+            DXGI_ERROR_DEVICE_REMOVED,
+            DXGI_ERROR_DEVICE_RESET,
+            DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+        ] {
+            let mapped = map_device_creation_error(DeviceError::Windows(
+                windows::core::Error::from_hresult(code),
+            ));
+            assert_eq!(
+                mapped.kind(),
+                GfxErrorKind::DeviceLost,
+                "code 0x{:08x}",
+                code.0 as u32
+            );
+            assert!(mapped.is_device_lost());
+        }
+        let other_hresult = map_device_creation_error(DeviceError::Windows(
+            windows::core::Error::from_hresult(HRESULT(0x8000_4005u32 as i32)),
+        ));
+        assert_eq!(other_hresult.kind(), GfxErrorKind::Other);
+        assert!(!other_hresult.is_device_lost());
+        let missing = map_device_creation_error(DeviceError::Missing("D3D11 device"));
+        assert_eq!(missing.kind(), GfxErrorKind::Other);
+        assert!(missing.message().contains("D3D11 device"));
     }
 
     #[test]

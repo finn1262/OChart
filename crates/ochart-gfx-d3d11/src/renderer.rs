@@ -312,8 +312,7 @@ impl Renderer {
         let context = bundle.context;
         let swap_chain = bundle.swap_chain;
         let feature_level = bundle.feature_level;
-        let render_target =
-            Some(device::create_render_target(&device, &swap_chain).map_err(map_device_error)?);
+        let render_target = Some(device::create_render_target(&device, &swap_chain)?);
         let rasterizer = create_rasterizer(&device)?;
         let sampler = create_sampler(&device)?;
         let frame_query = create_event_query(&device)?;
@@ -484,7 +483,7 @@ impl Renderer {
             return Err(self.map_dxgi_error(error));
         }
         let render_target = device::create_render_target(&self.device, &self.swap_chain)
-            .map_err(map_device_error)?;
+            .map_err(|error| self.map_dxgi_error(error))?;
         self.render_target = Some(render_target);
         self.width = width;
         self.height = height;

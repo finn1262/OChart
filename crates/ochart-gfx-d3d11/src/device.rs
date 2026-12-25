@@ -20,13 +20,16 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_MODE_SCANLINE_ORDER_UNSPECIFIED, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_SWAP_CHAIN_DESC,
-    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGISwapChain,
+    DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+    DXGI_ERROR_DRIVER_INTERNAL_ERROR, DXGI_SWAP_CHAIN_DESC, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGISwapChain,
 };
 use windows::core::{HRESULT, Interface};
 
 /// Buffer count of the flip-model swap chain (double buffering).
 pub(crate) const SWAP_CHAIN_BUFFER_COUNT: u32 = 2;
+/// Stand-in HRESULT used when a Direct3D call succeeds but yields no COM object.
+const E_FAIL: HRESULT = HRESULT(0x8000_4005u32 as i32);
 
 /// Failure while creating or resizing shared device objects.
 #[derive(Debug)]
@@ -113,21 +116,43 @@ pub(crate) fn create_device_and_swapchain(
 }
 
 /// Creates a render target view for back-buffer 0 of the swap chain.
+///
+/// Returns the raw DXGI/Direct3D error so callers can classify it with the device in hand (for
+/// example `map_windows_error`, which also consults the device-removed reason).
 pub(crate) fn create_render_target(
     device: &ID3D11Device,
     swap_chain: &IDXGISwapChain,
-) -> Result<ID3D11RenderTargetView, DeviceError> {
+) -> windows::core::Result<ID3D11RenderTargetView> {
     // SAFETY: Buffer 0 of a render-target swap chain is a valid ID3D11Texture2D.
     let back_buffer: ID3D11Texture2D = unsafe { swap_chain.GetBuffer(0) }?;
     let mut view: Option<ID3D11RenderTargetView> = None;
     // SAFETY: The back buffer is valid for the device and the out-pointer references a stack Option.
     unsafe { device.CreateRenderTargetView(&back_buffer, None, Some(&mut view)) }?;
-    view.ok_or(DeviceError::Missing("render target view"))
+    view.ok_or_else(|| windows::core::Error::from_hresult(E_FAIL))
 }
 
-/// True when an HRESULT means the GPU device was removed or reset.
+/// True when an HRESULT directly means the GPU device must be rebuilt.
+///
+/// Covers `DXGI_ERROR_DEVICE_REMOVED`, `DXGI_ERROR_DEVICE_RESET` and
+/// `DXGI_ERROR_DRIVER_INTERNAL_ERROR`. `DXGI_ERROR_DEVICE_HUNG` is normally reported as the
+/// device-removed reason rather than as an operation result and is handled by [`is_device_lost`].
 pub(crate) fn is_device_lost_hresult(code: HRESULT) -> bool {
-    code == DXGI_ERROR_DEVICE_REMOVED || code == DXGI_ERROR_DEVICE_RESET
+    code == DXGI_ERROR_DEVICE_REMOVED
+        || code == DXGI_ERROR_DEVICE_RESET
+        || code == DXGI_ERROR_DRIVER_INTERNAL_ERROR
+}
+
+/// True when a failed operation or the D3D11 device-removed reason means the device is lost.
+///
+/// `removed_reason` is the value reported by `ID3D11Device::GetDeviceRemovedReason` (`0` /
+/// `S_OK` while the device is healthy). A device can fail an operation with a generic HRESULT
+/// after removal while the removed reason still names `DEVICE_REMOVED`, `DEVICE_RESET`,
+/// `DEVICE_HUNG` or `DRIVER_INTERNAL_ERROR`, so both inputs are classified.
+pub(crate) fn is_device_lost(code: HRESULT, removed_reason: i32) -> bool {
+    let reason = HRESULT(removed_reason);
+    is_device_lost_hresult(code)
+        || is_device_lost_hresult(reason)
+        || reason == DXGI_ERROR_DEVICE_HUNG
 }
 
 /// Queries the device-removed reason, or zero when the device is still alive.
@@ -177,13 +202,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn classifies_only_removed_and_reset_as_device_lost() {
+    fn classifies_device_lost_hresults() {
         assert!(is_device_lost_hresult(DXGI_ERROR_DEVICE_REMOVED));
         assert!(is_device_lost_hresult(DXGI_ERROR_DEVICE_RESET));
+        assert!(is_device_lost_hresult(DXGI_ERROR_DRIVER_INTERNAL_ERROR));
         assert!(!is_device_lost_hresult(HRESULT(0)));
         assert!(!is_device_lost_hresult(HRESULT(0x8000_4005u32 as i32)));
-        // DXGI_ERROR_DEVICE_HUNG is a separate failure that does not require a rebuild.
-        assert!(!is_device_lost_hresult(HRESULT(0x887A_0006u32 as i32)));
+        // DXGI_ERROR_DEVICE_HUNG is normally a removed reason, not an operation result.
+        assert!(!is_device_lost_hresult(DXGI_ERROR_DEVICE_HUNG));
+    }
+
+    #[test]
+    fn removed_reason_also_classifies_operation_failures() {
+        let e_fail = HRESULT(0x8000_4005u32 as i32);
+        // Healthy device: only direct device-lost result codes count.
+        assert!(!is_device_lost(e_fail, 0));
+        assert!(!is_device_lost(e_fail, e_fail.0));
+        assert!(is_device_lost(DXGI_ERROR_DEVICE_REMOVED, 0));
+        assert!(is_device_lost(DXGI_ERROR_DEVICE_RESET, 0));
+        assert!(is_device_lost(DXGI_ERROR_DRIVER_INTERNAL_ERROR, 0));
+        // Removed/reset/hung/driver-internal reasons make any failed operation device-lost.
+        for reason in [
+            DXGI_ERROR_DEVICE_REMOVED,
+            DXGI_ERROR_DEVICE_RESET,
+            DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+            DXGI_ERROR_DEVICE_HUNG,
+        ] {
+            assert!(
+                is_device_lost(e_fail, reason.0),
+                "reason 0x{:08x} must classify E_FAIL as device lost",
+                reason.0 as u32
+            );
+        }
     }
 
     #[test]

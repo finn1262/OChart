@@ -36,11 +36,15 @@ ochart-gfx-d3d11::D3d11Backend      ochart-render::rasterize -> RgbaImage -> enc
 - **Textures:** single-channel coverage masks (`R8_UNORM` on the GPU). Coverage multiplies the
   vertex color's alpha; vertex RGB tints the mask. Untextured batches behave as opaque coverage
   baked into the vertex color. The GPU binds a 1x1 white alpha texture for solid batches.
-- **Blending:** straight-alpha `source-over` compositing, matching D3D11 independent blending:
-  color `SRC_ALPHA / INV_SRC_ALPHA`, alpha `ONE / INV_SRC_ALPHA`. The CPU rasterizer stores
-  straight alpha and divides by the output alpha when compositing over translucent destinations.
-  GPU UNORM conversion can differ from the CPU rounding by up to one least-significant bit for
-  values exactly on a half step (verified with the GPU readback smoke test).
+- **Blending:** source-over compositing. The D3D11 backend uses independent blending: color
+  `SRC_ALPHA / INV_SRC_ALPHA`, alpha `ONE / INV_SRC_ALPHA`, which equals straight-alpha
+  source-over exactly while the destination is opaque (the swap chain is cleared with an opaque
+  color every frame, so its alpha is 1). The CPU rasterizer stores straight alpha and divides RGB
+  by the output alpha when compositing over a destination with alpha < 1, whereas the D3D blend
+  leaves premultiplied-style RGB there; CPU and GPU therefore agree on opaque targets and can
+  diverge on translucent destinations. Use an opaque clear for GPU readback/golden comparisons.
+  GPU UNORM conversion can also differ from the CPU rounding by up to one least-significant bit
+  for values exactly on a half step (verified with the GPU readback smoke test).
 - **Degenerate input:** non-finite numbers, non-positive sizes/widths, empty clips and malformed
   textures never panic. The interpreter drops or skips them; `DrawFrame::validate` reports them
   for backend callers; the CPU rasterizer tolerates them.
@@ -157,9 +161,12 @@ Layout rules (`layout_text(rasterizer, text, style, max_width, wrap, align)` and
   `Left` places lines at `x = 0`, `Center` at `(box - width) / 2`, `Right` at `box - width`;
   lines wider than the box align to the left instead of overflowing left.
 - Ellipsis applies to any line wider than `max_width`: it keeps the longest character prefix for
-  which `prefix + "…"` fits; when even the ellipsis glyph does not fit the line becomes empty.
-  Because wrapping already fits lines, `wrap = true` normally needs no ellipsis (only a single glyph
-  wider than a very narrow box is trimmed).
+  which `prefix + "\u{2026}"` fits, using the ellipsis glyph U+2026 HORIZONTAL ELLIPSIS
+  (`"…"`); when even that glyph does not fit the line becomes empty. A finite non-positive
+  `max_width` yields empty lines and a zero-width box; a non-finite `max_width` behaves like
+  `layout_text` with `None` (unconstrained, no ellipsis), matching the interpreter's treatment of
+  non-finite widths. Because wrapping already fits lines, `wrap = true` normally needs no
+  ellipsis (only a single glyph wider than a very narrow box is trimmed).
 
 **Bridging to `ochart-text` when it lands:** implement
 `ochart_render::TextRasterizer` for (or adapt) `ochart_text::TextRasterizer`: map `TextStyle`
@@ -228,6 +235,8 @@ cached block. `build_frame(list, width, height, clear, &mut text_rasterizer)` re
 - **Blending:** source alpha is `interpolated_vertex_alpha * coverage` clamped to `0..1`; RGB is
   vertex RGB (clamped) tinted only by alpha. Compositing uses the straight-alpha source-over formula
   `out_a = sa + da * (1 - sa)`, `out_rgb = (src_rgb * sa + dst_rgb * da * (1 - sa)) / out_a`.
+  On an opaque destination (`da = 1`) this reduces to the D3D11 blend result; with `da < 1` the
+  CPU output is true straight alpha while the D3D blend keeps premultiplied-style RGB (section 2).
 - `RgbaImage` exposes `width`, `height`, `pixels`, `pixel(x, y) -> Option<[u8; 4]>` (bounds and
   length checked), `encode_png()` and `save_png(path)`.
 
@@ -272,6 +281,13 @@ Open and inspect every changed PNG before committing; the default test run never
 and fails with the first mismatching pixel when rendered output differs.
 
 ## 5. `ochart-gfx-d3d11`
+
+**Name note:** the crate root still re-exports the spike renderer's `GfxError`, `TextureUpload`,
+`AxisTextures`, `FrameRequest`, `CandleInstance`, `PixelRect` and `Renderer` types (kept so
+`apps/ochart`'s `spike-a` command continues to compile). `D3d11Backend` implements
+`ochart_gfx::GfxBackend` and uses `ochart_gfx::GfxError`, `ochart_gfx::TextureUpload` and
+`ochart_gfx::DrawFrame`; both error types expose `is_device_lost()`. `BackendInfo` is shared
+by both renderers. Import the `ochart_gfx` types when calling `D3d11Backend` directly.
 
 ### 5.1 Shared device layer
 
@@ -336,17 +352,25 @@ let rebuilt = backend.recover()?; // consumes self, drops all DXGI objects, rebu
 - **Frame rules:** `render` validates the frame via `DrawFrame::validate`, then requires
   `frame.width == self.width && frame.height == self.height` (error message says to call
   `resize` first). `resize(0, *) / resize(*, 0)` and same-size resizes are no-ops.
-- **Device loss and recovery:** every Direct3D call result is mapped through
-  `map_windows_error`: `DXGI_ERROR_DEVICE_REMOVED` / `DXGI_ERROR_DEVICE_RESET` become
-  `GfxErrorKind::DeviceLost` with the operation HRESULT and `GetDeviceRemovedReason()` value;
-  `Present` checks the raw HRESULT the same way; all other failures become `GfxErrorKind::Other`
-  with the HRESULT error text. `resize` releases the render target before calling
-  `ResizeBuffers` and recreates it; if it fails the render target stays `None` and the next
-  `render` reports "render target is unavailable" until `recover` is called.
-  `recover(self)` captures handle/size/vsync, drops the whole backend first (releasing the
-  flip-model swap chain's exclusive hold on the window), then constructs a fresh device, swap
-  chain, pipeline, states and white texture. Texture caches and the vertex buffer start empty and
-  are re-uploaded from the next frame.
+- **Device loss and recovery:** every failed Direct3D call is classified by
+  `device::is_device_lost(code, removed_reason)`, which is true when the operation HRESULT is
+  `DXGI_ERROR_DEVICE_REMOVED`, `DXGI_ERROR_DEVICE_RESET` or `DXGI_ERROR_DRIVER_INTERNAL_ERROR`,
+  or when the D3D11 `GetDeviceRemovedReason()` value is not healthy (`S_OK`/0) and names removed,
+  reset, hung or driver-internal error. Classified failures become `GfxErrorKind::DeviceLost` with
+  the operation HRESULT and removed reason; all other failures become `GfxErrorKind::Other` with
+  the HRESULT error text. This covers render-target creation in `new` and `resize`, pipeline and
+  state creation, texture and vertex-buffer creation/maps, `ResizeBuffers`, the readback calls,
+  and `Present` (raw HRESULT classified the same way; positive codes such as
+  `DXGI_STATUS_OCCLUDED` are success). A `create_device_and_swapchain` failure in
+  `D3d11Backend::new` happens before a device exists to query, so it is classified from the
+  creation HRESULT alone: the same three codes become `DeviceLost`, everything else is `Other`.
+  `resize` releases the render target before calling `ResizeBuffers` and recreates it; if it
+  fails the render target stays `None` and the next `render` reports "render target is
+  unavailable" until `recover` is called. `recover(self)` captures handle/size/vsync, drops the
+  whole backend first (releasing the flip-model swap chain's exclusive hold on the window), then
+  constructs a fresh device, swap chain, pipeline, states and white texture. It also works on a
+  healthy device as a forced rebuild (the smoke test uses that path). Texture caches and the vertex
+  buffer start empty and are re-uploaded from the next frame.
 - **Readback helper:** `read_back_buffer_rgba` copies back buffer 0 into a
   `D3D11_USAGE_STAGING` / CPU-read texture and converts BGRA8 to RGBA8. Use it after `render`
   and before `present` (flip-discard presentation discards the back-buffer contents). It exists
@@ -360,6 +384,33 @@ content update in place, resize (including a zero-size no-op), device-loss recov
 `recover()`, and a 1280x720 submission benchmark (720 solid quads = 4320 vertices plus 120
 textured quads = 720 vertices, two batches per frame, uncapped `Present(0)`).
 
+At the initial 640x360 size the smoke scene is:
+
+- opaque solid red quad `[0.9, 0.3, 0.25, 1.0]` at x 51.2..320, y 36..126 (no scissor);
+- translucent solid blue quad `[0.2, 0.55, 0.9, 0.75]` at x 192..512, y 198..306 (no scissor);
+- textured quad `[1.0, 0.8, 0.6, 1.0]` at x 352..472, y 72..192 using a 2x2 alpha mask
+  `[0, 255, 255, 255]` (texel (0,0) transparent, column 1 opaque; any sample with `u >= 0.75` is
+  fully opaque regardless of `v`);
+- scissor on the textured batch `(0.6w, 0.25h, 70, 70)` = x 384..454, y 90..160, so the textured
+  quad straddles all four scissor edges (32 px past the left, 18 px past the right, 18 px past the
+  top, 32 px past the bottom).
+
+The GPU readback assertions are:
+
+| Probe | Location | Why it proves something | Expected (approx.) |
+|---|---|---|---|
+| clear | (2, 2) | clear color conversion | `[18, 23, 31, 255]` |
+| solid | (76, 54) | opaque solid quad | `[229, 76, 64, 255]` (CPU formula 230, 77, 64) |
+| `textured_inside` | (448, 100) | inside scissor, `u = 0.8` so opaque texel column 1, tinted by vertex color | `[255, 204, 153, 255]` |
+| `clipped_right` | (466, 100) | inside the quad and opaque (`u = 0.95`) but 12 px right of the scissor; no other batch covers it | clear `[18, 23, 31, 255]` |
+| `clipped_bottom` | (448, 176) | inside the quad and opaque (`u = 0.8`) but 16 px below the scissor; no other batch covers it | clear `[18, 23, 31, 255]` |
+| `texture update probe` | (390, 95) | after raising texel (0,0) from 0 to 220 with the same texture id, bilinear coverage rises from ~0.142 to ~0.882 | updated `[227, 183, 139, 255]` |
+
+Both outside-scissor probes sample texel column 1 (opaque coverage) and would read the textured
+color if scissor clipping were ignored, so their clear values directly assert GPU scissor clipping.
+All tolerances are +/-2 per channel for the static probes (alpha exact) and +/-5 for the bilinear
+texture-update probe.
+
 ```powershell
 cargo test -p ochart-gfx-d3d11 --test gpu_smoke --locked -- --ignored --nocapture
 cargo test -p ochart-gfx-d3d11 --release --test gpu_smoke --locked -- --ignored --nocapture
@@ -371,31 +422,31 @@ Recorded output on the reference machine (Radeon RX 570, Windows 10 22H2, Rust 1
 ```text
 # debug
 adapter: Radeon RX 570 Series | feature_level: 11.1 | sprite_shader_bytes: 1780
-readback pixels: clear=[18, 23, 31, 255] solid=[229, 76, 64, 255] textured=[255, 204, 153, 255] scissor=[18, 23, 31, 255]
-bench 1280x720 frames=120 submit_ms: p50=1.289 p95=4.187 max=6.780
+readback pixels: clear=[18, 23, 31, 255] solid=[229, 76, 64, 255] textured_inside=[255, 204, 153, 255] clipped_right=[18, 23, 31, 255] clipped_bottom=[18, 23, 31, 255]
+texture update probe: [227, 183, 138, 255]
+bench 1280x720 frames=120 submit_ms: p50=0.991 p95=2.638 max=7.990
 test gpu_smoke_renders_presents_resizes_and_recovers ... ok
 
 # release
 adapter: Radeon RX 570 Series | feature_level: 11.1 | sprite_shader_bytes: 1780
-readback pixels: clear=[18, 23, 31, 255] solid=[229, 76, 64, 255] textured=[255, 204, 153, 255] scissor=[18, 23, 31, 255]
-bench 1280x720 frames=120 submit_ms: p50=0.395 p95=1.529 max=4.210
+readback pixels: clear=[18, 23, 31, 255] solid=[229, 76, 64, 255] textured_inside=[255, 204, 153, 255] clipped_right=[18, 23, 31, 255] clipped_bottom=[18, 23, 31, 255]
+texture update probe: [227, 183, 138, 255]
+bench 1280x720 frames=120 submit_ms: p50=0.307 p95=0.841 max=4.428
 test gpu_smoke_renders_presents_resizes_and_recovers ... ok
 ```
 
-The readback checks clear color, an opaque solid quad, an opaque alpha-mask texel tinted by vertex
-color inside a scissor, and a pixel of the textured quad outside the scissor still showing the
-clear color (tolerance +/-2 per channel for GPU UNORM rounding; alpha exact). The benchmark numbers
-measure CPU-side `render` + `present` submission (not GPU completion or vsync pacing); they show
-the 1280x720 2D path submits well inside a 60 Hz frame on the reference GPU. The test machine is
-shared, so treat individual max values as noisy.
+The benchmark numbers measure CPU-side `render` + `present` submission (not GPU completion or
+vsync pacing); they show the 1280x720 2D path submits well inside a 60 Hz frame on the reference
+GPU. The test machine is shared, so treat individual max values as noisy.
 
 Manual verification steps (if the ignored test cannot run in an environment):
 
 1. `cargo test -p ochart-gfx-d3d11 --locked` proves the embedded candle and sprite HLSL compile
-   with strict + opt3 + warnings-as-errors through `d3dcompiler_47.dll`.
+   with strict + opt3 + warnings-as-errors through `d3dcompiler_47.dll`, and unit-tests the
+   device-lost classifiers and scissor clamping math.
 2. `cargo xtask build` (release workspace build) proves the release path compiles.
 3. On a Windows desktop with a D3D11 GPU, run the ignored `gpu_smoke` test above and check its
-   readback line and `test ... ok`.
+   readback lines and `test ... ok`.
 4. `ochart spike-a --benchmark` continues to exercise the retained spike `Renderer`.
 
 ## 6. Tests and gates
@@ -404,7 +455,7 @@ Owned by this workstream (run from `app/` with `CARGO_HOME=E:\cargo-home`):
 
 | Command | Result |
 |---|---|
-| `cargo test -p ochart-gfx -p ochart-render -p ochart-gfx-d3d11 --locked` | ochart-gfx 8 unit; ochart-render 72 unit + 5 golden; ochart-gfx-d3d11 9 unit + 1 ignored GPU smoke; doc-tests 0. All passing. |
+| `cargo test -p ochart-gfx -p ochart-render -p ochart-gfx-d3d11 --locked` | ochart-gfx 8 unit; ochart-render 73 unit + 5 golden; ochart-gfx-d3d11 11 unit + 1 ignored GPU smoke; doc-tests 0. All passing. |
 | `cargo test -p ochart-gfx-d3d11 --release --test gpu_smoke --locked -- --ignored --nocapture` | 1 passed on the reference machine (see 5.3). |
 | `cargo xtask check` | Passed on the branch: fmt check; workspace clippy `-D warnings` on all targets; workspace tests including doc-tests; crate boundary check passed (20 packages via cargo metadata + source scan); `cargo deny check` (advisories, bans, licenses, sources ok); gitleaks (no leaks found); `xtask check: all gates passed`. |
 
@@ -436,9 +487,17 @@ Owned by this workstream (run from `app/` with `CARGO_HOME=E:\cargo-home`):
   layers, instancing or batching beyond prebuilt `DrawFrame` batches; the vertex buffer grows to a
   single batch size (not total frame size across batches) and is rewritten per batch with
   `WRITE_DISCARD`. GPU readback is synchronous (staging copy + map) and intended for tests.
-- **Tile-based exactness:** CPU and GPU both use straight-alpha blending and bilinear alpha
-  sampling, but UNORM rounding can differ by 1 LSB at exact half steps; GPU goldens should allow a
-  small per-channel tolerance.
+- **CPU/GPU parity and rounding:** on an opaque target the CPU rasterizer's straight-alpha blend
+  matches the D3D blend; on a translucent destination the CPU divides RGB by the output alpha while
+  D3D leaves premultiplied-style RGB (section 2). GPU UNORM rounding can also differ from the CPU
+  by 1 LSB at exact half steps; keep GPU readback targets opaque and allow a small per-channel
+  tolerance.
+- **Device-lost coverage:** the GPU smoke test calls `recover()` on a healthy device (it proves
+  teardown, rebuild and texture re-upload, not a real TDR/adapter removal), so device-removed,
+  reset, hung and driver-internal classification is covered by unit tests
+  (`is_device_lost_hresult`, `is_device_lost`, `map_device_creation_error`, `scissor_rect`) and
+  shared mapping code rather than by forcing an actual device loss. The in-place texture update is
+  pixel-asserted in the smoke test.
 - **Shared device refactor:** `renderer.rs` now calls `device.rs` helpers; its public API and
   behavior are unchanged. `ochart-gfx-d3d11` adds `Win32_Graphics_Gdi`,
   `Win32_System_LibraryLoader` and `Win32_UI_WindowsAndMessaging` features from the same pinned

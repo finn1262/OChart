@@ -132,14 +132,17 @@ fn textured_quad(left: f32, top: f32, right: f32, bottom: f32, color: [f32; 4]) 
 fn smoke_frame(width: u32, height: u32) -> DrawFrame {
     let w = width as f32;
     let h = height as f32;
+    // Two solid quads: opaque red top-left and translucent blue bottom-center. The blue quad
+    // sits below the textured quad so scissor probes over the textured area see the clear color.
     let mut solid = solid_quad(0.08 * w, 0.1 * h, 0.5 * w, 0.35 * h, [0.9, 0.3, 0.25, 1.0]);
     solid.extend(solid_quad(
         0.3 * w,
-        0.45 * h,
+        0.55 * h,
         0.8 * w,
         0.85 * h,
         [0.2, 0.55, 0.9, 0.75],
     ));
+    // Textured quad: 120x120 px at (0.55w, 0.2h). At 640x360 this is x 352..472, y 72..192.
     let textured = textured_quad(
         0.55 * w,
         0.2 * h,
@@ -155,6 +158,8 @@ fn smoke_frame(width: u32, height: u32) -> DrawFrame {
             id: 7,
             width: 2,
             height: 2,
+            // Texel (0, 0) is transparent; column 1 (alpha 255, 255 in both rows) is opaque, so
+            // any sample with u >= 0.75 is fully opaque regardless of v.
             alpha: vec![0, 255, 255, 255],
         }],
         batches: vec![
@@ -165,11 +170,23 @@ fn smoke_frame(width: u32, height: u32) -> DrawFrame {
             },
             Batch {
                 texture: Some(7),
-                scissor: Some(Scissor::new((0.5 * w) as i32, (0.15 * h) as i32, 200, 200)),
+                // Scissor 70x70 at (0.6w, 0.25h): at 640x360 x 384..454, y 90..160. The textured
+                // quad (352..472, 72..192) straddles all four scissor edges.
+                scissor: Some(Scissor::new((0.6 * w) as i32, (0.25 * h) as i32, 70, 70)),
                 vertices: textured,
             },
         ],
     }
+}
+
+fn read_pixel(pixels: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+    let index = ((y * width + x) * 4) as usize;
+    [
+        pixels[index],
+        pixels[index + 1],
+        pixels[index + 2],
+        pixels[index + 3],
+    ]
 }
 
 fn bench_frame(width: u32, height: u32) -> DrawFrame {
@@ -271,56 +288,66 @@ fn gpu_smoke_renders_presents_resizes_and_recovers() {
     let (read_width, read_height, pixels) = backend.read_back_buffer_rgba().expect("readback");
     assert_eq!((read_width, read_height), (width, height));
     assert_eq!(pixels.len(), (width * height * 4) as usize);
-    let pixel = |x: u32, y: u32| -> [u8; 4] {
-        let index = ((y * width + x) * 4) as usize;
-        [
-            pixels[index],
-            pixels[index + 1],
-            pixels[index + 2],
-            pixels[index + 3],
-        ]
-    };
+    let pixel = |x: u32, y: u32| read_pixel(&pixels, width, x, y);
     let close = |actual: u8, expected: i32| (i32::from(actual) - expected).abs() <= 2;
+    let clear_rgb =
+        |pixel: [u8; 4]| close(pixel[0], 18) && close(pixel[1], 23) && close(pixel[2], 31);
     // Clear color [0.07, 0.09, 0.12, 1.0] -> roughly (18, 23, 31, 255).
     let clear = pixel(2, 2);
-    assert!(
-        close(clear[0], 18) && close(clear[1], 23) && close(clear[2], 31) && clear[3] == 255,
-        "clear pixel {clear:?}"
-    );
+    assert!(clear_rgb(clear) && clear[3] == 255, "clear pixel {clear:?}");
     // First solid quad [0.9, 0.3, 0.25, 1.0] at (0.12w, 0.15h) -> roughly (230, 77, 64, 255).
     let solid = pixel((0.12 * width as f32) as u32, (0.15 * height as f32) as u32);
     assert!(
         close(solid[0], 230) && close(solid[1], 77) && close(solid[2], 64) && solid[3] == 255,
         "solid pixel {solid:?}"
     );
-    // Textured quad [1.0, 0.8, 0.6] sampled where the 2x2 alpha mask is opaque and inside the
-    // scissor (0.6w, 0.3h, 80, 80) -> roughly (255, 204, 153, 255).
-    let textured = pixel(454, 174);
+    // Inside the scissor, (448, 100) is inside the textured quad at u = 0.8 (texel column 1 in
+    // both bilinear taps -> full coverage), so it must read the vertex color (255, 204, 153).
+    let textured_inside = pixel(448, 100);
     assert!(
-        close(textured[0], 255)
-            && close(textured[1], 204)
-            && close(textured[2], 153)
-            && textured[3] == 255,
-        "textured pixel {textured:?}"
+        close(textured_inside[0], 255)
+            && close(textured_inside[1], 204)
+            && close(textured_inside[2], 153)
+            && textured_inside[3] == 255,
+        "inside-scissor textured pixel {textured_inside:?}"
     );
-    // The same textured quad outside the scissor must leave the clear color untouched.
-    let outside_scissor = pixel(360, 80);
-    assert!(
-        close(outside_scissor[0], 18)
-            && close(outside_scissor[1], 23)
-            && close(outside_scissor[2], 31),
-        "scissored pixel {outside_scissor:?}"
-    );
+    // Two probes inside the textured quad but outside the scissor (x 384..454, y 90..160) both
+    // sample opaque texel column 1 (u = 0.95 at x = 466, u = 0.8 at x = 448) and no solid quad
+    // covers them. Without scissor clipping they would read the textured color; with clipping
+    // they must keep the clear color.
+    let clipped_right = pixel(466, 100);
+    let clipped_bottom = pixel(448, 176);
+    for (label, probe) in [("right", clipped_right), ("bottom", clipped_bottom)] {
+        assert!(
+            clear_rgb(probe) && probe[3] == 255,
+            "{label} outside-scissor pixel {probe:?} must be the clear color (scissor clipping)"
+        );
+    }
     println!(
-        "readback pixels: clear={clear:?} solid={solid:?} textured={textured:?} scissor={outside_scissor:?}"
+        "readback pixels: clear={clear:?} solid={solid:?} textured_inside={textured_inside:?} clipped_right={clipped_right:?} clipped_bottom={clipped_bottom:?}"
     );
     backend.present().expect("initial present");
     assert_eq!(backend.texture_count(), 1);
 
-    // Same texture id with changed content takes the in-place UpdateSubresource path.
+    // Same texture id with changed content takes the in-place UpdateSubresource path. Raising
+    // texel (0, 0) from 0 to 220 must brighten (390, 95), which bilinearly blends texel columns 0
+    // and 1 at tx = 0.14167: initial coverage 0.14167 -> roughly (52, 49, 48); updated coverage
+    // 0.88219 -> roughly (227, 183, 139) over the clear color.
     let mut updated = frame.clone();
     updated.textures[0].alpha[0] = 220;
     backend.render(&updated).expect("render updated texture");
+    let (_, _, updated_pixels) = backend.read_back_buffer_rgba().expect("updated readback");
+    assert_eq!(updated_pixels.len(), pixels.len());
+    let updated_probe = read_pixel(&updated_pixels, width, 390, 95);
+    let texture_update_ok = (i32::from(updated_probe[0]) - 227).abs() <= 5
+        && (i32::from(updated_probe[1]) - 183).abs() <= 5
+        && (i32::from(updated_probe[2]) - 139).abs() <= 5
+        && updated_probe[3] == 255;
+    assert!(
+        texture_update_ok,
+        "in-place texture update probe {updated_probe:?} (expected roughly [227, 183, 139, 255])"
+    );
+    println!("texture update probe: {updated_probe:?}");
     backend.present().expect("present updated texture");
 
     // Resize recreates the render target view; zero-sized resize is a no-op.

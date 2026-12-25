@@ -237,12 +237,17 @@ pub fn layout_text(
     layout_impl(rasterizer, text, style, max_width, wrap, align, false)
 }
 
-/// Lays out `text` like [`layout_text`] and truncates lines wider than `max_width` with an
-/// ellipsis (`…`).
+/// Lays out `text` like [`layout_text`] and truncates lines wider than `max_width` with the
+/// ellipsis glyph U+2026 HORIZONTAL ELLIPSIS (`"…"`, also written `"\u{2026}"`).
 ///
-/// A line that does not fit keeps the longest character prefix for which `prefix + "…"` fits in
-/// `max_width`. When even the ellipsis does not fit, the line becomes empty. A non-finite or
-/// non-positive `max_width` yields empty lines for non-empty content.
+/// A line that does not fit keeps the longest character prefix for which
+/// `prefix + "\u{2026}"` fits in `max_width`. When even the ellipsis glyph does not fit, the
+/// line becomes empty.
+///
+/// A finite non-positive `max_width` yields empty lines for non-empty content and a layout box
+/// width of zero. A non-finite `max_width` disables the width constraint and ellipsis, so the
+/// result matches [`layout_text`] with `max_width: None` (consistent with the interpreter, which
+/// treats non-finite widths as unconstrained).
 pub fn layout_text_ellipsized(
     rasterizer: &mut dyn TextRasterizer,
     text: &str,
@@ -910,6 +915,42 @@ mod tests {
         );
         assert_eq!(none.lines[0].text, "");
         assert_eq!(none.lines[0].width, 0.0);
+    }
+
+    #[test]
+    fn ellipsized_layout_handles_non_finite_and_non_positive_widths() {
+        let style = TextStyle::default();
+        let mut rasterizer = FixedRasterizer::new();
+        // Non-finite widths are unconstrained: text is returned intact with no ellipsis.
+        for max_width in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let layout = layout_text_ellipsized(
+                &mut rasterizer,
+                "hello",
+                &style,
+                max_width,
+                false,
+                TextAlign::Left,
+            );
+            assert_eq!(layout.lines.len(), 1);
+            assert_eq!(layout.lines[0].text, "hello");
+            assert_eq!(layout.lines[0].width, 30.0);
+            assert_eq!(layout.width, 30.0);
+        }
+        // Finite non-positive widths leave no room for any glyph, including the ellipsis.
+        for max_width in [0.0, -10.0] {
+            let layout = layout_text_ellipsized(
+                &mut rasterizer,
+                "hello",
+                &style,
+                max_width,
+                false,
+                TextAlign::Left,
+            );
+            assert_eq!(layout.lines.len(), 1);
+            assert_eq!(layout.lines[0].text, "");
+            assert_eq!(layout.lines[0].width, 0.0);
+            assert_eq!(layout.width, 0.0);
+        }
     }
 
     #[test]
