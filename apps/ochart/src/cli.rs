@@ -1,4 +1,4 @@
-//! Command-line parsing for the M0 placeholder fetch command and spike A renderer.
+//! Command-line parsing: default desktop GUI, `--smoke`, `fetch`, `spike-a`, help and version.
 
 use std::fmt;
 
@@ -9,16 +9,54 @@ const MAX_BENCHMARK_FRAMES: usize = 1_000_000;
 const MIN_WINDOW_WIDTH: u32 = 320;
 const MIN_WINDOW_HEIGHT: u32 = 240;
 const MAX_WINDOW_SIDE: u32 = 8192;
+const DEFAULT_SMOKE_FRAMES: usize = 30;
 
 /// Parsed command-line action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     /// Print usage help.
     Help,
+    /// Print the application version.
+    Version,
+    /// Launch the native desktop GUI (default when no arguments are given).
+    Gui,
+    /// Open the real window, render demo frames, optionally save a screenshot and exit.
+    Smoke(SmokeArgs),
     /// Fetch bars from a data source and print CSV.
     Fetch(FetchArgs),
     /// Run the M0 spike A Direct3D 11 candle renderer.
     SpikeA(SpikeAArgs),
+}
+
+/// Arguments for `ochart --smoke`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmokeArgs {
+    frames: usize,
+    screenshot: Option<String>,
+    width: u32,
+    height: u32,
+}
+
+impl SmokeArgs {
+    /// Number of frames rendered after demo data is ready.
+    pub const fn frames(&self) -> usize {
+        self.frames
+    }
+
+    /// Optional PNG output path for the last rendered frame.
+    pub fn screenshot(&self) -> Option<&str> {
+        self.screenshot.as_deref()
+    }
+
+    /// Requested client width in physical pixels.
+    pub const fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Requested client height in physical pixels.
+    pub const fn height(&self) -> u32 {
+        self.height
+    }
 }
 
 /// Arguments for the `fetch` command.
@@ -124,12 +162,21 @@ impl std::error::Error for CliError {}
 
 /// Returns the command-line help text.
 pub const fn help_text() -> &'static str {
-    "ochart - native charting workstation for Windows (M0 CLI: placeholder fetcher + spike A)
+    "ochart - native charting workstation for Windows
 
 USAGE:
-    ochart fetch [OPTIONS]
-    ochart spike-a [OPTIONS]
-    ochart --help
+    ochart                       Launch the desktop app (GUI shell with demo chart)
+    ochart --smoke [OPTIONS]     Open the real window, render N frames and exit 0
+    ochart fetch [OPTIONS]       Fetch bars and print CSV (placeholder fetcher)
+    ochart spike-a [OPTIONS]     M0 Direct3D 11 100k-candle renderer spike
+    ochart --version             Print the version
+    ochart --help                Show this help
+
+SMOKE OPTIONS:
+    --frames <count>       Frames to render after demo data is loaded [default: 30]
+    --screenshot <path>    Save the last rendered frame as PNG
+    --size <WxH>           Client size in pixels [default: 1440x900]
+    -h, --help             Show this help
 
 FETCH OPTIONS:
     --source <id>        Data source identifier (only: placeholder) [default: placeholder]
@@ -152,6 +199,7 @@ SPIKE-A OPTIONS (Direct3D 11 100k-candle renderer):
     -h, --help           Show this help
 
 OUTPUT:
+    --smoke: prints `OCHART_SMOKE_OK frames=N size=WxH ...` after rendering; exit code 0.
     fetch: CSV to stdout: time,open,high,low,close,volume,state
            Closed history rows are followed by one provisional forming row.
     spike-a: interactive window until Esc/close, or benchmark timing report on stdout.
@@ -162,18 +210,74 @@ OUTPUT:
 pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, CliError> {
     let args: Vec<String> = args.into_iter().collect();
     let Some(first) = args.first() else {
-        return Err(CliError::new("missing command; run 'ochart --help'"));
+        return Ok(Command::Gui);
     };
-    if first == "-h" || first == "--help" || first == "help" {
-        return Ok(Command::Help);
-    }
     match first.as_str() {
+        "-h" | "--help" | "help" => Ok(Command::Help),
+        "-V" | "--version" | "version" => Ok(Command::Version),
+        "--smoke" => parse_smoke(&args),
+        "gui" => Ok(Command::Gui),
         "fetch" => parse_fetch(&args),
         "spike-a" => parse_spike_a(&args),
+        other if other.starts_with('-') => Err(CliError::new(format!(
+            "unknown option '{other}'; run 'ochart --help'"
+        ))),
         other => Err(CliError::new(format!(
-            "unknown command '{other}'; expected 'fetch' or 'spike-a' (run 'ochart --help')"
+            "unknown command '{other}'; run 'ochart --help'"
         ))),
     }
+}
+
+fn parse_smoke(args: &[String]) -> Result<Command, CliError> {
+    let mut frames = DEFAULT_SMOKE_FRAMES;
+    let mut screenshot = None;
+    let mut size = (1440u32, 900u32);
+    let mut index = 1usize;
+    while index < args.len() {
+        let flag = args[index].as_str();
+        match flag {
+            "-h" | "--help" => return Ok(Command::Help),
+            "--frames" => {
+                let value = option_value(args, index, flag)?;
+                let parsed = value.parse::<usize>().map_err(|_| {
+                    CliError::new(format!(
+                        "invalid value '{value}' for --frames: expected a positive integer"
+                    ))
+                })?;
+                if parsed == 0 || parsed > MAX_BENCHMARK_FRAMES {
+                    return Err(CliError::new(format!(
+                        "--frames must be between 1 and {MAX_BENCHMARK_FRAMES}, got {parsed}"
+                    )));
+                }
+                frames = parsed;
+                index += 2;
+            }
+            "--screenshot" => {
+                let value = option_value(args, index, flag)?;
+                if value.trim().is_empty() {
+                    return Err(CliError::new("--screenshot path must not be empty"));
+                }
+                screenshot = Some(value.to_owned());
+                index += 2;
+            }
+            "--size" => {
+                let value = option_value(args, index, flag)?;
+                size = parse_size(value)?;
+                index += 2;
+            }
+            other => {
+                return Err(CliError::new(format!(
+                    "unknown option '{other}' for --smoke; run 'ochart --help'"
+                )));
+            }
+        }
+    }
+    Ok(Command::Smoke(SmokeArgs {
+        frames,
+        screenshot,
+        width: size.0,
+        height: size.1,
+    }))
 }
 
 fn parse_fetch(args: &[String]) -> Result<Command, CliError> {
@@ -367,6 +471,46 @@ mod tests {
     }
 
     #[test]
+    fn no_args_launches_gui_and_version_prints_version() {
+        assert_eq!(parse(&[]), Ok(Command::Gui));
+        assert_eq!(parse(&["gui"]), Ok(Command::Gui));
+        assert_eq!(parse(&["--version"]), Ok(Command::Version));
+        assert_eq!(parse(&["-V"]), Ok(Command::Version));
+    }
+
+    #[test]
+    fn smoke_defaults_and_options_parse() {
+        let Command::Smoke(defaults) = parse(&["--smoke"]).expect("smoke parses") else {
+            panic!("expected smoke");
+        };
+        assert_eq!(defaults.frames(), 30);
+        assert_eq!(defaults.screenshot(), None);
+        assert_eq!((defaults.width(), defaults.height()), (1440, 900));
+
+        let Command::Smoke(args) = parse(&[
+            "--smoke",
+            "--frames",
+            "12",
+            "--screenshot",
+            "C:\\temp\\shot.png",
+            "--size",
+            "1280x720",
+        ])
+        .expect("smoke options") else {
+            panic!("expected smoke");
+        };
+        assert_eq!(args.frames(), 12);
+        assert_eq!(args.screenshot(), Some("C:\\temp\\shot.png"));
+        assert_eq!((args.width(), args.height()), (1280, 720));
+
+        assert!(parse(&["--smoke", "--frames", "0"]).is_err());
+        assert!(parse(&["--smoke", "--frames"]).is_err());
+        assert!(parse(&["--smoke", "--screenshot"]).is_err());
+        assert!(parse(&["--smoke", "--bogus"]).is_err());
+        assert!(parse(&["--smoke", "--help"]).is_ok());
+    }
+
+    #[test]
     fn fetch_defaults_match_documentation() {
         let Command::Fetch(args) = parse(&["fetch"]).expect("defaults parse") else {
             panic!("expected fetch command");
@@ -411,14 +555,15 @@ mod tests {
         assert_eq!(parse(&["--help"]), Ok(Command::Help));
         assert_eq!(parse(&["fetch", "--help"]), Ok(Command::Help));
         assert_eq!(parse(&["spike-a", "--help"]), Ok(Command::Help));
+        assert!(help_text().contains("ochart --smoke [OPTIONS]"));
         assert!(help_text().contains("ochart fetch [OPTIONS]"));
         assert!(help_text().contains("ochart spike-a [OPTIONS]"));
     }
 
     #[test]
     fn invalid_commands_and_options_are_rejected() {
-        assert!(parse(&[]).is_err());
         assert!(parse(&["serve"]).is_err());
+        assert!(parse(&["--bogus"]).is_err());
         assert!(parse(&["fetch", "--bogus", "1"]).is_err());
         assert!(parse(&["fetch", "--bars"]).is_err());
         assert!(parse(&["fetch", "--bars", "-1"]).is_err());

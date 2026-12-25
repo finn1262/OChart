@@ -19,6 +19,13 @@ ochart-core = { path = "../../crates/ochart-core" }
 ochart-sdk = { path = "../../crates/ochart-sdk" }
 ochart-data = { path = "../../crates/ochart-data" }
 ochart-adapters = { path = "../../crates/ochart-adapters" }
+ochart-platform = { path = "../../crates/ochart-platform" }
 ochart-platform-windows = { path = "../../crates/ochart-platform-windows" }
+ochart-text = { path = "../../crates/ochart-text" }
 ochart-text-directwrite = { path = "../../crates/ochart-text-directwrite" }
+ochart-gfx = { path = "../../crates/ochart-gfx" }
 ochart-gfx-d3d11 = { path = "../../crates/ochart-gfx-d3d11" }
+ochart-render = { path = "../../crates/ochart-render" }
+ochart-ui = { path = "../../crates/ochart-ui" }
+ochart-storage = { path = "../../crates/ochart-storage" }
+ochart-engine = { path = "../../crates/ochart-engine" }
