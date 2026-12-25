@@ -81,12 +81,12 @@ pub trait IndicatorDefinition: Send + Sync {
 2. `compute` is pure and deterministic: no IO, clocks, threads, randomness or global mutable state.
 3. **No look-ahead:** output value at index `t` may depend only on `bars[0..=t]`. Never index beyond the bar being computed.
 4. Warmup positions are `NaN`, and `NaN` may appear only as a leading prefix. Infinite values are invalid. Call `IndicatorOutput::validate(&descriptor, bars.len())` before returning so contract violations surface as errors.
-5. Handle degenerate cases explicitly and deterministically (empty input, flat window, zero base values, insufficient bars). For example `example-indicator` reports a zero base close as `0.0` because an interior `NaN` is not allowed.
+5. Handle degenerate cases explicitly and deterministically (empty input, flat window, zero base values, insufficient bars). For example `example-indicator` reports a zero base close as `0.0` in percent mode (an interior `NaN` is not allowed) and returns the absolute point change in absolute mode (`percent = false`), so a move from `0.0` to `5.0` gives `5.0`.
 6. The SDK contract is **batch** `compute`. The incremental runtime (`ochart-indicators`) is an internal crate feature for built-in studies; third-party studies are evaluated through `compute` for each closed-bar revision and through the same pure path for forming previews.
 
 ### Worked example: `examples/example-indicator`
 
-`ExampleRoc` (id `example-roc`) is a Rate of Change study with a bounded integer `period` input (1..=500, default 14), a `percent` toggle and one line plot in its own pane. Its unit tests cover hand-computed values, both modes, warmup, empty input, the zero-base case, invalid settings and prefix stability (no future bars read).
+`ExampleRoc` (id `example-roc`) is a Rate of Change study with a bounded integer `period` input (1..=500, default 14), a `percent` toggle and one line plot in its own pane. Its unit tests cover hand-computed values, both modes, warmup, empty input, the zero-base case in both percent and absolute modes, invalid settings and prefix stability (no future bars read).
 
 ```powershell
 cargo test -p example-indicator
@@ -103,8 +103,8 @@ cargo run -p example-indicator
 
 ## Status and known gaps
 
-- `ochart-sdk` contract version 1, the two examples above, and their tests are merged and gated by `cargo xtask check`.
+- `ochart-sdk` contract version 1 and the two examples above with their tests are included on this branch and gated by `cargo xtask check`; the examples are added by PR #43 (not merged yet).
 - Warmup lengths are implicit (the `NaN` prefix), not a descriptor field; adding optional metadata is an additive change.
-- There is no serialized incremental-state format and no public incremental-study trait; both are documented follow-ups in [docs/studies.md](../studies.md).
+- There is no serialized incremental-state format and no SDK-level incremental-study trait (`ochart_indicators::IncrementalStudy` is a public trait of the `ochart-indicators` crate for built-in studies, outside `ochart-sdk`); both are documented follow-ups in [docs/studies.md](../studies.md).
 - The example adapter reads an embedded CSV rather than HTTP; live venue adapters in `ochart-adapters` show the `ochart-net`-backed pattern and are covered by [docs/adapters.md](../adapters.md).
-- The app-side extension registry/UI is not in `main` yet; this guide will be updated after the app PR merges.
+- The app-side extension registry/UI is not in the executable yet (native app shell pending issue #23); this guide will be updated after the app PR merges.

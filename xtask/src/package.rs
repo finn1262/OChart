@@ -7,6 +7,10 @@
 //! (`ochart.exe --smoke --frames 20`, expecting exit code 0 and the marker line
 //! `OCHART_SMOKE_OK` on stdout). `--skip-smoke` skips only the smoke run.
 //!
+//! The release build runs with `OCHART_REQUIRE_RESOURCES=1` so a missing or failing `windres`
+//! fails packaging instead of shipping an executable without the icon, manifest and VERSIONINFO
+//! resource (a plain `cargo build` only warns).
+//!
 //! The module uses the standard library only: the zip archive, SHA-256 and CRC-32 are
 //! implemented here so packaging adds no dependencies.
 
@@ -121,8 +125,11 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
 }
 
 fn build_release(root: &Path) -> Result<(), String> {
+    // Require the Windows resources: packaging must never ship an executable without the icon,
+    // manifest and VERSIONINFO block. A plain cargo build degrades gracefully instead.
     let status = Command::new("cargo")
         .args(["build", "--release", "--locked", "-p", "ochart"])
+        .env("OCHART_REQUIRE_RESOURCES", "1")
         .current_dir(root)
         .status()
         .map_err(|error| format!("failed to start cargo build: {error}"))?;
@@ -130,7 +137,7 @@ fn build_release(root: &Path) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "release build failed with {status}: cargo build --release --locked -p ochart"
+            "release build failed with {status}: cargo build --release --locked -p ochart (with OCHART_REQUIRE_RESOURCES=1, so the icon, manifest and VERSIONINFO resource must be embedded; install the GNU windres on PATH or set the WINDRES environment variable)"
         ))
     }
 }

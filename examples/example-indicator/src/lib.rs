@@ -9,9 +9,10 @@
 //! * a pure `compute` implementation that validates [`StudySettings`], reads only the bars passed
 //!   to it (no clock, IO, globals or look-ahead) and emits one value per bar;
 //! * warmup positions reported as `NaN` (the first `period` bars);
-//! * an explicit degenerate case: when the close `period` bars earlier is `0.0`, the change is
-//!   reported as `0.0` because the indicator output contract only allows `NaN` as a leading warmup
-//!   prefix;
+//! * explicit degenerate cases: in percent mode a zero base close (`close_prev == 0.0`) is reported
+//!   as `0.0` because the indicator output contract only allows `NaN` as a leading warmup prefix;
+//!   in absolute mode (`percent = false`) the change is simply `close - close_prev`, so a move from
+//!   `0.0` to `5.0` reports `5.0`;
 //! * the output is checked with [`ochart_sdk::IndicatorOutput::validate`] before it is returned.
 //!
 //! In OChart v1 extensions are Rust crates compiled into the workspace; no runtime loading,
@@ -52,7 +53,9 @@ pub const PLOT_ID: &str = "roc";
 /// Rate of Change study: change of the close versus the close `period` bars earlier.
 ///
 /// With `percent = true` (the default) the plot shows `(close - close_prev) / close_prev * 100`;
-/// with `percent = false` it shows `close - close_prev`.
+/// a zero `close_prev` is then reported as `0.0` because the output contract allows `NaN` only as a
+/// leading warmup prefix. With `percent = false` the plot shows the absolute point change
+/// `close - close_prev` (a zero base needs no special case there).
 #[derive(Debug, Clone)]
 pub struct ExampleRoc {
     descriptor: IndicatorDescriptor,
@@ -109,13 +112,16 @@ impl IndicatorDefinition for ExampleRoc {
                 continue;
             }
             let previous = bars[index - period].close();
-            let change = if previous == 0.0 {
-                // The output contract allows NaN only as a leading warmup prefix, so the
-                // undefined relative change from a zero base is reported as no change.
-                0.0
-            } else if percent {
-                (bar.close() - previous) / previous * 100.0
+            let change = if percent {
+                if previous == 0.0 {
+                    // The output contract allows NaN only as a leading warmup prefix, so the
+                    // undefined relative change from a zero base is reported as no change.
+                    0.0
+                } else {
+                    (bar.close() - previous) / previous * 100.0
+                }
             } else {
+                // Absolute point change is always defined, including from a zero base.
                 bar.close() - previous
             };
             values.push(change);
@@ -223,7 +229,7 @@ mod tests {
     }
 
     #[test]
-    fn zero_base_close_reports_zero_change_instead_of_interior_nan() {
+    fn zero_base_percent_change_reports_zero_instead_of_interior_nan() {
         let study = ExampleRoc::new().expect("study");
         let settings = StudySettings::from_defaults(study.descriptor())
             .with_value("period", InputValue::Int(1));
@@ -240,6 +246,27 @@ mod tests {
         assert!(values[0].is_nan());
         assert_eq!(values[1], 0.0);
         assert!((values[2] - 20.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn zero_base_absolute_change_returns_the_point_difference() {
+        let study = ExampleRoc::new().expect("study");
+        let settings = StudySettings::from_defaults(study.descriptor())
+            .with_value("period", InputValue::Int(1))
+            .with_value("percent", InputValue::Bool(false));
+        let bars = [
+            ClosedBar::new(0, 0.0, 0.5, 0.0, 0.0, 1.0).expect("zero bar"),
+            bar(1, 5.0),
+            bar(2, 6.0),
+        ];
+        let output = study.compute(&bars, &settings).expect("compute");
+        output
+            .validate(study.descriptor(), bars.len())
+            .expect("valid output");
+        let values = output.plot(PLOT_ID).expect("plot").values();
+        assert!(values[0].is_nan());
+        assert_eq!(values[1], 5.0);
+        assert_eq!(values[2], 1.0);
     }
 
     #[test]

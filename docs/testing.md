@@ -19,7 +19,7 @@ cargo xtask verify                  # check + build + test-ui + package
 | Gate | Contents |
 |---|---|
 | `cargo xtask check` | `cargo fmt --all -- --check`; `cargo clippy --workspace --all-targets --locked -- -D warnings` (with `missing_docs`, so every public item needs rustdoc); `cargo test --workspace --locked`; `xtask::boundary` (`cargo metadata` dependency rules + source scan for `unsafe` and platform tokens); `cargo deny check` (licenses, advisories, yanked, bans, sources); `gitleaks detect` over the worktree |
-| `cargo xtask build` | `cargo build --workspace --release --locked` (LTO thin, `codegen-units = 1`, symbols stripped). `apps/ochart/build.rs` compiles `packaging/ochart.ico`, `packaging/ochart.manifest` and a `VERSIONINFO` block with `windres` and links them into `ochart.exe`; if `windres` is unavailable the resource step is skipped with a cargo warning |
+| `cargo xtask build` | `cargo build --workspace --release --locked` (LTO thin, `codegen-units = 1`, symbols stripped, `panic = "abort"`). `apps/ochart/build.rs` (helpers in `build_support.rs`, tested by `cargo test -p ochart --locked`) compiles `packaging/ochart.ico`, `packaging/ochart.manifest` and a `VERSIONINFO` block with `windres` and links them into `ochart.exe`; if `windres` is unavailable the plain workspace build skips the resource step with a cargo warning (and re-runs once `WINDRES`/`PATH` changes) |
 | `cargo xtask fixtures` | writes or verifies (`--check`) deterministic synthetic benchmark fixtures |
 | `cargo xtask bench` | release-mode benchmark harness on deterministic fixtures ([benchmarks.md](benchmarks.md)) |
 | `cargo xtask package` | described in section 2 |
@@ -31,7 +31,7 @@ Test suites live next to the code they cover. Highlights:
 - **ochart-indicators:** golden vectors against the independent Python reference (`scripts/reference_indicators.py`), incremental-vs-batch parity, property tests with a deterministic PRNG and the deterministic compute swarm.
 - **ochart-engine / ochart-render / ochart-replay / ochart-text / ochart-platform:** CPU-rasterizer golden snapshots, interaction state machines, layout/caret geometry, rollback and prefix-stability tests.
 - **ochart-ui:** headless toolkit tests (`tests/interaction.rs`, `overlays.rs`, `text_input.rs`, `regressions.rs`) and CPU-rendered golden snapshots (`tests/goldens/*.png`: shell dark/light/high-contrast, modal, palette, menu, dropdown, tooltip, toast, tabs, virtual list); theme contrast unit tests. Run by `cargo test --workspace` / `cargo xtask check`.
-- **SDK examples:** `cargo test -p example-adapter` (8 tests: strict CSV parsing, closed-bar emission, cutoffs, caps, complete-bucket UTC aggregation for every timeframe) and `cargo test -p example-indicator` (8 tests: descriptor shape, hand-computed ROC values in both modes, warmup, empty input, zero-base case, invalid settings, no future-bar reads).
+- **SDK examples:** `cargo test -p example-adapter` (8 tests: strict CSV parsing, closed-bar emission, cutoffs, caps, complete-bucket UTC aggregation for every timeframe) and `cargo test -p example-indicator` (9 tests: descriptor shape, hand-computed ROC values in both modes, warmup, empty input, zero-base case in percent mode, zero-base absolute change, invalid settings, no future-bar reads).
 - **xtask:** unit tests for the crate-boundary rules, fixture generator, benchmark harness and packaging primitives (CRC-32, SHA-256 FIPS vectors, zip structure, version formatting).
 
 ## 2. `cargo xtask package`
@@ -42,7 +42,7 @@ cargo xtask package [--skip-smoke]
 
 What it does, in order:
 
-1. Runs `cargo build --release --locked -p ochart` and verifies `target/release/ochart.exe`.
+1. Runs `cargo build --release --locked -p ochart` with `OCHART_REQUIRE_RESOURCES=1` (a missing or failing `windres`, or a non-Windows-GNU target, fails packaging instead of producing a resource-less executable) and verifies `target/release/ochart.exe`.
 2. Stages the portable folder under `target/package/ochart-<version>-windows-x64-portable/`: `ochart.exe`, `README.md`, `CHANGELOG.md`, `LICENSE`, `LICENSE-APACHE`, `THIRD-PARTY-NOTICES.md` (copied from `docs/third-party-notices.md`).
 3. Writes `dist/ochart-<version>-windows-x64-portable.zip` with the standard library only (stored entries, CRC-32, fixed DOS timestamp for reproducible archives). The zip must stay within the **30 MiB** release budget or packaging fails.
 4. Compiles `packaging/ochart.iss` with **Inno Setup 6** (`ISCC.exe`) to `dist/ochart-<version>-windows-x64-setup.exe`: per-user install to `{localappdata}\Programs\OChart`, no admin rights, Start Menu shortcut (`{userprograms}\OChart\OChart`), optional desktop icon, uninstaller that keeps user data unless the user confirms removal. `ISCC` is resolved from the `ISCC` environment variable, `%ProgramFiles(x86)%\Inno Setup 6`, `%ProgramFiles%\Inno Setup 6`, `%LOCALAPPDATA%\Programs\Inno Setup 6` or `PATH`.
@@ -80,3 +80,5 @@ These cannot run in `cargo xtask verify` and are recorded in the release PR/issu
 | Default `cargo xtask package` / `cargo xtask verify` | Fail at the smoke step until `--smoke` exists; use `--skip-smoke` for now |
 | Live venue smoke tests | Opt-in environment-gated manual runs, outside the gate |
 | Installer icons/Start Menu/upgrade/uninstall | Verified manually on clean machines before the beta release |
+| App-side DPAPI-backed `SecretStore`, crash-log writer and app-level redaction | Pending the native app shell (issue #23); see [docs/security/threat-model.md](security/threat-model.md) |
+| README screenshots | Deferred until the app shell renders the real UI (tracked with issue #23 / M8 docs) |

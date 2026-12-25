@@ -111,7 +111,7 @@ The right-hand tool rail offers Select plus eight drawing tools: **Trendline**, 
 
 ## 9. Alerts and webhooks
 
-Open **Alerts** in the top bar (or `Ctrl+Shift+A` for a new alert on the active pane's symbol). Alerts are evaluated **on bar close only**:
+Open **Alerts** in the top bar (or `Ctrl+Shift+A` for a new alert on the active pane's symbol) *(dialog/menu wiring to be confirmed after app merge; the alert engine, rule state, SSRF validation, signing and delivery log are in `ochart-alerts`)*. Alerts are evaluated **on bar close only**:
 
 - **Condition:** price crosses **above**, **below**, or **either side** of a level (any crossing of the level compared with the previous closed bar).
 - **Mode:** `Once` (disable after the first trigger) or `Every crossing`. At most one trigger fires per rule, bar and condition.
@@ -121,7 +121,7 @@ Open **Alerts** in the top bar (or `Ctrl+Shift+A` for a new alert on the active 
 
 ### Webhooks
 
-A rule can POST a signed JSON webhook when it triggers. Configure the URL and a secret; the secret is stored locally in DPAPI-protected storage (never in the workspace document, rule records, events or logs) and only its id is attached to the rule.
+A rule can POST a signed JSON webhook when it triggers. The rule keeps only an opaque secret id; secret values never enter the workspace document, rule records, events or logs. The `ochart-alerts` crate already provides the signing, SSRF-safe URL validation, retries and redacted delivery log, and `ochart-platform-windows` provides DPAPI `protect_secret`/`unprotect_secret` helpers. **Pending issue #23 (not current behaviour):** the app-side DPAPI-backed `SecretStore` (DPAPI-protected local storage or Windows Credential Manager), the settings UI for entering the webhook URL/secret and the local-endpoint opt-in are wired with the native app shell; `ochart-alerts` currently ships only the `SecretStore` trait and an in-memory store for tests, and no app code stores webhook secrets yet. This section will be confirmed after the app merge.
 
 - **Request:** `POST` with `Content-Type: application/json`, `X-OChart-Timestamp` (attempt start, UTC milliseconds as decimal ASCII) and `X-OChart-Signature: sha256=<lowercase hex>`.
 - **Signature:** `HMAC-SHA-256(key = secret, message = timestamp_bytes || body_bytes)` - the timestamp header ASCII bytes followed directly by the raw body bytes, no separator. The body is `WebhookPayload` schema version 1:
