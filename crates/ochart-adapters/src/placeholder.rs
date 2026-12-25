@@ -17,7 +17,8 @@ const PLACEHOLDER_DISPLAY_NAME: &str = "Placeholder (synthetic demo data)";
 const CLOSED_VOLATILITY: f64 = 0.006;
 const FORMING_VOLATILITY: f64 = 0.003;
 
-/// Deterministic synthetic data adapter for development until real sources are supplied.
+/// Deterministic synthetic data adapter for development, demos and tests; real venue
+/// adapters per ADR 0004 arrive in M4.
 ///
 /// The adapter produces a seeded pseudo-random walk derived only from the series key. It performs
 /// no IO, uses no clock and never touches the network, so identical requests always produce
