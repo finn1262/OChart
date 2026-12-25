@@ -1,0 +1,16 @@
+{
+  "jsonrpc": "2.0",
+  "method": "subscription",
+  "params": {
+    "channel": "chart.trades.BTC-PERPETUAL.1",
+    "data": {
+      "close": 109.75,
+      "high": 111.5,
+      "low": 107.5,
+      "open": 109,
+      "tick": 1767226140000,
+      "cost": 2073,
+      "volume": 19
+    }
+  }
+}

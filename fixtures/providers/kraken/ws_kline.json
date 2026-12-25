@@ -1,0 +1,20 @@
+{
+  "channel": "ohlc",
+  "type": "update",
+  "timestamp": "2026-01-01T00:09:30.000000000Z",
+  "data": [
+    {
+      "symbol": "BTC/USD",
+      "open": 109,
+      "high": 111.5,
+      "low": 107.5,
+      "close": 109.75,
+      "trades": 5,
+      "volume": 19,
+      "vwap": 110,
+      "interval_begin": "2026-01-01T00:09:00.000000000Z",
+      "interval": 1,
+      "timestamp": "2026-01-01T00:10:00.000000000Z"
+    }
+  ]
+}

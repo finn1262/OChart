@@ -12,4 +12,7 @@ workspace = true
 
 [dependencies]
 ochart-core = { path = "../ochart-core" }
+ochart-data = { path = "../ochart-data" }
+ochart-net = { path = "../ochart-net" }
 ochart-sdk = { path = "../ochart-sdk" }
+serde_json = "1.0.157"

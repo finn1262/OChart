@@ -32,7 +32,10 @@ name = "ochart-adapters"
 version = "0.0.0"
 dependencies = [
  "ochart-core",
+ "ochart-data",
+ "ochart-net",
  "ochart-sdk",
+ "serde_json",
 ]
 
 [[package]]

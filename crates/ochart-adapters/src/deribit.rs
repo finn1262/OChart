@@ -1,0 +1,841 @@
+//! Deribit keyless public market-data adapter (perpetuals and options).
+//!
+//! History: GET https://www.deribit.com/api/v2/public/get_tradingview_chart_data.
+//! Live: wss://www.deribit.com/ws/api/v2 chart.trades.{instrument}.{resolution} channels. No
+//! API key, account or signature is used. Deribit's native 1D candles open at 08:00 UTC, so
+//! OChart D1 and W1 are derived from native 60-minute candles; H4 is derived from H1 too.
+
+use ochart_core::{BarUpdate, SeriesKey, Time, Timeframe};
+use ochart_net::{CancelToken, HttpClient, HttpRequest, Url};
+use ochart_sdk::AdapterError;
+use serde_json::{Value, json};
+
+use crate::adapter::{VenueAdapter, history_cap_for, plan_series};
+use crate::descriptor::{
+    AssetClass, IntervalMode, RateLimitSpec, VenueDescriptor, VenueDescriptorBuilder,
+};
+use crate::history::{
+    HistoryThrottle, endpoint_url, fetch_history as fetch_history_shared, history_get,
+    page_base_count, validate_rest_base, validate_ws_base,
+};
+use crate::live::{LiveAggregator, RolloverStore, feed_rollover_outcome};
+use crate::parse::{
+    BarStatus, RawBar, as_array, as_object, field, now_ms, parse_json_text, parse_json_value,
+    raw_bar_from_fields, updates_from_base, value_f64, value_i64, value_str,
+};
+use crate::subscription::LiveSubscription;
+use crate::symbol::{
+    CanonicalSymbol, default_symbols_from_table, find_default_symbol,
+    has_valid_identifier_characters,
+};
+
+const ID: &str = "deribit";
+const VENUE: &str = "DERIBIT";
+const REST_BASE: &str = "https://www.deribit.com";
+const WS_BASE: &str = "wss://www.deribit.com/ws/api/v2";
+const PAGE_MAX: usize = 5_000;
+const BASE_BAR_BUDGET: usize = 20_000;
+const KEEPALIVE_MS: u64 = 30_000;
+const KEEPALIVE_TEXT: &str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"public/ping\"}";
+
+const DEFAULT_SYMBOLS: &[(&str, &str, &str, &str, &str)] = &[
+    (
+        "BTC-PERPETUAL",
+        "BTC-PERPETUAL",
+        "BTC-PERPETUAL",
+        "BTC",
+        "USD",
+    ),
+    (
+        "ETH-PERPETUAL",
+        "ETH-PERPETUAL",
+        "ETH-PERPETUAL",
+        "ETH",
+        "USD",
+    ),
+    (
+        "SOL-PERPETUAL",
+        "SOL-PERPETUAL",
+        "SOL-PERPETUAL",
+        "SOL",
+        "USD",
+    ),
+    (
+        "XRP-PERPETUAL",
+        "XRP-PERPETUAL",
+        "XRP-PERPETUAL",
+        "XRP",
+        "USD",
+    ),
+    (
+        "DOGE-PERPETUAL",
+        "DOGE-PERPETUAL",
+        "DOGE-PERPETUAL",
+        "DOGE",
+        "USD",
+    ),
+    (
+        "ADA-PERPETUAL",
+        "ADA-PERPETUAL",
+        "ADA-PERPETUAL",
+        "ADA",
+        "USD",
+    ),
+];
+
+fn err(message: impl AsRef<str>) -> AdapterError {
+    crate::parse::adapter_error(ID, message)
+}
+
+fn descriptor_builder() -> VenueDescriptorBuilder {
+    VenueDescriptor::builder(ID, VENUE, "Deribit", AssetClass::Crypto)
+}
+
+fn build_descriptor() -> Result<VenueDescriptor, AdapterError> {
+    let rate = RateLimitSpec::unpublished(
+        "history",
+        1.0,
+        3.0,
+        "Deribit credit-based limits are tier-dependent per sub-account and were not published in the 2026-12-25 snapshot. OChart self-imposes a conservative 1 req/s with burst 3; no venue limit is claimed.",
+    )?;
+    descriptor_builder()
+        .interval(Timeframe::M1, "1", IntervalMode::Native)
+        .interval(Timeframe::M5, "5", IntervalMode::Native)
+        .interval(Timeframe::M15, "15", IntervalMode::Native)
+        .interval(Timeframe::M30, "30", IntervalMode::Native)
+        .interval(Timeframe::H1, "60", IntervalMode::Native)
+        .interval(
+            Timeframe::H4,
+            "60",
+            IntervalMode::Derived {
+                base: Timeframe::H1,
+            },
+        )
+        .interval(
+            Timeframe::D1,
+            "60",
+            IntervalMode::Derived {
+                base: Timeframe::H1,
+            },
+        )
+        .interval(
+            Timeframe::W1,
+            "60",
+            IntervalMode::Derived {
+                base: Timeframe::H1,
+            },
+        )
+        .history_note(
+            "GET /api/v2/public/get_tradingview_chart_data returns up to about 5,000 candles per request; OChart pages backwards in windows of at most 5,000 60-minute candles with a 20,000 base-bar budget per fetch. Deribit native 1D candles open at 08:00 UTC and are not UTC-day aligned, so H4, D1 and W1 are aggregated from native 60-minute candles (max 5,000 H4, 833 D1 or 119 W1 bars per fetch).",
+        )
+        .rate_limit(rate)
+        .terms_class(
+            "Deribit Terms/API rules: options and perpetuals venue; full redistribution clause not read in the 2026-12-25 snapshot - unverified for public display. Keyless local instance only.",
+        )
+        .attribution_text(
+            "Deribit public market data via www.deribit.com. Deribit terms apply; not affiliated with or endorsed by Deribit.",
+        )
+        .docs_url("https://docs.deribit.com/#public-get_tradingview_chart_data")
+        .payload_notes(
+            "REST results are parallel arrays ticks, open, high, low, close, volume and include the bucket containing end_timestamp; the native 1D resolution opens at 08:00 UTC so it is not used. WS chart.trades.{instrument}.{resolution} subscription frames carry the current candle OHLCV with tick (bucket open ms) and have no closed flag: the adapter closes a bucket only when the next adjacent bucket starts and drops partially observed buckets after gaps. Derived H4/D1/W1 live bars aggregate the observed H1 rollover stream and emit closed target bars only for complete UTC buckets.",
+        )
+        .build()
+}
+
+/// Keyless Deribit market-data adapter.
+pub struct DeribitAdapter {
+    descriptor: VenueDescriptor,
+    rest_base: String,
+    ws_base: String,
+    throttle: HistoryThrottle,
+    rollover: RolloverStore,
+    live: LiveAggregator,
+}
+
+impl DeribitAdapter {
+    /// Creates the adapter with Deribit's production keyless endpoints.
+    ///
+    /// # Errors
+    ///
+    /// Returns an adapter error when built-in descriptor metadata fails validation.
+    pub fn new() -> Result<Self, AdapterError> {
+        Self::with_endpoints(REST_BASE, WS_BASE)
+    }
+
+    /// Creates the adapter against custom REST and WebSocket base URLs.
+    ///
+    /// Intended for local mock servers in tests and for diagnostics; production callers use
+    /// [DeribitAdapter::new].
+    ///
+    /// # Errors
+    ///
+    /// Returns an adapter error when a base URL is invalid or uses the wrong scheme.
+    pub fn with_endpoints(rest_base: &str, ws_base: &str) -> Result<Self, AdapterError> {
+        let descriptor = build_descriptor()?;
+        let rest_base = validate_rest_base(rest_base, ID)?;
+        let ws_base = validate_ws_base(ws_base, ID)?;
+        let throttle = HistoryThrottle::new(ID, descriptor.primary_rate_limit()?)?;
+        Ok(Self {
+            descriptor,
+            rest_base,
+            ws_base,
+            throttle,
+            rollover: RolloverStore::new(),
+            live: LiveAggregator::new(ID),
+        })
+    }
+
+    fn parse_chart_result(result: &Value) -> Result<Vec<RawBar>, AdapterError> {
+        let object = as_object(result, ID, "chart result")?;
+        let ticks = as_array(field(object, "ticks", ID, "chart result")?, ID, "ticks")?;
+        let opens = as_array(field(object, "open", ID, "chart result")?, ID, "open")?;
+        let highs = as_array(field(object, "high", ID, "chart result")?, ID, "high")?;
+        let lows = as_array(field(object, "low", ID, "chart result")?, ID, "low")?;
+        let closes = as_array(field(object, "close", ID, "chart result")?, ID, "close")?;
+        let volumes = as_array(field(object, "volume", ID, "chart result")?, ID, "volume")?;
+        let count = ticks.len();
+        if [
+            opens.len(),
+            highs.len(),
+            lows.len(),
+            closes.len(),
+            volumes.len(),
+        ]
+        .iter()
+        .any(|length| *length != count)
+        {
+            return Err(err(format!(
+                "chart result arrays have mismatched lengths (ticks {count})"
+            )));
+        }
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut bars = Vec::with_capacity(count);
+        for index in 0..count {
+            let tick = ticks.get(index).ok_or_else(|| err("ticks index missing"))?;
+            let open = opens.get(index).ok_or_else(|| err("open index missing"))?;
+            let high = highs.get(index).ok_or_else(|| err("high index missing"))?;
+            let low = lows.get(index).ok_or_else(|| err("low index missing"))?;
+            let close = closes
+                .get(index)
+                .ok_or_else(|| err("close index missing"))?;
+            let volume = volumes
+                .get(index)
+                .ok_or_else(|| err("volume index missing"))?;
+            let time = value_i64(tick, ID, "tick")?;
+            let open = value_f64(open, ID, "open")?;
+            let high = value_f64(high, ID, "high")?;
+            let low = value_f64(low, ID, "low")?;
+            let close = value_f64(close, ID, "close")?;
+            let volume = value_f64(volume, ID, "volume")?;
+            bars.push(raw_bar_from_fields(
+                time,
+                [open, high, low, close, volume],
+                BarStatus::Closed,
+                ID,
+                "chart candle",
+            )?);
+        }
+        Ok(bars)
+    }
+
+    fn check_rpc_error(object: &serde_json::Map<String, Value>) -> Result<(), AdapterError> {
+        if let Some(error) = object.get("error")
+            && !error.is_null()
+        {
+            let code = error.get("code").and_then(Value::as_i64).unwrap_or(0);
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown error");
+            return Err(err(format!("Deribit RPC error {code}: {message}")));
+        }
+        Ok(())
+    }
+}
+
+impl VenueAdapter for DeribitAdapter {
+    fn descriptor(&self) -> &VenueDescriptor {
+        &self.descriptor
+    }
+
+    fn default_symbols(&self) -> Vec<CanonicalSymbol> {
+        default_symbols_from_table(VENUE, DEFAULT_SYMBOLS)
+    }
+
+    fn canonical_symbol(&self, input: &str) -> Option<CanonicalSymbol> {
+        if let Some(found) = find_default_symbol(VENUE, DEFAULT_SYMBOLS, input) {
+            return Some(found);
+        }
+        let symbol = input.trim().to_ascii_uppercase();
+        if symbol.len() < 3
+            || symbol.len() > 48
+            || !symbol.contains('-')
+            || !has_valid_identifier_characters(&symbol, &['-', '_'])
+        {
+            return None;
+        }
+        let base = symbol.split('-').next().unwrap_or("");
+        if base.is_empty() || !has_valid_identifier_characters(base, &['_']) {
+            return None;
+        }
+        Some(CanonicalSymbol::builtin(
+            VENUE, &symbol, &symbol, &symbol, base, "",
+        ))
+    }
+
+    fn max_history_bars(&self, timeframe: Timeframe) -> usize {
+        let Some(support) = self.descriptor.interval(timeframe) else {
+            return 0;
+        };
+        history_cap_for(BASE_BAR_BUDGET, support.base_timeframe(), timeframe)
+    }
+
+    fn history_request(
+        &self,
+        series: &SeriesKey,
+        limit: usize,
+        end_time: Option<Time>,
+    ) -> Result<HttpRequest, AdapterError> {
+        let plan = plan_series(self, series)?;
+        if limit == 0 {
+            return Err(err("history limit must be at least 1"));
+        }
+        let cap = self.max_history_bars(series.timeframe());
+        if limit > cap {
+            return Err(err(format!(
+                "requested {limit} bars for {} but Deribit can fetch at most {cap} bars for {} from its 20,000 base-bar budget",
+                series,
+                series.timeframe().code()
+            )));
+        }
+        let count = page_base_count(limit, plan.base_timeframe, plan.target_timeframe, PAGE_MAX);
+        let end = end_time.unwrap_or_else(now_ms);
+        let base_duration = plan.base_timeframe.duration_ms();
+        let end_bucket = plan
+            .base_timeframe
+            .bucket_start(end)
+            .ok_or_else(|| err("end time is outside the supported bucket range"))?;
+        let span = i64::try_from(count.saturating_sub(1))
+            .unwrap_or(i64::MAX)
+            .saturating_mul(base_duration);
+        let start = end_bucket.saturating_sub(span).max(0);
+        let url = format!(
+            "{}/api/v2/public/get_tradingview_chart_data?instrument_name={}&resolution={}&start_timestamp={start}&end_timestamp={end}",
+            self.rest_base,
+            plan.canonical.venue_symbol(),
+            plan.support.venue_interval()
+        );
+        let url: Url = endpoint_url(url, ID, "chart data")?;
+        Ok(history_get(url, ID))
+    }
+
+    fn parse_history(
+        &self,
+        series: &SeriesKey,
+        body: &[u8],
+    ) -> Result<Vec<BarUpdate>, AdapterError> {
+        let plan = plan_series(self, series)?;
+        let value = parse_json_value(body, ID, "chart data")?;
+        let object = as_object(&value, ID, "chart data")?;
+        Self::check_rpc_error(object)?;
+        let result = field(object, "result", ID, "chart data")?;
+        let bars = Self::parse_chart_result(result)?;
+        updates_from_base(series, plan.base_timeframe, plan.target_timeframe, bars, ID)
+    }
+
+    fn live_subscription(&self, series: &SeriesKey) -> Result<LiveSubscription, AdapterError> {
+        let plan = plan_series(self, series)?;
+        let url = endpoint_url(self.ws_base.clone(), ID, "ws")?;
+        let channel = format!(
+            "chart.trades.{}.{}",
+            plan.canonical.venue_symbol(),
+            plan.support.venue_interval()
+        );
+        let subscribe = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "public/subscribe",
+            "params": {"channels": [channel]}
+        })
+        .to_string();
+        Ok(LiveSubscription::new(
+            url,
+            Vec::new(),
+            vec![subscribe],
+            Some(KEEPALIVE_MS),
+        ))
+    }
+
+    fn handle_ws_message(
+        &self,
+        series: &SeriesKey,
+        message: &str,
+    ) -> Result<Vec<BarUpdate>, AdapterError> {
+        let plan = plan_series(self, series)?;
+        let value = parse_json_text(message, ID, "ws")?;
+        let object = as_object(&value, ID, "ws")?;
+        Self::check_rpc_error(object)?;
+        if object.get("method").and_then(Value::as_str) != Some("subscription") {
+            if object.contains_key("result")
+                || object.contains_key("method")
+                || object.contains_key("id")
+            {
+                return Ok(Vec::new());
+            }
+            return Err(err("ws frame is missing a method, result or id"));
+        }
+        let params = as_object(field(object, "params", ID, "ws")?, ID, "ws params")?;
+        let channel = value_str(field(params, "channel", ID, "ws params")?, ID, "ws channel")?;
+        let expected = format!(
+            "chart.trades.{}.{}",
+            plan.canonical.venue_symbol(),
+            plan.support.venue_interval()
+        );
+        if channel != expected {
+            return Ok(Vec::new());
+        }
+        let data = as_object(field(params, "data", ID, "ws params")?, ID, "ws chart data")?;
+        let time = value_i64(field(data, "tick", ID, "ws chart data")?, ID, "tick")?;
+        let open = value_f64(field(data, "open", ID, "ws chart data")?, ID, "open")?;
+        let high = value_f64(field(data, "high", ID, "ws chart data")?, ID, "high")?;
+        let low = value_f64(field(data, "low", ID, "ws chart data")?, ID, "low")?;
+        let close = value_f64(field(data, "close", ID, "ws chart data")?, ID, "close")?;
+        let volume = value_f64(field(data, "volume", ID, "ws chart data")?, ID, "volume")?;
+        let raw = raw_bar_from_fields(
+            time,
+            [open, high, low, close, volume],
+            BarStatus::Forming,
+            ID,
+            "ws chart candle",
+        )?;
+        let base_tf = plan.base_timeframe;
+        let target_tf = plan.target_timeframe;
+        let outcome = self.rollover.update(series, base_tf, raw, ID)?;
+        feed_rollover_outcome(&self.live, series, base_tf, target_tf, outcome)
+    }
+
+    fn keepalive_message(&self) -> Option<&'static str> {
+        Some(KEEPALIVE_TEXT)
+    }
+
+    fn throttle_history_request(&self, cancel: &CancelToken) -> Result<(), AdapterError> {
+        self.throttle.acquire(cancel)
+    }
+
+    fn fetch_history(
+        &self,
+        client: &HttpClient,
+        series: &SeriesKey,
+        limit: usize,
+        end_time: Option<Time>,
+        cancel: &CancelToken,
+    ) -> Result<Vec<BarUpdate>, AdapterError> {
+        fetch_history_shared(self, client, series, limit, end_time, cancel)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse::MAX_HISTORY_BODY_BYTES;
+
+    const T0: i64 = 1_767_225_600_000;
+    const MINUTE: i64 = 60_000;
+    const HOUR: i64 = 3_600_000;
+    const DAY: i64 = 86_400_000;
+
+    fn adapter() -> DeribitAdapter {
+        DeribitAdapter::new().expect("deribit adapter")
+    }
+
+    fn key(timeframe: Timeframe) -> SeriesKey {
+        SeriesKey::new("DERIBIT", "BTC-PERPETUAL", timeframe).expect("series")
+    }
+
+    fn history_fixture() -> &'static str {
+        include_str!("../../../fixtures/providers/deribit/history.json")
+    }
+
+    fn ws_kline_fixture() -> &'static str {
+        include_str!("../../../fixtures/providers/deribit/ws_kline.json")
+    }
+
+    fn ws_trade_fixture() -> &'static str {
+        include_str!("../../../fixtures/providers/deribit/ws_trade.json")
+    }
+
+    fn chart_body(bars: &[(i64, f64)]) -> Vec<u8> {
+        let ticks: Vec<Value> = bars.iter().map(|(tick, _)| json!(tick)).collect();
+        let opens: Vec<Value> = bars.iter().map(|(_, open)| json!(open)).collect();
+        let highs: Vec<Value> = bars.iter().map(|(_, open)| json!(open + 2.0)).collect();
+        let lows: Vec<Value> = bars.iter().map(|(_, open)| json!(open - 1.0)).collect();
+        let closes: Vec<Value> = bars.iter().map(|(_, open)| json!(open + 0.5)).collect();
+        let volumes: Vec<Value> = bars.iter().map(|_| json!(1.0)).collect();
+        serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "result": {
+                "ticks": ticks,
+                "open": opens,
+                "high": highs,
+                "low": lows,
+                "close": closes,
+                "volume": volumes,
+                "status": "ok"
+            }
+        }))
+        .expect("json")
+    }
+
+    fn ws_update(resolution: &str, tick: i64, open: f64, close: f64) -> String {
+        json!({
+            "jsonrpc": "2.0",
+            "method": "subscription",
+            "params": {
+                "channel": format!("chart.trades.BTC-PERPETUAL.{resolution}"),
+                "data": {
+                    "open": open,
+                    "high": open.max(close) + 1.0,
+                    "low": open.min(close) - 1.0,
+                    "close": close,
+                    "volume": 2.0,
+                    "cost": 100.0,
+                    "tick": tick
+                }
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn history_fixture_parses_parallel_arrays() {
+        let updates = adapter()
+            .parse_history(&key(Timeframe::M1), history_fixture().as_bytes())
+            .expect("parse");
+        assert_eq!(updates.len(), 10);
+        for (index, update) in updates.iter().enumerate() {
+            match update {
+                BarUpdate::Closed(series, bar) => {
+                    assert_eq!(series.venue(), "DERIBIT");
+                    assert_eq!(series.symbol(), "BTC-PERPETUAL");
+                    assert_eq!(bar.time(), T0 + index as i64 * MINUTE);
+                    assert_eq!(bar.open(), 100.0 + index as f64);
+                    assert_eq!(bar.high(), 102.5 + index as f64);
+                    assert_eq!(bar.low(), 98.5 + index as f64);
+                    assert_eq!(bar.close(), 100.75 + index as f64);
+                    assert_eq!(bar.volume(), 10.0 + index as f64);
+                }
+                other => panic!("expected closed, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn ws_native_candles_roll_over_and_drop_gaps() {
+        let adapter = adapter();
+        let series = key(Timeframe::M1);
+        let first = adapter
+            .handle_ws_message(&series, ws_kline_fixture())
+            .expect("first");
+        assert_eq!(first.len(), 1);
+        assert!(
+            matches!(&first[0], BarUpdate::Forming(_, bar) if bar.time() == T0 + 9 * MINUTE && bar.close() == 109.75)
+        );
+
+        let same = adapter
+            .handle_ws_message(&series, &ws_update("1", T0 + 9 * MINUTE, 109.0, 110.5))
+            .expect("same");
+        assert_eq!(same.len(), 1);
+        assert!(matches!(&same[0], BarUpdate::Forming(_, bar) if bar.close() == 110.5));
+
+        let next = adapter
+            .handle_ws_message(&series, &ws_update("1", T0 + 10 * MINUTE, 110.5, 111.0))
+            .expect("next");
+        assert_eq!(next.len(), 2);
+        match &next[0] {
+            BarUpdate::Closed(_, bar) => {
+                assert_eq!(bar.time(), T0 + 9 * MINUTE);
+                assert_eq!(bar.close(), 110.5);
+            }
+            other => panic!("expected closed, got {other:?}"),
+        }
+        assert!(matches!(&next[1], BarUpdate::Forming(_, bar) if bar.time() == T0 + 10 * MINUTE));
+
+        let gap = adapter
+            .handle_ws_message(&series, &ws_update("1", T0 + 13 * MINUTE, 111.0, 112.0))
+            .expect("gap");
+        assert_eq!(gap.len(), 1);
+        assert!(gap[0].is_forming());
+        assert!(
+            adapter
+                .handle_ws_message(&series, &ws_update("1", T0 + 9 * MINUTE, 1.0, 1.0))
+                .expect("stale")
+                .is_empty()
+        );
+        assert!(adapter.keepalive_message().is_some());
+    }
+
+    #[test]
+    fn ws_ticker_subscribe_ack_and_errors() {
+        let adapter = adapter();
+        let series = key(Timeframe::M1);
+        assert!(
+            adapter
+                .handle_ws_message(&series, ws_trade_fixture())
+                .expect("ticker")
+                .is_empty()
+        );
+        assert!(adapter
+            .handle_ws_message(&series, r#"{"jsonrpc":"2.0","id":1,"result":["chart.trades.BTC-PERPETUAL.1"],"usIn":1,"usOut":2,"usDiff":1,"testnet":false}"#)
+            .expect("ack")
+            .is_empty());
+        assert!(
+            adapter
+                .handle_ws_message(
+                    &series,
+                    r#"{"jsonrpc":"2.0","method":"heartbeat","params":{"type":"test_request"}}"#
+                )
+                .expect("heartbeat")
+                .is_empty()
+        );
+        let error = adapter
+            .handle_ws_message(
+                &series,
+                r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"Invalid params"}}"#,
+            )
+            .expect_err("rpc error");
+        assert!(error.message().contains("-32602"));
+    }
+
+    #[test]
+    fn daily_and_weekly_history_are_derived_from_hourly_candles() {
+        let adapter = adapter();
+        let hourly: Vec<(i64, f64)> = (0..48)
+            .map(|hour| (T0 + hour * HOUR, 100.0 + hour as f64))
+            .collect();
+        let daily = adapter
+            .parse_history(&key(Timeframe::D1), &chart_body(&hourly))
+            .expect("daily");
+        assert_eq!(daily.len(), 2);
+        match &daily[0] {
+            BarUpdate::Closed(series, bar) => {
+                assert_eq!(series.timeframe(), Timeframe::D1);
+                assert_eq!(bar.time(), T0);
+                assert_eq!(bar.open(), 100.0);
+                assert_eq!(bar.close(), 123.5);
+                assert_eq!(bar.volume(), 24.0);
+                assert_eq!(bar.high(), 125.0);
+                assert_eq!(bar.low(), 99.0);
+            }
+            other => panic!("expected closed day, got {other:?}"),
+        }
+        assert!(matches!(&daily[1], BarUpdate::Closed(_, bar) if bar.time() == T0 + DAY));
+        assert!(adapter.max_history_bars(Timeframe::D1) == 833);
+        assert!(adapter.max_history_bars(Timeframe::W1) == 119);
+        assert!(adapter.max_history_bars(Timeframe::H4) == 5_000);
+
+        let weekly = adapter
+            .parse_history(&key(Timeframe::W1), &chart_body(&hourly))
+            .expect("weekly");
+        assert!(weekly.is_empty(), "48 hours do not complete a week");
+        let two_weeks: Vec<(i64, f64)> = (0..336)
+            .map(|hour| (T0 + hour * HOUR, 100.0 + (hour % 24) as f64))
+            .collect();
+        let weekly = adapter
+            .parse_history(&key(Timeframe::W1), &chart_body(&two_weeks))
+            .expect("weekly");
+        assert_eq!(weekly.len(), 2);
+        assert!(matches!(&weekly[0], BarUpdate::Closed(_, bar) if bar.time() == T0));
+        assert!(matches!(&weekly[1], BarUpdate::Closed(_, bar) if bar.time() == T0 + 7 * DAY));
+    }
+
+    #[test]
+    fn live_hourly_stream_aggregates_to_daily_bars() {
+        let adapter = adapter();
+        let series = key(Timeframe::D1);
+        let mut last_updates = Vec::new();
+        for hour in 0..25 {
+            let tick = T0 + hour * HOUR;
+            last_updates = adapter
+                .handle_ws_message(
+                    &series,
+                    &ws_update("60", tick, 100.0 + hour as f64, 100.5 + hour as f64),
+                )
+                .expect("hourly update");
+        }
+        let closed: Vec<_> = last_updates
+            .iter()
+            .filter_map(|update| match update {
+                BarUpdate::Closed(_, bar) => Some(*bar),
+                BarUpdate::Forming(..) => None,
+            })
+            .collect();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].time(), T0);
+        assert_eq!(closed[0].open(), 100.0);
+        assert_eq!(closed[0].close(), 123.5);
+        assert_eq!(closed[0].volume(), 48.0);
+        let forming: Vec<_> = last_updates
+            .iter()
+            .filter_map(|update| match update {
+                BarUpdate::Forming(_, bar) => Some(*bar),
+                BarUpdate::Closed(..) => None,
+            })
+            .collect();
+        let forming = forming.last().expect("forming day");
+        assert_eq!(forming.time(), T0 + DAY);
+        assert_eq!(forming.open(), 124.0);
+    }
+
+    #[test]
+    fn malformed_payloads_are_rejected() {
+        let adapter = adapter();
+        let series = key(Timeframe::M1);
+        for body in [
+            &b""[..],
+            b"not json",
+            b"{}",
+            br#"{"result":{}}"#,
+            br#"{"error":{"code":-32602,"message":"Invalid params"}}"#,
+            br#"{"result":{"ticks":[],"open":[1],"high":[],"low":[],"close":[],"volume":[]}}"#,
+            br#"{"result":{"ticks":[1],"open":[1],"high":[2],"low":[0.5],"close":[1]}}"#,
+            br#"{"result":{"ticks":[1],"open":["x"],"high":[2],"low":[0.5],"close":[1],"volume":[1]}}"#,
+            br#"{"result":{"ticks":[1],"open":[1],"high":[0.5],"low":[2],"close":[1],"volume":[1]}}"#,
+        ] {
+            assert!(adapter.parse_history(&series, body).is_err(), "{body:?}");
+        }
+        let huge = vec![b' '; MAX_HISTORY_BODY_BYTES + 1];
+        assert!(adapter.parse_history(&series, &huge).is_err());
+        for message in [
+            "",
+            "not json",
+            "{}",
+            r#"{"method":"subscription","params":{}}"#,
+            r#"{"method":"subscription","params":{"channel":"chart.trades.BTC-PERPETUAL.1"}}"#,
+            r#"{"method":"subscription","params":{"channel":"chart.trades.BTC-PERPETUAL.1","data":{"tick":1}}}"#,
+            r#"{"method":"subscription","params":{"channel":"chart.trades.BTC-PERPETUAL.1","data":{"tick":1,"open":1,"high":0.5,"low":2,"close":1,"volume":1}}}"#,
+            r#"{"error":{"code":-32600,"message":"Invalid Request"}}"#,
+        ] {
+            assert!(
+                adapter.handle_ws_message(&series, message).is_err(),
+                "{message}"
+            );
+        }
+        let other_channel = r#"{"method":"subscription","params":{"channel":"ticker.BTC-PERPETUAL.raw","data":{"last_price":1}}}"#;
+        assert!(
+            adapter
+                .handle_ws_message(&series, other_channel)
+                .expect("other channel")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn symbol_mapping_and_requests() {
+        let adapter = adapter();
+        for input in ["BTC-PERPETUAL", "btc-perpetual", "BTCPERPETUAL"] {
+            let symbol = adapter
+                .canonical_symbol(input)
+                .unwrap_or_else(|| panic!("{input}"));
+            assert_eq!(symbol.symbol(), "BTC-PERPETUAL");
+            assert_eq!(symbol.venue(), "DERIBIT");
+            assert_eq!(symbol.base(), "BTC");
+        }
+        let generic = adapter
+            .canonical_symbol("btc_usdc-perpetual")
+            .expect("generic");
+        assert_eq!(generic.symbol(), "BTC_USDC-PERPETUAL");
+        assert_eq!(generic.base(), "BTC_USDC");
+        let generic = adapter
+            .canonical_symbol("wif-perpetual")
+            .expect("generic perpetual");
+        assert_eq!(generic.symbol(), "WIF-PERPETUAL");
+        assert_eq!(generic.base(), "WIF");
+        let option = adapter
+            .canonical_symbol("BTC-27MAR26-100000-C")
+            .expect("option");
+        assert_eq!(option.symbol(), "BTC-27MAR26-100000-C");
+        assert!(adapter.canonical_symbol("BTC").is_none());
+        assert!(adapter.canonical_symbol("-BAD").is_none());
+        assert!(adapter.canonical_symbol("BTC PERP").is_none());
+
+        let custom =
+            DeribitAdapter::with_endpoints("http://127.0.0.1:9", "ws://127.0.0.1:9/api/v2")
+                .expect("endpoints");
+        let series = key(Timeframe::M1);
+        let end = T0 + 9 * MINUTE + 30_000;
+        let request = custom
+            .history_request(&series, 5, Some(end))
+            .expect("request");
+        let url = request.url().to_string();
+        assert!(url.starts_with("http://127.0.0.1:9/api/v2/public/get_tradingview_chart_data?"));
+        assert!(url.contains("instrument_name=BTC-PERPETUAL&resolution=1"));
+        let expected_start = T0 + 9 * MINUTE - 5 * MINUTE;
+        assert!(
+            url.contains(&format!(
+                "start_timestamp={expected_start}&end_timestamp={end}"
+            )),
+            "{url}"
+        );
+
+        let daily = custom
+            .history_request(&key(Timeframe::D1), 2, Some(end))
+            .expect("daily");
+        let daily_url = daily.url().to_string();
+        assert!(daily_url.contains("resolution=60"));
+        // 2 days + 1 day padding + 1 forming slot = 73 hourly candles.
+        let daily_start = T0 - 72 * HOUR;
+        assert!(
+            daily_url.contains(&format!("start_timestamp={daily_start}")),
+            "{daily_url}"
+        );
+        let weekly = custom
+            .history_request(&key(Timeframe::W1), 1, Some(end))
+            .expect("weekly");
+        let weekly_url = weekly.url().to_string();
+        assert!(weekly_url.contains("resolution=60"));
+        let weekly_start = T0 - 336 * HOUR;
+        assert!(
+            weekly_url.contains(&format!("start_timestamp={weekly_start}")),
+            "{weekly_url}"
+        );
+
+        assert!(
+            custom
+                .history_request(&key(Timeframe::W1), 120, None)
+                .is_err()
+        );
+        assert!(
+            custom
+                .history_request(&key(Timeframe::W1), 119, None)
+                .is_ok()
+        );
+        assert!(
+            custom
+                .history_request(&key(Timeframe::M1), 20_001, None)
+                .is_err()
+        );
+        assert!(
+            custom
+                .history_request(&key(Timeframe::M1), 0, None)
+                .is_err()
+        );
+
+        let subscription = custom
+            .live_subscription(&key(Timeframe::D1))
+            .expect("ws daily");
+        assert_eq!(subscription.ws_url.to_string(), "ws://127.0.0.1:9/api/v2");
+        assert_eq!(
+            subscription.subscribe_messages,
+            vec![
+                r#"{"id":1,"jsonrpc":"2.0","method":"public/subscribe","params":{"channels":["chart.trades.BTC-PERPETUAL.60"]}}"#
+            ]
+        );
+        assert_eq!(subscription.keepalive_interval_ms, Some(30_000));
+        assert_eq!(
+            custom.keepalive_message(),
+            Some(r#"{"jsonrpc":"2.0","id":1,"method":"public/ping"}"#)
+        );
+    }
+}
