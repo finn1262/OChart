@@ -17,7 +17,7 @@ use crate::alerts_ui::{
     log_outcome_label, missed_label, mode_label, series_label,
 };
 use crate::ids;
-use crate::replay_ui::ReplayStartMode;
+use crate::replay_ui::{ReplayController, ReplayStartMode};
 use crate::state::{
     APP_NAME, APP_VERSION, AppData, AppThemeKind, BUILTIN_STUDIES, COLUMN_MAP_FIELDS, Dialog,
     DuplicatePolicyChoice, ImportFormatChoice, ImportPhase, ImportPreview, ImportPreviewState,
@@ -26,12 +26,17 @@ use crate::state::{
 use crate::studies;
 
 /// Renders the open dialog, when any.
-pub(crate) fn build(ui: &mut UiFrame<'_>, data: &AppData, alerts: &AlertEngine) {
+pub(crate) fn build(
+    ui: &mut UiFrame<'_>,
+    data: &AppData,
+    alerts: &AlertEngine,
+    replay: &ReplayController,
+) {
     match data.dialog {
         Some(Dialog::Settings) => settings_dialog(ui, data),
         Some(Dialog::About) => about_dialog(ui, data),
         Some(Dialog::Import) => import_dialog(ui, data),
-        Some(Dialog::Alerts) => alerts_dialog(ui, data, alerts),
+        Some(Dialog::Alerts) => alerts_dialog(ui, data, alerts, replay),
         Some(Dialog::AlertEditor) => alert_editor_dialog(ui, data),
         Some(Dialog::ReplayStart) => replay_start_dialog(ui, data),
         Some(Dialog::Recovery) => recovery_dialog(ui, data),
@@ -990,7 +995,12 @@ fn drawing_text_dialog(ui: &mut UiFrame<'_>, data: &AppData) {
     );
 }
 
-fn alerts_dialog(ui: &mut UiFrame<'_>, data: &AppData, engine: &AlertEngine) {
+fn alerts_dialog(
+    ui: &mut UiFrame<'_>,
+    data: &AppData,
+    engine: &AlertEngine,
+    replay: &ReplayController,
+) {
     ui.modal_with(
         ids::dlg_alerts(),
         ModalOptions::new("Alerts").width(780.0),
@@ -999,7 +1009,7 @@ fn alerts_dialog(ui: &mut UiFrame<'_>, data: &AppData, engine: &AlertEngine) {
             match data.alert_ui.tab {
                 TAB_HISTORY => alerts_history_view(ui, data, engine),
                 TAB_NOTIFICATIONS => notifications_view(ui, data),
-                _ => alerts_rules_view(ui, data, engine),
+                _ => alerts_rules_view(ui, data, engine, replay.is_active()),
             }
             ui.row_centered(id("alerts.footer"), 8.0, |ui| {
                 ui.caption("Secrets use DPAPI; webhook logs are redacted.");
@@ -1010,13 +1020,25 @@ fn alerts_dialog(ui: &mut UiFrame<'_>, data: &AppData, engine: &AlertEngine) {
     );
 }
 
-fn alerts_rules_view(ui: &mut UiFrame<'_>, data: &AppData, engine: &AlertEngine) {
+fn alerts_rules_view(
+    ui: &mut UiFrame<'_>,
+    data: &AppData,
+    engine: &AlertEngine,
+    replay_active: bool,
+) {
     let theme = ui.theme().clone();
     ui.row_centered(id("alerts.rules.head"), 8.0, |ui| {
         ui.caption("Rules evaluate closed bars only; forming bars never trigger.");
         ui.spacer();
         ui.primary_button(ids::alerts_new(), "New rule");
     });
+    if replay_active {
+        ui.styled_text(
+            "Replay is active: alerts preview in a sandbox only - no notifications, beeps, webhooks or saved state changes.",
+            TypeToken::Caption,
+            theme.status.warning,
+        );
+    }
     let _ = data;
     if engine.rules().is_empty() {
         ui.empty_state(
@@ -1277,7 +1299,7 @@ fn alert_editor_dialog(ui: &mut UiFrame<'_>, data: &AppData) {
             );
             ui.space(0.0, 4.0);
             ui.label_secondary("Webhook (optional)");
-            ui.caption("Signed POST (HMAC-SHA-256) on trigger. The secret is stored only as a DPAPI-encrypted blob under app data secrets/ and never saved in the workspace, logs or notifications.");
+            ui.caption("Signed POST (HMAC-SHA-256) on trigger. The secret input shows mask bullets while typing and is stored only as a DPAPI-encrypted blob under app data secrets/; it is never shown in the workspace, logs, notifications or UIA value.");
             ui.text_input_with(
                 ids::alert_editor_webhook_url(),
                 TextInputOptions::new("https://example.com/hook")
@@ -1288,13 +1310,13 @@ fn alert_editor_dialog(ui: &mut UiFrame<'_>, data: &AppData) {
                 ui.text_input_with(
                     ids::alert_editor_webhook_secret(),
                     TextInputOptions::new("Webhook signing secret")
-                        .label("Webhook secret")
+                        .label("Webhook secret (masked)")
                         .width(320.0),
                 );
                 let keep_hint = if editor.editing_id.is_some() {
                     "Leave blank to keep the stored secret; it is never displayed again."
                 } else {
-                    "Stored with Windows DPAPI; never written to the workspace or logs."
+                    "Masked input; stored with Windows DPAPI and never written to the workspace or logs."
                 };
                 ui.caption(keep_hint);
             });

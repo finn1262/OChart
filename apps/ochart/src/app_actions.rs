@@ -409,6 +409,10 @@ impl App {
                     self.request_pane_history(index);
                     return;
                 }
+                if widget == ids::pane_feed_retry(index) {
+                    self.retry_pane_feed(index);
+                    return;
+                }
             }
         }
     }
@@ -592,9 +596,25 @@ impl App {
             }
         } else if widget == ids::alert_editor_webhook_secret() {
             if let Some(editor) = self.data.alert_ui.editor.as_mut() {
-                editor.webhook_secret = text.to_owned();
+                // The visible text field only ever contains mask characters; the real secret
+                // draft is updated from the edit and never exposed in the buffer/semantics.
+                let old_masked = crate::alerts_ui::masked_secret(&editor.webhook_secret);
+                crate::alerts_ui::apply_masked_secret_edit(
+                    &mut editor.webhook_secret,
+                    &old_masked,
+                    text,
+                );
                 editor.error = None;
             }
+            let masked = self
+                .data
+                .alert_ui
+                .editor
+                .as_ref()
+                .map(|editor| crate::alerts_ui::masked_secret(&editor.webhook_secret))
+                .unwrap_or_default();
+            self.ui
+                .set_text(ids::alert_editor_webhook_secret(), &masked);
         } else if widget == ids::replay_start_input() {
             self.data.replay_ui.start_input = text.to_owned();
             self.data.replay_ui.start_error = None;
@@ -1528,6 +1548,9 @@ impl App {
             return false;
         }
         let pane_index = self.data.active_index();
+        if self.block_replay_pane_reset(pane_index, "Opening a dataset") {
+            return false;
+        }
         let before = self.capture_edit();
         self.data.panes[pane_index].config = PaneConfig::dataset(name, Timeframe::M1);
         self.reset_pane_runtime(pane_index);
@@ -1869,6 +1892,9 @@ impl App {
     }
 
     fn apply_imported_workspace(&mut self, document: WorkspaceDocument, mode: WorkspaceImportMode) {
+        // A workspace import replaces every pane's source; end replay cleanly first so the
+        // replayed pane's live view is restored before the imported document is applied.
+        let _ = self.end_replay_for_reset("Workspace import");
         let mut warnings: Vec<String> = Vec::new();
         hydrate_document(&mut self.data, &document, &mut warnings);
         self.data.base_document = document;
@@ -2282,6 +2308,9 @@ impl App {
     /// Switches pane `index` to `venue` (`DEMO` or a wave-1 venue code), choosing a canonical
     /// default symbol when the current symbol is not valid on the new venue.
     pub(crate) fn set_pane_venue_impl(&mut self, index: usize, venue: &str, label: &str) {
+        if self.block_replay_pane_reset(index, &format!("Changing the venue ({label})")) {
+            return;
+        }
         let requested = venue.trim();
         let target = if requested.eq_ignore_ascii_case(DEMO_VENUE) {
             String::from(DEMO_VENUE)
@@ -2296,6 +2325,10 @@ impl App {
             return;
         };
         if pane.config.venue == target && pane.config.dataset.is_none() {
+            if !target.eq_ignore_ascii_case(DEMO_VENUE) {
+                // Re-selecting the same live venue on an offline/error pane retries the feed.
+                let _ = self.retry_pane_feed(index);
+            }
             return;
         }
         let before = self.capture_edit();

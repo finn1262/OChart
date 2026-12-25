@@ -267,6 +267,9 @@ pub enum WsStep {
     Sleep(u64),
     CloseAbrupt,
     CloseFrame,
+    /// Close the TCP connection before completing the WebSocket handshake, so the client's
+    /// connect attempt fails (used to simulate a venue outage that exhausts reconnects).
+    RejectHandshake,
 }
 
 /// Mock WebSocket server: each accepted connection runs the next script (the last script
@@ -280,7 +283,18 @@ pub struct MockWsServer {
 }
 
 impl MockWsServer {
+    /// Each accepted connection runs the next script; the last script repeats afterwards.
     pub fn start(scripts: Vec<Vec<WsStep>>) -> Self {
+        Self::start_inner(scripts, None)
+    }
+
+    /// Each accepted connection runs the next script; once the scripts are exhausted every
+    /// further connection (for example after a feed Retry) runs `fallback`.
+    pub fn start_with_fallback(scripts: Vec<Vec<WsStep>>, fallback: Vec<WsStep>) -> Self {
+        Self::start_inner(scripts, Some(fallback))
+    }
+
+    fn start_inner(scripts: Vec<Vec<WsStep>>, fallback: Option<Vec<WsStep>>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind ws mock");
         let addr = listener.local_addr().expect("addr");
         listener.set_nonblocking(true).expect("nonblocking");
@@ -305,16 +319,21 @@ impl MockWsServer {
                                     last_script = script.clone();
                                     script
                                 }
-                                None => last_script.clone(),
+                                None => fallback.clone().unwrap_or_else(|| last_script.clone()),
                             };
                             let _ = thread::Builder::new()
                                 .name(String::from("mock-ws-conn"))
                                 .spawn(move || {
+                                    if matches!(script.first(), Some(WsStep::RejectHandshake)) {
+                                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                                        return;
+                                    }
                                     if !handshake_ws(&mut stream) {
                                         return;
                                     }
                                     for step in script {
                                         match step {
+                                            WsStep::RejectHandshake => break,
                                             WsStep::Text(text) => {
                                                 if send_text_frame(&mut stream, &text).is_err() {
                                                     break;

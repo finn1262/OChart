@@ -830,12 +830,43 @@ fn alert_level_line_is_drawn_for_active_series_rules() {
         .filter(|px| px[0] == 0xF2 && px[1] == 0xB5 && px[2] == 0x44)
         .count();
     assert!(count > 0, "rendered frame contains alert color pixels");
-    // Disabling the rule keeps a muted line (no alert color tag) and stops evaluation.
+    // Disabling the rule keeps a muted line/tag (never the alert colour) and stops evaluation.
     t.click_id(ids::top_alerts());
     t.click_id(ids::alert_enable(&rule_id));
     close_alerts(&mut t);
     t.frame();
     assert!(!t.app.alert_rule(&rule_id).unwrap().enabled);
+    let output = t.output();
+    assert!(
+        !output.display_list.items.iter().any(|item| {
+            matches!(item, DisplayItem::Line { color, .. } if (color.r, color.g, color.b) == (0xF2, 0xB5, 0x44))
+        }),
+        "disabled rule line must not use the alert colour"
+    );
+    let muted_tag_color = output
+        .display_list
+        .items
+        .iter()
+        .find_map(|item| match item {
+            DisplayItem::Text { text, color, .. } if text.contains(&format!("ALERT {rule_id}")) => {
+                Some(*color)
+            }
+            _ => None,
+        });
+    let muted_color = muted_tag_color.expect("disabled rule still draws a muted level tag");
+    assert_ne!(muted_color, ochart_render::Color::rgb(0xF2, 0xB5, 0x44));
+    let image = t.render();
+    let alert_pixels = image
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[0] == 0xF2 && px[1] == 0xB5 && px[2] == 0x44)
+        .count();
+    assert_eq!(
+        alert_pixels, 0,
+        "disabled rule must not render alert-coloured pixels"
+    );
 }
 
 #[test]
@@ -901,4 +932,140 @@ fn corrupt_alert_state_is_quarantined_with_visible_warning() {
     assert!(t.app.alert_rules().is_empty());
     let _ = TAB_RULES;
     let _ = FeedState::Live;
+}
+
+#[test]
+fn webhook_secret_input_is_masked_and_never_exposed_in_semantics_ui_or_debug() {
+    let root = TestRoot::new();
+    let notifier = RecordingNotifier::new();
+    let server = WebhookServer::start(&[200]);
+    let mut t = launch(&root, &notifier);
+    t.app.set_local_webhook_opt_in(true);
+    open_new_rule_editor(&mut t);
+    t.set_text_input(ids::alert_editor_level(), "100");
+    t.set_text_input(ids::alert_editor_webhook_url(), &server.url);
+    t.set_text_input(ids::alert_editor_webhook_secret(), "TopSecret123");
+    t.frame();
+    let editor = t.app.alert_editor().expect("editor draft");
+    assert_eq!(editor.webhook_secret, "TopSecret123");
+    let debug = format!("{editor:?}");
+    assert!(
+        !debug.contains("TopSecret123"),
+        "Debug leaked secret: {debug}"
+    );
+    assert!(debug.contains("<redacted>"), "{debug}");
+
+    // Semantics value, UIA value and display list only ever contain mask bullets.
+    let mask = "\u{2022}".repeat("TopSecret123".chars().count());
+    let node = t
+        .node(ids::alert_editor_webhook_secret())
+        .expect("secret field node");
+    assert_eq!(node.name, "Webhook secret (masked)");
+    assert_eq!(node.value.as_deref(), Some(mask.as_str()));
+    let tree = t.app.uia_tree().expect("uia tree");
+    let uia_node = tree
+        .node(ids::alert_editor_webhook_secret().raw())
+        .expect("uia secret node");
+    assert_eq!(uia_node.value_text(), mask);
+    assert!(!t.semantics_text().contains("TopSecret123"));
+    assert!(!t.output().display_list.items.iter().any(|item| {
+        matches!(item, DisplayItem::Text { text, .. } if text.contains("TopSecret123"))
+    }));
+
+    // Masked edit mapping: typed characters append, backspace removes, bullets are not data.
+    let mut draft = String::from("abc");
+    let old = ochart::alerts_ui::masked_secret(&draft);
+    ochart::alerts_ui::apply_masked_secret_edit(&mut draft, &old, "\u{2022}\u{2022}\u{2022}X");
+    assert_eq!(draft, "abcX");
+    let old = ochart::alerts_ui::masked_secret(&draft);
+    ochart::alerts_ui::apply_masked_secret_edit(&mut draft, &old, "\u{2022}\u{2022}\u{2022}");
+    assert_eq!(draft, "abc");
+
+    // UIA SetValue replaces the key through the mask, and Save stores the real secret.
+    assert!(
+        t.app
+            .dispatch_uia_request(ochart_platform::uia::UiaActionRequest::set_value(
+                ids::alert_editor_webhook_secret().raw(),
+                "RotatedSecret9",
+            ))
+    );
+    t.frame();
+    assert_eq!(
+        t.app.alert_editor().unwrap().webhook_secret,
+        "RotatedSecret9"
+    );
+    let mask2 = "\u{2022}".repeat("RotatedSecret9".chars().count());
+    let node = t.node(ids::alert_editor_webhook_secret()).unwrap();
+    assert_eq!(node.value.as_deref(), Some(mask2.as_str()));
+    assert!(!t.semantics_text().contains("RotatedSecret9"));
+    t.click_id(ids::alert_editor_save());
+    t.frame();
+    assert_eq!(
+        t.app.dialog(),
+        Some(Dialog::Alerts),
+        "editor error: {:?}",
+        t.app.alert_editor().and_then(|e| e.error.clone())
+    );
+    assert_eq!(
+        t.app
+            .alert_rule("rule-1")
+            .unwrap()
+            .webhook_secret_id
+            .as_deref(),
+        Some("rule-1-webhook")
+    );
+    let stored = DpapiSecretStore::new(root.path().join("secrets")).get_secret("rule-1-webhook");
+    assert_eq!(stored.as_deref(), Some("RotatedSecret9"));
+    assert_eq!(folder_contains(root.path(), b"TopSecret123"), None);
+    assert_eq!(folder_contains(root.path(), b"RotatedSecret9"), None);
+
+    // The stored (rotated) secret signs a real delivery after the rule triggers.
+    close_alerts(&mut t);
+    let t0 = seed_baseline(&mut t, 90.0);
+    assert!(t.app.append_closed_bar(0, bar(t0 + MINUTE, 110.0)));
+    t.frame();
+    t.wait_until(Duration::from_secs(10), |app| {
+        app.app
+            .alert_log()
+            .iter()
+            .any(|entry| entry.kind == AlertLogKind::Triggered && !entry.delivery.is_empty())
+    });
+    assert_eq!(server.count(), 1);
+    let request = server.snapshot().remove(0);
+    let timestamp = request.header("X-OChart-Timestamp").expect("timestamp");
+    let signature = request.header("X-OChart-Signature").expect("signature");
+    ochart_alerts::verify_webhook_signature_at(
+        "RotatedSecret9",
+        timestamp,
+        signature,
+        &request.body,
+        timestamp.parse().unwrap(),
+        ochart_alerts::WEBHOOK_TIMESTAMP_TOLERANCE_MS,
+    )
+    .expect("delivery signed with the rotated secret");
+}
+
+#[test]
+fn oversized_alert_state_is_quarantined_without_being_loaded() {
+    let root = TestRoot::new();
+    let notifier = RecordingNotifier::new();
+    fs::create_dir_all(root.workspace_dir()).unwrap();
+    let huge = vec![b' '; (ochart::alerts_ui::MAX_ALERT_STATE_BYTES + 16) as usize];
+    fs::write(root.workspace_dir().join("alert-state.json"), &huge).unwrap();
+    let mut t = launch(&root, &notifier);
+    t.frame();
+    assert!(
+        root.workspace_dir()
+            .join("alert-state.json.corrupt")
+            .is_file()
+    );
+    assert!(!root.workspace_dir().join("alert-state.json").exists());
+    assert!(
+        t.app
+            .load_warnings()
+            .iter()
+            .any(|warning| warning.contains("too large"))
+    );
+    assert!(t.app.recovery_notice().is_some());
+    assert!(t.app.alert_rules().is_empty());
 }

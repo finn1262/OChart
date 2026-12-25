@@ -4,6 +4,7 @@
 //! Secret values are stored only as DPAPI-protected blobs under `<app data>/secrets/<id>.bin`;
 //! rule definitions, state JSON, workspace files, toasts and logs never contain the plaintext.
 
+use std::fmt;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -16,6 +17,7 @@ use ochart_alerts::{
     AlertRule, AlertSeriesKey, DeliveryAttempt, DeliveryOutcome, MissedPolicy, SecretStore,
     SystemAlertClock, WebhookConfig, WebhookSender,
 };
+use ochart_core::SeriesKey;
 use ochart_core::civil::TimeZone;
 use ochart_core::format::format_price;
 use ochart_engine::{ChartTheme, PlotTransform};
@@ -36,6 +38,113 @@ pub const ALERT_NOTIFICATION_PREFIX: &str = "Alert";
 
 /// Maximum notifications kept in the in-app notification center.
 pub const MAX_NOTIFICATIONS: usize = 200;
+/// Maximum size of `alert-state.json` that will be read at startup (larger files are
+/// quarantined as corrupt without being loaded into memory).
+pub const MAX_ALERT_STATE_BYTES: u64 = 8 * 1024 * 1024;
+/// Maximum length of a webhook signing secret draft in characters.
+pub const MAX_SECRET_CHARS: usize = 512;
+/// Character used to mask the webhook secret while it is being typed.
+pub const SECRET_MASK_CHAR: char = '•';
+/// Maximum number of sandbox replay alert events retained for the replay preview.
+pub const MAX_REPLAY_PREVIEW_EVENTS: usize = 64;
+
+/// Returns the masked display text for a secret of `secret` characters (`•` repeated).
+pub fn masked_secret(secret: &str) -> String {
+    std::iter::repeat_n(SECRET_MASK_CHAR, secret.chars().count()).collect()
+}
+
+/// Applies one edit made to a masked (all-`•`) text field to the real secret draft.
+///
+/// `old_masked` is the masked text that was shown before the edit and `new_text` is the
+/// text the toolkit emitted after the user's edit. The common prefix/suffix are matched
+/// against the old mask, the replaced middle region is applied to `secret`, and any literal
+/// mask characters in the inserted text are ignored so the mask can never masquerade as data.
+pub fn apply_masked_secret_edit(secret: &mut String, old_masked: &str, new_text: &str) {
+    let old: Vec<char> = old_masked.chars().collect();
+    let new: Vec<char> = new_text.chars().collect();
+    let mut prefix = 0usize;
+    while prefix < old.len() && prefix < new.len() && old[prefix] == new[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < old.len() - prefix
+        && suffix < new.len() - prefix
+        && old[old.len() - 1 - suffix] == new[new.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let removed = old.len() - prefix - suffix;
+    let inserted: Vec<char> = new[prefix..new.len() - suffix]
+        .iter()
+        .copied()
+        .filter(|character| *character != SECRET_MASK_CHAR && !character.is_control())
+        .collect();
+    let mut chars: Vec<char> = secret.chars().collect();
+    let start = prefix.min(chars.len());
+    let end = (prefix + removed).min(chars.len());
+    chars.splice(start..end, inserted);
+    if chars.len() > MAX_SECRET_CHARS {
+        chars.truncate(MAX_SECRET_CHARS);
+    }
+    *secret = chars.into_iter().collect();
+}
+
+/// Ephemeral alert evaluation used while replay is active.
+///
+/// The sandbox is a fresh `AlertEngine` holding clones of the configured rules with empty
+/// baselines. Revealed replay bars are evaluated only here: no production engine state,
+/// dedupe keys, log entries, notification center entries, toasts, beeps, webhooks or persisted
+/// sidecar data are touched. Events are kept for an in-UI preview count and discarded when
+/// replay exits.
+pub struct ReplayAlertSandbox {
+    engine: AlertEngine,
+    events: Vec<AlertEvent>,
+}
+
+impl ReplayAlertSandbox {
+    /// Builds a sandbox holding copies of `rules` (fresh baselines, no persisted dedupe/log).
+    pub fn new(rules: &[AlertRule]) -> Self {
+        let mut engine = AlertEngine::new();
+        for rule in rules {
+            let _ = engine.add_rule(rule.clone());
+        }
+        Self {
+            engine,
+            events: Vec::new(),
+        }
+    }
+
+    /// Evaluates all sandbox rules for one revealed closed bar; never triggers delivery.
+    pub fn evaluate(&mut self, series: &SeriesKey, bar: &ochart_core::ClosedBar, now_ms: i64) {
+        let events = self.engine.evaluate_closed(series, bar, now_ms);
+        if !events.is_empty() {
+            self.events.extend(events);
+            if self.events.len() > MAX_REPLAY_PREVIEW_EVENTS {
+                let overflow = self.events.len() - MAX_REPLAY_PREVIEW_EVENTS;
+                self.events.drain(0..overflow);
+            }
+        }
+    }
+
+    /// Sandbox events produced so far (newest last, bounded).
+    pub fn events(&self) -> &[AlertEvent] {
+        &self.events
+    }
+
+    /// Sandbox baseline bar time for `rule_id` (never persisted).
+    pub fn last_bar_time(&self, rule_id: &str) -> Option<i64> {
+        self.engine
+            .status(rule_id)
+            .and_then(|status| status.last_bar_time)
+    }
+
+    /// Sandbox trigger count for `rule_id` (never persisted).
+    pub fn trigger_count(&self, rule_id: &str) -> u64 {
+        self.engine
+            .status(rule_id)
+            .map_or(0, |status| status.trigger_count)
+    }
+}
 
 /// Webhook retry/timing options passed to the delivery worker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -338,30 +447,45 @@ impl AlertManager {
         let secrets = Arc::new(DpapiSecretStore::new(secrets_dir));
         let delivery = AlertDeliveryManager::spawn(hook, Arc::clone(&secrets))?;
         let path = workspace_dir.join(ALERT_STATE_FILE);
-        let (engine, warning) = match fs::read_to_string(&path) {
-            Ok(text) => match AlertEngine::from_json(&text) {
-                Ok(engine) => (engine, None),
-                Err(error) => {
-                    let quarantine = workspace_dir.join(format!("{ALERT_STATE_FILE}.corrupt"));
-                    let _ = fs::remove_file(&quarantine);
-                    let _ = fs::rename(&path, &quarantine);
-                    (
-                        AlertEngine::new(),
-                        Some(format!(
-                            "Saved alert state was invalid ({error}); the file was preserved as {ALERT_STATE_FILE}.corrupt and alerts start empty."
-                        )),
-                    )
-                }
-            },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                (AlertEngine::new(), None)
+        let quarantine = |workspace_dir: &Path, path: &Path| {
+            let target = workspace_dir.join(format!("{ALERT_STATE_FILE}.corrupt"));
+            let _ = fs::remove_file(&target);
+            let _ = fs::rename(path, &target);
+        };
+        let (engine, warning) = match fs::metadata(&path) {
+            Ok(meta) if meta.len() > MAX_ALERT_STATE_BYTES => {
+                quarantine(workspace_dir, &path);
+                (
+                    AlertEngine::new(),
+                    Some(format!(
+                        "Saved alert state was too large ({} bytes, limit {MAX_ALERT_STATE_BYTES}); the file was preserved as {ALERT_STATE_FILE}.corrupt and alerts start empty.",
+                        meta.len()
+                    )),
+                )
             }
-            Err(error) => (
-                AlertEngine::new(),
-                Some(format!(
-                    "Saved alert state could not be read ({error}); alerts start empty."
-                )),
-            ),
+            _ => match fs::read_to_string(&path) {
+                Ok(text) => match AlertEngine::from_json(&text) {
+                    Ok(engine) => (engine, None),
+                    Err(error) => {
+                        quarantine(workspace_dir, &path);
+                        (
+                            AlertEngine::new(),
+                            Some(format!(
+                                "Saved alert state was invalid ({error}); the file was preserved as {ALERT_STATE_FILE}.corrupt and alerts start empty."
+                            )),
+                        )
+                    }
+                },
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    (AlertEngine::new(), None)
+                }
+                Err(error) => (
+                    AlertEngine::new(),
+                    Some(format!(
+                        "Saved alert state could not be read ({error}); alerts start empty."
+                    )),
+                ),
+            },
         };
         Ok((
             Self {
@@ -439,7 +563,9 @@ pub struct NotificationEntry {
 }
 
 /// Draft state of the alert rule editor modal.
-#[derive(Clone, Debug, PartialEq)]
+///
+/// `Debug` is implemented manually and never prints the webhook secret draft.
+#[derive(Clone, PartialEq)]
 pub struct AlertEditorState {
     /// Rule id being edited, or None for a new rule.
     pub editing_id: Option<String>,
@@ -463,6 +589,32 @@ pub struct AlertEditorState {
     pub webhook_secret: String,
     /// Validation error shown under the form.
     pub error: Option<String>,
+}
+
+impl fmt::Debug for AlertEditorState {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AlertEditorState")
+            .field("editing_id", &self.editing_id)
+            .field("series_choices", &self.series_choices)
+            .field("series_index", &self.series_index)
+            .field("level_text", &self.level_text)
+            .field("direction", &self.direction)
+            .field("mode", &self.mode)
+            .field("missed", &self.missed)
+            .field("sound", &self.sound)
+            .field("webhook_url", &self.webhook_url)
+            .field(
+                "webhook_secret",
+                &if self.webhook_secret.is_empty() {
+                    "<empty>"
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("error", &self.error)
+            .finish()
+    }
 }
 
 /// Alerts dialog tab indices.

@@ -283,7 +283,7 @@ pub(crate) fn build(
         ui.page(
             id("shell"),
             0.0,
-            |ui| top_bar(ui, data, alerts),
+            |ui| top_bar(ui, data, alerts, replay),
             |ui| body(ui, data, replay),
             |ui| status_strip(ui, data, replay),
         );
@@ -292,13 +292,16 @@ pub(crate) fn build(
         if data.dialog.is_none() {
             toasts(ui, data);
         }
-        crate::dialogs::build(ui, data, alerts);
+        crate::dialogs::build(ui, data, alerts, replay);
     });
 }
 
-fn top_bar(ui: &mut UiFrame<'_>, data: &AppData, alerts: &AlertEngine) {
+fn top_bar(ui: &mut UiFrame<'_>, data: &AppData, alerts: &AlertEngine, replay: &ReplayController) {
     let theme = ui.theme().clone();
     let active = &data.panes[data.active_index()].config;
+    // While the active pane is replaying its source pickers are disabled; the replayed pane's
+    // series must stay intact until replay exits (App methods refuse those resets as well).
+    let source_locked = replay.is_active() && replay.pane() == data.active_index();
     let venue_codes = crate::live_feed::venue_codes(&data.venue_catalog);
     let venue_selected = venue_codes
         .iter()
@@ -324,13 +327,20 @@ fn top_bar(ui: &mut UiFrame<'_>, data: &AppData, alerts: &AlertEngine) {
                 );
             },
         );
-        ui.tooltip(&venue_tip, |ui| {
-            ui.dropdown_with(
-                ids::top_venue(),
-                &venue_codes,
-                venue_selected,
-                DropdownOptions::new().width(104.0).label("Venue"),
-            );
+        let venue_tip = if source_locked {
+            format!("{venue_tip} | exit replay to change the venue")
+        } else {
+            venue_tip
+        };
+        ui.with_enabled(!source_locked, |ui| {
+            ui.tooltip(&venue_tip, |ui| {
+                ui.dropdown_with(
+                    ids::top_venue(),
+                    &venue_codes,
+                    venue_selected,
+                    DropdownOptions::new().width(104.0).label("Venue"),
+                );
+            });
         });
         let matches = filtered_symbols_for(data, &data.search_text);
         let options: Vec<&str> = if matches.is_empty() {
@@ -342,26 +352,30 @@ fn top_bar(ui: &mut UiFrame<'_>, data: &AppData, alerts: &AlertEngine) {
             .iter()
             .position(|symbol| symbol == &active.symbol)
             .unwrap_or(0);
-        ui.tooltip("Open a matching symbol on the active pane's venue", |ui| {
-            ui.dropdown_with(
-                ids::top_symbol(),
-                &options,
-                selected,
-                DropdownOptions::new().width(112.0).label("Symbol"),
-            );
+        ui.with_enabled(!source_locked, |ui| {
+            ui.tooltip("Open a matching symbol on the active pane's venue", |ui| {
+                ui.dropdown_with(
+                    ids::top_symbol(),
+                    &options,
+                    selected,
+                    DropdownOptions::new().width(112.0).label("Symbol"),
+                );
+            });
         });
         let tf_labels: Vec<&str> = Timeframe::ALL.iter().map(|tf| tf.code()).collect();
         let tf_selected = Timeframe::ALL
             .iter()
             .position(|tf| *tf == active.timeframe)
             .unwrap_or(0);
-        ui.tooltip("Timeframe of the active pane", |ui| {
-            ui.dropdown_with(
-                ids::top_timeframe(),
-                &tf_labels,
-                tf_selected,
-                DropdownOptions::new().width(62.0).label("Timeframe"),
-            );
+        ui.with_enabled(!source_locked, |ui| {
+            ui.tooltip("Timeframe of the active pane", |ui| {
+                ui.dropdown_with(
+                    ids::top_timeframe(),
+                    &tf_labels,
+                    tf_selected,
+                    DropdownOptions::new().width(62.0).label("Timeframe"),
+                );
+            });
         });
         ui.menu_button(ids::top_indicator(), "Indicator", |ui| {
             for (key, label, placement) in BUILTIN_STUDIES {
@@ -591,12 +605,15 @@ fn replay_bar(ui: &mut UiFrame<'_>, data: &AppData, replay: &ReplayController) {
     };
     let info = match cursor_time {
         Some(time) => format!(
-            "Bar {} / {} | {}",
+            "Bar {} / {} | {} | alerts preview only",
             cursor.revealed,
             cursor.total,
             crate::replay_ui::format_cursor_time(time, &data.settings.timezone)
         ),
-        None => format!("Bar {} / {}", cursor.revealed, cursor.total),
+        None => format!(
+            "Bar {} / {} | alerts preview only",
+            cursor.revealed, cursor.total
+        ),
     };
     ui.frame_box(
         ids::replay_bar(),
@@ -984,7 +1001,11 @@ fn pane_feed_chip(
     }
     match &pane.feed_state {
         PaneFeedState::Demo => {
-            if data.feed_state != FeedState::Live {
+            // The global REPLAY state belongs only to the replayed pane (handled above); other
+            // demo panes must never show a REPLAY chip.
+            if data.feed_state == FeedState::Replay && replay.is_active() {
+                None
+            } else if data.feed_state != FeedState::Live {
                 let state = data.feed_state;
                 Some((state.label().to_owned(), state.icon(), state.color(theme)))
             } else {
@@ -1071,6 +1092,11 @@ fn pane_header(
                         });
                     }
                     ui.styled_text(label, TypeToken::Caption, *color);
+                    if matches!(pane.feed_state, PaneFeedState::Offline(_))
+                        && !(replay.is_active() && replay.pane() == index)
+                    {
+                        ui.button(ids::pane_feed_retry(index), "Retry");
+                    }
                 }
                 match &pane.load {
                     PaneLoadState::Loaded => {

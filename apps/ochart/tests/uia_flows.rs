@@ -28,12 +28,6 @@ fn launch(root: &TestRoot) -> TestApp {
     t
 }
 
-fn find_by_name<'a>(tree: &'a UiaTree, role: UiaRole, name: &str) -> Option<&'a UiaNode> {
-    tree.nodes
-        .iter()
-        .find(|node| node.role == role && node.name == name)
-}
-
 fn dispatch(t: &mut TestApp, request: UiaActionRequest) -> bool {
     let accepted = t.app.dispatch_uia_request(request);
     t.frame();
@@ -73,7 +67,28 @@ fn projection_maps_shell_semantics_to_a_valid_uia_tree() {
     assert_eq!(settings.bounds.y, semantics_settings.bounds.y);
     assert_eq!(settings.bounds.width, semantics_settings.bounds.w);
     assert_eq!(settings.bounds.height, semantics_settings.bounds.h);
-    assert!(settings.description.is_none() || settings.description.is_some());
+    // Descriptions are projected: a splitter carries the toolkit's resize help text.
+    let splitter = tree
+        .nodes
+        .iter()
+        .find(|node| node.role == UiaRole::Splitter)
+        .expect("splitter node projected");
+    let description = splitter
+        .description
+        .as_deref()
+        .expect("splitter description projected");
+    assert!(
+        description.starts_with("Drag or use arrow keys to resize"),
+        "{description}"
+    );
+    let mut semantics_description = None;
+    output.semantics_root().expect("root").visit(&mut |node| {
+        if node.id.raw() == splitter.id {
+            semantics_description = node.description.clone();
+        }
+    });
+    assert_eq!(semantics_description.as_deref(), Some(description));
+    assert_eq!(settings.description, semantics_settings.description);
 
     // Text input: role, value, SetValue action, focusable, not read-only when enabled.
     let search = tree
@@ -456,11 +471,43 @@ fn focus_moves_keyboard_focus_and_invalid_requests_are_rejected() {
                 projected.focusable,
                 node.state.contains(ochart_ui::StateFlags::FOCUSABLE)
             );
+            assert_eq!(projected.name, node.name);
+            assert_eq!(projected.value, node.value);
+            assert_eq!(projected.description, node.description);
         }
         for child in &node.children {
             walk(child, tree, pairs);
         }
     }
     walk(&semantics, t.app.uia_tree().unwrap(), &mut checked_pairs);
-    let _ = find_by_name;
+    assert!(
+        checked_pairs > 0,
+        "at least one checkbox/radio was compared"
+    );
+}
+
+#[test]
+fn realized_item_index_matches_child_ids_beyond_five_thousand_with_a_cap() {
+    let parent = ids::wl_list();
+    for index in [0usize, 7, 42, 999, 5001, 12_345] {
+        let child = parent.child(&format!("item#{index}"));
+        assert_eq!(
+            ochart::uia_app::realized_item_index(parent, child.raw(), index + 1),
+            Some(index)
+        );
+    }
+    assert_eq!(
+        ochart::uia_app::realized_item_index(parent, parent.child("other").raw(), 50),
+        None
+    );
+    assert_eq!(
+        ochart::uia_app::realized_item_index(parent, parent.child("item#9").raw(), 9),
+        None,
+        "max_items is an exclusive upper bound"
+    );
+    assert_eq!(
+        ochart::uia_app::realized_item_index(parent, parent.child("item#12345").raw(), 12_345),
+        None,
+        "row at the cap is not scanned"
+    );
 }

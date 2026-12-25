@@ -690,3 +690,9 @@ pub fn replay_buffering() -> Id {
 pub fn toast_action_notifications() -> Id {
     ochart_ui::id("toast.action.notifications")
 }
+
+/// Retry button shown in the header of a pane whose live feed is OFFLINE after exhausting
+/// reconnect attempts.
+pub fn pane_feed_retry(index: usize) -> Id {
+    pane_header(index).child("feed_retry")
+}

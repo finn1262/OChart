@@ -151,10 +151,44 @@ pub fn project_output(output: &UiOutput) -> Result<Option<UiaTree>, UiaTreeError
 }
 
 /// Derives the zero-based item index of a virtual-list row from its derived child id
-/// (`parent.child("item#N")`), so UIA selection works even when earlier rows are virtualized out.
-pub fn realized_item_index(parent: Id, child_raw: u64) -> Option<usize> {
-    for index in 0..5000usize {
-        if parent.child(&format!("item#{index}")).raw() == child_raw {
+/// (`parent.child("item#N")`), so UIA selection works even when earlier rows are virtualized
+/// out.
+///
+/// The lookup mirrors the toolkit's FNV-1a child-id hashing without allocating, scans at most
+/// `max_items` entries (the real list length, so rows beyond 5000 still resolve) and returns at
+/// the first match.
+pub fn realized_item_index(parent: Id, child_raw: u64, max_items: usize) -> Option<usize> {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    const PREFIX: &[u8] = b"item#";
+    let parent_bytes = parent.raw().to_le_bytes();
+    let mut name = [0u8; PREFIX.len() + 20];
+    name[..PREFIX.len()].copy_from_slice(PREFIX);
+    let mut digits = [0u8; 20];
+    for index in 0..max_items {
+        let mut value = index;
+        let mut digit_count = 0usize;
+        loop {
+            digits[digit_count] = b'0' + (value % 10) as u8;
+            digit_count += 1;
+            value /= 10;
+            if value == 0 {
+                break;
+            }
+        }
+        for position in 0..digit_count {
+            name[PREFIX.len() + position] = digits[digit_count - 1 - position];
+        }
+        let mut hash = OFFSET;
+        for &byte in &name[..PREFIX.len() + digit_count] {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(PRIME);
+        }
+        for &byte in &parent_bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(PRIME);
+        }
+        if hash == child_raw {
             return Some(index);
         }
     }

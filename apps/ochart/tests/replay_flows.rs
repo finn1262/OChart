@@ -238,6 +238,25 @@ fn replay_start_modes_jump_inputs_and_date_parsing() {
     assert_eq!(resolved, expected);
     assert!(resolve_revealed("nope", &full).is_err());
     assert!(resolve_revealed("", &full).is_err());
+    // Impossible calendar dates are rejected instead of rolling over into the next month.
+    for bad in [
+        "2026-02-31",
+        "2026-02-29",
+        "2026-04-31",
+        "2026-13-01",
+        "2026-00-10",
+        "2026-01-00",
+        "2026-01-32",
+    ] {
+        assert!(
+            resolve_revealed(bad, &full).is_err(),
+            "impossible date {bad} must be rejected"
+        );
+        assert!(ochart::replay_ui::parse_date_utc_ms(bad).is_err());
+    }
+    assert!(ochart::replay_ui::parse_date_utc_ms("2024-02-29").is_ok());
+    assert!(resolve_revealed("2024-02-29", &full).is_ok());
+    assert!(ochart::replay_ui::parse_date_utc_ms("2026-12-31").is_ok());
 
     // Start at the current last bar (paused, auto-paused at end until seeking back).
     t.click_id(ids::top_replay());
@@ -296,6 +315,12 @@ fn replay_start_modes_jump_inputs_and_date_parsing() {
     t.frame();
     assert_eq!(t.app.replay_cursor().revealed, 200);
     assert!(t.semantics_text().contains("Replay jump"));
+    // Importable calendar date (Feb 31) is rejected by the jump input as well.
+    t.set_text_input(ids::replay_jump_input(), "2026-02-31");
+    t.click_id(ids::replay_jump_go());
+    t.frame();
+    assert_eq!(t.app.replay_cursor().revealed, 200);
+    assert!(t.semantics_text().contains("does not exist"));
     t.click_id(ids::replay_exit());
     t.frame();
     assert!(!t.app.replay_active());
@@ -485,23 +510,39 @@ fn replay_no_lookahead_canary_for_chart_studies_and_alerts() {
                 "study saw exactly {revealed} bars"
             );
         }
-        // Alerts: engine max seen bar time never exceeds the replay cursor bar.
-        if let Some(status) = t.app.alert_status("rule-1")
-            && let Some(seen) = status.last_bar_time
-        {
-            assert!(
-                seen <= cursor_t,
-                "alert engine saw bar {seen} past cursor {cursor_t}"
-            );
+        // Alerts: the sandbox preview only ever sees bars up to the cursor bar, while the
+        // production alert engine and its persisted state stay completely untouched.
+        if step > 0 {
+            let seen = t
+                .app
+                .replay_alert_preview_last_bar_time("rule-1")
+                .expect("sandbox preview evaluated revealed bars");
+            assert_eq!(seen, cursor_t, "sandbox preview saw exactly the cursor bar");
+            assert!(seen <= cursor_t);
         }
+        assert!(
+            t.app
+                .alert_status("rule-1")
+                .unwrap()
+                .last_bar_time
+                .is_none(),
+            "production alert baseline must not move during replay"
+        );
+        assert!(
+            t.app.alert_log().is_empty(),
+            "replay must not write the real alert log"
+        );
     }
     assert!(t.app.replay_cursor().revealed >= 12);
+    let preview_seen = t
+        .app
+        .replay_alert_preview_last_bar_time("rule-1")
+        .expect("sandbox preview evaluated revealed bars");
+    assert_eq!(preview_seen, cursor_time(&t, &full));
     let status = t.app.alert_status("rule-1").unwrap();
-    assert!(
-        status.last_bar_time.is_some(),
-        "alerts evaluated revealed bars"
-    );
-    assert!(status.last_bar_time.unwrap() <= cursor_time(&t, &full));
+    assert!(status.last_bar_time.is_none());
+    assert_eq!(status.trigger_count, 0);
+    assert!(t.app.alert_log().is_empty());
     // Studies were recomputed deterministically as bars revealed, never holding stale values
     // longer than the revision check allows (loading states never show old plots).
     assert_eq!(
@@ -511,6 +552,15 @@ fn replay_no_lookahead_canary_for_chart_studies_and_alerts() {
     t.click_id(ids::replay_exit());
     t.frame();
     assert_eq!(chart_len(&t), 200);
+    assert!(t.app.replay_alert_preview_events().is_empty());
+    assert!(t.app.replay_alert_preview_last_bar_time("rule-1").is_none());
+    assert!(
+        t.app
+            .alert_status("rule-1")
+            .unwrap()
+            .last_bar_time
+            .is_none()
+    );
 }
 
 #[test]
@@ -669,6 +719,7 @@ fn replay_keeps_drawings_visible_and_preserves_them_on_exit() {
     t.click_at(p1.0, p1.1);
     t.click_at(p2.0, p2.1);
     let drawing_id = t.app.pane_chart(0).unwrap().drawings[0].id;
+    let anchors_before = t.app.pane_chart(0).unwrap().drawings[0].anchors.clone();
     assert_eq!(t.app.pane_chart(0).unwrap().drawings.len(), 1);
 
     start_first_bar_replay(&mut t);
@@ -679,20 +730,19 @@ fn replay_keeps_drawings_visible_and_preserves_them_on_exit() {
         "drawings stay visible during replay"
     );
     assert_eq!(chart.drawings[0].id, drawing_id);
-    assert_eq!(
-        chart.drawings[0],
-        t.app.pane_chart(0).unwrap().drawings[0].clone()
-    );
+    assert_eq!(chart.drawings[0].anchors, anchors_before);
     t.click_id(ids::replay_step());
     t.frame();
-    assert_eq!(t.app.pane_chart(0).unwrap().drawings.len(), 1);
+    let chart = t.app.pane_chart(0).unwrap();
+    assert_eq!(chart.drawings.len(), 1);
+    assert_eq!(chart.drawings[0].anchors, anchors_before);
     let _ = t.render();
     t.click_id(ids::replay_exit());
     t.frame();
     let chart = t.app.pane_chart(0).unwrap();
     assert_eq!(chart.drawings.len(), 1);
     assert_eq!(chart.drawings[0].id, drawing_id);
-    assert_eq!(chart.drawings[0].anchors, chart.drawings[0].anchors.clone());
+    assert_eq!(chart.drawings[0].anchors, anchors_before);
 }
 
 #[test]
@@ -755,4 +805,519 @@ fn replay_commands_and_top_bar_toggle() {
     assert!(t.app.run_command(CMD_REPLAY_EXIT));
     assert!(!t.app.replay_active());
     assert_eq!(t.app.feed_state(), FeedState::Live);
+}
+
+fn collect_semantics_names(node: &ochart_ui::SemanticsNode) -> Vec<String> {
+    let mut names = Vec::new();
+    node.visit(&mut |item| names.push(item.name.clone()));
+    names
+}
+
+fn run_replay_source_lock_case(playing: bool) {
+    let root = TestRoot::new();
+    let mut t = launch(&root, 120, 1_000);
+    let full = full_bars(&t);
+    let ds_bars: Vec<ClosedBar> = full[..10].to_vec();
+    ochart_data::save_imported_dataset(&root.datasets_dir(), "ds1", &ds_bars)
+        .expect("seed dataset");
+
+    start_first_bar_replay(&mut t);
+    if playing {
+        t.click_id(ids::replay_play_pause());
+        t.frame();
+        t.advance_ms(3_000);
+        t.frame();
+        assert!(t.app.replay_playing());
+    }
+    t.frame();
+    let revealed = t.app.replay_cursor().revealed;
+    let cursor_t = full[revealed - 1].time();
+    assert_eq!(chart_len(&t), revealed);
+    assert_eq!(chart_max_time(&t), cursor_t);
+    assert_eq!(
+        t.app.pane_bar_count(0),
+        120,
+        "full live series retained behind replay"
+    );
+
+    // Venue/Symbol/Timeframe pickers are disabled while the active pane is replaying.
+    for picker in [ids::top_venue(), ids::top_symbol(), ids::top_timeframe()] {
+        let node = t.ensure_node(picker);
+        assert!(
+            node.state.contains(ochart_ui::StateFlags::DISABLED),
+            "source picker {picker} must be disabled during replay"
+        );
+    }
+
+    // Venue switch is refused with a visible notice; no history job replaces the pane.
+    assert!(!t.app.set_pane_venue("BINANCE"));
+    t.frame();
+    assert_eq!(t.app.pane_venue(0), Some("DEMO"));
+    assert!(t.app.replay_active());
+    assert!(t.semantics_text().contains("Exit replay first"));
+
+    // Symbol switch via API and via watchlist row click are both refused.
+    assert!(!t.app.set_pane_symbol("ETHUSD"));
+    t.frame();
+    assert_eq!(t.app.pane_symbol(0), Some("BTCUSD"));
+    t.click_id(ids::wl_list().child("item#1"));
+    t.frame();
+    assert_eq!(t.app.pane_symbol(0), Some("BTCUSD"));
+    assert!(t.app.replay_active());
+
+    // Timeframe switch is refused.
+    assert!(!t.app.set_active_pane_timeframe(Timeframe::M5));
+    t.frame();
+    assert_eq!(t.app.pane_timeframe(0), Some(Timeframe::M1));
+    assert!(t.app.replay_active());
+
+    // Opening a dataset is refused.
+    assert!(!t.app.open_dataset_in_active_pane("ds1"));
+    t.frame();
+    assert_eq!(t.app.pane_dataset(0), None);
+    assert_eq!(t.app.pane_venue(0), Some("DEMO"));
+    assert_eq!(t.app.pane_timeframe(0), Some(Timeframe::M1));
+    assert!(t.app.replay_active());
+    assert_eq!(
+        t.app.pane_load_state(0),
+        Some(&ochart::state::PaneLoadState::Loaded)
+    );
+
+    // After every refused attempt the replay view is still exactly the revealed cursor slice:
+    // no future bar ever leaked into the chart, and the replay total is unchanged.
+    let revealed_after = t.app.replay_cursor().revealed;
+    let cursor_after = full[revealed_after - 1].time();
+    assert_eq!(t.app.replay_cursor().total, 120);
+    let chart_bars = t.app.pane_chart(0).expect("chart").panes[0]
+        .series
+        .bars
+        .clone();
+    assert_eq!(chart_bars, full[..revealed_after]);
+    assert_eq!(chart_len(&t), revealed_after);
+    assert_eq!(chart_max_time(&t), cursor_after);
+    assert_eq!(t.app.feed_state(), FeedState::Replay);
+
+    if playing {
+        assert!(t.app.replay_playing());
+        t.advance_ms(1_000);
+        t.frame();
+        assert_eq!(t.app.replay_cursor().revealed, revealed + 1);
+        assert_eq!(chart_max_time(&t), full[revealed].time());
+    } else {
+        assert!(!t.app.replay_playing());
+        t.advance_ms(5_000);
+        t.frame();
+        assert_eq!(t.app.replay_cursor().revealed, revealed);
+        assert_eq!(chart_max_time(&t), cursor_t);
+    }
+
+    // Exiting replay restores the untouched live pane configuration and full series.
+    t.click_id(ids::replay_exit());
+    t.frame();
+    assert!(!t.app.replay_active());
+    assert_eq!(t.app.feed_state(), FeedState::Live);
+    assert_eq!(t.app.pane_venue(0), Some("DEMO"));
+    assert_eq!(t.app.pane_symbol(0), Some("BTCUSD"));
+    assert_eq!(t.app.pane_timeframe(0), Some(Timeframe::M1));
+    assert_eq!(t.app.pane_bar_count(0), 120);
+    assert_eq!(chart_len(&t), 120);
+}
+
+#[test]
+fn replay_source_resets_are_refused_while_paused() {
+    run_replay_source_lock_case(false);
+}
+
+#[test]
+fn replay_source_resets_are_refused_while_playing() {
+    run_replay_source_lock_case(true);
+}
+
+fn run_undo_during_replay_case(playing: bool) {
+    let root = TestRoot::new();
+    let mut t = launch(&root, 120, 1_000);
+    let full = full_bars(&t);
+    assert!(t.app.run_command(&study_add_command("sma")));
+    t.wait_until(Duration::from_secs(20), |app| {
+        app.app
+            .pane_studies(0)
+            .iter()
+            .all(|study| study.status == StudyStatus::Ready)
+    });
+    assert_eq!(t.app.pane_studies(0).len(), 1);
+    start_first_bar_replay(&mut t);
+    if playing {
+        t.click_id(ids::replay_play_pause());
+        t.frame();
+        t.advance_ms(3_000);
+        t.frame();
+        assert!(t.app.replay_playing());
+    }
+    let revealed = t.app.replay_cursor().revealed;
+    assert_eq!(chart_len(&t), revealed);
+    assert_eq!(chart_max_time(&t), full[revealed - 1].time());
+
+    // Undo during replay ends replay cleanly first, then applies the undo to the live view.
+    assert!(t.app.undo());
+    t.frame();
+    assert!(!t.app.replay_active());
+    assert_eq!(t.app.feed_state(), FeedState::Live);
+    assert_eq!(
+        chart_len(&t),
+        120,
+        "live series restored before the undo was applied"
+    );
+    assert_eq!(chart_max_time(&t), full.last().unwrap().time());
+    assert!(t.app.pane_studies(0).is_empty(), "SMA add was undone");
+    assert!(t.semantics_text().contains("Replay ended"));
+    assert_eq!(t.app.replay_alert_preview_events().len(), 0);
+
+    // Redo restores the study and never re-enters replay.
+    assert!(t.app.redo());
+    t.frame();
+    assert!(!t.app.replay_active());
+    assert_eq!(t.app.pane_studies(0).len(), 1);
+    assert_eq!(chart_len(&t), 120);
+}
+
+#[test]
+fn undo_during_paused_replay_ends_replay_cleanly() {
+    run_undo_during_replay_case(false);
+}
+
+#[test]
+fn undo_during_playing_replay_ends_replay_cleanly() {
+    run_undo_during_replay_case(true);
+}
+
+#[test]
+fn undo_view_change_during_replay_ends_replay_and_restores_layout() {
+    let root = TestRoot::new();
+    let mut t = launch(&root, 80, 1_000);
+    t.app.set_layout_mode(LayoutMode::TwoVertical);
+    t.wait_ready();
+    assert_eq!(t.app.layout_mode(), LayoutMode::TwoVertical);
+    start_first_bar_replay(&mut t);
+    assert!(t.app.replay_active());
+    assert!(t.app.undo());
+    t.frame();
+    assert!(!t.app.replay_active());
+    assert_eq!(t.app.layout_mode(), LayoutMode::Single);
+    assert_eq!(t.app.feed_state(), FeedState::Live);
+    assert_eq!(chart_len(&t), 80);
+    t.wait_ready();
+    assert_eq!(chart_len(&t), 80);
+}
+
+#[test]
+fn workspace_import_during_replay_ends_replay_before_applying() {
+    let root = TestRoot::new();
+    let mut t = launch(&root, 60, 1_000);
+    let full = full_bars(&t);
+    let export_path = root.path().join("workspace-replay.json");
+    t.app.run_command(ochart::commands::CMD_EXPORT);
+    t.frame();
+    t.set_text_input(ids::export_ws_path(), &export_path.display().to_string());
+    t.click_id(ids::export_ws_run());
+    t.wait_until(Duration::from_secs(20), |app| {
+        matches!(
+            app.app.export_dialog().workspace_export,
+            ochart::export::ExportJobState::Done(_)
+        )
+    });
+    assert!(export_path.exists());
+    t.click_id(ids::export_close());
+    t.frame();
+
+    start_first_bar_replay(&mut t);
+    t.click_id(ids::replay_play_pause());
+    t.frame();
+    t.advance_ms(2_000);
+    t.frame();
+    let revealed = t.app.replay_cursor().revealed;
+    assert_eq!(chart_len(&t), revealed);
+    assert_eq!(chart_max_time(&t), full[revealed - 1].time());
+
+    // Parse the exported workspace while replay runs; replay still owns the pane until confirm.
+    t.app.run_command(ochart::commands::CMD_EXPORT);
+    t.frame();
+    t.set_text_input(
+        ids::export_import_path(),
+        &export_path.display().to_string(),
+    );
+    t.choose_dropdown(ids::export_import_mode(), 0); // Replace
+    t.click_id(ids::export_import_run());
+    t.wait_until(Duration::from_secs(20), |app| {
+        app.app.dialog() == Some(Dialog::WorkspaceImportConfirm)
+    });
+    assert!(t.app.replay_active());
+    assert_eq!(chart_len(&t), revealed);
+
+    // Confirming ends replay cleanly before the imported document replaces the panes.
+    t.click_id(ids::ws_import_confirm());
+    t.frame();
+    assert_eq!(t.app.dialog(), None);
+    assert!(
+        !t.app.replay_active(),
+        "workspace import must end replay first"
+    );
+    assert_eq!(t.app.feed_state(), FeedState::Live);
+    t.wait_ready();
+    t.frame();
+    assert_eq!(chart_len(&t), 60);
+    assert_eq!(t.app.pane_bar_count(0), 60);
+    assert_eq!(t.app.pane_venue(0), Some("DEMO"));
+    assert_eq!(t.app.pane_symbol(0), Some("BTCUSD"));
+    assert!(t.semantics_text().contains("Replay ended"));
+}
+
+#[test]
+fn replay_alert_preview_is_sandboxed_and_live_evaluation_still_delivers_after_exit() {
+    let root = TestRoot::new();
+    let notifier = RecordingNotifier::new();
+    let server = WebhookServer::start(&[200]);
+    let options = AppOptions::headless(root.path())
+        .with_demo_bars(150)
+        .with_replay_base_interval_ms(1_000)
+        .with_notifier(Box::new(notifier.clone()))
+        .with_webhook_options(ochart::alerts_ui::AlertWebhookOptions {
+            backoff_base_ms: 10,
+            max_attempts: 2,
+            timeout_ms: 5_000,
+        });
+    let app = ochart::app::App::open(options).expect("open app");
+    let mut t = TestApp::from_app(app, 1440, 900, 1.0);
+    t.wait_ready();
+    t.app.set_local_webhook_opt_in(true);
+    t.app.set_sound(true);
+    let full = full_bars(&t);
+
+    // Pick a level between two adjacent early closes so revealed bars cross it.
+    let mut chosen = None;
+    for index in 1..8 {
+        let a = full[index].close();
+        let b = full[index + 1].close();
+        if (a - b).abs() > 1.0 {
+            chosen = Some((a + b) / 2.0);
+            break;
+        }
+    }
+    let level = chosen.expect("demo bars provide an adjacent crossing pair");
+    t.click_id(ids::top_alerts());
+    t.click_id(ids::alerts_new());
+    t.set_text_input(ids::alert_editor_level(), &format!("{level:.4}"));
+    t.choose_dropdown(ids::alert_editor_direction(), 2); // Crosses either way
+    t.set_text_input(ids::alert_editor_webhook_url(), &server.url);
+    t.set_text_input(ids::alert_editor_webhook_secret(), "sandbox-secret");
+    t.click_id(ids::alert_editor_save());
+    t.frame();
+    assert_eq!(
+        t.app.dialog(),
+        Some(Dialog::Alerts),
+        "editor error: {:?}",
+        t.app.alert_editor().and_then(|editor| editor.error.clone())
+    );
+    t.click_id(ids::alerts_close());
+    t.frame();
+    assert_eq!(t.app.alert_rules().len(), 1);
+
+    start_first_bar_replay(&mut t);
+    t.click_id(ids::replay_play_pause());
+    t.frame();
+    t.advance_ms(12_000);
+    t.frame();
+    let revealed = t.app.replay_cursor().revealed;
+    assert!(revealed >= 12);
+    assert_eq!(chart_len(&t), revealed);
+
+    // Sandbox preview evaluated only revealed bars and saw the crossing(s).
+    let cursor_t = full[revealed - 1].time();
+    let preview = t.app.replay_alert_preview_events().to_vec();
+    assert!(
+        !preview.is_empty(),
+        "sandbox preview should fire on revealed crossings"
+    );
+    assert!(t.app.replay_alert_preview_trigger_count("rule-1") >= 1);
+    assert!(preview.iter().all(|event| event.bar_time <= cursor_t));
+    assert_eq!(
+        t.app.replay_alert_preview_last_bar_time("rule-1"),
+        Some(cursor_t)
+    );
+
+    // Production alert state stayed untouched: no baselines, dedupe, log, notifications, toast,
+    // beep or webhook delivery for revealed historical bars.
+    let status = t.app.alert_status("rule-1").unwrap();
+    assert_eq!(status.trigger_count, 0);
+    assert!(status.last_bar_time.is_none());
+    assert!(t.app.alert_log().is_empty());
+    assert!(t.app.alert_notifications().is_empty());
+    assert!(notifier.notifications().is_empty());
+    assert_eq!(notifier.beep_count(), 0);
+    assert_eq!(
+        server.count(),
+        0,
+        "replay preview must never enqueue webhooks"
+    );
+    let text = t.semantics_text();
+    assert!(
+        !text.contains("Alert: DEMO"),
+        "no alert toast may appear during replay"
+    );
+    assert!(text.contains("alerts preview only"), "{text}");
+    // In-UI notice in the Alerts dialog explains the sandbox behavior.
+    t.app.run_command(ochart::commands::CMD_ALERTS);
+    t.frame();
+    assert!(
+        t.semantics_text()
+            .contains("Replay is active: alerts preview in a sandbox only")
+    );
+    t.click_id(ids::alerts_close());
+    t.frame();
+
+    // Persisted sidecar written during replay has the rule but no triggers/dedupe/log/delivery.
+    t.app.save_snapshot().expect("snapshot");
+    t.wait_saved();
+    let state_path = root.workspace_dir().join("alert-state.json");
+    let state = std::fs::read_to_string(&state_path).expect("alert sidecar");
+    assert!(state.contains("rule-1"), "{state}");
+    assert!(state.contains("\"dedupe_keys\": []"), "{state}");
+    assert!(state.contains("\"log\": []"), "{state}");
+    assert!(!state.contains("sandbox-secret"));
+    assert!(
+        !state.contains("\"kind\": \"triggered\""),
+        "replay must not write triggered log entries: {state}"
+    );
+
+    // Exit discards the sandbox; production state is still pristine.
+    t.click_id(ids::replay_exit());
+    t.frame();
+    assert!(!t.app.replay_active());
+    assert!(t.app.replay_alert_preview_events().is_empty());
+    assert!(t.app.replay_alert_preview_last_bar_time("rule-1").is_none());
+    assert!(t.app.alert_log().is_empty());
+    assert_eq!(server.count(), 0);
+
+    // Live evaluation after replay still triggers real notifications and webhook delivery.
+    let last_time = full.last().unwrap().time();
+    let below = level - 50.0;
+    let above = level + 50.0;
+    assert!(
+        t.app.append_closed_bar(
+            0,
+            ClosedBar::new(
+                last_time + MINUTE,
+                below,
+                below + 1.0,
+                below - 1.0,
+                below,
+                1.0
+            )
+            .unwrap()
+        )
+    );
+    t.frame();
+    assert_eq!(
+        t.app.alert_status("rule-1").unwrap().trigger_count,
+        0,
+        "first closed bar bootstraps the baseline and never triggers"
+    );
+    assert!(
+        t.app.append_closed_bar(
+            0,
+            ClosedBar::new(
+                last_time + 2 * MINUTE,
+                below,
+                above + 1.0,
+                below,
+                above,
+                1.0
+            )
+            .unwrap()
+        )
+    );
+    t.frame();
+    t.wait_until(Duration::from_secs(10), |app| {
+        app.app.alert_status("rule-1").unwrap().trigger_count == 1
+            && app.app.alert_log().iter().any(|entry| {
+                entry.kind == ochart_alerts::AlertLogKind::Triggered && !entry.delivery.is_empty()
+            })
+    });
+    assert_eq!(t.app.alert_notifications().len(), 1);
+    assert_eq!(notifier.notifications().len(), 1);
+    assert_eq!(notifier.beep_count(), 1);
+    assert_eq!(
+        server.count(),
+        1,
+        "live crossing delivers exactly one webhook"
+    );
+    assert!(t.semantics_text().contains("Alert: DEMO:BTCUSD 1m crosses"));
+    t.app.save_snapshot().expect("snapshot");
+    t.wait_saved();
+    let state = std::fs::read_to_string(&state_path).expect("alert sidecar");
+    assert!(state.contains("\"kind\": \"triggered\""), "{state}");
+    assert!(
+        state.contains("Success") || state.contains("\"delivery\": [\n"),
+        "{state}"
+    );
+    assert!(!state.contains("sandbox-secret"));
+}
+
+#[test]
+fn replay_chip_only_on_replaying_pane_and_level_lines_draw_on_matching_panes() {
+    let root = TestRoot::new();
+    let mut t = launch(&root, 80, 1_000);
+    t.app.set_layout_mode(LayoutMode::TwoVertical);
+    t.wait_ready();
+    t.app.set_active_pane(1);
+    t.frame();
+    assert!(t.app.set_active_pane_symbol("BTCUSD"));
+    t.wait_ready();
+    t.app.set_active_pane(0);
+    t.frame();
+    let full = full_bars(&t);
+    let level = format!("{:.2}", full.last().unwrap().close());
+    t.click_id(ids::top_alerts());
+    t.click_id(ids::alerts_new());
+    t.set_text_input(ids::alert_editor_level(), &level);
+    t.click_id(ids::alert_editor_save());
+    t.frame();
+    t.click_id(ids::alerts_close());
+    t.frame();
+
+    start_first_bar_replay(&mut t);
+    // Make pane 1 (live demo, same series as the rule) active while pane 0 replays.
+    t.app.set_active_pane(1);
+    t.frame();
+    t.frame();
+    assert_eq!(t.app.replay_pane(), 0);
+    assert_eq!(t.app.feed_state(), FeedState::Replay);
+    let header0 = t.node(ids::pane_header(0)).expect("pane 0 header");
+    let header1 = t.node(ids::pane_header(1)).expect("pane 1 header");
+    assert!(
+        collect_semantics_names(&header0)
+            .iter()
+            .any(|name| name == "REPLAY"),
+        "replayed pane header shows REPLAY"
+    );
+    let names1 = collect_semantics_names(&header1);
+    assert!(
+        !names1.iter().any(|name| name == "REPLAY"),
+        "non-replayed pane must not show REPLAY: {names1:?}"
+    );
+    assert_eq!(t.app.pane_feed_state(0), Some(&PaneFeedState::Demo));
+    // Level lines are drawn on every pane whose series matches the rule, including pane 1
+    // while replay runs on pane 0 (display-only; docs describe this explicitly).
+    let has_tag = t.output().display_list.items.iter().any(|item| {
+        matches!(
+            item,
+            ochart_render::DisplayItem::Text { text, .. } if text.contains("ALERT rule-1")
+        )
+    });
+    assert!(
+        has_tag,
+        "alert level tag drawn for matching panel while replay runs on another pane"
+    );
+    t.click_id(ids::replay_exit());
+    t.frame();
+    assert!(!t.app.replay_active());
 }

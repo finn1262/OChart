@@ -418,8 +418,21 @@ pub fn parse_date_utc_ms(text: &str) -> Result<i64, String> {
     let day: u32 = text[8..10]
         .parse()
         .map_err(|_| String::from("Date day must be two digits."))?;
-    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) {
         return Err(String::from("Date is out of range."));
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => 0,
+    };
+    if day == 0 || day > max_day {
+        return Err(String::from(
+            "Date does not exist (check the month and day).",
+        ));
     }
     let days = days_from_civil(year, month, day);
     Ok(days.saturating_mul(86_400_000))

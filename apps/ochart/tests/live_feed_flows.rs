@@ -686,3 +686,191 @@ fn watchlist_with_1000_rows_virtualizes_realized_items_within_budget() {
         "10 frames with a 1000-row watchlist took {elapsed:?}"
     );
 }
+
+#[test]
+fn offline_after_reconnect_exhaustion_exposes_retry_and_heals() {
+    let root = TestRoot::new();
+    let base = floor_minute(START_TIME_MS) - 3 * MINUTE;
+    let history = MockHistoryServer::start(&history_rows(base, 2));
+    let t2 = base + 2 * MINUTE;
+    let t3 = base + 3 * MINUTE;
+    // Outage: the first three sockets close immediately (initial connect + 2 retries).
+    // Once the reconnect budget is exhausted the pane goes OFFLINE; every later socket
+    // (after pressing Retry) runs the healthy fallback script.
+    let ws = MockWsServer::start_with_fallback(
+        vec![
+            vec![WsStep::RejectHandshake],
+            vec![WsStep::RejectHandshake],
+            vec![WsStep::RejectHandshake],
+        ],
+        vec![
+            WsStep::Text(binance_ws_kline(
+                "BTCUSDT", "1m", t2, 149.0, 151.0, 148.0, 150.0, 2.0, false,
+            )),
+            WsStep::Sleep(100),
+            WsStep::Text(binance_ws_kline(
+                "BTCUSDT", "1m", t2, 149.0, 152.0, 148.0, 151.0, 3.0, true,
+            )),
+            WsStep::Sleep(60),
+            WsStep::Text(binance_ws_kline(
+                "BTCUSDT", "1m", t3, 151.0, 153.0, 150.5, 152.0, 2.0, false,
+            )),
+            WsStep::Sleep(800),
+        ],
+    );
+    let mut options = live_options();
+    options.max_attempts = 2;
+    options.backoff_base_ms = 40;
+    options.backoff_max_ms = 80;
+    let mut t = launch_live(&root, 2, provider(&history, &ws), options, None);
+    t.choose_dropdown(ids::top_venue(), 1);
+    wait_live_condition(&mut t, Duration::from_secs(15), |app| {
+        matches!(app.app.pane_feed_state(0), Some(PaneFeedState::Offline(_)))
+            && app.app.pane_load_state(0) == Some(&PaneLoadState::Loaded)
+            && app.app.pane_bar_count(0) == 2
+            && ws.connection_count() >= 3
+    });
+    let offline_detail = match t.app.pane_feed_state(0) {
+        Some(PaneFeedState::Offline(detail)) => detail.clone(),
+        other => panic!("expected Offline, got {other:?}"),
+    };
+    assert!(!offline_detail.is_empty());
+    assert_eq!(
+        ws.connection_count(),
+        3,
+        "initial connection + 2 reconnect attempts"
+    );
+    assert!(
+        t.app
+            .pane_feed_transitions(0)
+            .iter()
+            .any(|state| matches!(state, PaneFeedState::Reconnecting { .. })),
+        "reconnect attempts were recorded: {:?}",
+        t.app.pane_feed_transitions(0)
+    );
+    // The OFFLINE pane keeps cached bars, shows the chip and exposes a header Retry button.
+    assert_eq!(t.app.feed_state(), FeedState::Offline);
+    let text = t.semantics_text();
+    assert!(text.contains("OFFLINE"), "{text}");
+    let retry = t.ensure_node(ids::pane_feed_retry(0));
+    assert_eq!(retry.name, "Retry");
+    assert!(retry.bounds.w > 0.0 && retry.bounds.h > 0.0);
+    let history_requests = history.count();
+    assert!(history_requests >= 1);
+
+    // Retry restarts history + WebSocket for the pane and heals with no duplicate bars.
+    t.click_id(ids::pane_feed_retry(0));
+    wait_live_condition(&mut t, Duration::from_secs(15), |app| {
+        app.app.pane_feed_state(0) == Some(&PaneFeedState::Live)
+            && app.app.pane_forming(0).map(|bar| bar.close()) == Some(152.0)
+            && app.app.pane_bar_count(0) == 3
+    });
+    assert!(
+        history.count() > history_requests,
+        "retry fetched history again"
+    );
+    assert_eq!(
+        ws.connection_count(),
+        4,
+        "retry opened exactly one new socket"
+    );
+    let labels: Vec<&str> = t
+        .app
+        .pane_feed_transitions(0)
+        .iter()
+        .map(|state| state.label())
+        .collect();
+    let offline_pos = labels
+        .iter()
+        .rposition(|label| *label == "OFFLINE")
+        .expect("offline recorded");
+    let after_retry = &labels[offline_pos + 1..];
+    assert!(
+        after_retry.contains(&"LIVE"),
+        "retry reached LIVE: {after_retry:?}"
+    );
+    assert!(
+        after_retry
+            .iter()
+            .any(|label| *label == "CONNECTING" || *label == "RECONNECTING"),
+        "retry passed through CONNECTING/RECONNECTING: {after_retry:?}"
+    );
+    let chart = t.app.pane_chart(0).expect("chart");
+    let series = &chart.panes[0].series;
+    let times: Vec<i64> = series.bars.iter().map(|bar| bar.time()).collect();
+    assert_eq!(times, vec![base, base + MINUTE, t2]);
+    assert_eq!(series.bars[2].close(), 151.0);
+    let forming = series.forming.expect("healed forming bar");
+    assert_eq!(forming.time(), t3);
+    assert_eq!(forming.close(), 152.0);
+    // Retry is only offered while the feed is failed.
+    assert!(t.node(ids::pane_feed_retry(0)).is_none());
+    assert!(
+        !t.app.retry_pane_feed(0),
+        "healthy feed does not need a retry"
+    );
+}
+
+#[test]
+fn reselecting_same_venue_after_offline_retries_the_feed() {
+    let root = TestRoot::new();
+    let base = floor_minute(START_TIME_MS) - 2 * MINUTE;
+    let history = MockHistoryServer::start(&history_rows(base, 2));
+    let t2 = base + 2 * MINUTE;
+    let ws = MockWsServer::start_with_fallback(
+        vec![
+            vec![WsStep::RejectHandshake],
+            vec![WsStep::RejectHandshake],
+            vec![WsStep::RejectHandshake],
+        ],
+        vec![
+            WsStep::Text(binance_ws_kline(
+                "BTCUSDT", "1m", t2, 139.0, 141.0, 138.0, 140.0, 2.0, false,
+            )),
+            WsStep::Text(binance_ws_kline(
+                "BTCUSDT", "1m", t2, 139.0, 142.0, 138.0, 141.0, 3.0, true,
+            )),
+            WsStep::Sleep(800),
+        ],
+    );
+    let mut options = live_options();
+    options.max_attempts = 2;
+    options.backoff_base_ms = 40;
+    options.backoff_max_ms = 80;
+    let mut t = launch_live(&root, 2, provider(&history, &ws), options, None);
+    t.choose_dropdown(ids::top_venue(), 1);
+    wait_live_condition(&mut t, Duration::from_secs(15), |app| {
+        matches!(app.app.pane_feed_state(0), Some(PaneFeedState::Offline(_)))
+            && app.app.pane_load_state(0) == Some(&PaneLoadState::Loaded)
+            && ws.connection_count() >= 3
+    });
+    let history_requests = history.count();
+    // Selecting the same live venue again retries instead of doing nothing.
+    t.choose_dropdown(ids::top_venue(), 1);
+    wait_live_condition(&mut t, Duration::from_secs(15), |app| {
+        app.app.pane_feed_state(0) == Some(&PaneFeedState::Live)
+            && app.app.pane_bar_count(0) == 3
+            && app.app.pane_chart(0).is_some_and(|chart| {
+                chart.panes[0]
+                    .series
+                    .bars
+                    .last()
+                    .is_some_and(|bar| bar.close() == 141.0)
+            })
+    });
+    assert!(history.count() > history_requests);
+    assert_eq!(ws.connection_count(), 4);
+    assert_eq!(t.app.pane_venue(0), Some("BINANCE"));
+    assert_eq!(t.app.pane_symbol(0), Some("BTCUSDT"));
+    let labels: Vec<&str> = t
+        .app
+        .pane_feed_transitions(0)
+        .iter()
+        .map(|state| state.label())
+        .collect();
+    let offline_pos = labels
+        .iter()
+        .rposition(|label| *label == "OFFLINE")
+        .expect("offline recorded");
+    assert!(labels[offline_pos + 1..].contains(&"LIVE"));
+}

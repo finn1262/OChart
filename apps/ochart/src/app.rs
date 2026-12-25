@@ -132,6 +132,8 @@ pub struct App {
     pub(crate) last_uia_tree: Option<UiaTree>,
     pub(crate) pushed_uia_tree: Option<UiaTree>,
     pub(crate) pending_uia_focus: Option<Id>,
+    /// Ephemeral alert evaluation sandbox active only while replay is running.
+    pub(crate) replay_alert_sandbox: Option<crate::alerts_ui::ReplayAlertSandbox>,
 }
 
 fn trimmed_name(value: &str) -> String {
@@ -297,6 +299,7 @@ impl App {
             last_uia_tree: None,
             pushed_uia_tree: None,
             pending_uia_focus: None,
+            replay_alert_sandbox: None,
         };
         app.interaction_pane = None;
         app.sync_visible_loads();
@@ -772,8 +775,10 @@ impl App {
                 .set_text(ids::alert_editor_level(), &editor.level_text);
             self.ui
                 .set_text(ids::alert_editor_webhook_url(), &editor.webhook_url);
-            self.ui
-                .set_text(ids::alert_editor_webhook_secret(), &editor.webhook_secret);
+            self.ui.set_text(
+                ids::alert_editor_webhook_secret(),
+                &crate::alerts_ui::masked_secret(&editor.webhook_secret),
+            );
         }
         if self.data.dialog == Some(Dialog::ReplayStart) {
             self.ui
@@ -1141,6 +1146,9 @@ impl App {
     }
 
     fn fail_live_history(&mut self, pane: usize, venue: &str, series: &SeriesKey, error: &str) {
+        if self.replay_locked_pane_index(pane) {
+            return;
+        }
         if let Some(pane_rt) = self.data.panes.get_mut(pane) {
             pane_rt.load = PaneLoadState::Error(format!("{venue} {}: {error}", series.symbol()));
             pane_rt.feed_state = PaneFeedState::Offline(error.to_owned());
@@ -1165,6 +1173,10 @@ impl App {
         venue: &str,
         history: crate::live_feed::LiveHistory,
     ) {
+        // Defense in depth: live history never overwrites a pane that is replaying.
+        if self.replay_locked_pane_index(pane_index) {
+            return;
+        }
         let dpi = self.data.viewport.dpi_scale;
         let settings = self.data.settings.clone();
         let now = self.data.now_ms;
@@ -1809,6 +1821,12 @@ impl App {
     }
 
     pub(crate) fn reset_pane_runtime(&mut self, index: usize) {
+        // Callers must refuse or end replay for `index` before resetting it; the replayed pane's
+        // full series lives in `pane.bars` and must stay intact until `exit_replay` restores it.
+        debug_assert!(
+            !self.replay_locked_pane_index(index),
+            "reset_pane_runtime called on the pane being replayed"
+        );
         let dpi = self.viewport_dpi();
         let theme_kind = self.data.settings.theme.chart_kind();
         let Some(pane) = self.data.panes.get_mut(index) else {
@@ -1848,6 +1866,10 @@ impl App {
         bars: Vec<ClosedBar>,
         forming: Option<FormingBar>,
     ) {
+        // Defense in depth: a late history result must never replace a replaying pane's chart.
+        if self.replay_locked_pane_index(pane_index) {
+            return;
+        }
         let dpi = self.data.viewport.dpi_scale;
         let matches = self.data.panes.get(pane_index).is_some_and(|pane| {
             pane.request_id == job_id && pane.config.series_key().as_ref() == Some(&series)
@@ -1924,6 +1946,9 @@ impl App {
         dataset: String,
         result: Result<Vec<ClosedBar>, String>,
     ) {
+        if self.replay_locked_pane_index(pane_index) {
+            return;
+        }
         let matches = self.data.panes.get(pane_index).is_some_and(|pane| {
             pane.request_id == job_id && pane.config.dataset.as_deref() == Some(dataset.as_str())
         });
@@ -2022,6 +2047,9 @@ impl App {
     }
 
     fn request_pane_history(&mut self, index: usize) {
+        if self.block_replay_pane_reset(index, "Reloading the pane") {
+            return;
+        }
         let dpi = self.data.viewport.dpi_scale;
         let job_id = self.data.request_counter;
         self.data.request_counter = self.data.request_counter.wrapping_add(1);
@@ -2147,6 +2175,8 @@ impl App {
     }
 
     fn apply_view_snapshot(&mut self, view: ViewSnapshot) -> Vec<usize> {
+        // A snapshot can replace any pane's source; end replay cleanly before touching panes.
+        let _ = self.end_replay_for_reset("Restoring the view");
         let view = view.sanitized();
         let old_watchlist = self.data.watchlist.clone();
         self.data.watchlist = view.watchlist;
@@ -2199,8 +2229,11 @@ impl App {
         self.mark_dirty();
     }
 
-    /// Undoes the most recent undoable edit (view, drawings or studies).
+    /// Undoes the most recent undoable edit (view, drawings or studies). While replay is active
+    /// the live view is restored first (ending replay cleanly) so the undo never mutates a
+    /// replaying pane in place.
     pub fn undo(&mut self) -> bool {
+        self.end_replay_for_reset("Undo");
         let current = self.capture_edit();
         let Some((_label, target)) = self.data.history.undo(&current) else {
             return false;
@@ -2209,8 +2242,10 @@ impl App {
         true
     }
 
-    /// Redoes the most recently undone edit.
+    /// Redoes the most recently undone edit. While replay is active the live view is restored
+    /// first (ending replay cleanly).
     pub fn redo(&mut self) -> bool {
+        self.end_replay_for_reset("Redo");
         let current = self.capture_edit();
         let Some((_label, target)) = self.data.history.redo(&current) else {
             return false;
@@ -2320,17 +2355,24 @@ impl App {
     // ----- chart edits used by commands ---------------------------------------------------
 
     pub(crate) fn set_pane_symbol_impl(&mut self, index: usize, symbol: &str, label: &str) {
+        if self.block_replay_pane_reset(index, &format!("Changing the symbol ({label})")) {
+            return;
+        }
         let Some(pane) = self.data.panes.get(index) else {
             return;
         };
         let was_dataset = pane.config.dataset.is_some();
         let venue = pane.config.venue.clone();
-        if pane.config.symbol == symbol && !was_dataset {
-            return;
-        }
         let live_venue = !was_dataset
             && !venue.eq_ignore_ascii_case(DEMO_VENUE)
             && !venue.eq_ignore_ascii_case(crate::state::DATASET_VENUE);
+        if pane.config.symbol == symbol && !was_dataset {
+            if live_venue {
+                // Re-selecting the same symbol on an offline/error live pane retries the feed.
+                let _ = self.retry_pane_feed(index);
+            }
+            return;
+        }
         if live_venue {
             let canonical_ok = self
                 .adapter_provider
@@ -2368,14 +2410,22 @@ impl App {
         timeframe: Timeframe,
         label: &str,
     ) {
+        if self.block_replay_pane_reset(index, &format!("Changing the timeframe ({label})")) {
+            return;
+        }
         let Some(pane) = self.data.panes.get(index) else {
             return;
         };
+        let venue = pane.config.venue.clone();
+        let live_venue = !pane.config.is_dataset() && !venue.eq_ignore_ascii_case(DEMO_VENUE);
         if pane.config.timeframe == timeframe {
+            if live_venue {
+                // Re-selecting the same timeframe on an offline/error live pane retries the feed.
+                let _ = self.retry_pane_feed(index);
+            }
             return;
         }
-        let venue = pane.config.venue.clone();
-        if !pane.config.is_dataset() && !venue.eq_ignore_ascii_case(DEMO_VENUE) {
+        if live_venue {
             // Live venues only support the intervals declared by their adapter descriptor.
             let supported = pane.config.series_key().map(|current| {
                 let key = SeriesKey::new(current.venue(), current.symbol(), timeframe);
@@ -2434,6 +2484,9 @@ impl App {
             return false;
         }
         let index = self.data.active_index();
+        if self.block_replay_pane_reset(index, "Changing the symbol") {
+            return false;
+        }
         let venue = self.data.panes[index].config.venue.clone();
         if self.data.panes[index].config.dataset.is_some()
             || !venue.eq_ignore_ascii_case(DEMO_VENUE)
@@ -2461,6 +2514,9 @@ impl App {
     /// Sets the timeframe of the active pane and starts loading its demo history.
     pub fn set_active_pane_timeframe(&mut self, timeframe: Timeframe) -> bool {
         let index = self.data.active_index();
+        if self.block_replay_pane_reset(index, "Changing the timeframe") {
+            return false;
+        }
         self.set_pane_timeframe_impl(index, timeframe, "Change timeframe");
         true
     }
@@ -2850,6 +2906,121 @@ impl App {
         self.data.replay_ui.start_error.as_deref()
     }
 
+    /// Sandbox alert events produced by the current replay session (never delivered).
+    pub fn replay_alert_preview_events(&self) -> &[ochart_alerts::AlertEvent] {
+        self.replay_alert_sandbox
+            .as_ref()
+            .map_or(&[], crate::alerts_ui::ReplayAlertSandbox::events)
+    }
+
+    /// Sandbox preview baseline bar time for `rule_id` during replay (not persisted).
+    pub fn replay_alert_preview_last_bar_time(&self, rule_id: &str) -> Option<i64> {
+        self.replay_alert_sandbox
+            .as_ref()
+            .and_then(|sandbox| sandbox.last_bar_time(rule_id))
+    }
+
+    /// Sandbox preview trigger count for `rule_id` during replay (not persisted).
+    pub fn replay_alert_preview_trigger_count(&self, rule_id: &str) -> u64 {
+        self.replay_alert_sandbox
+            .as_ref()
+            .map_or(0, |sandbox| sandbox.trigger_count(rule_id))
+    }
+
+    /// True when `index` is the pane currently locked by an active replay session.
+    pub fn replay_locked_pane_index(&self, index: usize) -> bool {
+        self.replay.is_active() && self.replay.pane() == index
+    }
+
+    /// Refuses an operation that would reset the replayed pane while replay is active,
+    /// raising a visible notice. Returns true when the operation was blocked.
+    fn block_replay_pane_reset(&mut self, index: usize, action: &str) -> bool {
+        if !self.replay_locked_pane_index(index) {
+            return false;
+        }
+        let _ = self.push_toast(
+            ochart_ui::StatusKind::Warning,
+            "Exit replay first",
+            format!(
+                "{action} is unavailable while this pane is replaying; exit replay to change its source."
+            ),
+            None,
+        );
+        true
+    }
+
+    /// Ends replay cleanly before an operation that restores a snapshot (undo/redo, workspace
+    /// import): the live series is restored and buffered live updates are applied first.
+    pub(crate) fn end_replay_for_reset(&mut self, reason: &str) -> bool {
+        if !self.replay.is_active() {
+            return false;
+        }
+        let ended = self.exit_replay();
+        if ended {
+            let _ = self.push_toast(
+                ochart_ui::StatusKind::Info,
+                "Replay ended",
+                format!("{reason} restored the live view for the replayed pane."),
+                None,
+            );
+        }
+        ended
+    }
+
+    /// Retries a live venue pane whose feed failed or exhausted its reconnect attempts.
+    ///
+    /// Cancels any prior feed work, resets the pane runtime, starts a fresh history fetch and
+    /// moves the pane to `CONNECTING` until the new WebSocket handshake succeeds. Returns false
+    /// for demo/dataset panes, panes that are not `OFFLINE`/`ERROR`, or while the pane is
+    /// replaying.
+    pub fn retry_pane_feed(&mut self, index: usize) -> bool {
+        if self.block_replay_pane_reset(index, "Retrying the feed") {
+            return false;
+        }
+        let Some(pane) = self.data.panes.get(index) else {
+            return false;
+        };
+        if pane.config.is_dataset() || pane.config.venue.eq_ignore_ascii_case(DEMO_VENUE) {
+            return false;
+        }
+        if !matches!(
+            pane.feed_state,
+            PaneFeedState::Offline(_) | PaneFeedState::Error(_)
+        ) {
+            return false;
+        }
+        self.live_feed.cancel_pane(index);
+        self.reset_pane_runtime(index);
+        self.request_pane_history(index);
+        true
+    }
+
+    /// Switches the active pane to `venue` (`DEMO` or a wave-1 venue code). Refused with a
+    /// notice while the active pane is replaying. Returns true when the pane shows `venue`
+    /// afterwards.
+    pub fn set_pane_venue(&mut self, venue: &str) -> bool {
+        let index = self.data.active_index();
+        if self.block_replay_pane_reset(index, "Changing the venue") {
+            return false;
+        }
+        self.set_pane_venue_impl(index, venue, "Change venue");
+        self.data.panes[index]
+            .config
+            .venue
+            .eq_ignore_ascii_case(venue.trim())
+    }
+
+    /// Switches the active pane to `symbol` on its current venue. Refused with a notice while
+    /// the active pane is replaying. Returns true when the pane shows `symbol` afterwards.
+    pub fn set_pane_symbol(&mut self, symbol: &str) -> bool {
+        let index = self.data.active_index();
+        if self.block_replay_pane_reset(index, "Changing the symbol") {
+            return false;
+        }
+        self.set_pane_symbol_impl(index, symbol, "Change symbol");
+        self.data.panes[index].config.symbol == symbol
+    }
+
     /// Open the replay start dialog, or toggle play/pause when replay is already active.
     pub fn open_replay_start(&mut self) {
         if self.replay.is_active() {
@@ -2896,6 +3067,11 @@ impl App {
         self.data.feed_state = FeedState::Replay;
         self.data.replay_ui.jump_input.clear();
         self.data.replay_ui.start_error = None;
+        // Alerts during replay are evaluated only in an ephemeral sandbox: no persisted
+        // baselines/log/dedupe, no notifications, no beeps and no webhook deliveries.
+        self.replay_alert_sandbox = Some(crate::alerts_ui::ReplayAlertSandbox::new(
+            self.alerts.engine.rules(),
+        ));
         let revealed = self.replay.revealed();
         self.apply_replay_reveal(pane_index, revealed, revealed);
         Ok(())
@@ -2930,11 +3106,16 @@ impl App {
         }
         self.rebuild_pane_study_plots(pane_index);
         self.submit_studies(pane_index);
-        if new_count > old_count {
+        if new_count > old_count
+            && let Some(sandbox) = self.replay_alert_sandbox.as_mut()
+        {
+            // Replay reveals never touch the production alert engine, notifications,
+            // persistence or webhook delivery: only the sandbox preview sees them.
+            let now = self.data.now_ms;
             let bars: Vec<ClosedBar> =
                 self.data.panes[pane_index].bars[old_count..new_count].to_vec();
             for bar in &bars {
-                self.evaluate_alerts_closed(&key, bar);
+                sandbox.evaluate(&key, bar, now);
             }
         }
     }
@@ -3068,11 +3249,17 @@ impl App {
             return false;
         }
         let exit = self.replay.exit();
+        self.replay_alert_sandbox = None;
         let pane_index = exit.pane;
         let Some(pane) = self.data.panes.get(pane_index) else {
             return false;
         };
-        let key = pane.config.series_key();
+        // Use the series captured when replay started and only touch live series state when
+        // the pane still shows that series (source changes are refused while replaying).
+        let key = exit.series.clone().or_else(|| pane.config.series_key());
+        let series_matches = key
+            .as_ref()
+            .is_some_and(|series| pane.config.series_key().as_ref() == Some(series));
         let previous_last = pane.bars.last().map(|bar| bar.time());
         let previous_forming_time = pane.forming.as_ref().map(FormingBar::time);
         let mut buffered = exit.buffered.closed;
@@ -3097,7 +3284,8 @@ impl App {
                 pane.forming = Some(forming);
             }
         }
-        if let (Some(series), Some(pane)) = (&key, self.data.panes.get(pane_index))
+        if series_matches
+            && let (Some(series), Some(pane)) = (&key, self.data.panes.get(pane_index))
             && self.live_feed.active_conn(pane_index).is_some()
         {
             self.live_feed
@@ -3123,7 +3311,7 @@ impl App {
         }
         self.rebuild_pane_study_plots(pane_index);
         self.submit_studies(pane_index);
-        if let Some(series) = &key {
+        if series_matches && let Some(series) = &key {
             for bar in &accepted {
                 self.evaluate_alerts_closed(series, bar);
             }
@@ -3279,10 +3467,12 @@ impl App {
                         true
                     }
                     ochart_platform::uia::UiaRole::List if parent_widget == ids::wl_list() => {
-                        let index = crate::uia_app::realized_item_index(parent_widget, node.id)
-                            .or_else(|| {
-                                crate::uia_app::child_index(&tree, node.id).map(|(_, _, i)| i)
-                            });
+                        let index = crate::uia_app::realized_item_index(
+                            parent_widget,
+                            node.id,
+                            self.data.watchlist.len(),
+                        )
+                        .or_else(|| crate::uia_app::child_index(&tree, node.id).map(|(_, _, i)| i));
                         let Some(index) = index else {
                             return false;
                         };

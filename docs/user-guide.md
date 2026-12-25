@@ -12,20 +12,23 @@
 > multi-drag, duplicate, copy/cut/paste, lock/unlock, hide/show, z-order, text editing, magnet
 > snapping, Shift 45° constraint, measure stats, Fibonacci levels, 100+ step undo/redo);
 > **alerts** (rule editor with series picker, level, direction, once/every, missed-bar policy,
-> sound toggle, optional webhook URL + DPAPI-encrypted signing secret stored only under
+> sound toggle, masked optional webhook URL + DPAPI-encrypted signing secret stored only under
 > `secrets/<id>.bin`; closed-bar-only evaluation across loaded panes; persisted dedupe state in
 > `workspace/alert-state.json` surviving restarts; Once exhaustion with Re-arm; redacted History
-> with webhook delivery attempts; notification center, toast, native notification and optional
-> beep; alert level lines on charts); **replay** (start at first/last bar, a date, Unix ms or
-> bar number; play/pause, step forward/back, 1x/2x/5x/10x/50x speeds, jump-to-date, buffering
-> indicator, auto-pause at end, explicit `REPLAY` chrome; charts, studies and alerts only ever
-> see bars up to the cursor; live updates buffer separately and apply on exit); **live feeds**
+> with webhook delivery attempts; session-only notification center, toast, native notification
+> and optional beep; alert level lines on charts; replay uses an ephemeral alert preview
+> sandbox only); **replay** (start at first/last bar, a date, Unix ms or bar number; play/pause,
+> step forward/back, 1x/2x/5x/10x/50x speeds, jump-to-date, buffering indicator, auto-pause at
+> end, explicit `REPLAY` chrome on the replayed pane only; charts, studies and sandbox alerts
+> only ever see bars up to the cursor; the replayed pane's source is locked until exit; live
+> updates buffer separately and apply on exit); **live feeds**
 > (DEMO plus the seven wave-1 keyless venues - Binance, Bybit, OKX, Coinbase, Kraken,
 > Hyperliquid, Deribit - with canonical symbols, background history fetch, WebSocket forming and
 > closed updates validated through `ochart-data`'s `SeriesStore`, reconnect with backoff and
 > resubscribe, and explicit per-pane `DEMO`/`CONNECTING`/`LIVE`/`RECONNECTING`/`STALE`/
-> `DELAYED`/`OFFLINE`/`ERROR` states with attribution/terms/rate-limit metadata in the venue
-> picker and About); **imports** (CSV/JSON dialog with optional column mapping, timestamp-unit
+> `DELAYED`/`OFFLINE`/`ERROR` states, header **Retry** after `OFFLINE` reconnect exhaustion
+> (and same-source re-selection retries), with attribution/terms/rate-limit metadata in the
+> venue picker and About); **imports** (CSV/JSON dialog with optional column mapping, timestamp-unit
 > override, duplicate policy, first-valid-rows preview and validation report, saved `.ochb`
 > datasets, opening a dataset in the active pane as an explicit offline `DATASET` source);
 > **exports** (PNG of the active pane at 1x/2x with or without drawings via the WIC
@@ -148,7 +151,7 @@ A clean open shows no recovery notice. Everything in the demo path works offline
 - **Layout** menu: single, 2 vertical, 2 horizontal, 4 grid with checkmarks and shortcut hints.
 - Icon buttons (with tooltips and accessible names): **Replay** (opens the replay start dialog,
   or toggles play/pause while replay is active), **Alerts** (opens the Alerts dialog on the
-  Rules tab; combo box shows the rule count), **Notification center** (opens the Alerts dialog
+  Rules tab; its tooltip shows the rule count), **Notification center** (opens the Alerts dialog
   on the Notifications tab; tooltip shows the unread count), **Studies** (opens the Studies
   panel), **Export and import** (opens the Export and import dialog), **Command palette**
   (`Ctrl+K`) and **Settings** (`Ctrl+,`). The top bar is compacted so it fits the 1366 px
@@ -382,29 +385,44 @@ rule.
     close is compared with the new bar's close across the gap).
   - **Play sound on trigger**: per-rule sound switch. The beep sounds only when this switch
     **and** Settings > **Alert sound** are both on.
-  - **Webhook (optional)**: URL (http/https) and signing secret. The secret is encrypted with
-    Windows DPAPI (current user) and written only as a blob under `%LOCALAPPDATA%\OChart\secrets\<id>.bin`;
+  - **Webhook (optional)**: URL (http/https) and signing secret. The secret input is **masked**
+    while typing (the field only ever shows `•` mask bullets; the plaintext draft is never
+    placed in the text field, semantics/UIA `Value`, display list or `Debug` output - the
+    editor draft's `Debug` prints `<redacted>`). The secret is encrypted with Windows DPAPI
+    (current user) and written only as a blob under `%LOCALAPPDATA%\OChart\secrets\<id>.bin`;
     it is never stored in the workspace, `alert-state.json` (only the opaque secret id is),
-    logs, notifications, toasts or error messages. When editing a rule, leave the secret blank
-    to keep the stored one. The URL is validated with the SSRF policy; loopback/private targets
-    are accepted only while Settings > **Allow local/private webhook endpoints** is on.
+    logs, notifications, toasts or error messages. Editing in the masked field (typing,
+    backspace, paste, select-all replace, UIA `SetValue`) updates the real draft; the draft is
+    cleared when the editor closes. When editing a rule, leave the secret blank to keep the
+    stored one. The URL is validated with the SSRF policy; loopback/private targets are accepted
+    only while Settings > **Allow local/private webhook endpoints** is on.
 - Each rule row has an enable switch, **Edit**, **Delete** and a status line: `Armed - waiting
   for a closed-bar crossing`, `Armed - triggered N time(s)`, `Once triggered - re-arm to use
   again` or `Disabled - baseline stays warm; crossings are logged, not triggered`.
-- **Evaluation:** every newly closed bar of a pane series (live feeds, live demo updates, buffered
-  live bars applied on replay exit, or injected test updates) is evaluated against all rules for
-  that series in rule order. Rules do not evaluate historical bars on startup; the first closed
-  bar a rule sees after creation/restart sets its baseline without triggering, so a restart never
-  re-fires old bars. Dedupe keys `(rule id, bar open time, condition)` are persisted, so a
+- **Evaluation:** every newly closed live bar of a pane series (live feeds, live demo updates,
+  buffered live bars applied on replay exit, or injected test updates) is evaluated against all
+  rules for that series in rule order. Rules do not evaluate historical bars on startup (when a
+  pane's history loads and *no* rule for its series has a baseline yet, the last closed bar is
+  evaluated once purely to warm the baseline; the first closed bar never triggers), so a restart
+  never re-fires old bars. Dedupe keys `(rule id, bar open time, condition)` are persisted, so a
   duplicate closed bar after a restart is suppressed (logged as "Duplicate suppressed") and no
   webhook is re-sent. Changing series, level or direction resets the baseline.
+- **Replay preview sandbox:** while replay is active, revealed bars are evaluated only in an
+  ephemeral sandbox copy of the rules (fresh baselines). The replay bar readout shows
+  `alerts preview only` and the Alerts dialog shows a replay notice. Sandbox previews never
+  mutate the real engine baselines, dedupe keys, History log or `alert-state.json`, and never
+  raise toasts, notifications, beeps or webhook deliveries. On **Exit replay**, live updates
+  that arrived while replaying (buffered closed bars) are applied and evaluated normally by the
+  production engine.
 - **Trigger effects:** an in-app toast with a **View** action, an entry in the notification
   center, a native Windows notification (balloon/toast via `show_notification` on a helper
   thread), the optional beep, and - when a webhook URL is configured - a signed POST queued to
   the background `ochart-alert-webhook` worker. The UI thread never waits on network I/O.
 - **Chart level lines:** active-series rules draw a horizontal alert line in the main price pane
-  with an `ALERT <rule id> <price>` tag (muted colour when disabled). The line is display-only;
-  change the level in the rule editor. Level lines are hidden while replay is on another pane.
+  with an `ALERT <rule id> <price>` tag (muted line/tag colour, never the alert colour, when
+  disabled). Lines are drawn on every pane whose series matches a rule - including the replaying
+  pane (over the revealed slice) and other matching panes while replay runs elsewhere. The line
+  is display-only; change the level in the rule editor.
 
 ### History tab
 
@@ -418,7 +436,9 @@ contain the URL, the secret or response bodies; **Clear history** empties the lo
 
 Newest first entries with `Read`/`Unread` marker, title, time and message; opening the
 Notifications tab marks everything read (the unread count is shown in the top-bar tooltip).
-**Mark all read** and **Clear** act on the in-app list only (bounded to 200 entries).
+**Mark all read** and **Clear** act on the in-app list only (bounded to 200 entries). The
+notification center is **session-only** (in memory): entries are not persisted and are cleared
+when OChart exits. The persisted alert audit trail is the **History** tab.
 
 ### Webhook delivery
 
@@ -439,33 +459,48 @@ Click the **Replay** icon (or run **Replay: start or play/pause**) to open **Sta
 the active pane:
 
 - **Start at**: `First bar` (first bar as cursor), `Current last bar` (paused at the end) or
-  `Date, Unix ms or bar #`.
+  `Date, Unix ms or bar #`. Starting replay requires the active pane to be loaded; if the pane
+  is still loading, empty or failed, **Start replay** is refused with an inline error and the
+  dialog stays open until the pane has bars.
 - The date/bar input accepts `YYYY-MM-DD` (UTC midnight; the first bar at or after that
   instant), values of 10,000,000,000 or more as Unix epoch milliseconds, or smaller integers as
-  1-based bar numbers. Out-of-range values are clamped; invalid text keeps the dialog open with
-  an inline error.
+  1-based bar numbers. Out-of-range values are clamped. Invalid text and **impossible calendar
+  dates** (for example `2026-02-31`, `2026-02-29` or `2026-04-31`) are rejected with an error;
+  leap days such as `2024-02-29` are accepted.
 
 While replay is active a **REPLAY bar** appears above the chart column:
 
 - **Play/Pause** button (or `Space`), **Step back** / **Step forward** buttons (`Left` /
   `Right` arrows reveal/hide one bar), **speed** dropdown `1x`/`2x`/`5x`/`10x`/`50x`
   (`Up`/`Down` arrows step the presets; one bar per second at 1x), a **jump** text input with
-  the same formats as above and **Jump**, the readout `Bar <revealed> / <total> | <cursor time>`
-  and **Exit replay**. **BUFFERING** appears next to `REPLAY` while the cursor has caught up
-  with the currently available bars.
+  the same formats as above and **Jump**, the readout
+  `Bar <revealed> / <total> | <cursor time> | alerts preview only` and **Exit replay**.
+  **BUFFERING** appears next to `REPLAY` while the cursor has caught up with the currently
+  available bars. Impossible calendar dates in the jump input are rejected with a notice and
+  leave the cursor unchanged.
 - The scheduler is elapsed-time based: playback reveals bars from wall-clock time, so stalls
   never skip or duplicate a bar, pausing stops immediately, and speed changes reveal due bars
   first and continue from the same cursor. Reaching the last bar auto-pauses.
-- The replayed pane's chart, studies and alerts only ever see bars `..=cursor`; the cursor bar
-  is treated as closed and no forming bar is shown. Studies recompute for the revealed slice
-  and never display stale values. The status strip shows `REPLAY` with the cursor time and the
-  pane header shows the `REPLAY` chip.
+- The replayed pane's chart and studies only ever see bars `..=cursor`; the cursor bar is
+  treated as closed and no forming bar is shown. Studies recompute for the revealed slice and
+  never display stale values. Alerts are evaluated only in the ephemeral preview sandbox
+  (see section 9): no notifications, beeps, webhooks or saved state changes. The status strip
+  shows `REPLAY` with the cursor time; the `REPLAY` chip appears only on the pane actually
+  replaying (never on other panes).
+- **Source changes are locked while replaying.** While the active pane is the one replaying,
+  the **Venue**, **Symbol** and **Timeframe** pickers are disabled, and the equivalent actions
+  (venue/symbol/timeframe change, watchlist row selection, opening an imported dataset) are
+  refused by the app with an **Exit replay first** notice. **Undo/Redo** and **workspace
+  import** end replay cleanly first (restoring the live series and applying any buffered live
+  updates), then apply their change. Late history/live results for a replaying pane are dropped,
+  so a replaying pane's chart can never receive the full live series mid-replay.
 - Live updates for the replayed pane (live feed bars or injected updates) are **buffered**
   separately and never enter the replay view. **Exit replay** restores the full live series,
-  applies the buffered closed/forming updates in order, evaluates alerts for them, recomputes
-  studies and returns the status strip to the pane's live feed state.
+  applies the buffered closed/forming updates in order (evaluating them with the production
+  alert engine), recomputes studies and returns the status strip to the pane's live feed state.
 - Drawings stay visible and unchanged during replay and after exit. Replay runs on one pane
-  (the active pane at start).
+  (the active pane at start); selecting another pane during replay is allowed (its source
+  pickers remain usable) and the replay bar keeps controlling the original pane.
 
 ### Live venue feeds
 
@@ -483,10 +518,15 @@ pane from `DEMO` to that venue:
   once, duplicate/out-of-order/non-finite updates are rejected by `SeriesStore`, and each newly
   closed bar updates studies and alerts. Malformed messages are ignored, counted and recorded as
   the pane's last feed error (visible in the pane header tooltip) without breaking the stream.
-- **Reconnect:** when the socket drops or the venue closes it, the pane switches to
+- **Reconnect and Retry:** when the socket drops or the venue closes it, the pane switches to
   `RECONNECTING` and the thread reconnects with exponential backoff (base 250 ms, cap 5 s),
   re-sending the subscription each time. After 5 consecutive failed attempts it reports
-  `OFFLINE` and stops; cached bars stay on the chart and are never shown as live.
+  `OFFLINE` and stops; cached bars stay on the chart and are never shown as live. An `OFFLINE`
+  pane shows a **Retry** button in its header: Retry cancels any old feed work, resets the pane,
+  fetches history again, moves the chip to `CONNECTING` and resumes `LIVE` streaming once the
+  new WebSocket handshake succeeds. Re-selecting the same live venue (Venue dropdown), symbol
+  or timeframe on an `OFFLINE`/`ERROR` pane also retries it. All retries reload from history,
+  so recovered bars are normalized without duplicates or gaps.
 - **Explicit states:** each live pane has a state chip in its header and the active pane's state
   drives the status strip:
 
@@ -497,7 +537,7 @@ pane from `DEMO` to that venue:
   | `RECONNECTING` | Connection lost or refused; backing off before the next attempt. |
   | `STALE` | Connected but no valid live data for 30 seconds. A new message clears it. |
   | `DELAYED` | Streaming, but the latest bar is more than 5 seconds behind the expected bucket end. |
-  | `OFFLINE` / `ERROR` | History fetch failed, reconnect attempts exhausted or the adapter is unavailable (for example a venue removed from the build); press **Retry** or pick another source. |
+  | `OFFLINE` / `ERROR` | History fetch failed, reconnect attempts exhausted or the adapter is unavailable (for example a venue removed from the build). Press the pane body **Retry** (history/adapter failure) or the header **Retry** button (`OFFLINE` after reconnect exhaustion), re-select the same venue/symbol/timeframe, or pick another source. |
 
 - **Isolation and cancellation:** a failing venue affects only its own pane; other panes keep
   streaming. Changing venue, symbol, timeframe or layout cancels that pane's history fetch and
@@ -741,10 +781,12 @@ equivalent is described in [docs/accessibility.md](accessibility.md).
 | An alert rule never triggers | Rules evaluate **closed** bars only; verify the rule is enabled, the series picker matches the pane (venue/symbol/timeframe), and remember the first closed bar after creating/restarting only sets the baseline. Check the **History** tab for "Missed bars skipped", "Duplicate suppressed" or disabled crossings, and check the rule status line (a `Once` rule needs **Re-arm** after triggering). |
 | Webhook delivery says `blocked` | The URL failed SSRF validation (for example loopback without the opt-in, a redirect, a non-http scheme) or no secret is stored for the rule. Enable Settings > **Allow local/private webhook endpoints** for local receivers, or edit the rule and re-enter the secret. `HTTP 5xx` and transport errors are retried up to 3 attempts and shown in History. |
 | No alert beep | The beep needs both the rule's **Play sound on trigger** switch and Settings > **Alert sound**. Native notifications, toasts and the notification center do not depend on either switch. |
-| A live pane shows `OFFLINE` / `ERROR` | The history fetch failed, five reconnect attempts were exhausted or the venue adapter is unavailable. Read the detail under **Couldn't load <symbol>**, press **Retry**, pick another venue/symbol, or switch back to `DEMO` (which works offline). |
+| A live pane shows `OFFLINE` / `ERROR` | The history fetch failed, five reconnect attempts were exhausted or the venue adapter is unavailable. For an `OFFLINE` pane after reconnect exhaustion, press the **Retry** button in the pane header (or re-select the same venue/symbol/timeframe) to refetch history and reconnect; for history/adapter errors read the detail under **Couldn't load <symbol>** and press the pane **Retry**, pick another venue/symbol, or switch back to `DEMO` (which works offline). |
 | A live pane shows `STALE` or `DELAYED` | `STALE`: no valid live data arrived for 30 s (it clears on the next message). `DELAYED`: the latest bar is more than 5 s behind the expected bucket end. Check your connection and the venue's status; cached bars stay visible and are not shown as live. |
 | Replay shows `BUFFERING` | Playback reached the currently available bars while more remain in the series. Resume once more data is available; nothing is skipped. |
-| Replay jump/start says the date is invalid | Use `YYYY-MM-DD` (UTC midnight), Unix epoch milliseconds (10+ digits) or a 1-based bar number. Out-of-range values clamp to the first/last bar. |
+| Replay jump/start says the date is invalid | Use `YYYY-MM-DD` (UTC midnight), Unix epoch milliseconds (10+ digits) or a 1-based bar number. Out-of-range values clamp to the first/last bar; impossible calendar dates such as `2026-02-31` are rejected. |
+| A venue/symbol/timeframe/watchlist/dataset change is refused during replay | Exit replay first: the replayed pane's source is locked until replay ends so the cursor view cannot be corrupted. Undo/redo and workspace import end replay automatically before applying. |
+| Alerts do not fire notifications or webhooks while replaying | Expected: replay evaluates alerts only in a sandbox preview (`alerts preview only` in the replay bar; notice in the Alerts dialog). Exit replay and let live closed bars arrive (or buffered bars apply on exit) for real delivery and persisted history. |
 | Webhook secret is lost after copying the workspace folder | Secrets are DPAPI-encrypted per Windows user and stored separately under `%LOCALAPPDATA%\OChart\secrets`. Re-enter the secret on the rule to store a new protected blob. |
 | An exported PNG looks different from the window | PNG export uses the deterministic CPU reference rasterizer with the built-in bitmap font on the export worker, not DirectWrite; chart geometry, drawings and study plots match the active pane at the chosen scale. |
 | PNG/CSV export fails with "Enter an output ... path first" | Type a full path in the Export and import dialog (or use **Browse...** in the desktop window), then run the export again. |
@@ -765,7 +807,10 @@ equivalent is described in [docs/accessibility.md](accessibility.md).
   editor). Webhook delivery is at-most-once across crashes: a crash after a trigger but before
   the background worker finishes loses that delivery; there is no persisted retry queue.
 - **Replay:** replay runs on the active pane only; the replay bar has no drag scrubber (use
-  jump/step/speed). Starting replay on a pane that is still loading waits for loaded bars.
+  jump/step/speed). Starting replay on a pane that is still loading is refused with an inline
+  error until the pane has bars. While replay is active the replayed pane's source is locked
+  (see section 10); replay alerts are sandbox previews only and are never persisted or
+  delivered.
 - **Live feeds:** a 1-hour live soak across venues is a manual release check (not automated in
   CI); the client does not send venue keepalive text (venue pings are answered by the WebSocket
   client); rate-limit budgets follow each adapter's descriptor. Live feeds were verified against
