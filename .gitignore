@@ -1,18 +1,36 @@
-# Dependencies
-node_modules/
-.pnpm-store/
+# Rust build output
+/target/
+**/target/
+**/*.rs.bk
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.d
+*.rlib
+*.rmeta
 
-# Build and test output
-dist/
-build/
-coverage/
-.turbo/
-*.tsbuildinfo
-.vite/
-test-results/
-playwright-report/
-blob-report/
-benchmark-results/
+# Generated shaders and fixtures (committed sources stay)
+**/*.cso
+/fixtures/generated/
+/benchmark-results/
+/bench/out/
+
+# Packaging and installer output
+/dist/
+/artifacts/
+/installer/output/
+*.msi
+*.msix
+*.appx
+*.cer
+*.pfx
+
+# Local tooling caches
+.cargo-target/
+/deny-cache/
+/.gitleaks/
+.gitleaks-report.json
 
 # Local env and secrets
 .env
@@ -21,15 +39,20 @@ benchmark-results/
 *.pem
 *.key
 *.p12
+secrets/
 
 # Logs and temp files
 *.log
+*.tmp
 .tmp/
 tmp/
+!Cargo.lock
 
 # Editors and OS files
 .idea/
 .vscode/*
 !.vscode/extensions.json
+*.swp
 .DS_Store
 Thumbs.db
+desktop.ini

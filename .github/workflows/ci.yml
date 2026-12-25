@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: check
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        shell: pwsh
+        run: rustup toolchain install 1.100.1-x86_64-pc-windows-gnu --profile minimal --component rustfmt,clippy
+
+      - name: Ensure GNU linker is visible
+        shell: pwsh
+        run: |
+          if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
+            foreach ($dir in @('C:\msys64\mingw64\bin', 'C:\msys64\ucrt64\bin', 'C:\ProgramData\mingw64\mingw64\bin')) {
+              if (Test-Path (Join-Path $dir 'gcc.exe')) {
+                $dir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+                $env:PATH = "$dir;$env:PATH"
+                break
+              }
+            }
+          }
+          gcc --version
+
+      - name: Install cargo-deny and gitleaks
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          function Get-Text([string]$Uri) {
+            $response = Invoke-WebRequest -Uri $Uri -UseBasicParsing
+            if ($response.Content -is [byte[]]) {
+              return [Text.Encoding]::UTF8.GetString($response.Content)
+            }
+            return $response.Content
+          }
+          $bin = Join-Path $env:RUNNER_TEMP 'bin'
+          $tmp = Join-Path $env:RUNNER_TEMP 'tools'
+          New-Item -ItemType Directory -Force -Path $bin, $tmp | Out-Null
+
+          $denyUrl = 'https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-pc-windows-msvc.tar.gz'
+          $denyOut = Join-Path $tmp 'cargo-deny.tar.gz'
+          Invoke-WebRequest -Uri $denyUrl -OutFile $denyOut
+          $denySha = (Get-Text ($denyUrl + '.sha256')).Trim().ToUpperInvariant()
+          if ((Get-FileHash -Algorithm SHA256 -Path $denyOut).Hash -ne $denySha) { throw 'cargo-deny checksum mismatch' }
+          tar -xzf $denyOut -C $tmp
+          $deny = Get-ChildItem $tmp -Recurse -Filter cargo-deny.exe | Select-Object -First 1
+          Copy-Item $deny.FullName (Join-Path $bin 'cargo-deny.exe')
+
+          $glUrl = 'https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_windows_x64.zip'
+          $glOut = Join-Path $tmp 'gitleaks.zip'
+          Invoke-WebRequest -Uri $glUrl -OutFile $glOut
+          $sums = Get-Text 'https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_checksums.txt'
+          $line = ($sums -split '\r?\n' | Where-Object { $_ -match 'gitleaks_8\.30\.1_windows_x64\.zip$' } | Select-Object -First 1)
+          if (-not $line) { throw 'gitleaks checksum entry not found' }
+          $glSha = ($line -split '\s+')[0].ToUpperInvariant()
+          if ((Get-FileHash -Algorithm SHA256 -Path $glOut).Hash -ne $glSha) { throw 'gitleaks checksum mismatch' }
+          Expand-Archive -Path $glOut -DestinationPath (Join-Path $tmp 'gitleaks') -Force
+          Copy-Item (Join-Path $tmp 'gitleaks\gitleaks.exe') (Join-Path $bin 'gitleaks.exe')
+
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Run gates
+        shell: pwsh
+        run: cargo xtask check
+
+      - name: Build release
+        shell: pwsh
+        run: cargo xtask build
