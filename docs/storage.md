@@ -16,7 +16,7 @@ calls beyond portable filesystem operations and no network or UI logic.
 | `migration` | `Migration`, `MigrationRegistry`, `detect_schema_version`, `document_from_value`, `document_from_slice` and the built-in v0 -> v1 step |
 | `store` | `WorkspaceStore`, `StoreOptions`, `RecoveryReport`: journal, snapshots, backup rotation, recovery, quarantine |
 | `transfer` | `export_workspace*`, `import_workspace*`, `import_into_document`, `merge_documents`, `ImportMode` |
-| `error` (private) | `StorageError`, `ValidationError`, `ValidationIssue` |
+| `error` | `StorageError`, `ValidationError`, `ValidationIssue` (public module, re-exported at the crate root) |
 | `fsutil` (private) | Synced writes, atomic temp+rename replacement, temp path naming |
 
 ## Workspace document schema v1
@@ -90,15 +90,16 @@ and recovery decode. Inputs are never indexed unchecked and no untrusted file ca
 
 ## On-disk layout
 
-A workspace directory (the app uses `%LOCALAPPDATA%\OChart\workspace` through the platform
-adapter) contains:
+`ochart-storage` is platform-agnostic: the caller picks the workspace directory (for example a
+per-user data folder such as `%LOCALAPPDATA%\OChart\workspace` once the app's platform layer
+provides one). A workspace directory contains:
 
 | File | Meaning |
 |---|---|
 | `workspace.json` | Current snapshot: checksummed envelope around the document |
 | `workspace.json.bak` | Previous good snapshot, rotated on every snapshot |
 | `journal.jsonl` | Append-only JSON Lines journal of complete saved documents since the snapshot |
-| `workspace.corrupt.<n>.json` | Quarantined corrupt snapshot or backup files (never deleted by the app) |
+| `workspace.corrupt.<n>.json` | Preserved corrupt files: quarantined snapshot/backup files and copies of the pre-repair `journal.jsonl` when a repair discards corrupt records or unread tail bytes (never deleted automatically) |
 | `workspace.json.tmp`, `workspace.json.bak.tmp`, `journal.jsonl.tmp` | Temporary files that may exist after a crash; removed on open with a warning |
 
 ### Envelopes and checksums
@@ -136,6 +137,10 @@ If the append fails, the journal is truncated back to its previous length and th
 document is unchanged. If even that repair fails, the store refuses further appends with
 `StorageError::AppendDisabled` until it is reopened.
 
+If the journal append succeeds but the automatic snapshot in step 4 fails, `save_document`
+returns that snapshot error even though the document is already durably journaled and is now the
+store's current document. Callers must not treat that error as "not saved".
+
 `WorkspaceStore::snapshot`:
 
 1. validates the current document and serializes it with `journal_sequence` = last journal
@@ -158,30 +163,44 @@ synced with `sync_all` and renames use atomic replacement semantics (`MoveFileEx
 
 `WorkspaceStore::open(dir)` (or `open_with_options`) creates the directory if needed and:
 
-1. removes leftover `*.tmp` files, adding a warning for each;
-2. loads `workspace.json`: verifies envelope JSON, `format_version` (must be 1), checksum,
-   schema version, migrates, deserializes and validates;
-3. if the snapshot is missing or corrupt, does the same for `workspace.json.bak`. A corrupt
-   snapshot/backup is renamed to the next free `workspace.corrupt.<n>.json` slot (n = 1, 2, ...)
-   and reported; it is never deleted. Loading the backup sets `recovered_from_backup`;
-4. opens `journal.jsonl` if present, reading at most `StoreOptions::journal_read_limit_bytes`
-   (default 64 MiB) from the start, and processes each complete line in order:
+1. loads both snapshot candidates without modifying any file: `workspace.json` is verified
+   (envelope JSON, `format_version` must be 1, checksum, schema version, migration,
+   deserialization and validation); if it is not usable, `workspace.json.bak` is verified the
+   same way. A file from a newer build aborts the open here, before anything is quarantined or
+   cleaned up;
+2. quarantines corrupt snapshot/backup files in examination order (snapshot first, then backup):
+   each corrupt file is renamed to the next free `workspace.corrupt.<n>.json` slot (n = 1, 2, ...)
+   with a warning and recorded in `quarantined_files`; it is never deleted. A valid backup
+   becomes the base document and sets `recovered_from_backup`;
+3. removes leftover `*.tmp` files, adding a warning for each;
+4. replays `journal.jsonl` if present, reading at most `StoreOptions::journal_read_limit_bytes`
+   (default 64 MiB) from the start and processing each complete line in order:
    - verifies envelope JSON, `format_version`, checksum, schema version, migration, deserialization
-     and validation;
+     and validation (a future schema or format version aborts the open without touching the
+     journal);
    - records with `sequence <= snapshot.journal_sequence` are stale and dropped silently;
-   - records with `sequence <= last applied sequence` are out-of-order and discarded with a warning;
-   - valid records replace the working document;
-   - records without a trailing newline are accepted when the JSON is complete (the journal is
-     rewritten with a newline); a partial, invalid, oversized or corrupt trailing record is
-     discarded and flagged in `discarded_journal_tail`;
-   - corrupt/oversized complete records in the middle are discarded and counted in
-     `discarded_journal_records` while later records still apply;
-   - when anything was discarded, stale, read-capped or missing its newline, `journal.jsonl` is
-     rewritten atomically to contain only the applied valid records so future appends stay
-     well-formed;
+   - valid records replace the working document; records without a trailing newline are accepted
+     when the JSON is complete and the journal is rewritten with a newline;
+   - corrupt, oversized or out-of-order records (in the middle or at the tail) are discarded and
+     counted in `discarded_journal_records` while later valid records still apply; a bad trailing
+     record, or a journal read cut short by the read limit, also sets `discarded_journal_tail`;
+   - all discard events are coalesced into one bounded summary warning naming the count and the
+     first discarded line and reason; the remaining events are counted in `warnings_omitted`;
+   - when anything was stale, read-capped or missing its newline, or records were discarded,
+     `journal.jsonl` is rewritten atomically to contain only the applied valid records so future
+     appends stay well-formed. When records were discarded or the read limit dropped an unread
+     tail, the full pre-repair journal is first copied (and synced) into the next
+     `workspace.corrupt.<n>.json` slot with a warning and recorded in `quarantined_files`;
 5. if no snapshot, backup or valid journal record exists, starts from
    `WorkspaceDocument::default()` and sets `fresh_start`. A workspace with only a valid journal
    (normal before the first snapshot) replays cleanly without warnings.
+
+Warnings are bounded on untrusted input: `warnings` holds at most `MAX_RECOVERY_WARNINGS` (64)
+entries of at most `MAX_RECOVERY_WARNING_BYTES` (512) bytes each; untrusted error details are cut
+to a 160-byte preview before they are embedded, repeated journal discard events become one
+coalesced summary, and every warning event that is not stored individually is counted in
+`warnings_omitted`. A journal made of millions of corrupt lines therefore yields a handful of
+bounded strings, one exact `discarded_journal_records` count and one quarantine copy.
 
 Files from a newer build (`schema_version > 1` in a snapshot or journal record, or envelope
 `format_version != 1`) cause `StorageError::UnsupportedSchemaVersion` or
@@ -198,13 +217,23 @@ pub struct RecoveryReport {
     pub discarded_journal_records: usize,
     pub quarantined_files: Vec<PathBuf>,
     pub warnings: Vec<String>,
+    pub warnings_omitted: usize,
     pub fresh_start: bool,
 }
 ```
 
 `RecoveryReport::is_clean()` is true when nothing had to be repaired, quarantined or discarded
-(empty fields, no flags, no warnings). The UI shows a visible recovery notice whenever
-`!report.is_clean()`, listing `warnings` and any `quarantined_files`.
+(no flags, no discarded records, no quarantine files, no warnings, no omitted warnings). It
+intentionally ignores `fresh_start`: a clean first launch is clean. The UI shows a visible
+recovery notice whenever `!report.is_clean()`, listing `warnings` (plus an "and N more"
+line when `warnings_omitted > 0`) and any `quarantined_files`.
+
+`warnings_omitted` counts warning events not stored individually: warnings suppressed after
+`warnings` reached `MAX_RECOVERY_WARNINGS`, plus repeated journal discard events folded into the
+single coalesced summary warning (for 100 000 corrupt journal lines: one summary warning and
+`warnings_omitted == 99 999`). `quarantined_files` lists quarantined snapshot/backup files and
+quarantined pre-repair journal copies in the order they were written under
+`workspace.corrupt.<n>.json`.
 
 ### Crash injection coverage
 
@@ -218,7 +247,10 @@ store without cleanup:
 - first snapshot (no previous snapshot/backup) at the same points;
 - leftover temp files, torn/corrupt/out-of-order/checksum-mismatched journal records, capped
   journal reads, corrupt snapshots with and without backup, all files corrupt, quarantine numbering
-  and future versions.
+  and future versions;
+- bounded recovery output on hostile input: journals with 100 000 corrupt lines, 50 000-byte
+  JSON error fragments, multibyte warning truncation, the warning cap and `warnings_omitted`
+  counter, and quarantine copies of corrupt/read-capped journals verified byte for byte.
 
 In every snapshot crash case recovery yields exactly the latest acknowledged document.
 
@@ -307,8 +339,20 @@ signing.
   snapshots keep it bounded in normal operation, and recovery caps the bytes read.
 - There is no cross-process workspace lock; one process should own a workspace directory.
 - The store writes `workspace.corrupt.<n>.json` quarantine files without an origin suffix;
-  numbering follows the order files were examined (snapshot first, then backup).
+  numbering follows the order files were examined (snapshot, then backup, then the pre-repair
+  journal copy). The journal copy is raw JSONL (not a snapshot envelope) and is written before
+  the journal is repaired; quarantine files are never deleted automatically.
+- `document_from_slice` / `document_from_value` are low-level helpers without an input size cap;
+  untrusted bytes should go through `import_workspace_from_bytes` or `WorkspaceStore::open`,
+  which enforce the size caps before reading and parsing.
 - Schema v1 stores alert rule definitions only; webhook secrets, delivery logs and dedupe state
   are owned by `ochart-alerts`.
 - `ochart-core` is used only to validate timeframe codes; the stored representation stays a plain
   string so the JSON schema does not depend on enum layout.
+- Dependencies and licensing: `ochart-core`, `serde` 1.0.230 (derive) and `serde_json` 1.0.157.
+  Enabling `serde/derive` pulls `serde_derive -> proc-macro2/quote/syn -> unicode-ident` at build
+  time only (not linked into the product binary). `unicode-ident` is licensed
+  `(MIT OR Apache-2.0) AND Unicode-3.0`, so `deny.toml` carries a narrow per-crate exception
+  `{ crate = "unicode-ident", allow = ["Unicode-3.0"] }`; the lead accepted it as a narrow
+  build-time transitive exception of the approved serde crate (recorded in ADR 0001 / the
+  decision log).

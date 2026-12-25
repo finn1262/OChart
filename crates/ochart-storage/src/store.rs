@@ -8,7 +8,8 @@
 //! - `workspace.json.bak` - the previous good snapshot (rotated on every snapshot);
 //! - `journal.jsonl` - append-only JSON Lines journal of complete documents saved since the last
 //!   snapshot;
-//! - `workspace.corrupt.<n>.json` - quarantined copies of corrupt snapshot or backup files.
+//! - `workspace.corrupt.<n>.json` - quarantined copies of corrupt snapshot/backup files and of the
+//!   pre-repair `journal.jsonl` whenever a repair discards corrupt records or unread tail bytes.
 //!
 //! Temporary files (`workspace.json.tmp`, `workspace.json.bak.tmp`, `journal.jsonl.tmp`) can be
 //! left behind by a crash at any point; they are removed with a warning when the store is opened.
@@ -38,10 +39,14 @@
 //! [`WorkspaceStore::open`] loads the snapshot (falling back to the backup and then to an empty
 //! schema-v1 document), replays valid journal records with a sequence newer than the snapshot and
 //! reports exactly what happened in a [`RecoveryReport`]. Corrupt snapshot/backup files are moved
-//! aside into `workspace.corrupt.<n>.json`, never deleted. A torn or corrupt journal tail is
-//! discarded and the journal is rewritten atomically to contain only the valid applied records so
-//! later appends stay well-formed. Documents from a newer schema or envelope format are rejected
-//! and the newer-version file is left untouched (never quarantined or rewritten).
+//! aside into `workspace.corrupt.<n>.json`, never deleted. Torn, corrupt or out-of-order journal
+//! records are discarded, the pre-repair journal is copied into the next quarantine slot, and the
+//! journal is rewritten atomically to contain only the valid applied records so later appends stay
+//! well-formed. Recovery warnings are bounded in count and length (`MAX_RECOVERY_WARNINGS`,
+//! `MAX_RECOVERY_WARNING_BYTES`), repeated journal discard events are coalesced into one summary
+//! and the rest are counted in `warnings_omitted`. Documents from a newer schema or envelope
+//! format are rejected and the newer-version file is left untouched (never quarantined or
+//! rewritten).
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
@@ -72,7 +77,12 @@ pub const CORRUPT_FILE_PREFIX: &str = "workspace.corrupt.";
 pub const DEFAULT_JOURNAL_READ_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
 /// Default journal size in bytes above which [`WorkspaceStore::save_document`] takes a snapshot.
 pub const DEFAULT_AUTO_SNAPSHOT_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum number of entries kept in [`RecoveryReport::warnings`].
+pub const MAX_RECOVERY_WARNINGS: usize = 64;
+/// Maximum length in bytes of one [`RecoveryReport::warnings`] entry (including truncation marker).
+pub const MAX_RECOVERY_WARNING_BYTES: usize = 512;
 
+const MAX_WARNING_REASON_BYTES: usize = 160;
 const TEMP_SNAPSHOT_FILE: &str = "workspace.json.tmp";
 const TEMP_BACKUP_FILE: &str = "workspace.json.bak.tmp";
 const TEMP_JOURNAL_FILE: &str = "journal.jsonl.tmp";
@@ -106,36 +116,111 @@ impl Default for StoreOptions {
 
 /// Visible summary of what [`WorkspaceStore::open`] had to repair while loading a workspace.
 ///
-/// The UI shows a recovery notice whenever [`RecoveryReport::is_clean`] returns false.
+/// The UI shows a recovery notice whenever [`RecoveryReport::is_clean`] returns false. All fields
+/// stay bounded on untrusted input: [`RecoveryReport::warnings`] holds at most
+/// [`MAX_RECOVERY_WARNINGS`] entries of at most [`MAX_RECOVERY_WARNING_BYTES`] bytes each and
+/// repeated journal discard events are folded into one summary warning.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RecoveryReport {
     /// True when `workspace.json` was missing or unusable and the state was loaded from
     /// `workspace.json.bak`.
     pub recovered_from_backup: bool,
-    /// True when an incomplete, oversized or corrupt trailing part of the journal was discarded.
+    /// True when an incomplete, oversized or corrupt trailing part of the journal was discarded,
+    /// or when the journal exceeded the read limit and its unread remainder was discarded.
     pub discarded_journal_tail: bool,
     /// Number of complete journal records that were discarded (corrupt, oversized or out of
     /// order). A discarded corrupt trailing record is counted here as well as in
     /// [`RecoveryReport::discarded_journal_tail`].
     pub discarded_journal_records: usize,
-    /// Paths of corrupt snapshot/backup files moved aside into `workspace.corrupt.<n>.json`.
+    /// Paths of preserved corrupt files: corrupt snapshot/backup files moved aside into
+    /// `workspace.corrupt.<n>.json`, plus a copy of the pre-repair `journal.jsonl` whenever a
+    /// repair discarded corrupt records or unread tail bytes.
     pub quarantined_files: Vec<PathBuf>,
-    /// Human-readable warnings for the recovery notice, in the order they occurred.
+    /// Human-readable warnings for the recovery notice, in the order they occurred. Bounded to at
+    /// most [`MAX_RECOVERY_WARNINGS`] entries of at most [`MAX_RECOVERY_WARNING_BYTES`] bytes;
+    /// untrusted error details are truncated before they are embedded.
     pub warnings: Vec<String>,
+    /// Number of warning events not listed individually in [`RecoveryReport::warnings`]: warnings
+    /// suppressed after the list reached [`MAX_RECOVERY_WARNINGS`], plus repeated journal discard
+    /// events folded into the single coalesced summary warning.
+    pub warnings_omitted: usize,
     /// True when no snapshot, backup or valid journal record could be used and a fresh default
     /// workspace was created.
     pub fresh_start: bool,
 }
 
 impl RecoveryReport {
-    /// Returns true when nothing had to be repaired, quarantined or rebuilt.
+    /// Returns true when nothing had to be repaired, quarantined or discarded.
+    ///
+    /// A clean first launch (`fresh_start` with no warnings, repairs or quarantine files) counts
+    /// as clean: `fresh_start` is intentionally ignored here.
     #[must_use]
     pub fn is_clean(&self) -> bool {
         !self.recovered_from_backup
             && !self.discarded_journal_tail
             && self.discarded_journal_records == 0
-            && self.quarantined_files.is_empty()
             && self.warnings.is_empty()
+            && self.warnings_omitted == 0
+            && self.quarantined_files.is_empty()
+    }
+
+    /// Appends one warning, truncating long messages and counting overflow in `warnings_omitted`.
+    fn push_warning(&mut self, message: &str) {
+        let message = truncate_preview(message, MAX_RECOVERY_WARNING_BYTES);
+        if self.warnings.len() < MAX_RECOVERY_WARNINGS {
+            self.warnings.push(message);
+        } else {
+            self.warnings_omitted = self.warnings_omitted.saturating_add(1);
+        }
+    }
+
+    /// Appends a coalesced warning and counts the individual events it replaces as omitted.
+    fn push_coalesced_warning(&mut self, message: &str, omitted_events: usize) {
+        self.push_warning(message);
+        self.warnings_omitted = self.warnings_omitted.saturating_add(omitted_events);
+    }
+}
+
+/// Returns `value` cut to at most `max_bytes` bytes on a UTF-8 boundary, ending in `...` when it
+/// was truncated.
+fn truncate_preview(value: &str, max_bytes: usize) -> String {
+    if value.len() <= max_bytes {
+        return value.to_owned();
+    }
+    let marker = if max_bytes >= 3 { "..." } else { "" };
+    let budget = max_bytes.saturating_sub(marker.len());
+    let mut end = 0usize;
+    for (index, character) in value.char_indices() {
+        let next = index + character.len_utf8();
+        if next > budget {
+            break;
+        }
+        end = next;
+    }
+    let mut truncated = String::with_capacity(end + marker.len());
+    truncated.push_str(&value[..end]);
+    truncated.push_str(marker);
+    truncated
+}
+
+/// First discarded journal record and total discard count for the coalesced recovery warning.
+struct DiscardSummary {
+    count: usize,
+    first_line: usize,
+    first_reason: String,
+}
+
+/// Records one discarded journal record, remembering only the first line and a bounded reason.
+fn record_discard(summary: &mut Option<DiscardSummary>, line_number: usize, reason: String) {
+    match summary {
+        Some(existing) => existing.count = existing.count.saturating_add(1),
+        None => {
+            *summary = Some(DiscardSummary {
+                count: 1,
+                first_line: line_number,
+                first_reason: truncate_preview(&reason, MAX_WARNING_REASON_BYTES),
+            });
+        }
     }
 }
 
@@ -245,9 +330,10 @@ impl WorkspaceStore {
             SnapshotLoad::Loaded(loaded) => base = Some(*loaded),
             SnapshotLoad::Missing => {}
             SnapshotLoad::Corrupt(reason) => {
-                report
-                    .warnings
-                    .push(format!("{SNAPSHOT_FILE} is corrupt: {reason}"));
+                report.push_warning(&format!(
+                    "{SNAPSHOT_FILE} is corrupt: {}",
+                    truncate_preview(&reason, MAX_WARNING_REASON_BYTES)
+                ));
                 quarantine_file(&dir, &snapshot_path, &mut report)?;
             }
         }
@@ -255,15 +341,14 @@ impl WorkspaceStore {
             match backup_load {
                 Some(SnapshotLoad::Loaded(loaded)) => {
                     report.recovered_from_backup = true;
-                    report
-                        .warnings
-                        .push(format!("recovered workspace from backup {BACKUP_FILE}"));
+                    report.push_warning(&format!("recovered workspace from backup {BACKUP_FILE}"));
                     base = Some(*loaded);
                 }
                 Some(SnapshotLoad::Corrupt(reason)) => {
-                    report
-                        .warnings
-                        .push(format!("{BACKUP_FILE} is corrupt: {reason}"));
+                    report.push_warning(&format!(
+                        "{BACKUP_FILE} is corrupt: {}",
+                        truncate_preview(&reason, MAX_WARNING_REASON_BYTES)
+                    ));
                     quarantine_file(&dir, &backup_path, &mut report)?;
                 }
                 Some(SnapshotLoad::Missing) | None => {}
@@ -271,7 +356,7 @@ impl WorkspaceStore {
         }
         cleanup_temp_files(&dir, &mut report);
 
-        let replay = replay_journal(&journal_path, base.as_ref(), &options, &mut report)?;
+        let replay = replay_journal(&dir, &journal_path, base.as_ref(), &options, &mut report)?;
         let document = match replay.document {
             Some(document) => document,
             None => {
@@ -357,6 +442,10 @@ impl WorkspaceStore {
     /// when the document or its journal record exceeds the configured cap,
     /// [`StorageError::Json`] on serialization failure, [`StorageError::Io`] on journal write
     /// failure and [`StorageError::AppendDisabled`] when the store must be reopened.
+    ///
+    /// If the journal append succeeded but the automatic snapshot that follows failed, the
+    /// snapshot error is returned even though `document` is already durably journaled and is now
+    /// the store's current document. Callers must not treat that error as "not saved".
     pub fn save_document(&mut self, document: &WorkspaceDocument) -> Result<(), StorageError> {
         if let Some(reason) = &self.append_disabled {
             return Err(StorageError::AppendDisabled {
@@ -549,15 +638,41 @@ fn cleanup_temp_files(dir: &Path, report: &mut RecoveryReport) {
     for name in [TEMP_SNAPSHOT_FILE, TEMP_BACKUP_FILE, TEMP_JOURNAL_FILE] {
         let path = dir.join(name);
         match fs::remove_file(&path) {
-            Ok(()) => report.warnings.push(format!(
+            Ok(()) => report.push_warning(&format!(
                 "removed leftover temporary file {name} from an interrupted write"
             )),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => report.warnings.push(format!(
+            Err(error) => report.push_warning(&format!(
                 "could not remove leftover temporary file {name}: {error}"
             )),
         }
     }
+}
+
+/// Returns the next free `workspace.corrupt.<n>.json` path in `dir`.
+fn next_quarantine_path(dir: &Path, label: &str) -> Result<PathBuf, StorageError> {
+    for slot in 1..=MAX_QUARANTINE_SLOTS {
+        let target = dir.join(format!("{CORRUPT_FILE_PREFIX}{slot}.json"));
+        if !target.exists() {
+            return Ok(target);
+        }
+    }
+    Err(StorageError::io(
+        dir,
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("no free quarantine slot for {label}"),
+        ),
+    ))
+}
+
+/// File name of a quarantine target for warning messages.
+fn quarantine_file_name(target: &Path) -> String {
+    target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("a quarantine slot")
+        .to_owned()
 }
 
 /// Moves a corrupt snapshot or backup file into the next free `workspace.corrupt.<n>.json` slot.
@@ -570,25 +685,44 @@ fn quarantine_file(
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("workspace file");
-    for slot in 1..=MAX_QUARANTINE_SLOTS {
-        let target_name = format!("{CORRUPT_FILE_PREFIX}{slot}.json");
-        let target = dir.join(&target_name);
-        if !target.exists() {
-            fs::rename(path, &target).map_err(|error| StorageError::io(path, error))?;
-            report
-                .warnings
-                .push(format!("quarantined corrupt {label} as {target_name}"));
-            report.quarantined_files.push(target);
-            return Ok(());
-        }
+    let target = next_quarantine_path(dir, label)?;
+    let target_name = quarantine_file_name(&target);
+    fs::rename(path, &target).map_err(|error| StorageError::io(path, error))?;
+    report.push_warning(&format!("quarantined corrupt {label} as {target_name}"));
+    report.quarantined_files.push(target);
+    Ok(())
+}
+
+/// Copies the pre-repair journal into the next free `workspace.corrupt.<n>.json` slot so raw
+/// discarded records and unread tail bytes stay available for inspection.
+///
+/// The copy is synced and only then is the caller allowed to atomically replace the journal, so a
+/// crash during the copy leaves the original journal untouched. Repeated recoveries of the same
+/// unchanged journal simply copy it again; quarantine files are never deleted automatically.
+fn quarantine_journal_copy(
+    dir: &Path,
+    journal_path: &Path,
+    report: &mut RecoveryReport,
+) -> Result<(), StorageError> {
+    let target = next_quarantine_path(dir, JOURNAL_FILE)?;
+    let target_name = quarantine_file_name(&target);
+    fs::copy(journal_path, &target).map_err(|error| {
+        let _ = fs::remove_file(&target);
+        StorageError::io(journal_path, error)
+    })?;
+    let sync_result = OpenOptions::new()
+        .write(true)
+        .open(&target)
+        .and_then(|file| file.sync_all());
+    if let Err(error) = sync_result {
+        let _ = fs::remove_file(&target);
+        return Err(StorageError::io(&target, error));
     }
-    Err(StorageError::io(
-        dir,
-        io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("no free quarantine slot for {label}"),
-        ),
-    ))
+    report.push_warning(&format!(
+        "quarantined pre-repair {JOURNAL_FILE} (discarded or unread records) as {target_name}"
+    ));
+    report.quarantined_files.push(target);
+    Ok(())
 }
 
 /// Reads and verifies one snapshot envelope file.
@@ -691,7 +825,14 @@ fn decode_journal_line(line: &[u8]) -> Result<(u64, WorkspaceDocument), DecodeFa
 }
 
 /// Replays the journal on top of an optional base snapshot, repairing the journal file if needed.
+///
+/// When the repair discards corrupt, oversized or out-of-order records, or drops an unread tail
+/// past the read limit, the pre-repair journal is first copied into the next quarantine slot and
+/// reported in [`RecoveryReport::quarantined_files`]. All discarded records are folded into one
+/// coalesced summary warning whose first reason is truncated to a bounded preview, so recovery
+/// memory and warning count stay bounded no matter how many corrupt lines a journal contains.
 fn replay_journal(
+    dir: &Path,
     journal_path: &Path,
     base: Option<&LoadedSnapshot>,
     options: &StoreOptions,
@@ -729,7 +870,7 @@ fn replay_journal(
         .map_err(|error| StorageError::io(journal_path, error))?;
     if truncated_by_cap {
         report.discarded_journal_tail = true;
-        report.warnings.push(format!(
+        report.push_warning(&format!(
             "{JOURNAL_FILE} is {file_len} bytes, exceeding the {} byte read limit; state was replayed from the first {read_len} bytes and the remainder was discarded",
             options.journal_read_limit_bytes
         ));
@@ -739,6 +880,7 @@ fn replay_journal(
         .max_document_bytes
         .saturating_add(MAX_RECORD_OVERHEAD_BYTES);
     let mut applied_lines: Vec<&[u8]> = Vec::new();
+    let mut discard_summary: Option<DiscardSummary> = None;
     let mut needs_rewrite = truncated_by_cap;
     let mut line_number = 0usize;
     let mut chunks = bytes.split_inclusive(|&byte| byte == b'\n').peekable();
@@ -760,9 +902,11 @@ fn replay_journal(
             if is_last_chunk {
                 report.discarded_journal_tail = true;
             }
-            report.warnings.push(format!(
-                "discarded journal record at line {line_number}: record is {length} bytes, exceeding the {max_record_bytes} byte limit"
-            ));
+            record_discard(
+                &mut discard_summary,
+                line_number,
+                format!("record is {length} bytes, exceeding the {max_record_bytes} byte limit"),
+            );
             needs_rewrite = true;
             continue;
         }
@@ -778,9 +922,14 @@ fn replay_journal(
                     if !had_newline {
                         report.discarded_journal_tail = true;
                     }
-                    report.warnings.push(format!(
-                        "discarded out-of-order journal record at line {line_number} (sequence {sequence})"
-                    ));
+                    record_discard(
+                        &mut discard_summary,
+                        line_number,
+                        format!(
+                            "out-of-order record (sequence {sequence} is not newer than {})",
+                            replay.last_sequence
+                        ),
+                    );
                     needs_rewrite = true;
                 } else {
                     replay.document = Some(document);
@@ -803,15 +952,26 @@ fn replay_journal(
                 if is_last_chunk {
                     report.discarded_journal_tail = true;
                 }
-                report.warnings.push(format!(
-                    "discarded corrupt journal record at line {line_number}: {reason}"
-                ));
+                record_discard(&mut discard_summary, line_number, reason);
                 needs_rewrite = true;
             }
         }
     }
 
+    if let Some(summary) = &discard_summary {
+        let omitted_events = summary.count.saturating_sub(1);
+        report.push_coalesced_warning(
+            &format!(
+                "discarded {} journal record(s) that were corrupt, oversized or out of order; first at line {}: {}",
+                summary.count, summary.first_line, summary.first_reason
+            ),
+            omitted_events,
+        );
+    }
     if needs_rewrite {
+        if truncated_by_cap || discard_summary.is_some() {
+            quarantine_journal_copy(dir, journal_path, report)?;
+        }
         let mut content = Vec::with_capacity(applied_lines.iter().map(|line| line.len() + 1).sum());
         for line in &applied_lines {
             content.extend_from_slice(line);
@@ -1257,6 +1417,7 @@ mod tests {
         let valid_line = journal_record_line(&doc_b, 2);
         let torn = &valid_line[..valid_line.len() / 2];
         append_raw(&dir, torn);
+        let before_repair = fs::read(dir.join(JOURNAL_FILE)).expect("journal before repair");
 
         let (mut store, report) =
             WorkspaceStore::open_with_options(dir.path(), small_options()).expect("reopen");
@@ -1264,9 +1425,21 @@ mod tests {
         assert!(!report.is_clean());
         assert!(report.discarded_journal_tail);
         assert_eq!(report.discarded_journal_records, 1);
-        assert_eq!(report.warnings.len(), 1);
-        assert!(report.warnings[0].contains("line 2"));
-        assert!(report.quarantined_files.is_empty());
+        assert_eq!(report.warnings_omitted, 0);
+        assert_eq!(report.warnings.len(), 2, "{report:?}");
+        assert!(report.warnings[0].contains("discarded 1 journal record(s)"));
+        assert!(report.warnings[0].contains("first at line 2"));
+        assert!(report.warnings[1].contains("quarantined pre-repair journal.jsonl"));
+        assert!(report.warnings[1].contains("workspace.corrupt.1.json"));
+        assert_eq!(
+            report.quarantined_files,
+            vec![dir.join("workspace.corrupt.1.json")]
+        );
+        assert_eq!(
+            fs::read(dir.join("workspace.corrupt.1.json")).expect("quarantined journal bytes"),
+            before_repair,
+            "the pre-repair journal including the torn tail must be preserved"
+        );
         assert!(!report.fresh_start);
         assert_eq!(store.last_sequence(), 1);
         assert_eq!(store.journal_records(), 1);
@@ -1356,8 +1529,19 @@ mod tests {
             "corrupt record was in the middle"
         );
         assert_eq!(report.discarded_journal_records, 1);
-        assert_eq!(report.warnings.len(), 1);
-        assert!(report.warnings[0].contains("line 2"));
+        assert_eq!(report.warnings_omitted, 0);
+        assert_eq!(report.warnings.len(), 2, "{report:?}");
+        assert!(report.warnings[0].contains("first at line 2"));
+        assert!(report.warnings[1].contains("quarantined pre-repair journal.jsonl"));
+        assert_eq!(
+            report.quarantined_files,
+            vec![dir.join("workspace.corrupt.1.json")]
+        );
+        assert_eq!(
+            fs::read(dir.join("workspace.corrupt.1.json")).expect("quarantined journal bytes"),
+            corrupted,
+            "the pre-repair journal with the corrupt middle record must be preserved"
+        );
         assert_eq!(journal_lines(&dir).len(), 2);
         assert_eq!(store.journal_records(), 2);
 
@@ -1402,11 +1586,20 @@ mod tests {
         );
         assert!(report.discarded_journal_tail);
         assert_eq!(report.discarded_journal_records, 1);
+        assert_eq!(report.warnings_omitted, 0);
         assert!(
             report
                 .warnings
                 .iter()
                 .any(|warning| warning.contains("checksum mismatch"))
+        );
+        assert_eq!(
+            report.quarantined_files,
+            vec![dir.join("workspace.corrupt.1.json")]
+        );
+        assert_eq!(
+            fs::read(dir.join("workspace.corrupt.1.json")).expect("quarantined journal bytes"),
+            content
         );
         assert_eq!(journal_lines(&dir).len(), 1);
     }
@@ -1435,8 +1628,18 @@ mod tests {
         assert_eq!(store.document(), &doc_a);
         assert!(report.discarded_journal_tail);
         assert_eq!(report.discarded_journal_records, 1);
-        assert_eq!(report.warnings.len(), 1);
-        assert!(report.warnings[0].contains("line 2"));
+        assert_eq!(report.warnings_omitted, 0);
+        assert_eq!(report.warnings.len(), 2, "{report:?}");
+        assert!(report.warnings[0].contains("first at line 2"));
+        assert!(report.warnings[1].contains("quarantined pre-repair journal.jsonl"));
+        assert_eq!(
+            report.quarantined_files,
+            vec![dir.join("workspace.corrupt.1.json")]
+        );
+        assert_eq!(
+            fs::read(dir.join("workspace.corrupt.1.json")).expect("quarantined journal bytes"),
+            content
+        );
         assert_eq!(journal_lines(&dir).len(), 1);
         assert_eq!(store.last_sequence(), 1);
 
@@ -1464,6 +1667,8 @@ mod tests {
         assert_eq!(store.document(), &doc_a);
         assert!(report.discarded_journal_tail);
         assert_eq!(report.discarded_journal_records, 1);
+        assert_eq!(report.warnings_omitted, 0);
+        assert_eq!(report.quarantined_files.len(), 1);
         assert_eq!(journal_lines(&dir).len(), 1);
     }
 
@@ -1676,6 +1881,7 @@ mod tests {
             vec![
                 dir.join("workspace.corrupt.1.json"),
                 dir.join("workspace.corrupt.2.json"),
+                dir.join("workspace.corrupt.3.json"),
             ]
         );
         assert_eq!(
@@ -1686,6 +1892,11 @@ mod tests {
             fs::read(dir.join("workspace.corrupt.2.json")).expect("q2"),
             backup_garbage
         );
+        assert_eq!(
+            fs::read(dir.join("workspace.corrupt.3.json")).expect("q3"),
+            journal_garbage,
+            "the pre-repair journal must be preserved"
+        );
         assert!(!dir.join(SNAPSHOT_FILE).exists());
         assert!(!dir.join(BACKUP_FILE).exists());
         assert_eq!(
@@ -1695,7 +1906,9 @@ mod tests {
         let joined = report.warnings.join("\n");
         assert!(joined.contains("workspace.json is corrupt"));
         assert!(joined.contains("workspace.json.bak is corrupt"));
-        assert!(joined.contains("discarded corrupt journal record at line 1"));
+        assert!(joined.contains("discarded 1 journal record(s)"));
+        assert!(joined.contains("first at line 1"));
+        assert!(joined.contains("quarantined pre-repair journal.jsonl"));
         assert!(!report.is_clean());
 
         // After recovery the store works normally.
@@ -1716,11 +1929,11 @@ mod tests {
         assert_eq!(
             report.quarantined_files,
             vec![
-                dir.join("workspace.corrupt.3.json"),
                 dir.join("workspace.corrupt.4.json"),
+                dir.join("workspace.corrupt.5.json"),
             ]
         );
-        for slot in 1..=4 {
+        for slot in 1..=5 {
             assert!(dir.join(&format!("workspace.corrupt.{slot}.json")).exists());
         }
     }
@@ -1997,6 +2210,7 @@ mod tests {
 
         let lines = journal_lines(&dir);
         let short_line = lines.iter().map(Vec::len).min().expect("lines");
+        let before_repair = fs::read(dir.join(JOURNAL_FILE)).expect("journal before repair");
         let options = StoreOptions {
             max_document_bytes: 64 * 1024,
             journal_read_limit_bytes: (short_line + 10) as u64,
@@ -2007,11 +2221,21 @@ mod tests {
         // Read limit cuts inside the second record: only the first record can be applied.
         assert_eq!(store.document(), &doc_a);
         assert!(report.discarded_journal_tail);
-        assert!(
-            report
-                .warnings
-                .iter()
-                .any(|warning| warning.contains("read limit"))
+        assert!(report.warnings[0].contains("read limit"), "{report:?}");
+        assert!(report.warnings[1].contains("discarded 1 journal record(s)"));
+        assert!(report.warnings[1].contains("first at line 2"));
+        assert!(report.warnings[2].contains("quarantined pre-repair journal.jsonl"));
+        assert_eq!(report.warnings.len(), 3, "{report:?}");
+        assert_eq!(report.warnings_omitted, 0);
+        assert_eq!(report.discarded_journal_records, 1);
+        assert_eq!(
+            report.quarantined_files,
+            vec![dir.join("workspace.corrupt.1.json")]
+        );
+        assert_eq!(
+            fs::read(dir.join("workspace.corrupt.1.json")).expect("quarantined journal"),
+            before_repair,
+            "the full pre-repair journal including unread records must be preserved"
         );
         assert!(!report.is_clean());
         assert_eq!(store.journal_records(), 1);
@@ -2042,6 +2266,7 @@ mod tests {
             WorkspaceStore::open_with_options(dir.path(), small_options()).expect("open");
         store.save_document(&doc_a).expect("save A");
         drop(store);
+        let before_repair = fs::read(dir.join(JOURNAL_FILE)).expect("journal before repair");
 
         let options = StoreOptions {
             max_document_bytes: 64 * 1024,
@@ -2053,16 +2278,287 @@ mod tests {
         assert_eq!(store.document(), &WorkspaceDocument::default());
         assert!(report.fresh_start);
         assert!(report.discarded_journal_tail);
-        assert!(
-            report
-                .warnings
-                .iter()
-                .any(|warning| warning.contains("read limit"))
+        assert_eq!(report.discarded_journal_records, 0);
+        assert_eq!(report.warnings.len(), 2, "{report:?}");
+        assert_eq!(report.warnings_omitted, 0);
+        assert!(report.warnings[0].contains("read limit"));
+        assert!(report.warnings[1].contains("quarantined pre-repair journal.jsonl"));
+        assert_eq!(
+            report.quarantined_files,
+            vec![dir.join("workspace.corrupt.1.json")]
+        );
+        assert_eq!(
+            fs::read(dir.join("workspace.corrupt.1.json")).expect("quarantined journal"),
+            before_repair
         );
         assert_eq!(
             fs::metadata(dir.join(JOURNAL_FILE)).expect("journal").len(),
             0
         );
+    }
+
+    #[test]
+    fn recovery_warnings_are_bounded_for_many_corrupt_journal_lines() {
+        // Without a snapshot: 100_000 tiny corrupt lines (200 KB) must not turn into 100_000
+        // warning allocations; discard events are coalesced and counted.
+        let dir = TempDir::new("many-corrupt-lines");
+        let corrupt_lines = 100_000usize;
+        let garbage = b"x\n".repeat(corrupt_lines);
+        fs::write(dir.join(JOURNAL_FILE), &garbage).expect("write corrupt journal");
+
+        let (store, report) =
+            WorkspaceStore::open_with_options(dir.path(), small_options()).expect("reopen");
+        assert_eq!(store.document(), &WorkspaceDocument::default());
+        assert!(report.fresh_start);
+        assert!(report.discarded_journal_tail);
+        assert_eq!(report.discarded_journal_records, corrupt_lines);
+        assert_eq!(report.warnings.len(), 2, "{report:?}");
+        assert_eq!(report.warnings_omitted, corrupt_lines - 1);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .all(|warning| warning.len() <= MAX_RECOVERY_WARNING_BYTES)
+        );
+        let total_warning_bytes: usize = report.warnings.iter().map(String::len).sum();
+        assert!(total_warning_bytes <= 2 * MAX_RECOVERY_WARNING_BYTES);
+        assert!(report.warnings[0].contains("discarded 100000 journal record(s)"));
+        assert!(report.warnings[0].contains("first at line 1"));
+        assert!(report.warnings[1].contains("quarantined pre-repair journal.jsonl"));
+        assert!(report.warnings[1].contains("as workspace.corrupt.1.json"));
+        assert_eq!(
+            report.quarantined_files,
+            vec![dir.join("workspace.corrupt.1.json")]
+        );
+        assert_eq!(
+            fs::read(dir.join("workspace.corrupt.1.json")).expect("quarantine"),
+            garbage
+        );
+        assert_eq!(
+            fs::metadata(dir.join(JOURNAL_FILE)).expect("journal").len(),
+            0
+        );
+        assert!(!report.is_clean());
+
+        // With a valid snapshot and thousands of corrupt journal lines the snapshot is kept.
+        let dir = TempDir::new("many-corrupt-lines-with-snapshot");
+        let doc_a = sample_document();
+        {
+            let (mut store, _) =
+                WorkspaceStore::open_with_options(dir.path(), small_options()).expect("open");
+            store.save_document(&doc_a).expect("save A");
+            store.snapshot().expect("snapshot A");
+        }
+        let garbage = b"not json at all\n".repeat(5_000);
+        fs::write(dir.join(JOURNAL_FILE), &garbage).expect("write corrupt journal");
+        let (store, report) =
+            WorkspaceStore::open_with_options(dir.path(), small_options()).expect("reopen");
+        assert_eq!(store.document(), &doc_a, "valid snapshot is kept");
+        assert!(!report.fresh_start);
+        assert!(report.discarded_journal_tail);
+        assert_eq!(report.discarded_journal_records, 5_000);
+        assert_eq!(report.warnings.len(), 2, "{report:?}");
+        assert_eq!(report.warnings_omitted, 4_999);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .all(|warning| warning.len() <= MAX_RECOVERY_WARNING_BYTES)
+        );
+        assert_eq!(
+            report.quarantined_files,
+            vec![dir.join("workspace.corrupt.1.json")]
+        );
+        assert_eq!(
+            fs::read(dir.join("workspace.corrupt.1.json")).expect("quarantine"),
+            garbage
+        );
+        assert_eq!(
+            fs::metadata(dir.join(JOURNAL_FILE)).expect("journal").len(),
+            0
+        );
+        assert_eq!(store.last_sequence(), 1);
+    }
+
+    #[test]
+    fn recovery_warning_cap_and_truncation_stay_bounded() {
+        let mut report = RecoveryReport::default();
+        for index in 0..(MAX_RECOVERY_WARNINGS + 7) {
+            report.push_warning(&format!("warning {index}"));
+        }
+        assert_eq!(report.warnings.len(), MAX_RECOVERY_WARNINGS);
+        assert_eq!(report.warnings_omitted, 7);
+        assert!(!report.is_clean());
+        assert_eq!(report.warnings[0], "warning 0");
+        assert_eq!(
+            report.warnings[MAX_RECOVERY_WARNINGS - 1],
+            format!("warning {}", MAX_RECOVERY_WARNINGS - 1)
+        );
+
+        // A coalesced summary that does not fit is dropped too, and its omitted events still count.
+        report.push_coalesced_warning("summary does not fit", 42);
+        assert_eq!(report.warnings.len(), MAX_RECOVERY_WARNINGS);
+        assert_eq!(report.warnings_omitted, 50);
+
+        // Multibyte messages are cut on a character boundary and stay within the byte limit.
+        let mut long_report = RecoveryReport::default();
+        long_report.push_warning(&"é".repeat(2_000));
+        assert_eq!(long_report.warnings.len(), 1);
+        assert!(long_report.warnings[0].len() <= MAX_RECOVERY_WARNING_BYTES);
+        assert!(long_report.warnings[0].ends_with("..."));
+        assert!(
+            long_report.warnings[0]
+                .chars()
+                .all(|character| character == 'é' || character == '.')
+        );
+        assert_eq!(long_report.warnings_omitted, 0);
+
+        assert_eq!(truncate_preview("short", 512), "short");
+        assert_eq!(truncate_preview("abc", 3), "abc");
+        assert_eq!(truncate_preview("abcdef", 5), "ab...");
+        assert_eq!(truncate_preview("abcdef", 3), "...");
+        assert_eq!(truncate_preview("abcdef", 2), "ab");
+        assert_eq!(truncate_preview("ééé", 5), "é...");
+    }
+
+    #[test]
+    fn untrusted_error_fragments_are_truncated_in_recovery_warnings() {
+        // A record whose JSON type error embeds a 50_000-character string.
+        let dir = TempDir::new("long-untrusted-reason");
+        let mut line = Vec::new();
+        line.extend_from_slice(br#"{"format_version":""#);
+        line.extend(std::iter::repeat_n(b'a', 50_000));
+        line.extend_from_slice(br#"","sequence":1,"checksum":"00","document":{}}"#);
+        line.push(b'\n');
+        fs::write(dir.join(JOURNAL_FILE), &line).expect("write long corrupt line");
+        let long_run = "a".repeat(200);
+
+        let (store, report) =
+            WorkspaceStore::open_with_options(dir.path(), small_options()).expect("reopen");
+        assert_eq!(store.document(), &WorkspaceDocument::default());
+        assert_eq!(report.discarded_journal_records, 1);
+        assert_eq!(report.warnings.len(), 2, "{report:?}");
+        assert_eq!(report.warnings_omitted, 0);
+        assert!(report.warnings[0].contains("first at line 1"));
+        assert!(
+            report.warnings[0].ends_with("..."),
+            "{}",
+            report.warnings[0]
+        );
+        for warning in &report.warnings {
+            assert!(
+                warning.len() <= MAX_RECOVERY_WARNING_BYTES,
+                "warning is {} bytes",
+                warning.len()
+            );
+            assert!(
+                !warning.contains(&long_run),
+                "untrusted fragment leaked into warning: {warning}"
+            );
+        }
+
+        // A single line larger than a journal record is rejected without echoing it.
+        let dir = TempDir::new("oversized-corrupt-line");
+        let mut line = vec![b'a'; 70_000];
+        line.push(b'\n');
+        fs::write(dir.join(JOURNAL_FILE), &line).expect("write oversized line");
+        let (_store, report) =
+            WorkspaceStore::open_with_options(dir.path(), small_options()).expect("reopen");
+        assert_eq!(report.discarded_journal_records, 1);
+        assert_eq!(report.warnings.len(), 2, "{report:?}");
+        assert!(report.warnings[0].contains("exceeding the 66560 byte limit"));
+        for warning in &report.warnings {
+            assert!(warning.len() <= MAX_RECOVERY_WARNING_BYTES);
+            assert!(!warning.contains(&long_run));
+        }
+
+        // A corrupt snapshot whose JSON error embeds a huge string is warned about with a bounded
+        // preview and quarantined intact.
+        let dir = TempDir::new("long-untrusted-snapshot-reason");
+        let mut snapshot = Vec::new();
+        snapshot.extend_from_slice(br#"{"format_version":""#);
+        snapshot.extend(std::iter::repeat_n(b'a', 50_000));
+        snapshot.extend_from_slice(br#"","journal_sequence":0,"checksum":"00","document":{}}"#);
+        fs::write(dir.join(SNAPSHOT_FILE), &snapshot).expect("write long corrupt snapshot");
+        let (store, report) =
+            WorkspaceStore::open_with_options(dir.path(), small_options()).expect("reopen");
+        assert_eq!(store.document(), &WorkspaceDocument::default());
+        assert!(report.fresh_start);
+        assert_eq!(
+            report.quarantined_files,
+            vec![dir.join("workspace.corrupt.1.json")]
+        );
+        assert_eq!(report.warnings.len(), 2, "{report:?}");
+        assert!(report.warnings[0].contains("workspace.json is corrupt"));
+        assert!(
+            report.warnings[0].ends_with("..."),
+            "{}",
+            report.warnings[0]
+        );
+        for warning in &report.warnings {
+            assert!(warning.len() <= MAX_RECOVERY_WARNING_BYTES);
+            assert!(!warning.contains(&long_run));
+        }
+        assert_eq!(
+            fs::read(dir.join("workspace.corrupt.1.json")).expect("quarantine"),
+            snapshot
+        );
+    }
+
+    #[test]
+    fn corrupt_journal_records_are_quarantined_before_repair_and_valid_records_survive() {
+        let dir = TempDir::new("journal-quarantine");
+        let doc_a = doc_with_watchlist("w1", "A");
+        let doc_b = doc_with_watchlist("w2", "B");
+        let doc_c = doc_with_watchlist("w3", "C");
+        {
+            let (mut store, _) =
+                WorkspaceStore::open_with_options(dir.path(), small_options()).expect("open");
+            store.save_document(&doc_a).expect("save A");
+            store.snapshot().expect("snapshot A");
+            store.save_document(&doc_b).expect("save B");
+        }
+        append_raw(&dir, b"corrupt journal record\n");
+        let before_repair = fs::read(dir.join(JOURNAL_FILE)).expect("journal before repair");
+
+        let (mut store, report) =
+            WorkspaceStore::open_with_options(dir.path(), small_options()).expect("reopen");
+        assert_eq!(
+            store.document(),
+            &doc_b,
+            "valid journal record survives the repair"
+        );
+        assert!(report.discarded_journal_tail);
+        assert_eq!(report.discarded_journal_records, 1);
+        assert_eq!(report.warnings.len(), 2, "{report:?}");
+        assert_eq!(report.warnings_omitted, 0);
+        assert!(report.warnings[0].contains("discarded 1 journal record(s)"));
+        assert!(report.warnings[0].contains("first at line 2"));
+        assert!(report.warnings[1].contains("quarantined pre-repair journal.jsonl"));
+        assert!(report.warnings[1].contains("as workspace.corrupt.1.json"));
+        assert_eq!(
+            report.quarantined_files,
+            vec![dir.join("workspace.corrupt.1.json")]
+        );
+        assert_eq!(
+            fs::read(dir.join("workspace.corrupt.1.json")).expect("quarantine"),
+            before_repair,
+            "quarantine keeps both the valid record and the corrupt line"
+        );
+        let repaired = fs::read(dir.join(JOURNAL_FILE)).expect("repaired journal");
+        assert_eq!(repaired, journal_record_line(&doc_b, 2));
+        assert_eq!(store.last_sequence(), 2);
+        assert_eq!(store.journal_records(), 1);
+
+        // The repaired store keeps working and the quarantine file is left in place.
+        store.save_document(&doc_c).expect("save C");
+        assert_eq!(store.last_sequence(), 3);
+        drop(store);
+        let (store, report) =
+            WorkspaceStore::open_with_options(dir.path(), small_options()).expect("reopen 2");
+        assert_eq!(store.document(), &doc_c);
+        assert!(report.is_clean(), "{report:?}");
+        assert!(dir.join("workspace.corrupt.1.json").exists());
     }
 
     #[test]
@@ -2270,10 +2766,18 @@ mod tests {
             bytes.extend_from_slice(&record_c[..record_c.len() / 3]);
             bytes
         };
-        type AppendCase<'a> = (&'a str, Vec<u8>, &'a WorkspaceDocument, bool, usize, usize);
+        type AppendCase<'a> = (
+            &'a str,
+            Vec<u8>,
+            &'a WorkspaceDocument,
+            bool,
+            usize,
+            usize,
+            bool,
+        );
         let cases: Vec<AppendCase<'_>> = vec![
-            ("nothing-appended", Vec::new(), &doc_a, false, 0, 1),
-            ("partial-record", half_b.to_vec(), &doc_a, true, 1, 1),
+            ("nothing-appended", Vec::new(), &doc_a, false, 0, 1, false),
+            ("partial-record", half_b.to_vec(), &doc_a, true, 1, 1, true),
             (
                 "record-without-newline",
                 without_newline.to_vec(),
@@ -2281,9 +2785,26 @@ mod tests {
                 false,
                 0,
                 2,
+                false,
             ),
-            ("record-durable", record_b.clone(), &doc_b, false, 0, 2),
-            ("next-record-partial", with_partial_c, &doc_b, true, 1, 2),
+            (
+                "record-durable",
+                record_b.clone(),
+                &doc_b,
+                false,
+                0,
+                2,
+                false,
+            ),
+            (
+                "next-record-partial",
+                with_partial_c,
+                &doc_b,
+                true,
+                1,
+                2,
+                true,
+            ),
         ];
 
         for (
@@ -2293,6 +2814,7 @@ mod tests {
             expect_tail,
             expect_records_discarded,
             expected_lines,
+            expect_quarantined_journal,
         ) in cases
         {
             let dir = TempDir::new(&format!("crash-journal-{label}"));
@@ -2301,6 +2823,7 @@ mod tests {
             store.save_document(&doc_a).expect("save A");
             drop(store);
             append_raw(&dir, &appended);
+            let before_repair = fs::read(dir.join(JOURNAL_FILE)).expect("journal before repair");
 
             let (mut store, report) =
                 WorkspaceStore::open_with_options(dir.path(), small_options())
@@ -2315,7 +2838,26 @@ mod tests {
                 "case '{label}'"
             );
             assert_eq!(journal_lines(&dir).len(), expected_lines, "case '{label}'");
-            assert!(report.quarantined_files.is_empty(), "case '{label}'");
+            assert_eq!(report.warnings_omitted, 0, "case '{label}'");
+            if expect_quarantined_journal {
+                assert_eq!(report.warnings.len(), 2, "case '{label}': {report:?}");
+                assert_eq!(
+                    report.quarantined_files,
+                    vec![dir.join("workspace.corrupt.1.json")],
+                    "case '{label}'"
+                );
+                assert_eq!(
+                    fs::read(dir.join("workspace.corrupt.1.json")).expect("quarantined journal"),
+                    before_repair,
+                    "case '{label}'"
+                );
+            } else {
+                assert!(
+                    report.quarantined_files.is_empty(),
+                    "case '{label}': {report:?}"
+                );
+                assert!(report.warnings.is_empty(), "case '{label}': {report:?}");
+            }
             assert!(!report.recovered_from_backup, "case '{label}'");
             assert_eq!(
                 report.is_clean(),

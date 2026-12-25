@@ -35,7 +35,9 @@ pub use error::{StorageError, ValidationError, ValidationIssue};
 pub use migration::{
     Migration, MigrationError, MigrationRegistry, document_from_slice, document_from_value,
 };
-pub use store::{RecoveryReport, StoreOptions, WorkspaceStore};
+pub use store::{
+    MAX_RECOVERY_WARNING_BYTES, MAX_RECOVERY_WARNINGS, RecoveryReport, StoreOptions, WorkspaceStore,
+};
 pub use transfer::{
     ImportMode, export_workspace, export_workspace_to_bytes, import_into_document,
     import_workspace, import_workspace_from_bytes, merge_documents,
