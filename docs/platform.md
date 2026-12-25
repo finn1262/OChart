@@ -6,8 +6,8 @@ Status: implemented on branch `feat/15-platform-text` for issue #15; supports M0
 
 | Crate | Responsibility | Internal deps | External deps | Unsafe |
 |---|---|---|---|---|
-| `ochart-platform` | Pure OS contracts and input vocabulary: events, window trait, clipboard/clock/image codec traits, image data, dialog options, platform errors. No OS calls. | none | none | `#![forbid(unsafe_code)]` |
-| `ochart-platform-windows` | Win32/COM/WIC/WinRT implementation: window and input pump, clipboard, PNG/BMP codec, DPAPI, file dialogs, notifications, paths, clock, beep. Keeps the M0 `NativeWindow` API compiling. | `ochart-platform` | `windows 0.101.0` (`default-features = false`, `std` + Win32/WinRT features) | Backend crate; every block has `// SAFETY:` |
+| `ochart-platform` | Pure OS contracts and input vocabulary: events, window trait, clipboard/clock/image codec traits, image data, dialog options, platform errors, and the UI Automation tree contract (`uia`: `UiaRole`, `UiaNode`, `UiaTree`, `UiaActionRequest`; issue #47/PR #48). No OS calls. | none | none | `#![forbid(unsafe_code)]` |
+| `ochart-platform-windows` | Win32/COM/WIC/WinRT implementation: window and input pump, clipboard, PNG/BMP codec, DPAPI, file dialogs, notifications, paths, clock, beep, and the Windows UI Automation server provider bridge (`UiaBridge`, issue #47/PR #48; [docs/uia.md](uia.md)). Keeps the M0 `NativeWindow` API compiling. | `ochart-platform` | `windows 0.101.0` (`default-features = false`, `std` + Win32/WinRT features, incl. `Win32_UI_Accessibility` and `Win32_System_Variant`) | Backend crate; every block has `// SAFETY:` |
 | `ochart-text` | Text contracts (`TextStyle`, `TextMetrics`, `RasterizedText`, `TextAlign`, `TextError`, `TextRasterizer`), own pure layout (wrap, ellipsis, alignment, caret/selection geometry) and the deterministic `BitmapTextRasterizer`. No OS calls. | none (allowed `ochart-core`, unused) | none | `#![forbid(unsafe_code)]` |
 | `ochart-text-directwrite` | DirectWrite implementation of `TextRasterizer` (`DirectWriteRasterizer`) plus the Spike A `LabelRenderer`/`TextCanvas`/`TextLabel` API on a shared engine. | `ochart-text` | `windows 0.101.0` (`Win32_Foundation`, `Win32_Graphics_DirectWrite`, `Win32_Graphics_Gdi`) | Backend crate; every block has `// SAFETY:` |
 
@@ -112,6 +112,10 @@ Modules (also re-exported at the crate root): `event`, `window`, `services`, plu
 - `FileFilter { name, patterns }`, `FileDialogOptions { title, filters, initial_directory, default_name, default_extension }` with `new(title)` and `with_filter(name, &["*.csv"])`.
 - `PlatformError { kind: PlatformErrorKind, message: String }`, `PlatformErrorKind { InvalidArgument, NotFound, Unsupported, Io, Windows, Other }`; constructors `new`, `invalid_argument`, `unsupported`, `windows`, accessors `kind`, `message`, `Display`/`Error`, `From<std::io::Error>`.
 
+### 4.4 UI Automation contract (`uia`)
+
+Added in issue #47/PR #48 (full reference in [docs/uia.md](uia.md)): the pure, OS-free accessibility tree vocabulary `UiaRole`, `UiaRect` (physical client pixels), `UiaAction`, `UiaNode`, `UiaTree` (validated single-root tree, focus consistency, navigation helpers, `hit_test`), `UiaActionRequest` and `UiaTreeError`. The crate still performs no OS calls and stays `#![forbid(unsafe_code)]`.
+
 ## 5. ochart-platform-windows
 
 ### 5.1 WindowsWindow and NativeWindow
@@ -154,9 +158,13 @@ Message translation in `window_proc`:
 - **Paths**: `app_data_dir() -> Result<PathBuf, PlatformError>` returns `%LOCALAPPDATA%\OChart` (falling back to `%USERPROFILE%\AppData\Local\OChart`), `ensure_app_data_dir()` creates it with `create_dir_all`.
 - **beep()**: `MessageBeep(MB_OK)` mapped to `Result<(), PlatformError>`.
 
+### 5.3 UI Automation bridge (`UiaBridge`, issue #47, PR #48)
+
+Implemented in `ochart-platform-windows/src/uia.rs` and documented in [docs/uia.md](uia.md): `UiaBridge::attach(hwnd)` hooks the `OChartWindow` window procedure for `WM_GETOBJECT` (`UiaRootObjectId` only, answered with `UiaReturnRawElementProvider`; every other object id still falls through to `DefWindowProcW`) and projects the last `UiaTree` passed to `update_tree` onto hand-written server-side COM providers (`IRawElementProviderSimple`, `IRawElementProviderFragment`, `IRawElementProviderFragmentRoot` on the root, `IInvokeProvider`, `IToggleProvider`, `ISelectionItemProvider`, `IValueProvider`). Pattern calls become `UiaActionRequest` values drained by `poll_actions()`; focus-changed and structure-invalidated events are raised best-effort when UIA clients are listening. Two `windows` features were enabled for it (`Win32_UI_Accessibility`, `Win32_System_Variant`); no crate was added and `Cargo.lock` did not change. App wiring (`apps/ochart`: flatten `SemanticsNode` -> `UiaTree`, push updates, execute actions) is pending Phase B (#23).
+
 ## 6. Spike B proof (issue #4)
 
-The full widget toolkit and UI Automation bridge are M3 scope; for Spike B this workstream contributes the text-input and primitive proof that does not need a window, plus the real input pump behind it:
+The full widget toolkit and UI Automation bridge were M3 scope (the provider bridge is now implemented, section 5.3); for Spike B this workstream contributes the text-input and primitive proof that does not need a window, plus the real input pump behind it:
 
 - `crates/ochart-text-directwrite/tests/spike_b_proof.rs` drives a small headless UI model over the production text stack (`DirectWriteRasterizer` + `ochart_text` layout) at **100% and 150% DPI**, rendering with a software RGBA canvas:
   - a text input with caret, selection highlight (from `TextLayout::selection_rects`), click-to-caret (from `hit_test`), typing, Backspace/Delete, Home/End, Shift+Right selection extension and selection replacement;
@@ -192,7 +200,7 @@ Crispness evidence at 100% vs 150% DPI (sample `"OChart 123.45"`):
 
 At 150% the text is rasterized directly at the physical size of 19.5 px (not scaled from a 13 px bitmap), so strokes and edges carry fresh grayscale antialiasing coverage (465 partial pixels) with 1.5x metrics; nothing clips inside the padded bitmap. The live `WindowsWindow` reports the host monitor's scale (1.25 in the ADR 0002 reference environment) and `DirectWriteRasterizer` integrates with `layout_text`, `caret_position`/`hit_test` roundtrips and ellipsis truncation at both scales (unit and proof tests).
 
-**Not covered by this proof:** the M3 widget toolkit itself, full-screen capture/golden comparison in a GPU window, IME composition/candidate placement, and UI Automation visibility (deferred to M3's UIA provider; issue #4 marks it "if time allows" and it needs the semantics tree from `ochart-ui`). The Spike B acceptance items this workstream can prove headlessly — caret/selection/clipboard/focus/hit-testing for a text input, button, splitter, focus rings and 100%/150% rendering — are covered by the tests above.
+**Not covered by this proof:** the M3 widget toolkit itself, full-screen capture/golden comparison in a GPU window, IME composition/candidate placement, and UI Automation visibility (deferred to M3; the UIA provider bridge is now implemented in `ochart-platform-windows` (section 5.3, issue #47/PR #48) and verified with a demo window, while app wiring of the `ochart-ui` semantics tree is pending Phase B #23). The Spike B acceptance items this workstream can prove headlessly — caret/selection/clipboard/focus/hit-testing for a text input, button, splitter, focus rings and 100%/150% rendering — are covered by the tests above.
 
 ## 7. Gate and test evidence
 
@@ -219,6 +227,7 @@ Review fixes were committed on top of the signed-off merge of `origin/main` (`7a
 5. **DPAPI** rejects empty plaintext/ciphertext with `InvalidArgument`.
 6. **PNG/BMP via WIC**: PNG round-trips alpha bit-exactly and RGB for every visible pixel; a fully transparent PNG pixel's RGB may be zeroed by the encoder. BMP encoding negotiates 32bppBGRA in practice (32-bit `BI_RGB` BMP); the 24bppBGR packing path is only a defensive fallback and was not the observed path. `decode_bmp` returns opaque alpha 255, so opaque BMPs round-trip exactly. Both codecs cap images at 16,384 px per side and 33,554,432 pixels.
 7. **Notifications**: shell balloon is tried first (works unpackaged), WinRT toast second (needs the M8 AUMID shortcut), detached message box last; live delivery is covered only by the ignored manual test, not by the default gate.
-8. **Platform M1 items outside the guide's #15 contract** — timers, power/session events, single-instance handling, IME composition/candidate-window APIs and the UI Automation bridge — are not implemented in this change; they remain M1/M3 follow-ups. The `PlatformWindow` trait matches the agreed guide surface exactly.
+8. **Platform M1 items outside the guide's #15 contract** — timers, power/session events, single-instance handling, IME composition/candidate-window APIs and the UI Automation bridge — were not implemented in this change; they remain M1/M3 follow-ups. The Windows UI Automation bridge is now implemented in `ochart-platform-windows` (`UiaBridge`, issue #47/PR #48, section 5.3 and [docs/uia.md](uia.md)); wiring the app semantics tree into it is pending Phase B (#23). The `PlatformWindow` trait matches the agreed guide surface exactly.
 9. **`Cargo.lock`** changed only to add the two allowed workspace path dependencies; no external version changed.
 10. **PR #35 review follow-ups**: large finite font sizes (`1e20`, `1e30`, `f32::MAX`, ...) are rejected as `InvalidArgument` before any integer cast (regression test `rejects_oversized_finite_font_sizes_without_panicking`); Ctrl/Alt + printable non-alphanumeric keys keep their `Key::Char` on `KeyDown`/`KeyUp` (see 5.1; tested with synthetic key states in `ctrl_punctuation_keeps_its_printable_key`); layout uses per-character prefix sums (linear `measure_line` calls); key tests are locale-independent; the WIC pixel ceiling is 33,554,432 pixels.
+11. **UI Automation bridge (issue #47, PR #48)**: `uia` contract and `UiaBridge` as described in sections 4.4 and 5.3; hand-written COM vtables (the `windows` proc-macro feature is not enabled because it would add a second `syn` major version to `Cargo.lock`); patterns limited to Invoke, Toggle, SelectionItem and Value (no RangeValue/ExpandCollapse/Selection-container/Scroll/Text, no MSAA); no AutomationId/ClassName/FrameworkId properties and no property-changed or live-region events (focus-changed and structure-invalidated only); single selection; app wiring of the semantics tree is pending Phase B (#23). Full list in [docs/uia.md](uia.md) section 7.

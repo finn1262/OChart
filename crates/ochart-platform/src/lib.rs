@@ -10,6 +10,7 @@
 mod error;
 pub mod event;
 pub mod services;
+pub mod uia;
 pub mod window;
 
 pub use error::{PlatformError, PlatformErrorKind};
@@ -17,6 +18,7 @@ pub use event::{
     InputEvent, Key, Modifiers, MouseButton, WHEEL_PIXELS_PER_NOTCH, WHEEL_UNITS_PER_NOTCH,
 };
 pub use services::{Clipboard, Clock, FileDialogOptions, FileFilter, ImageCodec, ImageData};
+pub use uia::{UiaAction, UiaActionRequest, UiaNode, UiaRect, UiaRole, UiaTree, UiaTreeError};
 pub use window::{Cursor, PlatformWindow, WindowOptions};
 
 #[cfg(test)]
