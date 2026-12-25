@@ -451,7 +451,7 @@ Manual verification steps (if the ignored test cannot run in an environment):
 
 ## 6. Tests and gates
 
-Owned by this workstream (run from `app/` with `CARGO_HOME=E:\cargo-home`):
+Owned by this workstream (run from `app/` with `CARGO_HOME=<cargo-home>`):
 
 | Command | Result |
 |---|---|

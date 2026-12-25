@@ -386,9 +386,9 @@ The right-hand tool rail offers Select plus eight drawing tools: **Trend line**,
 
 ## 9. Alerts and webhooks
 
-![New alert rule editor with masked webhook secret](images/alerts-editor.png)
+![New alert rule editor with webhook URL and masked signing-secret field](images/alerts-editor.png)
 
-*The alert rule editor: series picker, level, direction, trigger mode, missed-bar policy, sound and optional masked webhook URL/secret (CPU golden).*
+*The alert rule editor: series picker, level, direction, trigger mode, missed-bar policy, sound, optional webhook URL (shown clear; not a secret) and masked signing-secret field (empty in this capture) (CPU golden).*
 
 The **Alerts** icon (or `Ctrl+Shift+A`, or palette **Alerts...**) opens the **Alerts** dialog
 with three tabs; **Notification center** (or the info icon) opens the Notifications tab

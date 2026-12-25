@@ -98,8 +98,8 @@ add `rustls`.**
 
 ## Verification evidence
 
-All commands run from `E:\AI Vault\OChart\worktrees\18-net` (worktree of `app/`) on 2026-12-25 with
-`$env:CARGO_HOME="E:\cargo-home"; $env:Path="E:\tools\bin;$env:Path"` on the pinned
+All commands run from `<worktree>` (worktree of `app/`) on 2026-12-25 with
+`$env:CARGO_HOME="<cargo-home>"; $env:Path="<tools-bin>;$env:Path"` on the pinned
 `1.100.1-x86_64-pc-windows-gnu` toolchain.
 
 ### Spike C live smoke (opt-in, outside the gate)

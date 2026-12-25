@@ -12,8 +12,8 @@
 
 | Studies | Drawings | Alerts and webhooks |
 |---|---|---|
-| ![SMA overlay and RSI own-pane study with crosshair legend](docs/images/studies-legend.png) | ![Fibonacci retracement and measure drawing with selection handles](docs/images/drawings-fib-measure.png) | ![Alert rule editor with masked webhook secret](docs/images/alerts-editor.png) |
-| Built-in studies with overlay/own-pane plots, crosshair-aware legend and compute-swarm support (CPU golden). | All eight drawing tools plus Select, persistent data-space anchors, move/resize handles and measure/Fibonacci (CPU golden). | Closed-bar rules with direction, once/every, missed-bar policy, sound and masked DPAPI-backed webhook secret (CPU golden). |
+| ![SMA overlay and RSI own-pane study with crosshair legend](docs/images/studies-legend.png) | ![Fibonacci retracement and measure drawing with selection handles](docs/images/drawings-fib-measure.png) | ![Alert rule editor with webhook URL and masked signing-secret field](docs/images/alerts-editor.png) |
+| Built-in studies with overlay/own-pane plots, crosshair-aware legend and compute-swarm support (CPU golden). | All eight drawing tools plus Select, persistent data-space anchors, move/resize handles and measure/Fibonacci (CPU golden). | Closed-bar rules with direction, once/every, missed-bar policy, sound, optional webhook URL and masked signing-secret field (empty in this capture; DPAPI-backed) (CPU golden). |
 
 More captures (light shell, 4-pane layout, alerts history, notification center, replay active, live-feed error state, export dialog, command palette, study settings) are in [`docs/images/`](docs/images) and referenced from [docs/user-guide.md](docs/user-guide.md). The CPU goldens are deterministic bitmap-font renders for visual regression; the hero frame is the real GPU/DirectWrite app path.
 
@@ -43,7 +43,7 @@ More captures (light shell, 4-pane layout, alerts history, notification center, 
 All commands are PowerShell, run from the repository root. Put `CARGO_HOME` (and `CARGO_TARGET_DIR` if you like) on a drive with room; keep `gcc`, `ld`, `windres`, `cargo-deny` and `gitleaks` on `PATH`.
 
 ```powershell
-$env:CARGO_HOME = "E:\cargo-home"        # adapt to your machine
+$env:CARGO_HOME = "<cargo-home>"        # adapt to your machine
 
 # Gates
 cargo xtask check                         # fmt, clippy -D warnings, tests, crate boundary, cargo deny, gitleaks

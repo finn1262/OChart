@@ -204,7 +204,7 @@ At 150% the text is rasterized directly at the physical size of 19.5 px (not sca
 
 ## 7. Gate and test evidence
 
-Commands were run from `app/` in the worktree `E:\AI Vault\OChart\worktrees\15-platform-text` with the pinned toolchain (Rust 1.100.1 `x86_64-pc-windows-gnu`).
+Commands were run from `app/` in the worktree `<worktree>` with the pinned toolchain (Rust 1.100.1 `x86_64-pc-windows-gnu`).
 
 | Command | Result |
 |---|---|

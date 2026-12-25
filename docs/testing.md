@@ -5,7 +5,7 @@
 All commands run from the repository root in PowerShell with the pinned toolchain (Rust 1.100.1, host `x86_64-pc-windows-gnu`) and a GNU toolchain (`gcc`/`ld`/`windres`) on `PATH`. `cargo xtask` is a cargo alias for `cargo run --package xtask --`.
 
 ```powershell
-$env:CARGO_HOME = "E:\cargo-home"   # keep caches/build output off small system drives
+$env:CARGO_HOME = "<cargo-home>"   # keep caches/build output off small system drives
 cargo xtask check                   # fmt, clippy -D warnings, tests, crate boundary, cargo deny, gitleaks
 cargo xtask build                   # release build of the workspace (LTO, strip, panic=abort, embedded Windows resources)
 cargo test -p ochart --locked       # app unit, headless-flow, golden and build_support tests
@@ -70,7 +70,7 @@ Environment: merged `main` at commit `842376e` (work branch `feat/27-final-docs-
 ### 3.1 `cargo xtask verify` (check + build + test-ui + package)
 
 ```powershell
-$env:CARGO_HOME = "E:\cargo-home"
+$env:CARGO_HOME = "<cargo-home>"
 cargo xtask verify
 ```
 
@@ -139,7 +139,7 @@ This proves D3D11 sprite rendering, readback of solid/textured/clipped quads, in
 
 ```powershell
 # installer: dist\ochart-0.1.0-beta.1-windows-x64-setup.exe
-Start-Process -FilePath $installer -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-','/DIR=E:\temp-opencode\ochart-final-install' -Wait
+Start-Process -FilePath $installer -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-',"/DIR=$env:TEMP\ochart-final-install" -Wait
 # then, from the install directory:
 ochart.exe --version
 ochart.exe --smoke --frames 10
@@ -150,7 +150,7 @@ Results on the local reference machine (not a clean VM):
 
 | Step | Result |
 |---|---|
-| Silent install to `E:\temp-opencode\ochart-final-install` | Exit code **0**; install directory created; 8 files installed (`ochart.exe` 3,881,472 bytes, `unins000.exe`, `unins000.dat`, `README.md`, `CHANGELOG.md`, `LICENSE.txt`, `LICENSE-APACHE.txt`, `THIRD-PARTY-NOTICES.md`) |
+| Silent install to `%TEMP%\ochart-final-install` | Exit code **0**; install directory created; 8 files installed (`ochart.exe` 3,881,472 bytes, `unins000.exe`, `unins000.dat`, `README.md`, `CHANGELOG.md`, `LICENSE.txt`, `LICENSE-APACHE.txt`, `THIRD-PARTY-NOTICES.md`) |
 | Installed `ochart.exe --version` | Exit code **0**, output `OChart 0.1.0-beta.1` |
 | Installed `ochart.exe --smoke --frames 10` | Exit code **0**, stdout: `OCHART_SMOKE_OK frames=10 size=1440x900 bars=20000 text=DirectWrite elapsed_ms=430` |
 | Silent uninstall (`unins000.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`) | Exit code **0**; install directory removed (`Test-Path` false after uninstall) |

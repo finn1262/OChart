@@ -390,7 +390,7 @@ small keyless REST fetch (M1 limit 3 plus W1 limit 2) and opens the real WebSock
 validating bar alignment (including OChart epoch-week alignment for W1) and at least one parsed
 live update. They never print prices and never write venue data into the repository.
 
-    $env:CARGO_HOME="E:\cargo-home"; $env:Path="E:\tools\bin;$env:Path"
+    $env:CARGO_HOME="<cargo-home>"; $env:Path="<tools-bin>;$env:Path"
     $env:OCHART_LIVE_SMOKE="1"
     cargo test -p ochart-adapters --test live_smoke -- --ignored --nocapture --test-threads=1
 
