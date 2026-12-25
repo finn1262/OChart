@@ -216,8 +216,10 @@ network or OS services; the "token budget" is an explicit deterministic work-uni
   `cost_units * (max_retries + 2) + review_cost` (retries, first attempt, one fallback attempt, and the review when
   sampled) fits the remaining budget. Items that do not fit are not run and are reported in `skipped_items`.
   `total_cost_units` is the actual sum over all log entries and never exceeds the budget.
-- **Agents and structured handoffs:** a reviewer thread (`reviewer-1`) and up to `max_workers` producer threads
-  (`producer-1`, ...), each with a dedicated job channel. Work items carry `StudyTask { request, revision, bars }`;
+- **Agents and structured handoffs:** a reviewer thread (`reviewer-1`) and `max_workers` producer threads
+  (`producer-1`, ...), each with a dedicated job channel; idle workers wait on their channel and exit when the run
+  finishes, so a retry after a timeout always has an idle worker to run on when one is configured. Work items carry
+  `StudyTask { request, revision, bars }`;
   producer outcomes carry the item index, attempt, agent id, plot series, start offset and duration. Results are
   sorted by item id, findings by item id, errors by item id; logs keep execution order.
 - **Review:** the reviewer is never the producer. For every sampled item (every item when `reviewer_sample <= 1`;

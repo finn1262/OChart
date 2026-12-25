@@ -961,7 +961,9 @@ fn orchestrate(
     let swarm_start = Instant::now();
     let timeout = Duration::from_millis(config.task_timeout_ms);
     let max_attempts = config.max_retries.saturating_add(1);
-    let worker_count = config.max_workers.min(admitted_count).max(1);
+    // Always spawn the configured concurrency limit: items admitted later or retried after a
+    // timeout may need an idle worker even when fewer items were admitted than workers.
+    let worker_count = config.max_workers.max(1);
 
     let (job_senders, job_receivers): (
         Vec<mpsc::Sender<WorkerAssignment>>,

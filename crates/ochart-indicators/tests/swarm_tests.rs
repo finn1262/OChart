@@ -285,7 +285,7 @@ fn worker_failures_retry_then_fall_back_to_single_worker() {
     );
 }
 
-/// Gate that blocks one deliberately slow attempt until the retry attempt has completed.
+/// Gate that blocks the deliberately slow attempt until the retry attempt starts.
 struct RetryGate {
     released: Mutex<bool>,
     condvar: Condvar,
@@ -299,27 +299,42 @@ impl RetryGate {
         }
     }
 
-    /// Waits until [`Self::release`] is called; the safety timeout only unblocks a failed test.
+    /// Waits until [`Self::release`] is called, re-checking the predicate after every wakeup
+    /// (`wait_timeout` may return spuriously). The safety timeout only unblocks a failed test.
     fn wait(&self, safety: Duration) -> bool {
-        let guard = self.released.lock().expect("gate lock");
-        if *guard {
-            return true;
+        let deadline = Instant::now() + safety;
+        let mut released = self.released.lock().expect("gate lock");
+        while !*released {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (guard, _) = self
+                .condvar
+                .wait_timeout(released, deadline - now)
+                .expect("gate wait");
+            released = guard;
         }
-        let (guard, _) = self.condvar.wait_timeout(guard, safety).expect("gate wait");
-        *guard
+        true
     }
 
     fn release(&self) {
-        let mut guard = self.released.lock().expect("gate lock");
-        *guard = true;
+        let mut released = self.released.lock().expect("gate lock");
+        *released = true;
         self.condvar.notify_all();
+    }
+
+    fn is_released(&self) -> bool {
+        *self.released.lock().expect("gate lock")
     }
 }
 
-/// Producer-1's first attempt blocks on a condition variable until producer-2 has computed the
-/// retry attempt and releases it. This removes the sleep-vs-deadline race under parallel load:
-/// the slow attempt never burns CPU, the timeout is enforced by the orchestrator deadline with
-/// generous headroom, and the retry attempt is not racing a short wall-clock timeout.
+/// Deterministic timeout executor for a single-item run with `max_workers = 2`:
+/// producer-1 takes the only item and blocks in its first attempt on the condition variable;
+/// producer-2 stays idle. When the orchestrator deadline expires it logs the timeout and must
+/// dispatch the retry (attempt 2) to the idle producer-2 by construction. The retry releases the
+/// gate at entry, before computing, so the blocked attempt never depends on the retry finishing
+/// inside the deadline, on the size of the study, or on fallback.
 struct GatedSlowExecutor {
     inner: StudyExecutor,
     gate: Arc<RetryGate>,
@@ -332,20 +347,13 @@ impl SwarmExecutor for GatedSlowExecutor {
         agent_id: &str,
         attempt: u32,
     ) -> Result<Vec<PlotSeries>, String> {
-        if agent_id == "producer-1" && attempt == 1 {
-            let released = self.gate.wait(Duration::from_secs(10));
-            if !released {
-                return Err("retry gate safety timeout".to_owned());
-            }
-            return self.inner.produce(item, agent_id, attempt);
-        }
-        let result = self.inner.produce(item, agent_id, attempt);
         if agent_id == "producer-2" && attempt >= 2 {
-            // The retry has been computed; release the blocked slow attempt so the worker
-            // finishes and its late result is ignored by the orchestrator.
             self.gate.release();
         }
-        result
+        if agent_id == "producer-1" && attempt == 1 && !self.gate.wait(Duration::from_secs(10)) {
+            return Err("retry gate safety timeout".to_owned());
+        }
+        self.inner.produce(item, agent_id, attempt)
     }
 
     fn review(&self, item: &WorkItem, plots: &[PlotSeries]) -> Result<(), String> {
@@ -355,7 +363,7 @@ impl SwarmExecutor for GatedSlowExecutor {
 
 #[test]
 fn timed_out_attempt_is_retried_on_another_worker() {
-    const TIMEOUT_MS: u64 = 300;
+    const TIMEOUT_MS: u64 = 1_000;
     let swarm = test_swarm(
         SwarmConfig::default()
             .with_max_workers(2)
@@ -367,68 +375,59 @@ fn timed_out_attempt_is_retried_on_another_worker() {
         inner: StudyExecutor::new().expect("executor"),
         gate: Arc::clone(&gate),
     };
-    let shared = bars(80, 41);
-    let items = vec![
-        item(0, request("rsi", &[]), &shared, 2),
-        item(1, request("sma", &[]), &shared, 2),
-    ];
+    // A single tiny study: only producer-1 takes it, so producer-2 is guaranteed idle when the
+    // first attempt times out and the retry always runs as producer-2 attempt 2.
+    let shared = bars(60, 41);
+    let items = vec![item(0, request("sma", &[("period", 5)]), &shared, 2)];
     let report = swarm.run_with_executor(items, &executor);
     assert!(
-        *gate.released.lock().expect("gate lock"),
+        gate.is_released(),
         "retry attempt must have released the blocked slow attempt"
     );
-    assert_eq!(report.results().len(), 2);
+    assert_eq!(report.results().len(), 1);
     assert!(!report.fallback_to_single());
     assert!(report.errors().is_empty());
-    // Item 0 timed out on producer-1 and succeeded on its retry on producer-2; item 1 succeeded
-    // on producer-2 on the first attempt.
-    let slow_item = report
-        .results()
-        .iter()
-        .find(|result| result.item_id() == 0)
-        .expect("item 0 result");
-    assert_eq!(slow_item.attempts(), 2);
-    assert_eq!(slow_item.producer_agent(), "producer-2");
-    let fast_item = report
-        .results()
-        .iter()
-        .find(|result| result.item_id() == 1)
-        .expect("item 1 result");
-    assert_eq!(fast_item.attempts(), 1);
-    assert_eq!(fast_item.producer_agent(), "producer-2");
+    assert!(report.skipped_items().is_empty());
+    let result = &report.results()[0];
+    assert_eq!(result.item_id(), 0);
+    assert_eq!(result.attempts(), 2);
+    assert_eq!(result.producer_agent(), "producer-2");
     assert!(
         report
             .review_findings()
             .iter()
             .all(|finding| finding.approved())
     );
-    let timeout_logs: Vec<_> = report
+    assert_eq!(report.review_findings().len(), 1);
+
+    let producer_logs: Vec<_> = report
         .logs()
         .iter()
+        .filter(|log| log.role() == AgentRole::Producer)
+        .collect();
+    // Exactly two producer log entries: the timeout of attempt 1 and the successful retry
+    // (attempt 2). The late result of the blocked producer-1 attempt is ignored.
+    assert_eq!(producer_logs.len(), 2, "producer logs: {producer_logs:?}");
+    let timeout_logs: Vec<_> = producer_logs
+        .iter()
         .filter(|log| log.outcome() == "timeout")
+        .copied()
         .collect();
     assert_eq!(timeout_logs.len(), 1, "expected exactly one timeout log");
     assert_eq!(timeout_logs[0].agent_id(), "producer-1");
     assert_eq!(timeout_logs[0].attempts(), 1);
     assert_eq!(timeout_logs[0].duration_ms(), TIMEOUT_MS);
-    let retry_log = report
-        .logs()
+    let ok_logs: Vec<_> = producer_logs
         .iter()
-        .find(|log| {
-            log.agent_id() == "producer-2"
-                && log.role() == AgentRole::Producer
-                && log.attempts() == 2
-                && log.outcome() == "ok"
-        })
-        .expect("retry attempt log");
-    assert_eq!(retry_log.cost_units(), 1);
-    // Producer logs: item 1 ok, item 0 timeout, item 0 retry ok. The late slow attempt is ignored.
-    let producer_ok = report
-        .logs()
-        .iter()
-        .filter(|log| log.role() == AgentRole::Producer && log.outcome() == "ok")
-        .count();
-    assert_eq!(producer_ok, 2);
+        .filter(|log| log.outcome() == "ok")
+        .copied()
+        .collect();
+    assert_eq!(ok_logs.len(), 1, "expected exactly one ok producer log");
+    assert_eq!(ok_logs[0].agent_id(), "producer-2");
+    assert_eq!(ok_logs[0].attempts(), 2);
+    assert_eq!(ok_logs[0].cost_units(), 1);
+    // One timeout attempt + one retry attempt + one review = 3 work units.
+    assert_eq!(report.total_cost_units(), 3);
 }
 
 #[test]
