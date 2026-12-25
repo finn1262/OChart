@@ -13,7 +13,10 @@ All notable changes to OChart are documented in this file. The format follows Ke
 - GitHub workflow files: CI running `cargo xtask check` and `cargo xtask build` on Windows, issue templates, pull request template and CODEOWNERS.
 - Public project documentation: README, CONTRIBUTING, SECURITY and CHANGELOG.
 - Keyless-first public data source policy: ADR 0004 and `docs/data-sources.md` catalogue (snapshot 2026-12-25); M4 wave-1 keyless crypto adapters are tracked in issue #9 with fast-follows in #10-#12. Docs/comments only; no runtime change. `fixtures/README.md` now records the synthetic-fixture rule.
+- M0 spike A Direct3D 11 renderer (issue #3): `ochart spike-a` opens a native Win32 window with a Direct3D 11 flip-model swap chain and our own HLSL pipeline drawing 100,000 instanced candlesticks, grid and DirectWrite axis labels, with mouse-wheel zoom anchored at the cursor, drag pan, resize and Esc/close exit. Adds `ochart-platform-windows` window/input wrapper, `ochart-text-directwrite` label rasterizer and `ochart-gfx-d3d11` renderer (runtime HLSL compile via `d3dcompiler_47.dll`, device-lost rebuild). Adds `--benchmark` timings, `--simulate-device-loss-at`, ADR 0002 and 13 tests (54 total: 53 unit + 1 doctest). Uses `windows` 0.101.0 with `std` only to stay inside the D8 license allowlist.
 
 ### Changed
+
+- Crate boundary source scan now matches platform API tokens at identifier boundaries, so the approved internal `ochart_platform_windows::` path is not flagged as raw `windows::` use.
 
 - Public README and `.gitignore` updated for the approved native Windows/Rust plan (v2.0).

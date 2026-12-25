@@ -9,3 +9,17 @@ publish = false
 
 [lints]
 workspace = true
+
+[dependencies]
+# Default features include windows-core proc-macro helpers we do not use; keeping std only
+# avoids pulling syn 2 / unicode-ident (Unicode-3.0, outside the D8 license allowlist).
+windows = { version = "0.101.0", default-features = false, features = [
+  "std",
+  "Win32_Foundation",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_Direct3D_Fxc",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_Graphics_Hlsl",
+] }
