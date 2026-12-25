@@ -254,13 +254,13 @@ impl Chart {
         Self::with_panes(area, theme, Vec::new())
     }
 
-    /// Resizes the chart area and returns `&mut Self` for chaining.
+    /// Returns the chart with a new area (builder style, chainable).
     pub fn with_area(mut self, area: Rect) -> Self {
         self.area = area;
         self
     }
 
-    /// Replaces the theme and returns `&mut Self` for chaining.
+    /// Returns the chart with a replaced theme (builder style, chainable).
     pub fn with_theme(mut self, theme: ChartTheme) -> Self {
         self.theme = theme;
         self
@@ -1360,7 +1360,9 @@ mod tests {
     use crate::drawing::{fibonacci_prices, handle_positions};
     use crate::model::{PlotKind, SeriesKind, StudyPlot};
     use crate::scale::{PriceScale, TimeScale};
+    use crate::ticks::time_ticks;
     use ochart_core::ClosedBar;
+    use ochart_render::DisplayItem;
 
     fn bar(time: i64, open: f64, high: f64, low: f64, close: f64, volume: f64) -> ClosedBar {
         ClosedBar::new(time, open, high, low, close, volume).expect("valid bar")
@@ -1491,6 +1493,17 @@ mod tests {
         assert!((a.sub_plots[0].rect.h - a.bounds.h * 0.35).abs() < 0.01);
         let scale = &a.sub_plots[0].scale;
         assert!(scale.min < 40.0 && scale.max > 79.0);
+        // Hiding every plot of the own-pane study releases its sub-pane and gives the height back.
+        for plot in &mut chart.panes[0].studies {
+            plot.visible = false;
+        }
+        let collapsed = chart.layout();
+        assert!(collapsed.plots[0].sub_plots.is_empty());
+        assert!((collapsed.plots[0].main_plot.h - collapsed.plots[0].bounds.h).abs() < 0.01);
+        for plot in &mut chart.panes[0].studies {
+            plot.visible = true;
+        }
+        assert_eq!(chart.layout().plots[0].sub_plots.len(), 1);
         // Time scales are synchronized across panes.
         assert_eq!(chart.panes[0].time_scale, chart.panes[1].time_scale);
         // Splitter hit detection.
@@ -2170,6 +2183,68 @@ mod tests {
         assert_eq!(stats.duration_ms, 10 * 60_000);
         let handles = handle_positions(chart.drawing(measure).expect("measure"), &tf);
         assert_eq!(handles.len(), 2);
+    }
+
+    #[test]
+    fn shared_time_axis_uses_upper_pane_when_bottom_pane_is_empty() {
+        let mut chart = Chart::empty(Rect::new(0.0, 0.0, 640.0, 420.0), ChartTheme::dark());
+        let mut upper = PaneModel::new(PaneId(1), "UPPER", series(80));
+        upper.time_scale = TimeScale::with_bar_width(6.0);
+        chart.add_pane(upper);
+        chart.panes[0].time_scale = TimeScale::with_bar_width(6.0);
+        let lower = PaneModel::new(
+            PaneId(2),
+            "EMPTY",
+            SeriesData::new("EMPTY", SeriesKind::Candles, Vec::new()),
+        );
+        chart.add_pane(lower);
+        assert!(chart.panes[1].series.is_empty());
+        let layout = chart.layout();
+        let upper_plot = layout.plots[0].main_plot;
+        let expected_ticks = time_ticks(
+            &chart.panes[0].time_scale,
+            &chart.panes[0].series,
+            upper_plot.x,
+            upper_plot.w,
+            chart.resolved_timezone(),
+            12,
+        );
+        assert!(!expected_ticks.is_empty());
+        let expected_labels: Vec<String> = expected_ticks
+            .iter()
+            .map(|tick| tick.label.clone())
+            .collect();
+        let list = chart.build_display_list();
+        let axis_bottom = layout.time_axis.bottom();
+        let axis_top = layout.time_axis.y;
+        let axis_labels: Vec<String> = list
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Text { text, y, .. } if *y >= axis_top && *y < axis_bottom => {
+                    Some(text.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            axis_labels
+                .iter()
+                .any(|label| expected_labels.contains(label)),
+            "shared time axis labels {axis_labels:?} should include upper-pane ticks {expected_labels:?}"
+        );
+        // Tick marks exist on the shared time axis even though the bottom pane has no bars.
+        let tick_marks = list
+            .items
+            .iter()
+            .filter(|item| match item {
+                DisplayItem::Line { from, to, .. } => {
+                    from.y >= axis_top && to.y <= axis_top + 6.0 && from.x == to.x
+                }
+                _ => false,
+            })
+            .count();
+        assert!(tick_marks >= 2, "expected tick marks, found {tick_marks}");
     }
 
     #[test]

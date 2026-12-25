@@ -1365,4 +1365,57 @@ mod tests {
         assert!(PosixTz::parse("EST").is_none());
         assert!(PosixTz::parse("EST5EDT,M3.2.0").is_none());
     }
+
+    #[test]
+    fn tzif_version_1_32_bit_blocks_are_parsed() {
+        // Minimal version-1 TZif: type 0 = EST (-5h, standard), type 1 = EDT (-4h, DST), two
+        // 32-bit transitions (spring forward, fall back) and no footer.
+        let spring = utc_ms(2026, 3, 8, 7, 0, 0).div_euclid(1000);
+        let fall = utc_ms(2026, 11, 1, 6, 0, 0).div_euclid(1000);
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"TZif");
+        bytes.push(0);
+        bytes.extend_from_slice(&[0u8; 15]);
+        for value in [0u32, 0, 0, 2, 2, 8] {
+            bytes.extend_from_slice(&value.to_be_bytes());
+        }
+        for transition in [spring, fall] {
+            bytes.extend_from_slice(&(transition as i32).to_be_bytes());
+        }
+        bytes.extend_from_slice(&[1u8, 0u8]);
+        bytes.extend_from_slice(&(-18_000i32).to_be_bytes());
+        bytes.push(0);
+        bytes.push(0);
+        bytes.extend_from_slice(&(-14_400i32).to_be_bytes());
+        bytes.push(1);
+        bytes.push(4);
+        bytes.extend_from_slice(b"EST\0EDT\0");
+
+        let zone = TimeZone::from_tzif(&bytes).expect("v1 TZif parses");
+        assert!(zone.posix.is_none());
+        assert_eq!(zone.transitions.len(), 2);
+        let spring_ms = spring * 1000;
+        let fall_ms = fall * 1000;
+        // First transition is into a DST type: before it the first non-DST type (EST) applies.
+        assert_eq!(zone.offset_at(0), -18_000);
+        assert_eq!(zone.offset_at(spring_ms - 1000), -18_000);
+        assert_eq!(zone.abbreviation_at(spring_ms - 1000), "EST");
+        assert_eq!(zone.offset_at(spring_ms), -14_400);
+        assert_eq!(zone.abbreviation_at(spring_ms), "EDT");
+        assert_eq!(zone.local_parts(spring_ms).hour, 3);
+        assert_eq!(zone.offset_at(fall_ms - 1000), -14_400);
+        assert_eq!(zone.offset_at(fall_ms), -18_000);
+        assert_eq!(zone.abbreviation_at(fall_ms), "EST");
+        // Without a POSIX footer the last type stays in effect after the final transition.
+        assert_eq!(zone.offset_at(utc_ms(2400, 7, 1, 12, 0, 0)), -18_000);
+        assert_eq!(
+            zone.format(spring_ms, "%Y-%m-%d %H:%M %Z"),
+            "2026-03-08 03:00 EDT"
+        );
+        // Truncated v1 data is rejected without panicking.
+        assert_eq!(
+            TimeZone::from_tzif(&bytes[..bytes.len() - 1]),
+            Err(TimeZoneError::InvalidLayout)
+        );
+    }
 }

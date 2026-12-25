@@ -153,12 +153,33 @@ impl PriceScale {
         self.log = log;
     }
 
-    /// Effective finite bounds with `max > min`. Degenerate stored bounds are widened.
+    /// Effective finite bounds with `max > min`.
+    ///
+    /// Each bound is clamped to `-1e300..=1e300` so widening arithmetic cannot overflow to
+    /// infinity; a non-finite bound falls back to a unit-wide range around the finite one, and
+    /// degenerate bounds (including `f64::MAX` or repeated values) are widened around their
+    /// centre. Both returned values are always finite with `max > min`.
     pub fn sanitized(&self) -> (f64, f64) {
+        const LIMIT: f64 = 1.0e300;
+        let clamp = |value: f64| value.clamp(-LIMIT, LIMIT);
         let (mut lo, mut hi) = match (self.min.is_finite(), self.max.is_finite()) {
-            (true, true) => (self.min, self.max),
-            (true, false) => (self.min, self.min + 1.0),
-            (false, true) => (self.max - 1.0, self.max),
+            (true, true) => (clamp(self.min), clamp(self.max)),
+            (true, false) => {
+                let low = clamp(self.min);
+                if low < LIMIT {
+                    (low, low + 1.0)
+                } else {
+                    (low, low)
+                }
+            }
+            (false, true) => {
+                let high = clamp(self.max);
+                if high > -LIMIT {
+                    (high - 1.0, high)
+                } else {
+                    (high, high)
+                }
+            }
             (false, false) => (0.0, 1.0),
         };
         if hi <= lo {
@@ -166,7 +187,7 @@ impl PriceScale {
             let half = if self.log && center > 0.0 {
                 center * 0.1
             } else {
-                center.abs().max(1.0) * 0.5
+                (center.abs().max(1.0) * 0.5).min(LIMIT)
             };
             lo = center - half;
             hi = center + half;
@@ -174,7 +195,11 @@ impl PriceScale {
                 lo = hi * 0.5;
             }
         }
-        (lo, hi)
+        if lo.is_finite() && hi.is_finite() && hi > lo {
+            (lo, hi)
+        } else {
+            (0.0, 1.0)
+        }
     }
 
     /// True when the logarithmic mapping is actually in effect (flag set and bounds positive).
@@ -745,6 +770,30 @@ mod tests {
         };
         assert!(log_zero.price_to_y(1.0, 0.0, 50.0).is_finite());
         assert!(log_zero.y_to_price(10.0, 0.0, 50.0).is_finite());
+        // Extreme mixed finite/non-finite bounds stay finite and ordered.
+        for (min, max, log) in [
+            (f64::MAX, f64::NAN, false),
+            (f64::NAN, f64::NEG_INFINITY, false),
+            (f64::NAN, f64::MAX, false),
+            (f64::MIN, f64::INFINITY, false),
+            (f64::MAX, f64::MAX, false),
+            (f64::MAX, f64::NAN, true),
+            (f64::NEG_INFINITY, f64::INFINITY, false),
+        ] {
+            let extreme = PriceScale {
+                auto: false,
+                min,
+                max,
+                log,
+                padding: 0.08,
+            };
+            let (lo, hi) = extreme.sanitized();
+            assert!(lo.is_finite() && hi.is_finite() && hi > lo, "{lo} {hi}");
+            assert!(extreme.price_to_y(1.0, 0.0, 100.0).is_finite());
+            assert!(extreme.y_to_price(50.0, 0.0, 100.0).is_finite());
+            assert!(extreme.y_to_price(f32::MAX, 0.0, 100.0).is_finite());
+            assert!(extreme.y_to_price(f32::MIN, 0.0, 100.0).is_finite());
+        }
     }
 
     #[test]

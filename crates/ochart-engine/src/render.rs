@@ -83,19 +83,28 @@ pub(crate) fn build_display_list(chart: &Chart) -> DisplayList {
         pane_ticks.push(ticks);
     }
 
-    render_time_axis(&mut list, &layout, &pane_ticks, theme, &axis_style);
+    // The shared time axis uses the bottom-most pane that actually has bars, so an empty bottom
+    // pane does not blank the axis while upper panes show data.
+    let axis_ticks: Vec<TimeTick> = pane_ticks
+        .iter()
+        .rev()
+        .find(|ticks| !ticks.is_empty())
+        .cloned()
+        .unwrap_or_default();
+    render_time_axis(&mut list, &layout, &axis_ticks, theme, &axis_style);
 
-    // Drawings and tool previews belong to the primary pane's main plot.
+    // Drawings and the tool preview belong to the primary pane's main plot. The pending preview
+    // is painted on top of existing drawings and handles.
     if let (Some(pane), Some(pane_layout)) = (chart.panes.first(), layout.plots.first()) {
         let scale = pane_scales
             .first()
             .cloned()
             .unwrap_or_else(|| effective_price_scale(pane, pane_layout.main_plot));
         let tf = PlotTransform::new(pane_layout.main_plot, pane.time_scale, scale, &pane.series);
+        render_drawings(&mut list, chart, &tf, theme);
         if let Some(pending) = &chart.pending {
             render_pending(&mut list, pending, &tf, pane, theme);
         }
-        render_drawings(&mut list, chart, &tf, theme);
     }
 
     if let Some(crosshair) = &chart.crosshair
@@ -559,7 +568,7 @@ fn render_sub_plot(
 fn render_time_axis(
     list: &mut DisplayList,
     layout: &ChartLayout,
-    pane_ticks: &[Vec<TimeTick>],
+    ticks: &[TimeTick],
     theme: &ChartTheme,
     axis_style: &TextStyle,
 ) {
@@ -581,9 +590,6 @@ fn render_time_axis(
         theme.axis_line,
         theme.grid_width,
     );
-    let Some(ticks) = pane_ticks.last() else {
-        return;
-    };
     for tick in ticks {
         if !tick.x.is_finite() || tick.x < axis.x || tick.x > axis.right() {
             continue;

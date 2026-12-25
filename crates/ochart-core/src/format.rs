@@ -69,7 +69,8 @@ pub fn format_price(value: f64, decimals: u32) -> String {
 /// | `>= 0.001`      | 7        |
 /// | smaller / zero  | 8        |
 ///
-/// Non-finite bounds or a non-positive range fall back to 2 decimals.
+/// Non-finite bounds fall back to 2 decimals. The range is taken as `high - low`, so reversed
+/// bounds are ordered automatically; a zero range also falls back to 2 decimals.
 pub fn decimals_for_range(low: f64, high: f64) -> u32 {
     if !low.is_finite() || !high.is_finite() {
         return 2;

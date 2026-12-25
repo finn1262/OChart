@@ -368,7 +368,8 @@ impl PlotTransform {
     /// Fractional bar index for a UTC time, extrapolating beyond the data.
     pub fn time_to_index(&self, time: i64) -> f32 {
         let base = self.total_bars as f64 - 1.0;
-        let relative = (time - self.reference_time) as f64 / self.bar_step_ms.max(1) as f64;
+        let delta = (i128::from(time) - i128::from(self.reference_time)) as f64;
+        let relative = delta / self.bar_step_ms.max(1) as f64;
         let index = base + relative;
         if index.is_finite() {
             index.clamp(-1.0e9, 1.0e9) as f32
@@ -912,6 +913,19 @@ mod tests {
         assert_eq!(after, 25 * 60_000);
         let before_time = tf.index_to_time(-5.0);
         assert_eq!(before_time, -5 * 60_000);
+        // Extreme anchor times beyond the i64 range of the reference difference stay finite.
+        assert_eq!(tf.time_to_index(i64::MIN), -1.0e9);
+        assert_eq!(tf.time_to_index(i64::MAX), 1.0e9);
+        assert!(tf.time_to_x(i64::MIN).is_finite());
+        assert!(tf.time_to_x(i64::MAX).is_finite());
+        assert!(
+            tf.anchor_to_point(&DataAnchor::new(i64::MIN, 100.0))
+                .is_finite()
+        );
+        assert!(
+            tf.anchor_to_point(&DataAnchor::new(i64::MAX, 100.0))
+                .is_finite()
+        );
         // Degenerate inputs stay finite.
         assert_eq!(tf.x_to_time(f32::NAN), tf.reference_time);
         assert!(

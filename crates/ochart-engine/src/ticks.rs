@@ -1,7 +1,7 @@
 //! Axis tick generation: nice price ticks (linear and logarithmic) and calendar-aware time
 //! ticks in the display timezone.
 
-use ochart_core::civil::{DateTime, TimeZone, Weekday};
+use ochart_core::civil::{DateTime, TimeZone, Weekday, days_from_civil};
 use ochart_core::format::{decimals_for_step, format_price};
 
 use crate::model::SeriesData;
@@ -257,12 +257,56 @@ impl TimeGranularity {
             Self::Week => at_midnight && parts.weekday == Weekday::Monday,
             Self::Month(n) => {
                 let n = n.max(1);
-                at_midnight && parts.day == 1 && (parts.month - 1).is_multiple_of(n)
+                let month = parts.month.clamp(1, 12);
+                at_midnight && parts.day == 1 && (month - 1).is_multiple_of(n)
             }
             Self::Year(n) => {
                 let n = i64::from(n.max(1));
                 at_midnight && parts.month == 1 && parts.day == 1 && parts.year.rem_euclid(n) == 0
             }
+        }
+    }
+
+    /// Ordinal of the calendar/clock bucket that `parts` falls in under this granularity.
+    ///
+    /// Two local wall-clock readings belong to different buckets when a boundary of this
+    /// granularity falls between them, whether or not either reading sits exactly on the
+    /// boundary. [`time_ticks`] compares the bucket of consecutive bars so ticks are placed on
+    /// the first bar that enters a new bucket; this works for any display timezone offset
+    /// (including half-hour offsets and DST shifts) and for bars whose open times are not
+    /// aligned to local boundaries (for example daily 00:00 UTC bars viewed in New York).
+    pub fn bucket_index(self, parts: &DateTime) -> i64 {
+        let month = i64::from(parts.month.clamp(1, 12));
+        let day = i64::from(parts.day.clamp(1, 31));
+        let year = parts.year.clamp(-100_000, 100_000);
+        let days = days_from_civil(year, month as u32, day as u32);
+        let second_of_day = i64::from(parts.hour.min(23)) * 3_600
+            + i64::from(parts.minute.min(59)) * 60
+            + i64::from(parts.second.min(59));
+        match self {
+            Self::Second(n) => {
+                let n = i64::from(n.max(1));
+                let millis = days
+                    .saturating_mul(86_400_000)
+                    .saturating_add(second_of_day * 1_000)
+                    .saturating_add(i64::from(parts.millisecond.min(999)));
+                millis.div_euclid(n * 1_000)
+            }
+            Self::Minute(n) => {
+                let n = i64::from(n.max(1));
+                (days.saturating_mul(1_440) + second_of_day / 60).div_euclid(n)
+            }
+            Self::Hour(n) => {
+                let n = i64::from(n.max(1));
+                (days.saturating_mul(24) + second_of_day / 3_600).div_euclid(n)
+            }
+            Self::Day => days,
+            Self::Week => (days + 3).div_euclid(7),
+            Self::Month(n) => {
+                let n = i64::from(n.max(1));
+                (parts.year.saturating_mul(12) + month - 1).div_euclid(n)
+            }
+            Self::Year(n) => parts.year.div_euclid(i64::from(n.max(1))),
         }
     }
 
@@ -328,10 +372,16 @@ fn choose_granularity(bar_step_ms: i64, bar_width: f32) -> TimeGranularity {
 
 /// Generates time-axis ticks for the visible range of `series`.
 ///
-/// Ticks are placed on the bars whose local wall-clock time (in `tz`) falls on a calendar
-/// boundary: seconds/minutes/hours for intraday zoom, local days/weeks/months/years for wider
-/// views. The granularity is chosen from the bar spacing so labels are at least about 48 px
-/// apart. Display timezones are view-only: bar times stay UTC epoch milliseconds.
+/// A tick is placed on the first visible bar whose local wall-clock time (in `tz`) enters a new
+/// bucket of the chosen granularity, compared with the previous bar (or one bar interval earlier
+/// for the first slot). Ticks therefore do not require a bar to open exactly on a local
+/// boundary: seconds/minutes/hours are used for intraday zoom and local days, weeks, months or
+/// years for wider views, with workdays or 00:00 UTC bars labeled correctly in any display
+/// timezone (including half-hour offsets and DST changes). The granularity is chosen from the bar
+/// spacing so labels are at least about 48 px apart. Sub-day ticks that follow a data gap to a
+/// different local calendar day are prefixed with `%b %d` (for example `Mar 10 09:30`) so
+/// session-gapped intraday data keeps its dates. Display timezones are view-only: bar times stay
+/// UTC epoch milliseconds.
 #[allow(clippy::too_many_arguments)]
 pub fn time_ticks(
     time: &TimeScale,
@@ -357,28 +407,54 @@ pub fn time_ticks(
     let granularity = choose_granularity(step_ms, time.safe_bar_width());
     let max_ticks = max_ticks.clamp(2, 64);
     let plot_right = plot_left + plot_width;
-    let mut ticks = Vec::new();
+    let mut ticks: Vec<TimeTick> = Vec::new();
     let mut last_x = f32::NEG_INFINITY;
     for index in first..=last {
         let Some(bar) = series.sample_at(index) else {
             continue;
         };
+        let previous_time = series
+            .sample_at(index.wrapping_sub(1))
+            .map(|previous| previous.time)
+            .unwrap_or_else(|| bar.time.saturating_sub(step_ms));
         let parts = tz.local_parts(bar.time);
-        if !granularity.is_boundary(&parts) {
+        let previous_parts = tz.local_parts(previous_time);
+        if granularity.bucket_index(&parts) == granularity.bucket_index(&previous_parts) {
             continue;
         }
         let x = time.index_to_x(index as f32, plot_left, plot_width, total);
         if !x.is_finite() || x < plot_left - 0.5 || x > plot_right + 0.5 {
             continue;
         }
-        if x - last_x < MIN_TIME_TICK_SPACING_PX * 0.75 {
-            continue;
+        let mut label = granularity.label(&parts, span_ms);
+        let crossed_day = previous_parts.year != parts.year
+            || previous_parts.month != parts.month
+            || previous_parts.day != parts.day;
+        let gap_since_previous = index > 0 && bar.time.saturating_sub(previous_time) > step_ms;
+        let session_start = granularity.is_sub_day() && crossed_day && gap_since_previous;
+        if session_start {
+            label = format!("{} {label}", parts.format("%b %d"));
+        }
+        let minimum_spacing = MIN_TIME_TICK_SPACING_PX * 0.75;
+        if x - last_x < minimum_spacing {
+            // A dated session-start tick right after the previous session's last tick is more
+            // useful than that last tick; otherwise keep the earlier tick to avoid crowding.
+            let previous_tick_x = if ticks.len() >= 2 {
+                ticks[ticks.len() - 2].x
+            } else {
+                f32::NEG_INFINITY
+            };
+            if session_start && !ticks.is_empty() && x - previous_tick_x >= minimum_spacing {
+                ticks.pop();
+            } else {
+                continue;
+            }
         }
         ticks.push(TimeTick {
             index,
             time: bar.time,
             x,
-            label: granularity.label(&parts, span_ms),
+            label,
         });
         last_x = x;
         if ticks.len() >= max_ticks {
@@ -550,6 +626,60 @@ mod tests {
         assert!(TimeGranularity::Second(5).duration_hint_ms() == 5_000);
         assert!(TimeGranularity::Hour(4).is_sub_day());
         assert!(!TimeGranularity::Week.is_sub_day());
+        // Hand-built invalid dates must not underflow or panic.
+        let malformed = DateTime {
+            year: 2026,
+            month: 0,
+            day: 1,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            millisecond: 0,
+            weekday: Weekday::Sunday,
+        };
+        assert!(TimeGranularity::Month(1).is_boundary(&malformed));
+        for granularity in [
+            TimeGranularity::Second(5),
+            TimeGranularity::Minute(15),
+            TimeGranularity::Hour(6),
+            TimeGranularity::Day,
+            TimeGranularity::Week,
+            TimeGranularity::Month(2),
+            TimeGranularity::Year(3),
+        ] {
+            let _ = granularity.is_boundary(&malformed);
+            let _ = granularity.bucket_index(&malformed);
+        }
+        let valid_february = DateTime {
+            month: 2,
+            ..malformed
+        };
+        assert!(!TimeGranularity::Month(2).is_boundary(&valid_february));
+        assert!(TimeGranularity::Month(1).is_boundary(&valid_february));
+        // Bucket ordinals increase across boundaries and are stable inside a bucket.
+        let tz = TimeZone::utc();
+        let before =
+            tz.local_parts((days_from_civil(2026, 3, 8) * 86_400 + 23 * 3600 + 59 * 60) * 1000);
+        let after = tz.local_parts((days_from_civil(2026, 3, 9) * 86_400) * 1000);
+        assert_ne!(
+            TimeGranularity::Day.bucket_index(&before),
+            TimeGranularity::Day.bucket_index(&after)
+        );
+        assert_eq!(
+            TimeGranularity::Day.bucket_index(&before) + 1,
+            TimeGranularity::Day.bucket_index(&after)
+        );
+        let february_end =
+            tz.local_parts((days_from_civil(2026, 2, 28) * 86_400 + 23 * 3600 + 59 * 60) * 1000);
+        let march_start = tz.local_parts((days_from_civil(2026, 3, 1) * 86_400) * 1000);
+        assert_eq!(
+            TimeGranularity::Month(1).bucket_index(&march_start),
+            TimeGranularity::Month(1).bucket_index(&february_end) + 1
+        );
+        assert_eq!(
+            TimeGranularity::Year(1).bucket_index(&march_start),
+            TimeGranularity::Year(1).bucket_index(&february_end)
+        );
     }
 
     #[test]
@@ -635,6 +765,95 @@ mod tests {
         );
         assert_eq!(granularity_name(choose_granularity(3_600_000, 2.0)), "Day");
         assert_eq!(granularity_name(choose_granularity(0, 100.0)), "Second(1)");
+    }
+
+    #[test]
+    fn daily_utc_bars_get_ticks_in_new_york_timezone() {
+        // 21 daily bars opening at 00:00 UTC starting Monday 2026-03-02 (local 19:00 previous day).
+        let start_day = days_from_civil(2026, 3, 2);
+        let bars: Vec<ClosedBar> = (0..21)
+            .map(|index| bar((start_day + index) * 86_400_000))
+            .collect();
+        let series = SeriesData::new("D1", SeriesKind::Line, bars);
+        let tz = TimeZone::bundled("America/New_York").expect("NY");
+        let mut scale = TimeScale::with_bar_width(8.0);
+        scale.right_offset = 0.0;
+        // gap = 6 days -> Week granularity: ticks on the first bar whose local open is Monday.
+        let ticks = time_ticks(&scale, &series, 0.0, 168.0, tz, 16);
+        let indices: Vec<usize> = ticks.iter().map(|tick| tick.index).collect();
+        let labels: Vec<&str> = ticks.iter().map(|tick| tick.label.as_str()).collect();
+        assert_eq!(indices, vec![1, 8, 15]);
+        assert_eq!(labels, vec!["Mar 02", "Mar 09", "Mar 16"]);
+        // Zoomed in (48 px bars -> gap of 1 day) Day granularity ticks every daily bar with the
+        // local calendar date (UTC midnight is 19:00/20:00 the previous day in New York).
+        let mut day_scale = TimeScale::with_bar_width(48.0);
+        day_scale.right_offset = 0.0;
+        let ticks = time_ticks(&day_scale, &series, 0.0, 528.0, tz, 32);
+        let labels: Vec<&str> = ticks.iter().map(|tick| tick.label.as_str()).collect();
+        assert_eq!(labels.len(), 11);
+        assert_eq!(labels[0], "Mar 11");
+        assert_eq!(labels[10], "Mar 21");
+        assert!(
+            ticks
+                .windows(2)
+                .all(|pair| pair[1].index == pair[0].index + 1)
+        );
+    }
+
+    #[test]
+    fn hourly_bars_in_tokyo_and_kolkata_use_local_tick_labels() {
+        let start_hour = days_from_civil(2026, 3, 2) * 24;
+        let bars: Vec<ClosedBar> = (0..30)
+            .map(|index| bar((start_hour + index) * 3_600_000))
+            .collect();
+        let series = SeriesData::new("H1", SeriesKind::Line, bars);
+        let mut scale = TimeScale::with_bar_width(8.0);
+        scale.right_offset = 0.0;
+        // Tokyo (+09:00): local bars run 09:00..; Hour(6) buckets change at 12:00/18:00/00:00/06:00.
+        let tokyo = TimeZone::bundled("Asia/Tokyo").expect("Tokyo");
+        let ticks = time_ticks(&scale, &series, 0.0, 240.0, tokyo, 16);
+        let labels: Vec<&str> = ticks.iter().map(|tick| tick.label.as_str()).collect();
+        let indices: Vec<usize> = ticks.iter().map(|tick| tick.index).collect();
+        assert_eq!(labels, vec!["12:00", "18:00", "00:00", "06:00", "12:00"]);
+        assert_eq!(indices, vec![3, 9, 15, 21, 27]);
+
+        // Kolkata (+05:30): hourly bars open at :30 local and never hit a full local hour, yet
+        // Hour(6) ticks still appear on the bars that enter each new 6-hour bucket.
+        let kolkata = TimeZone::bundled("Asia/Kolkata").expect("Kolkata");
+        let short: Vec<ClosedBar> = (0..12)
+            .map(|index| bar((start_hour + index) * 3_600_000))
+            .collect();
+        let short_series = SeriesData::new("H1K", SeriesKind::Line, short);
+        let ticks = time_ticks(&scale, &short_series, 0.0, 96.0, kolkata, 8);
+        let labels: Vec<&str> = ticks.iter().map(|tick| tick.label.as_str()).collect();
+        let indices: Vec<usize> = ticks.iter().map(|tick| tick.index).collect();
+        assert_eq!(labels, vec!["06:30", "12:30"]);
+        assert_eq!(indices, vec![1, 7]);
+    }
+
+    #[test]
+    fn session_gapped_intraday_bars_prefix_the_date_on_new_days() {
+        let day1 = days_from_civil(2026, 3, 9);
+        let mut bars = Vec::new();
+        for day in [day1, day1 + 1] {
+            for minute in 0..31 {
+                bars.push(bar((day * 1_440 + 9 * 60 + 30 + minute) * 60_000));
+            }
+        }
+        let series = SeriesData::new("SESSION", SeriesKind::Line, bars);
+        let utc = TimeZone::utc();
+        let mut scale = TimeScale::with_bar_width(8.0);
+        scale.right_offset = 0.0;
+        let ticks = time_ticks(&scale, &series, 0.0, 496.0, utc, 16);
+        let labels: Vec<&str> = ticks.iter().map(|tick| tick.label.as_str()).collect();
+        let indices: Vec<usize> = ticks.iter().map(|tick| tick.index).collect();
+        // The second session's first tick carries its local date and replaces the adjacent
+        // 10:00 tick of the first session so labels never crowd each other.
+        assert_eq!(
+            labels,
+            vec!["09:30", "09:45", "Mar 10 09:30", "09:45", "10:00"]
+        );
+        assert_eq!(indices, vec![0, 15, 31, 46, 61]);
     }
 
     fn granularity_name(granularity: TimeGranularity) -> String {

@@ -380,11 +380,15 @@ impl PaneModel {
         before - self.studies.len()
     }
 
-    /// Distinct `study_id` values of own-pane plots in first-appearance order.
+    /// Distinct `study_id` values of visible own-pane plots in first-appearance order.
+    ///
+    /// Hidden plots do not reserve space: when every own-pane plot of a study is hidden, its
+    /// sub-pane is released and the remaining plots regain the height.
     pub fn own_pane_study_ids(&self) -> Vec<String> {
         let mut ids = Vec::new();
         for plot in &self.studies {
-            if plot.placement == PlotPlacement::OwnPane
+            if plot.visible
+                && plot.placement == PlotPlacement::OwnPane
                 && !ids
                     .iter()
                     .any(|existing: &String| existing == &plot.study_id)
@@ -499,6 +503,19 @@ mod tests {
         pane.studies[0].visible = false;
         assert_eq!(pane.remove_study("rsi"), 2);
         assert_eq!(pane.studies.len(), 2);
+        assert_eq!(pane.own_pane_study_ids(), vec!["macd"]);
+        // Hiding the remaining own-pane plots releases the sub-pane too.
+        for plot in &mut pane.studies {
+            if plot.study_id == "macd" {
+                plot.visible = false;
+            }
+        }
+        assert!(pane.own_pane_study_ids().is_empty());
+        for plot in &mut pane.studies {
+            if plot.study_id == "macd" {
+                plot.visible = true;
+            }
+        }
         assert_eq!(pane.own_pane_study_ids(), vec!["macd"]);
         assert_eq!(pane.remove_study("missing"), 0);
     }
