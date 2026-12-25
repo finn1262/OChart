@@ -24,6 +24,9 @@ unused-allowed-license = "allow"
 # The AGPL-3.0-only application crates are our own workspace packages; external
 # dependencies must stay within the permissive D8 allowlist above.
 exceptions = [
+  # Build-time proc-macro dependency of serde_derive (via proc-macro2): permissive OSI-approved
+  # Unicode License v3. Not linked into the product binary. Required by serde derive (#21).
+  { crate = "unicode-ident", allow = ["Unicode-3.0"] },
   { crate = "ochart", allow = ["AGPL-3.0-only"] },
   { crate = "ochart-adapters", allow = ["AGPL-3.0-only"] },
   { crate = "ochart-alerts", allow = ["AGPL-3.0-only"] },
