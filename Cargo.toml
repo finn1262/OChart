@@ -20,11 +20,13 @@ members = [
   "crates/ochart-storage",
   "crates/ochart-alerts",
   "crates/ochart-replay",
+  "examples/example-adapter",
+  "examples/example-indicator",
   "xtask",
 ]
 
 [workspace.package]
-version = "0.0.0"
+version = "0.1.0-beta.1"
 edition = "2024"
 rust-version = "1.100.1"
 repository = "https://github.com/finn1262/OChart"
@@ -37,3 +39,4 @@ rust_2018_idioms = "warn"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+panic = "abort"

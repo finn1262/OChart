@@ -144,6 +144,16 @@ const CRATE_RULES: &[CrateRule] = &[
         allowed_foundation: &[],
     },
     CrateRule {
+        package: "example-adapter",
+        allowed_internal: &["ochart-core", "ochart-sdk"],
+        allowed_foundation: &[],
+    },
+    CrateRule {
+        package: "example-indicator",
+        allowed_internal: &["ochart-core", "ochart-sdk"],
+        allowed_foundation: &[],
+    },
+    CrateRule {
         package: "ochart",
         allowed_internal: PRODUCT_CRATES,
         allowed_foundation: &[],
@@ -355,6 +365,8 @@ fn source_dir(root: &Path, package: &str) -> PathBuf {
         root.join("apps/ochart/src")
     } else if package == "xtask" {
         root.join("xtask/src")
+    } else if package.starts_with("example-") {
+        root.join("examples").join(package).join("src")
     } else {
         root.join("crates").join(package).join("src")
     }

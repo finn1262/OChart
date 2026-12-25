@@ -13,6 +13,7 @@ mod boundary;
 #[path = "../../fixtures/generator/mod.rs"]
 mod fixture_gen;
 mod fixtures;
+mod package;
 
 fn main() -> ExitCode {
     let mut args = env::args().skip(1);
@@ -49,10 +50,7 @@ fn run(command: &str, args: &[String], root: &Path) -> Result<(), String> {
         }
         "fixtures" => fixtures::run(root, args),
         "bench" => bench::run(root, args),
-        "package" => {
-            println!("xtask package: placeholder - installer and portable zip arrive in M8");
-            Ok(())
-        }
+        "package" => package::run(root, args),
         "verify" => {
             check(root)?;
             run("build", &[], root)?;
@@ -131,10 +129,10 @@ fn print_help() {
 Commands:
   check     fmt, clippy -D warnings, tests, cargo metadata + source boundary check, cargo deny, gitleaks
   build     release build of the workspace
-  test-ui   headless UI/engine snapshot tests (M1 placeholder)
+  test-ui   app-level headless UI/engine snapshot tests (placeholder until the app shell merges; ochart-ui headless tests run under cargo test)
   fixtures  write deterministic synthetic fixtures (committed 1k; gitignored 10k/100k/1M) or verify with --check
   bench     build and run the release benchmark harness on deterministic fixtures (bench/out/report.md, .json)
-  package   release package, installer and portable zip (M8 placeholder)
+  package   release build, portable zip, Inno Setup installer, SHA-256 sums and packaged-exe smoke test (--skip-smoke skips only the smoke run)
   verify    check + build + test-ui + package
   help      show this help"
     );
