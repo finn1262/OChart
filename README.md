@@ -46,19 +46,23 @@ cargo run --release -p ochart -- spike-a --benchmark --frames 90 --simulate-devi
 
 | Path | Purpose |
 |---|---|
-| `crates/ochart-core` | Time, timeframe, bar and series types plus validation invariants (Apache-2.0) |
-| `crates/ochart-sdk` | Public extension contracts: `DataAdapter`, requests, sink, capability descriptor (Apache-2.0) |
-| `crates/ochart-data` | Normalization (sort, dedupe) and later aggregation, gap recovery, import and `.ochb` (Apache-2.0) |
-| `crates/ochart-adapters` | Data adapters; currently the deterministic `PlaceholderAdapter` (AGPL-3.0-only) |
-| `crates/ochart-gfx-d3d11` | M0 spike A Direct3D 11 + DXGI backend: flip-model swap chain, instanced candle/grid/text pipelines, runtime HLSL compile, resize and device-lost rebuild (AGPL-3.0-only) |
-| `crates/ochart-text-directwrite` | M0 spike A DirectWrite label rasterizer: glyph runs to an opaque BGRA axis strip at the window DPI scale (AGPL-3.0-only) |
-| `crates/ochart-platform-windows` | M0 spike A Win32 window and input message pump behind an opaque handle and translated events (AGPL-3.0-only) |
-| `crates/ochart-*` | Remaining planned contracts and crates scaffolded as boundary-checked stubs (engine, gfx, text, render, platform, ui, storage, alerts, replay, indicators, net) |
-| `apps/ochart` | Composition root; the `ochart fetch` CLI and spike A `ochart spike-a` renderer/benchmark (AGPL-3.0-only) |
-| `xtask` | Repository automation and gates; uses `serde_json` to read `cargo metadata` for the boundary check (AGPL-3.0-only) |
-| `docs/adr` | Decision records: 0001 architecture, 0002 rendering/UI spikes (Spike A passed; B/C pending), 0003 license, 0004 keyless data sources |
+| `crates/ochart-core` | Time, timeframe, bar and series types, civil time/timezones and validation invariants (Apache-2.0) |
+| `crates/ochart-sdk` | Public extension contracts: `DataAdapter` and `IndicatorDefinition`, requests, sink, capability descriptors (Apache-2.0) |
+| `crates/ochart-net` | Own HTTP/1.1 and RFC 6455 WebSocket clients over Windows SChannel TLS, retry/backoff and rate limiting (AGPL-3.0-only) |
+| `crates/ochart-data` | Normalization, UTC timeframe aggregation, revisioned series cache, CSV/JSON import, `.ochb` columnar files, gap recovery, demo data (Apache-2.0) |
+| `crates/ochart-adapters` | Data adapters: deterministic `PlaceholderAdapter`, plus wave-1 keyless venue adapters (Binance, Bybit, OKX, Coinbase, Kraken, Hyperliquid, Deribit) (AGPL-3.0-only) |
+| `crates/ochart-indicators` | 9 built-in studies with incremental/batch runtime parity, golden fixtures and a deterministic compute swarm (Apache-2.0) |
+| `crates/ochart-gfx`, `ochart-render`, `ochart-gfx-d3d11` | GPU HAL contracts, display-list interpreter, CPU reference rasterizer/PNG encoder and the Direct3D 11 2D backend (Apache-2.0 / AGPL-3.0-only) |
+| `crates/ochart-text`, `ochart-text-directwrite` | Text contracts, own layout/caret geometry, deterministic bitmap rasterizer and the DirectWrite backend (Apache-2.0 / AGPL-3.0-only) |
+| `crates/ochart-platform`, `ochart-platform-windows` | OS service contracts and the Win32 backend: window/input pump, clipboard, WIC image codec, DPAPI secrets, notifications, dialogs (Apache-2.0 / AGPL-3.0-only) |
+| `crates/ochart-storage` | Workspace schema v1, append-only journal, atomic snapshots, crash recovery, quarantine, migrations, export/import, own SHA-256/HMAC (AGPL-3.0-only) |
+| `crates/ochart-engine`, `ochart-replay`, `ochart-ui`, `ochart-alerts` | Chart engine, replay view/scheduler, own UI toolkit and bar-close alerts (implemented as their milestones land; see the plan and issues) |
+| `apps/ochart` | Composition root: `ochart fetch` CLI, `ochart spike-a` benchmark and the native desktop app (AGPL-3.0-only) |
+| `xtask` | Repository automation and gates: check, build, fixtures, bench, package, verify (AGPL-3.0-only) |
+| `docs/adr` | Decision records: 0001 architecture, 0002 rendering/UI spikes (A/B/C passed), 0002-spike-c-net (net annex), 0003 license, 0004 keyless data sources |
 | `docs/data-sources.md` | Keyless-first source catalogue: classes, endpoints, limits, terms snapshot and delivery waves (2026-12-25) |
-| `fixtures/`, `bench/` | Planned deterministic fixtures and benchmark harness |
+| `docs/design/`, `docs/*.md` | UI tokens/wireframes/accessibility, renderer, platform, storage, data format, studies, engine, adapter, alert and benchmark docs |
+| `fixtures/`, `bench/`, `scripts/` | Deterministic synthetic fixtures (`cargo xtask fixtures`), benchmark harness (`cargo xtask bench`), indicator golden fixtures and the independent Python reference script |
 
 ## Planned in v1
 
@@ -88,7 +92,7 @@ cargo run --release -p ochart -- spike-a --benchmark --frames 90 --simulate-devi
 
 ## Roadmap
 
-- **Now:** M0 - foundations, toolchain, crate scaffold, gates, ADRs, the placeholder information fetcher and Spike A (Direct3D 11 100k-candle renderer, issue #3) are in place. Remaining M0 work is tracked in issues #4 (Spike B: own UI primitives), #5 (Spike C: TLS WebSocket), #6 (fixture generator and benchmark harness) and #7 (UI design tokens and wireframes). The owner-directed keyless data policy is recorded in [ADR 0004](docs/adr/0004-keyless-data-sources.md); M4 wave-1 keyless crypto adapters are tracked in #9, with fast-follows in #10-#12.
+- **Now (2026-12-25/26):** M0 is complete - all three spikes passed (Spike A Direct3D 11 100k-candle renderer, Spike B own UI primitives/text input, Spike C TLS WebSocket over SChannel), the deterministic fixture generator and benchmark harness are in place (#6) and UI tokens/wireframes/accessibility drafts are recorded under `docs/design/` (#7). Merged milestone slices include `ochart-net` (#18), `ochart-data` (#19), `ochart-indicators` + compute swarm (#20), `ochart-storage` (#21) and the M1 rendering/platform/text foundations (#15/#16). Engine/replay, adapters, alerts, the UI toolkit and the native app shell are being integrated next. The owner-directed keyless data policy is recorded in [ADR 0004](docs/adr/0004-keyless-data-sources.md); M4 wave-1 keyless crypto adapters are tracked in #9/#26, with fast-follows in #10-#12.
 - **Then:** M1 platform/GPU/text -> M2 chart engine core -> M3 UI toolkit and app shell -> M4 data engine, live feeds and import -> M5 studies -> M6 drawings and alerts -> M7 replay, layouts and exports -> M8 SDK beta, docs, installer and public beta `v0.1.0-beta.1` -> M9 beta hardening and `v1.0.0`.
 
 ## Contributing

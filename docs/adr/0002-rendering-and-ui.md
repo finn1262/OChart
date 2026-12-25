@@ -8,7 +8,7 @@
 
 Plan v2.0 commits OChart to a native Windows desktop app with its own 2D renderer on Direct3D 11 behind the `ochart-gfx` contracts (D2, D7) and to validating the risky primitives before M1 investment. The M0 decision gate for Spike A is: 100,000 candlesticks plus labels render and pan/zoom at frame-time p95 <= 16.7 ms with frame-gap p95 <= 50 ms at 1920x1080 on the reference machine, with a working release HLSL compile path. If the budget is missed, this ADR must name the bottleneck and remedy before M1 starts.
 
-This ADR records Spike A now. Spike B (own UI primitives and DirectWrite glyph atlas) and Spike C (TLS WebSocket) add their results here when they land.
+This ADR records all three spikes: Spike A (Direct3D 11 renderer, below), Spike B (own UI primitives and text input, issue #4, delivered with the platform/text workstream #15) and Spike C (TLS WebSocket, issue #5, delivered with the net workstream #18; detailed record in [0002-spike-c-net.md](0002-spike-c-net.md)).
 
 ## Spike A implementation (issue #3)
 
@@ -150,4 +150,4 @@ A negative hostname test (`live_tls_rejects`) connects to a keyless host with a 
 
 ## M0 decision gate
 
-All three M0 spikes pass, so M1 may proceed: Spike A frame p95 3.78-6.97 ms (<= 16.7 ms) and gap p95 <= 7.1 ms (<= 50 ms) at 1920x1080 with 100k candles; Spike B text input caret/selection/clipboard/focus/button/splitter verified at 100% and 150% DPI; Spike C TLS WebSocket message received on the pinned toolchain. The uncapped (`Present(0,0)` + GPU event sync) convention is used for the Spike A frame budget; vsync cadence is recorded above and remains M1 presentation work.
+All three M0 spikes pass, so M1 may proceed: Spike A frame p95 3.8-7.7 ms across runs (<= 16.7 ms) and gap p95 3.8-7.8 ms (<= 50 ms) at 1920x1080 with 100k candles; Spike B text input caret/selection/clipboard/focus/button/splitter verified at 100% and 150% DPI; Spike C TLS WebSocket message received on the pinned toolchain. The uncapped (`Present(0,0)` + GPU event sync) convention is used for the Spike A frame budget; vsync cadence is recorded above and remains M1 presentation work.
