@@ -498,3 +498,195 @@ pub fn settings_export_scale() -> Id {
 pub fn settings_export_drawings() -> Id {
     ochart_ui::id("settings.export_drawings")
 }
+
+// ----- alerts, notifications and replay ids ---------------------------------------------
+
+/// Top bar notification center button.
+pub fn top_notifications() -> Id {
+    ochart_ui::id("top.notifications")
+}
+/// Top bar venue picker dropdown.
+pub fn top_venue() -> Id {
+    ochart_ui::id("top.venue")
+}
+/// Alert editor modal id.
+pub fn dlg_alert_editor() -> Id {
+    ochart_ui::id("dlg.alert_editor")
+}
+/// Alert editor series picker.
+pub fn alert_editor_series() -> Id {
+    ochart_ui::id("alert.editor.series")
+}
+/// Alert editor trigger level input.
+pub fn alert_editor_level() -> Id {
+    ochart_ui::id("alert.editor.level")
+}
+/// Alert editor direction dropdown.
+pub fn alert_editor_direction() -> Id {
+    ochart_ui::id("alert.editor.direction")
+}
+/// Alert editor trigger mode dropdown.
+pub fn alert_editor_mode() -> Id {
+    ochart_ui::id("alert.editor.mode")
+}
+/// Alert editor missed-bar policy dropdown.
+pub fn alert_editor_missed() -> Id {
+    ochart_ui::id("alert.editor.missed")
+}
+/// Alert editor sound toggle.
+pub fn alert_editor_sound() -> Id {
+    ochart_ui::id("alert.editor.sound")
+}
+/// Alert editor webhook URL input.
+pub fn alert_editor_webhook_url() -> Id {
+    ochart_ui::id("alert.editor.webhook_url")
+}
+/// Alert editor webhook secret input (moved to DPAPI storage on save; never persisted in plaintext).
+pub fn alert_editor_webhook_secret() -> Id {
+    ochart_ui::id("alert.editor.webhook_secret")
+}
+/// Alert editor Save button.
+pub fn alert_editor_save() -> Id {
+    ochart_ui::id("alert.editor.save")
+}
+/// Alert editor Cancel button.
+pub fn alert_editor_cancel() -> Id {
+    ochart_ui::id("alert.editor.cancel")
+}
+/// Alert editor Delete button.
+pub fn alert_editor_delete() -> Id {
+    ochart_ui::id("alert.editor.delete")
+}
+/// Alerts dialog New rule button.
+pub fn alerts_new() -> Id {
+    ochart_ui::id("alerts.new")
+}
+/// Alerts dialog History button.
+pub fn alerts_history() -> Id {
+    ochart_ui::id("alerts.history")
+}
+/// Alerts dialog Notifications button.
+pub fn alerts_notifications() -> Id {
+    ochart_ui::id("alerts.notifications")
+}
+/// Alerts dialog tab strip.
+pub fn alerts_tabs() -> Id {
+    ochart_ui::id("alerts.tabs")
+}
+/// Alerts dialog rules tab body.
+pub fn alerts_rules_tab() -> Id {
+    ochart_ui::id("alerts.tab.rules")
+}
+/// Alerts dialog history tab body.
+pub fn alerts_history_tab() -> Id {
+    ochart_ui::id("alerts.tab.history")
+}
+/// Alerts dialog notifications tab body.
+pub fn alerts_notifications_tab() -> Id {
+    ochart_ui::id("alerts.tab.notifications")
+}
+/// Alerts dialog rule list container.
+pub fn alerts_list() -> Id {
+    ochart_ui::id("alerts.list")
+}
+/// Enable/disable toggle for rule `rule_id`.
+pub fn alert_enable(rule_id: &str) -> Id {
+    alerts_list().child(&format!("enable:{rule_id}"))
+}
+/// Edit button for rule `rule_id`.
+pub fn alert_edit(rule_id: &str) -> Id {
+    alerts_list().child(&format!("edit:{rule_id}"))
+}
+/// Delete button for rule `rule_id`.
+pub fn alert_delete(rule_id: &str) -> Id {
+    alerts_list().child(&format!("delete:{rule_id}"))
+}
+/// Re-arm button for an exhausted once rule `rule_id`.
+pub fn alert_rearm(rule_id: &str) -> Id {
+    alerts_list().child(&format!("rearm:{rule_id}"))
+}
+/// Clear history log button.
+pub fn alert_history_clear() -> Id {
+    ochart_ui::id("alerts.history.clear")
+}
+/// Mark all notifications read button.
+pub fn notifications_read_all() -> Id {
+    ochart_ui::id("notifications.read_all")
+}
+/// Clear notifications button.
+pub fn notifications_clear() -> Id {
+    ochart_ui::id("notifications.clear")
+}
+/// Notification list container.
+pub fn notifications_list() -> Id {
+    ochart_ui::id("notifications.list")
+}
+/// Replay start modal id.
+pub fn dlg_replay_start() -> Id {
+    ochart_ui::id("dlg.replay_start")
+}
+/// Replay start mode dropdown.
+pub fn replay_start_mode() -> Id {
+    ochart_ui::id("replay.start.mode")
+}
+/// Replay start date/bar input.
+pub fn replay_start_input() -> Id {
+    ochart_ui::id("replay.start.input")
+}
+/// Replay start Begin button.
+pub fn replay_start_begin() -> Id {
+    ochart_ui::id("replay.start.begin")
+}
+/// Replay start Cancel button.
+pub fn replay_start_cancel() -> Id {
+    ochart_ui::id("replay.start.cancel")
+}
+/// Active replay control bar container.
+pub fn replay_bar() -> Id {
+    ochart_ui::id("replay.bar")
+}
+/// Replay play/pause button.
+pub fn replay_play_pause() -> Id {
+    ochart_ui::id("replay.play_pause")
+}
+/// Replay step-forward button.
+pub fn replay_step() -> Id {
+    ochart_ui::id("replay.step")
+}
+/// Replay step-back button.
+pub fn replay_step_back() -> Id {
+    ochart_ui::id("replay.step_back")
+}
+/// Replay speed dropdown.
+pub fn replay_speed() -> Id {
+    ochart_ui::id("replay.speed")
+}
+/// Replay jump-to-date input.
+pub fn replay_jump_input() -> Id {
+    ochart_ui::id("replay.jump.input")
+}
+/// Replay jump-go button.
+pub fn replay_jump_go() -> Id {
+    ochart_ui::id("replay.jump.go")
+}
+/// Replay exit button.
+pub fn replay_exit() -> Id {
+    ochart_ui::id("replay.exit")
+}
+/// Capacity label for the Alerts dialog rule list.
+pub fn alerts_count() -> Id {
+    ochart_ui::id("alerts.count")
+}
+/// Alert editor series caption showing the selected series label.
+pub fn replay_cursor_label() -> Id {
+    ochart_ui::id("replay.cursor")
+}
+/// Replay buffering indicator.
+pub fn replay_buffering() -> Id {
+    ochart_ui::id("replay.buffering")
+}
+
+/// Toast action that opens the notification center.
+pub fn toast_action_notifications() -> Id {
+    ochart_ui::id("toast.action.notifications")
+}

@@ -35,15 +35,18 @@ name = "ochart"
 version = "0.1.0-beta.1"
 dependencies = [
  "ochart-adapters",
+ "ochart-alerts",
  "ochart-core",
  "ochart-data",
  "ochart-engine",
  "ochart-gfx",
  "ochart-gfx-d3d11",
  "ochart-indicators",
+ "ochart-net",
  "ochart-platform",
  "ochart-platform-windows",
  "ochart-render",
+ "ochart-replay",
  "ochart-sdk",
  "ochart-storage",
  "ochart-text",

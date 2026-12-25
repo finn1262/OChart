@@ -30,3 +30,6 @@ ochart-ui = { path = "../../crates/ochart-ui" }
 ochart-storage = { path = "../../crates/ochart-storage" }
 ochart-engine = { path = "../../crates/ochart-engine" }
 ochart-indicators = { path = "../../crates/ochart-indicators" }
+ochart-net = { path = "../../crates/ochart-net" }
+ochart-alerts = { path = "../../crates/ochart-alerts" }
+ochart-replay = { path = "../../crates/ochart-replay" }

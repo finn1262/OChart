@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use ochart_alerts::{AlertDirection, AlertMode, AlertRule, AlertSeriesKey, MissedPolicy};
 use ochart_core::Timeframe;
 use ochart_data::{ColumnMap, ImportOptions};
 use ochart_engine::DrawingTool;
@@ -12,6 +13,7 @@ use ochart_storage::{ImportMode, WorkspaceDocument, import_into_document};
 use ochart_ui::{StatusKind, UiAction};
 
 use super::*;
+use crate::alerts_ui::AlertEditorState;
 use crate::commands::*;
 use crate::drawings_ui;
 use crate::export::{self, ExportJobState, ExportRequest, WorkspaceImportMode};
@@ -45,14 +47,16 @@ impl App {
             CMD_IMPORT => self.open_dialog(Dialog::Import),
             CMD_SETTINGS => self.open_dialog(Dialog::Settings),
             CMD_ABOUT => self.open_dialog(Dialog::About),
-            CMD_ALERTS => self.open_dialog(Dialog::Alerts),
-            CMD_REPLAY => {
-                let _ = self.push_toast(
-                    StatusKind::Info,
-                    "Replay",
-                    "Replay mode arrives in the next update.",
-                    None,
-                );
+            CMD_ALERTS => self.open_alerts_tab(crate::alerts_ui::TAB_RULES),
+            CMD_NOTIFICATIONS => self.open_notifications_center(),
+            CMD_ALERT_NEW => self.open_alert_editor(None),
+            CMD_REPLAY => self.open_replay_start(),
+            CMD_REPLAY_EXIT => {
+                self.exit_replay();
+            }
+            CMD_REPLAY_TOGGLE => self.replay_toggle(),
+            CMD_REPLAY_STEP => {
+                self.replay_step_forward();
             }
             CMD_SAVE_SNAPSHOT => {
                 if let Err(error) = self.save_snapshot() {
@@ -188,6 +192,9 @@ impl App {
                 UiAction::ToastAction { toast, action } => {
                     self.handle_toast_action(*toast, *action, now_ms);
                 }
+                UiAction::TabSelected { id, index } if *id == ids::alerts_tabs() => {
+                    self.set_alert_tab(*index);
+                }
                 _ => {}
             }
         }
@@ -200,6 +207,9 @@ impl App {
             self.data.toasts.retain(|item| item.id != toast);
         } else if action == ids::toast_dismiss(toast) {
             self.data.toasts.retain(|item| item.id != toast);
+        } else if action == ids::toast_action_notifications() {
+            self.data.toasts.retain(|item| item.id != toast);
+            self.open_notifications_center();
         }
     }
 
@@ -209,9 +219,44 @@ impl App {
         } else if widget == ids::top_settings() {
             self.open_dialog(Dialog::Settings);
         } else if widget == ids::top_alerts() {
-            self.open_dialog(Dialog::Alerts);
+            self.open_alerts_tab(crate::alerts_ui::TAB_RULES);
+        } else if widget == ids::top_notifications() {
+            self.open_notifications_center();
         } else if widget == ids::top_replay() {
-            self.execute_command(CMD_REPLAY, now_ms);
+            self.open_replay_start();
+        } else if widget == ids::replay_start_begin() {
+            self.start_replay_from_dialog();
+        } else if widget == ids::replay_start_cancel() {
+            self.close_dialog();
+        } else if widget == ids::replay_play_pause() {
+            self.replay_toggle();
+        } else if widget == ids::replay_step() {
+            self.replay_step_forward();
+        } else if widget == ids::replay_step_back() {
+            self.replay_step_back();
+        } else if widget == ids::replay_jump_go() {
+            self.do_replay_jump();
+        } else if widget == ids::replay_exit() {
+            self.exit_replay();
+        } else if widget == ids::alerts_new() {
+            self.open_alert_editor(None);
+        } else if widget == ids::alerts_history() {
+            self.set_alert_tab(crate::alerts_ui::TAB_HISTORY);
+        } else if widget == ids::alerts_notifications() {
+            self.open_notifications_center();
+        } else if widget == ids::alert_editor_save() {
+            self.save_alert_editor();
+        } else if widget == ids::alert_editor_cancel() {
+            self.close_alert_editor();
+        } else if widget == ids::alert_editor_delete() {
+            self.delete_editing_alert();
+        } else if widget == ids::alert_history_clear() {
+            self.alerts.engine.clear_log();
+            self.mark_dirty();
+        } else if widget == ids::notifications_read_all() {
+            self.mark_notifications_read();
+        } else if widget == ids::notifications_clear() {
+            self.data.notifications.clear();
         } else if widget == ids::top_studies() {
             self.open_dialog(Dialog::Studies);
         } else if widget == ids::top_export() {
@@ -354,7 +399,8 @@ impl App {
             self.redo();
         } else if widget == ids::rail_delete() {
             self.delete_selected_drawings();
-        } else if !(self.try_study_row_click(widget)
+        } else if !(self.try_alert_row_click(widget)
+            || self.try_study_row_click(widget)
             || self.try_indicator_menu_click(widget)
             || self.try_tool_rail_click(widget))
         {
@@ -411,21 +457,73 @@ impl App {
         false
     }
 
+    fn try_alert_row_click(&mut self, widget: Id) -> bool {
+        let rule_ids: Vec<String> = self
+            .alerts
+            .engine
+            .rules()
+            .iter()
+            .map(|rule| rule.id.clone())
+            .collect();
+        for rule_id in rule_ids {
+            if widget == ids::alert_enable(&rule_id) {
+                return false;
+            }
+            if widget == ids::alert_edit(&rule_id) {
+                self.open_alert_editor(Some(&rule_id));
+                return true;
+            }
+            if widget == ids::alert_delete(&rule_id) {
+                self.delete_alert_rule(&rule_id);
+                return true;
+            }
+            if widget == ids::alert_rearm(&rule_id) {
+                if self.alerts.engine.rearm_rule(&rule_id).is_ok() {
+                    self.mark_dirty();
+                    let _ = self.push_toast(
+                        StatusKind::Success,
+                        "Alert re-armed",
+                        format!("{rule_id} will trigger again on its next crossing."),
+                        None,
+                    );
+                }
+                return true;
+            }
+        }
+        false
+    }
+
     fn handle_toggle(&mut self, widget: Id, value: bool) {
+        let rule_ids: Vec<String> = self
+            .alerts
+            .engine
+            .rules()
+            .iter()
+            .map(|rule| rule.id.clone())
+            .collect();
+        if let Some(rule_id) = rule_ids
+            .into_iter()
+            .find(|rule_id| widget == ids::alert_enable(rule_id))
+        {
+            if self.alerts.engine.set_enabled(&rule_id, value).is_ok() {
+                self.mark_dirty();
+            }
+            return;
+        }
+        if widget == ids::alert_editor_sound() {
+            if let Some(editor) = self.data.alert_ui.editor.as_mut() {
+                editor.sound = value;
+            }
+            return;
+        }
         if widget == ids::settings_magnet() || widget == ids::rail_magnet() {
             self.set_magnet(value);
         } else if widget == ids::settings_reduced_motion() {
             self.set_reduced_motion(value);
         } else if widget == ids::settings_sound() {
-            if self.data.settings.sound != value {
-                self.data.settings.sound = value;
-                self.mark_dirty();
-            }
+            self.set_sound(value);
         } else if widget == ids::settings_webhook() {
-            if self.data.settings.local_webhook_opt_in != value {
-                self.data.settings.local_webhook_opt_in = value;
-                self.mark_dirty();
-            }
+            self.set_local_webhook_opt_in(value);
         } else if widget == ids::settings_study_swarm() || widget == ids::diagnostics_swarm_toggle()
         {
             self.set_study_swarm_enabled(value);
@@ -482,6 +580,26 @@ impl App {
             self.data.export.import_path = text.to_owned();
         } else if widget == ids::drawing_text_input() {
             self.data.drawing_text_draft = text.to_owned();
+        } else if widget == ids::alert_editor_level() {
+            if let Some(editor) = self.data.alert_ui.editor.as_mut() {
+                editor.level_text = text.to_owned();
+                editor.error = None;
+            }
+        } else if widget == ids::alert_editor_webhook_url() {
+            if let Some(editor) = self.data.alert_ui.editor.as_mut() {
+                editor.webhook_url = text.to_owned();
+                editor.error = None;
+            }
+        } else if widget == ids::alert_editor_webhook_secret() {
+            if let Some(editor) = self.data.alert_ui.editor.as_mut() {
+                editor.webhook_secret = text.to_owned();
+                editor.error = None;
+            }
+        } else if widget == ids::replay_start_input() {
+            self.data.replay_ui.start_input = text.to_owned();
+            self.data.replay_ui.start_error = None;
+        } else if widget == ids::replay_jump_input() {
+            self.data.replay_ui.jump_input = text.to_owned();
         }
     }
 
@@ -498,28 +616,72 @@ impl App {
 
     fn handle_text_submitted(&mut self, widget: Id, _text: &str, now_ms: i64) {
         if widget == ids::top_search() {
-            if let Some(symbol) = ui_shell::filtered_symbols(&self.data.search_text)
+            if let Some(symbol) = ui_shell::filtered_symbols_for(&self.data, &self.data.search_text)
                 .first()
-                .copied()
+                .cloned()
             {
                 let index = self.data.active_index();
-                self.set_pane_symbol_impl(index, symbol, "Change symbol");
+                self.set_pane_symbol_impl(index, &symbol, "Change symbol");
                 self.clear_search();
             }
         } else if widget == ids::drawing_text_input() {
             self.apply_drawing_text();
         } else if widget == ids::import_path() || widget == ids::import_dataset() {
             self.start_import(now_ms);
+        } else if widget == ids::replay_start_input() {
+            self.start_replay_from_dialog();
+        } else if widget == ids::replay_jump_input() {
+            self.do_replay_jump();
         }
     }
 
     fn handle_dropdown(&mut self, widget: Id, index: usize, _now_ms: i64) {
-        if widget == ids::top_symbol() {
-            let matches = ui_shell::filtered_symbols(&self.data.search_text);
-            if let Some(symbol) = matches.get(index).copied() {
+        if widget == ids::top_venue() {
+            let codes = crate::live_feed::venue_codes(&self.data.venue_catalog);
+            if let Some(code) = codes.get(index).cloned() {
                 let pane_index = self.data.active_index();
-                self.set_pane_symbol_impl(pane_index, symbol, "Change symbol");
+                self.set_pane_venue_impl(pane_index, &code, "Change venue");
+            }
+        } else if widget == ids::top_symbol() {
+            let pane_index = self.data.active_index();
+            let matches = ui_shell::filtered_symbols_for(&self.data, &self.data.search_text);
+            if let Some(symbol) = matches.get(index).cloned() {
+                self.set_pane_symbol_impl(pane_index, &symbol, "Change symbol");
                 self.clear_search();
+            }
+        } else if widget == ids::alert_editor_series() {
+            if let Some(editor) = self.data.alert_ui.editor.as_mut()
+                && index < editor.series_choices.len()
+            {
+                editor.series_index = index;
+                editor.error = None;
+            }
+        } else if widget == ids::alert_editor_direction() {
+            if let Some(editor) = self.data.alert_ui.editor.as_mut()
+                && let Some(direction) = crate::alerts_ui::direction_options().get(index).copied()
+            {
+                editor.direction = direction;
+            }
+        } else if widget == ids::alert_editor_mode() {
+            if let Some(editor) = self.data.alert_ui.editor.as_mut()
+                && let Some(mode) = crate::alerts_ui::mode_options().get(index).copied()
+            {
+                editor.mode = mode;
+            }
+        } else if widget == ids::alert_editor_missed() {
+            if let Some(editor) = self.data.alert_ui.editor.as_mut()
+                && let Some(policy) = crate::alerts_ui::missed_options().get(index).copied()
+            {
+                editor.missed = policy;
+            }
+        } else if widget == ids::replay_speed() {
+            if let Some(speed) = ochart_replay::Speed::ALL.get(index).copied() {
+                self.replay_set_speed(speed);
+            }
+        } else if widget == ids::replay_start_mode() {
+            if let Some(mode) = crate::replay_ui::ReplayStartMode::ALL.get(index).copied() {
+                self.data.replay_ui.start_mode = mode;
+                self.data.replay_ui.start_error = None;
             }
         } else if widget == ids::top_timeframe() {
             if let Some(timeframe) = Timeframe::ALL.get(index).copied() {
@@ -1764,6 +1926,438 @@ impl App {
         );
         self.data.export.workspace_import = ExportJobState::Done(message.clone());
         self.push_toast(StatusKind::Success, "Workspace imported", message, None);
+    }
+}
+
+impl App {
+    // ----- alerts dialog and rule editor ---------------------------------------------------
+
+    /// Opens the Alerts dialog on the given tab (0 rules, 1 history, 2 notifications).
+    pub(crate) fn open_alerts_tab(&mut self, tab: usize) {
+        self.data.dialog = Some(Dialog::Alerts);
+        self.set_alert_tab(tab);
+    }
+
+    /// Selects the Alerts dialog tab; opening the notifications tab marks entries read.
+    pub(crate) fn set_alert_tab(&mut self, tab: usize) {
+        let tab = tab.min(crate::alerts_ui::ALERT_TABS.len().saturating_sub(1));
+        self.data.alert_ui.tab = tab;
+        if tab == crate::alerts_ui::TAB_NOTIFICATIONS {
+            self.mark_notifications_read();
+        }
+    }
+
+    /// Marks every notification center entry as read.
+    pub(crate) fn mark_notifications_read(&mut self) {
+        for entry in &mut self.data.notifications {
+            entry.read = true;
+        }
+    }
+
+    /// Opens the Alerts dialog on the notification center tab.
+    pub(crate) fn open_notifications_center(&mut self) {
+        self.open_alerts_tab(crate::alerts_ui::TAB_NOTIFICATIONS);
+    }
+
+    /// Sets the global alert sound switch.
+    pub fn set_sound(&mut self, on: bool) {
+        if self.data.settings.sound != on {
+            self.data.settings.sound = on;
+            self.mark_dirty();
+        }
+    }
+
+    /// Sets the explicit opt-in that allows loopback/private webhook endpoints.
+    pub fn set_local_webhook_opt_in(&mut self, on: bool) {
+        if self.data.settings.local_webhook_opt_in != on {
+            self.data.settings.local_webhook_opt_in = on;
+            self.mark_dirty();
+        }
+    }
+
+    fn editor_error(&mut self, message: impl Into<String>) {
+        if let Some(editor) = self.data.alert_ui.editor.as_mut() {
+            editor.error = Some(message.into());
+        }
+    }
+
+    /// Opens the alert rule editor for a new rule (`None`) or an existing rule id.
+    pub(crate) fn open_alert_editor(&mut self, rule_id: Option<&str>) {
+        let active = self.data.active_index();
+        let existing = rule_id.and_then(|id| self.alerts.engine.rule(id).cloned());
+        let active_key = self.data.panes[active]
+            .config
+            .series_key()
+            .map(|key| AlertSeriesKey::from_series_key(&key));
+        let Some(active_key) = active_key else {
+            self.push_error_toast("Alert rule", "The active pane has no valid series.");
+            return;
+        };
+        let pane_keys: Vec<AlertSeriesKey> = self
+            .data
+            .panes
+            .iter()
+            .filter_map(|pane| {
+                pane.config
+                    .series_key()
+                    .map(|key| AlertSeriesKey::from_series_key(&key))
+            })
+            .collect();
+        let pane_refs: Vec<&AlertSeriesKey> = pane_keys.iter().collect();
+        let choices = crate::alerts_ui::series_choices(
+            &active_key,
+            &pane_refs,
+            existing.as_ref().map(|rule| rule.series.clone()),
+        );
+        let editor = match &existing {
+            Some(rule) => {
+                let series_index = choices
+                    .iter()
+                    .position(|choice| choice == &rule.series)
+                    .unwrap_or(0);
+                AlertEditorState {
+                    editing_id: Some(rule.id.clone()),
+                    series_choices: choices,
+                    series_index,
+                    level_text: format!("{}", rule.level),
+                    direction: rule.direction,
+                    mode: rule.mode,
+                    missed: rule.missed_policy,
+                    sound: rule.sound,
+                    webhook_url: rule.webhook_url.clone().unwrap_or_default(),
+                    webhook_secret: String::new(),
+                    error: None,
+                }
+            }
+            None => {
+                let default_level = self.data.panes[active]
+                    .bars
+                    .last()
+                    .map(|bar| bar.close())
+                    .filter(|close| close.is_finite())
+                    .unwrap_or(0.0);
+                AlertEditorState {
+                    editing_id: None,
+                    series_choices: choices,
+                    series_index: 0,
+                    level_text: format!("{default_level:.2}"),
+                    direction: AlertDirection::Above,
+                    mode: AlertMode::EveryCrossing,
+                    missed: MissedPolicy::IgnoreMissed,
+                    sound: true,
+                    webhook_url: String::new(),
+                    webhook_secret: String::new(),
+                    error: None,
+                }
+            }
+        };
+        self.data.alert_ui.editor = Some(editor);
+        self.data.dialog = Some(Dialog::AlertEditor);
+    }
+
+    /// Cancels the rule editor, wiping the secret draft and returning to the Alerts dialog.
+    pub(crate) fn close_alert_editor(&mut self) {
+        if let Some(editor) = self.data.alert_ui.editor.as_mut() {
+            editor.webhook_secret.clear();
+        }
+        self.data.alert_ui.editor = None;
+        if self.data.dialog == Some(Dialog::AlertEditor) {
+            self.data.dialog = Some(Dialog::Alerts);
+        }
+    }
+
+    /// Saves the alert editor draft into the engine (and DPAPI store for webhook secrets).
+    pub(crate) fn save_alert_editor(&mut self) {
+        let Some(draft) = self.data.alert_ui.editor.clone() else {
+            return;
+        };
+        let Some(series) = draft.series_choices.get(draft.series_index).cloned() else {
+            self.editor_error("Pick a series for the rule.");
+            return;
+        };
+        let level = match crate::alerts_ui::parse_level(&draft.level_text) {
+            Ok(level) => level,
+            Err(error) => {
+                self.editor_error(error);
+                return;
+            }
+        };
+        let existing = draft
+            .editing_id
+            .as_deref()
+            .and_then(|id| self.alerts.engine.rule(id).cloned());
+        let id = match &draft.editing_id {
+            Some(id) => id.clone(),
+            None => loop {
+                let seq = self.data.alert_ui.next_rule_seq.max(1);
+                self.data.alert_ui.next_rule_seq = seq.wrapping_add(1).max(1);
+                let candidate = format!("rule-{seq}");
+                if self.alerts.engine.rule(&candidate).is_none() {
+                    break candidate;
+                }
+            },
+        };
+        let url = draft.webhook_url.trim().to_owned();
+        let secret_draft = draft
+            .webhook_secret
+            .trim_end_matches(['\r', '\n'])
+            .to_owned();
+        let existing_secret_id = existing
+            .as_ref()
+            .and_then(|rule| rule.webhook_secret_id.clone())
+            .filter(|secret_id| self.alerts.secrets.contains(secret_id));
+        let mut stored_secret: Option<String> = None;
+        let webhook: Option<(String, String)> = if url.is_empty() {
+            if !secret_draft.trim().is_empty() {
+                self.editor_error("Enter a webhook URL or clear the webhook secret.");
+                return;
+            }
+            None
+        } else {
+            if let Err(error) =
+                ochart_alerts::validate_webhook_url(&url, self.data.settings.local_webhook_opt_in)
+            {
+                self.editor_error(format!("Webhook URL rejected: {error}"));
+                return;
+            }
+            if secret_draft.trim().is_empty() {
+                match existing_secret_id {
+                    Some(secret_id) => Some((url, secret_id)),
+                    None => {
+                        self.editor_error(
+                            "Enter the webhook signing secret (stored encrypted with DPAPI).",
+                        );
+                        return;
+                    }
+                }
+            } else {
+                let secret_id = existing_secret_id.unwrap_or_else(|| format!("{id}-webhook"));
+                if let Err(error) = self.alerts.secrets.store(&secret_id, &secret_draft) {
+                    self.editor_error(format!("Could not store webhook secret: {error}"));
+                    return;
+                }
+                stored_secret = Some(secret_id.clone());
+                Some((url, secret_id))
+            }
+        };
+        let created_ms = existing
+            .as_ref()
+            .map(|rule| rule.created_ms)
+            .unwrap_or(self.data.now_ms);
+        let enabled = existing.as_ref().map(|rule| rule.enabled).unwrap_or(true);
+        let built = AlertRule::new(id.clone(), series, level, draft.direction).map(|rule| {
+            rule.with_mode(draft.mode)
+                .with_enabled(enabled)
+                .with_sound(draft.sound)
+                .with_missed_policy(draft.missed)
+                .with_created_ms(created_ms)
+        });
+        let mut rule = match built {
+            Ok(rule) => rule,
+            Err(error) => {
+                if let Some(secret_id) = &stored_secret {
+                    self.alerts.secrets.remove(secret_id);
+                }
+                self.editor_error(format!("Invalid rule: {error}"));
+                return;
+            }
+        };
+        rule = match webhook {
+            Some((url, secret_id)) => rule.with_webhook(url, secret_id),
+            None => rule.without_webhook(),
+        };
+        let outcome = match &draft.editing_id {
+            Some(_editing) => self.alerts.engine.update_rule(rule),
+            None => self.alerts.engine.add_rule(rule),
+        };
+        if let Err(error) = outcome {
+            if let Some(secret_id) = &stored_secret {
+                self.alerts.secrets.remove(secret_id);
+            }
+            self.editor_error(format!("Could not save rule: {error}"));
+            return;
+        }
+        if let Some(old_secret) = existing
+            .as_ref()
+            .and_then(|rule| rule.webhook_secret_id.clone())
+        {
+            let still_used = self
+                .alerts
+                .engine
+                .rule(&id)
+                .and_then(|rule| rule.webhook_secret_id.as_deref())
+                == Some(old_secret.as_str());
+            if !still_used && Some(&old_secret) != stored_secret.as_ref() {
+                self.alerts.prune_secret(&old_secret);
+            }
+        }
+        if let Some(editor) = self.data.alert_ui.editor.as_mut() {
+            editor.webhook_secret.clear();
+        }
+        self.data.alert_ui.editor = None;
+        self.data.alert_ui.tab = crate::alerts_ui::TAB_RULES;
+        self.data.dialog = Some(Dialog::Alerts);
+        self.mark_dirty();
+        let _ = self.push_toast(
+            StatusKind::Success,
+            "Alert rule saved",
+            format!("Rule {id} is evaluated on closed bars only."),
+            None,
+        );
+    }
+
+    /// Deletes a rule (and its DPAPI secret blob when no rule references it).
+    pub(crate) fn delete_alert_rule(&mut self, rule_id: &str) {
+        let secret_id = self
+            .alerts
+            .engine
+            .rule(rule_id)
+            .and_then(|rule| rule.webhook_secret_id.clone());
+        if self.alerts.engine.remove_rule(rule_id) {
+            if let Some(secret_id) = secret_id {
+                self.alerts.prune_secret(&secret_id);
+            }
+            self.mark_dirty();
+            let _ = self.push_toast(
+                StatusKind::Info,
+                "Alert rule deleted",
+                format!("Rule {rule_id} was removed."),
+                None,
+            );
+        }
+    }
+
+    /// Deletes the rule open in the editor and returns to the Alerts dialog.
+    pub(crate) fn delete_editing_alert(&mut self) {
+        let Some(editing) = self
+            .data
+            .alert_ui
+            .editor
+            .as_ref()
+            .and_then(|editor| editor.editing_id.clone())
+        else {
+            return;
+        };
+        self.delete_alert_rule(&editing);
+        if let Some(editor) = self.data.alert_ui.editor.as_mut() {
+            editor.webhook_secret.clear();
+        }
+        self.data.alert_ui.editor = None;
+        self.data.alert_ui.tab = crate::alerts_ui::TAB_RULES;
+        self.data.dialog = Some(Dialog::Alerts);
+    }
+
+    // ----- replay actions -------------------------------------------------------------------
+
+    /// Starts replay from the start dialog's current draft, or shows the error in the dialog.
+    pub(crate) fn start_replay_from_dialog(&mut self) {
+        let mode = self.data.replay_ui.start_mode;
+        let input = self.data.replay_ui.start_input.clone();
+        match self.start_replay(mode, &input) {
+            Ok(()) => {
+                self.data.replay_ui.start_error = None;
+                self.data.dialog = None;
+            }
+            Err(error) => {
+                self.data.replay_ui.start_error = Some(error);
+            }
+        }
+    }
+
+    /// Applies the replay bar jump-to-date input.
+    pub(crate) fn do_replay_jump(&mut self) {
+        let input = self.data.replay_ui.jump_input.clone();
+        match self.replay_jump(&input) {
+            Ok(_) => {
+                self.data.replay_ui.jump_input.clear();
+            }
+            Err(error) => {
+                let _ = self.push_toast(StatusKind::Warning, "Replay jump", error, None);
+            }
+        }
+    }
+
+    // ----- live venue selection -------------------------------------------------------------
+
+    /// Switches pane `index` to `venue` (`DEMO` or a wave-1 venue code), choosing a canonical
+    /// default symbol when the current symbol is not valid on the new venue.
+    pub(crate) fn set_pane_venue_impl(&mut self, index: usize, venue: &str, label: &str) {
+        let requested = venue.trim();
+        let target = if requested.eq_ignore_ascii_case(DEMO_VENUE) {
+            String::from(DEMO_VENUE)
+        } else {
+            let Some(info) = crate::live_feed::venue_for(&self.data.venue_catalog, requested)
+            else {
+                return;
+            };
+            info.code.clone()
+        };
+        let Some(pane) = self.data.panes.get(index) else {
+            return;
+        };
+        if pane.config.venue == target && pane.config.dataset.is_none() {
+            return;
+        }
+        let before = self.capture_edit();
+        let current_symbol = pane.config.symbol.clone();
+        let symbol = if target == DEMO_VENUE {
+            if DEMO_SYMBOLS.contains(&current_symbol.as_str()) {
+                current_symbol
+            } else {
+                String::from(DEFAULT_WATCHLIST[0])
+            }
+        } else {
+            // Keep the current symbol only when the destination venue lists it among its
+            // canonical default symbols; otherwise pick that venue's default symbol.
+            let listed_default = self
+                .adapter_provider
+                .adapter(&target)
+                .is_some_and(|adapter| {
+                    adapter
+                        .default_symbols()
+                        .iter()
+                        .any(|symbol| symbol.symbol() == current_symbol)
+                })
+                || self
+                    .data
+                    .venue_catalog
+                    .iter()
+                    .find(|info| info.code == target)
+                    .is_some_and(|info| {
+                        info.symbols.iter().any(|symbol| symbol == &current_symbol)
+                    });
+            if listed_default {
+                current_symbol
+            } else {
+                let from_adapter = self
+                    .adapter_provider
+                    .adapter(&target)
+                    .and_then(|adapter| adapter.default_symbols().into_iter().next())
+                    .map(|symbol| symbol.symbol().to_owned());
+                let from_catalog = self
+                    .data
+                    .venue_catalog
+                    .iter()
+                    .find(|info| info.code == target)
+                    .and_then(|info| info.symbols.first().cloned());
+                match from_adapter.or(from_catalog) {
+                    Some(symbol) => symbol,
+                    None => return,
+                }
+            }
+        };
+        self.live_feed.cancel_pane(index);
+        if let Some(pane) = self.data.panes.get_mut(index) {
+            pane.config.venue = target;
+            pane.config.symbol = symbol;
+            pane.config.dataset = None;
+        }
+        self.reset_pane_runtime(index);
+        if index < self.data.visible_panes() {
+            self.request_pane_history(index);
+        }
+        self.refresh_status_if_pane(index);
+        self.record_edit(label, before);
     }
 }
 

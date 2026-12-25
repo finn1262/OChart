@@ -3,7 +3,7 @@
 //! IO. The [`WorkspaceStore`] is owned by the worker after startup.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
@@ -30,6 +30,8 @@ pub enum PersistRequest {
         show_watchlist: bool,
         /// UI clock timestamp of the request.
         now_ms: i64,
+        /// Alert engine state JSON written to `alert-state.json` beside the workspace.
+        alert_state: Option<String>,
     },
     /// Export the workspace as pretty JSON to `path`.
     Export {
@@ -106,6 +108,7 @@ fn worker_loop(
                 settings,
                 show_watchlist,
                 now_ms,
+                alert_state,
             } => {
                 hook.on_work(WorkKind::Persistence);
                 let outcome = store
@@ -121,6 +124,10 @@ fn worker_loop(
                     })
                     .and_then(|()| {
                         let workspace_dir = store.dir().to_path_buf();
+                        if let Some(json) = alert_state.as_deref() {
+                            write_alert_state(&workspace_dir, json)
+                                .map_err(|error| format!("alert state save failed: {error}"))?;
+                        }
                         prefs::save_prefs(&workspace_dir, &settings, show_watchlist)
                             .map_err(|error| format!("preferences save failed: {error}"))
                     });
@@ -185,6 +192,20 @@ fn worker_loop(
     }
 }
 
+/// Atomically writes the alert engine state sidecar (temp file, `sync_all`, rename).
+pub fn write_alert_state(workspace_dir: &Path, json: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let file_name = crate::alerts_ui::ALERT_STATE_FILE;
+    fs::create_dir_all(workspace_dir)?;
+    let target = workspace_dir.join(file_name);
+    let temp = workspace_dir.join(format!("{file_name}.tmp"));
+    let mut file = fs::File::create(&temp)?;
+    file.write_all(json.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&temp, &target)
+}
+
 /// Owns the persistence worker thread and its channels.
 pub struct PersistManager {
     sender: Sender<PersistRequest>,
@@ -209,6 +230,7 @@ impl PersistManager {
     }
 
     /// Enqueues a save request; returns false when the worker has stopped.
+    #[allow(clippy::too_many_arguments)]
     pub fn save(
         &self,
         seq: u64,
@@ -217,6 +239,7 @@ impl PersistManager {
         settings: AppSettings,
         show_watchlist: bool,
         now_ms: i64,
+        alert_state: Option<String>,
     ) -> bool {
         self.sender
             .send(PersistRequest::Save {
@@ -226,6 +249,7 @@ impl PersistManager {
                 settings,
                 show_watchlist,
                 now_ms,
+                alert_state,
             })
             .is_ok()
     }

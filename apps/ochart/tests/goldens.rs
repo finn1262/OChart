@@ -8,11 +8,18 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use std::sync::Arc;
+
+use common::mocks::{RecordingNotifier, WebhookServer};
 use common::{TestApp, TestRoot};
-use ochart::commands::{CMD_EXPORT, CMD_STUDIES_PANEL, study_add_command};
+use ochart::commands::{CMD_ALERTS, CMD_EXPORT, CMD_STUDIES_PANEL, study_add_command};
 use ochart::ids;
-use ochart::state::{AppThemeKind, Dialog, LayoutMode};
+use ochart::live_feed::AdapterProvider;
+use ochart::state::{AppOptions, AppThemeKind, Dialog, LayoutMode};
 use ochart::studies::StudyStatus;
+use ochart_adapters::VenueAdapter;
+use ochart_alerts::AlertLogKind;
+use ochart_core::ClosedBar;
 use ochart_platform::{ImageCodec, ImageData, Key};
 use ochart_platform_windows::WicCodec;
 use ochart_render::RgbaImage;
@@ -286,6 +293,201 @@ fn golden_export_dialog() {
     assert_golden("export_dialog", &t.render());
 }
 
+fn launch_with_options(options: AppOptions) -> TestApp {
+    let app = ochart::app::App::open(options).expect("open headless app");
+    let mut harness = TestApp::from_app(app, 1440, 900, 1.0);
+    harness.wait_ready();
+    harness
+}
+
+fn golden_options(root: &TestRoot, notifier: &RecordingNotifier) -> AppOptions {
+    AppOptions::headless(root.path())
+        .with_demo_bars(BARS)
+        .with_notifier(Box::new(notifier.clone()))
+}
+
+fn append_rule_bars(t: &mut TestApp, closes: &[f64]) {
+    let chart = t.app.pane_chart(0).expect("chart");
+    let last = chart.panes[0].series.bars.last().expect("last bar");
+    let mut time = last.time();
+    for &close in closes {
+        time += 60_000;
+        let bar = ClosedBar::new(time, close, close + 0.5, close - 0.5, close, 10.0).expect("bar");
+        assert!(t.app.append_closed_bar(0, bar));
+    }
+    t.frame();
+}
+
+#[test]
+fn golden_alerts_editor() {
+    let root = TestRoot::new();
+    let notifier = RecordingNotifier::new();
+    let mut t = launch_with_options(golden_options(&root, &notifier));
+    t.click_id(ids::top_alerts());
+    t.click_id(ids::alerts_new());
+    assert_eq!(t.app.dialog(), Some(Dialog::AlertEditor));
+    t.set_text_input(ids::alert_editor_level(), "2500");
+    t.set_text_input(
+        ids::alert_editor_webhook_url(),
+        "https://alerts.example.com/hook",
+    );
+    let text = t.semantics_text();
+    assert!(text.contains("New alert rule"), "{text}");
+    assert!(text.contains("DPAPI"));
+    finish(&mut t);
+    assert_eq!(t.app.dialog(), Some(Dialog::AlertEditor));
+    assert_golden("alerts_editor", &t.render());
+}
+
+#[test]
+fn golden_alerts_history() {
+    let root = TestRoot::new();
+    let notifier = RecordingNotifier::new();
+    let server = WebhookServer::start(&[200]);
+    let options = golden_options(&root, &notifier).with_webhook_options(
+        ochart::alerts_ui::AlertWebhookOptions {
+            backoff_base_ms: 10,
+            max_attempts: 2,
+            timeout_ms: 5_000,
+        },
+    );
+    let mut t = launch_with_options(options);
+    t.app.set_local_webhook_opt_in(true);
+    t.click_id(ids::top_alerts());
+    t.click_id(ids::alerts_new());
+    t.set_text_input(ids::alert_editor_level(), "120");
+    t.set_text_input(ids::alert_editor_webhook_url(), &server.url);
+    t.set_text_input(ids::alert_editor_webhook_secret(), "golden-secret");
+    t.click_id(ids::alert_editor_save());
+    t.frame();
+    assert_eq!(t.app.dialog(), Some(Dialog::Alerts));
+    t.click_id(ids::alerts_close());
+    t.frame();
+    append_rule_bars(&mut t, &[100.0]);
+    append_rule_bars(&mut t, &[130.0]);
+    t.wait_until(Duration::from_secs(10), |app| {
+        app.app
+            .alert_log()
+            .iter()
+            .any(|entry| entry.kind == AlertLogKind::Triggered && !entry.delivery.is_empty())
+    });
+    t.app.run_command(CMD_ALERTS);
+    t.frame();
+    t.click_id(ids::alerts_tabs().child("tab#1"));
+    t.frame();
+    let text = t.semantics_text();
+    assert!(text.contains("Triggered"), "{text}");
+    assert!(text.contains("delivered (HTTP 200)"), "{text}");
+    assert!(!text.contains("golden-secret"));
+    assert!(!text.contains(&server.url));
+    finish(&mut t);
+    assert_golden("alerts_history", &t.render());
+}
+
+#[test]
+fn golden_notification_center() {
+    let root = TestRoot::new();
+    let notifier = RecordingNotifier::new();
+    let mut t = launch_with_options(golden_options(&root, &notifier));
+    t.click_id(ids::top_alerts());
+    t.click_id(ids::alerts_new());
+    t.set_text_input(ids::alert_editor_level(), "120");
+    t.click_id(ids::alert_editor_save());
+    t.frame();
+    t.click_id(ids::alerts_close());
+    t.frame();
+    append_rule_bars(&mut t, &[100.0, 130.0, 100.0, 130.0]);
+    assert_eq!(t.app.alert_notifications().len(), 2);
+    t.click_id(ids::top_notifications());
+    t.frame();
+    let text = t.semantics_text();
+    assert!(
+        text.contains("Read | Alert: DEMO:BTCUSD 1m crosses above 120.00"),
+        "{text}"
+    );
+    assert!(text.contains("close 130 crossed above 120"), "{text}");
+    finish(&mut t);
+    assert_golden("notification_center", &t.render());
+}
+
+#[test]
+fn golden_replay_active() {
+    let root = TestRoot::new();
+    let notifier = RecordingNotifier::new();
+    let options = golden_options(&root, &notifier).with_replay_base_interval_ms(1_000);
+    let mut t = launch_with_options(options);
+    assert!(t.app.run_command(&study_add_command("sma")));
+    t.wait_until(Duration::from_secs(25), |app| {
+        app.app
+            .pane_studies(0)
+            .iter()
+            .all(|study| study.status == StudyStatus::Ready)
+    });
+    t.click_id(ids::top_replay());
+    t.click_id(ids::replay_start_begin());
+    t.frame();
+    t.click_id(ids::replay_play_pause());
+    t.frame();
+    t.advance_ms(5_000);
+    t.frame();
+    assert_eq!(t.app.replay_cursor().revealed, 6);
+    assert!(t.app.replay_playing());
+    t.wait_until(Duration::from_secs(25), |app| {
+        app.app
+            .pane_studies(0)
+            .iter()
+            .all(|study| study.status == StudyStatus::Ready)
+    });
+    let text = t.semantics_text();
+    assert!(text.contains("REPLAY"));
+    assert!(text.contains("Bar 6 / 500"));
+    // Clear button focus (a focused control keeps its tooltip open) and park the pointer on a
+    // neutral spot so no tooltip covers the chart legend.
+    let chart_rect = t.app.pane_chart_rect(0).expect("chart rect");
+    t.click_at(
+        chart_rect.x + chart_rect.w * 0.5,
+        chart_rect.y + chart_rect.h * 0.5,
+    );
+    t.mouse_move(8.0, 860.0);
+    t.frame();
+    t.frame();
+    assert_eq!(t.app.focused_widget(), None);
+    finish(&mut t);
+    assert_eq!(t.app.replay_cursor().revealed, 6);
+    assert_golden("replay_active", &t.render());
+}
+
+struct NoAdapters;
+
+impl AdapterProvider for NoAdapters {
+    fn adapter(&self, _venue: &str) -> Option<Arc<dyn VenueAdapter>> {
+        None
+    }
+}
+
+#[test]
+fn golden_live_feed_error_state() {
+    let root = TestRoot::new();
+    let notifier = RecordingNotifier::new();
+    let options = golden_options(&root, &notifier).with_adapter_provider(Arc::new(NoAdapters));
+    let mut t = launch_with_options(options);
+    // Venue picker: DEMO(0), BINANCE(1), BYBIT(2), OKX(3).
+    t.choose_dropdown(ids::top_venue(), 3);
+    t.frame();
+    t.frame();
+    assert_eq!(t.app.pane_venue(0), Some("OKX"));
+    assert_eq!(t.app.feed_state(), ochart::state::FeedState::Offline);
+    let text = t.semantics_text();
+    assert!(text.contains("Couldn't load"), "{text}");
+    assert!(
+        text.contains("Venue OKX adapter is not available."),
+        "{text}"
+    );
+    assert!(text.contains("OFFLINE"), "{text}");
+    finish(&mut t);
+    assert_golden("live_feed_error_state", &t.render());
+}
+
 #[test]
 fn goldens_exist_and_are_decodable_png() {
     // Non-bless runs must still see every committed golden on disk.
@@ -303,6 +505,11 @@ fn goldens_exist_and_are_decodable_png() {
         "study_settings_modal",
         "drawing_fib_measure_handles",
         "export_dialog",
+        "alerts_editor",
+        "alerts_history",
+        "notification_center",
+        "replay_active",
+        "live_feed_error_state",
     ] {
         let path = golden_path(name);
         if std::env::var("OCHART_BLESS_GOLDENS").as_deref() == Ok("1") {

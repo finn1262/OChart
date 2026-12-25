@@ -51,10 +51,20 @@ pub const CMD_ZOOM_IN: &str = "app.zoom_in";
 pub const CMD_ZOOM_OUT: &str = "app.zoom_out";
 /// Command id: reset the active chart view.
 pub const CMD_RESET_VIEW: &str = "app.reset_view";
-/// Command id: open the Alerts placeholder dialog.
+/// Command id: open the Alerts dialog (rules tab).
 pub const CMD_ALERTS: &str = "app.alerts";
-/// Command id: Replay placeholder.
+/// Command id: open the notification center (Alerts dialog, notifications tab).
+pub const CMD_NOTIFICATIONS: &str = "app.notifications";
+/// Command id: start replay (opens the start dialog when inactive, toggles play/pause when active).
 pub const CMD_REPLAY: &str = "app.replay";
+/// Command id: exit replay mode and restore the live view.
+pub const CMD_REPLAY_EXIT: &str = "replay.exit";
+/// Command id: toggle replay play/pause.
+pub const CMD_REPLAY_TOGGLE: &str = "replay.toggle";
+/// Command id: reveal one more replay bar.
+pub const CMD_REPLAY_STEP: &str = "replay.step";
+/// Command id: create a new alert rule (opens the rule editor).
+pub const CMD_ALERT_NEW: &str = "alert.new";
 /// Command id: open the Studies panel for the active pane.
 pub const CMD_STUDIES_PANEL: &str = "app.studies";
 /// Command id: open the compute-swarm diagnostics dialog.
@@ -343,8 +353,13 @@ pub fn command_specs() -> Vec<CommandSpec> {
         spec(CMD_ZOOM_IN, "Zoom in active pane", Some("Ctrl+=")),
         spec(CMD_ZOOM_OUT, "Zoom out active pane", Some("Ctrl+-")),
         spec(CMD_RESET_VIEW, "Reset active chart view", Some("Ctrl+0")),
-        spec(CMD_ALERTS, "Alerts", None),
-        spec(CMD_REPLAY, "Replay", None),
+        spec(CMD_ALERTS, "Alerts...", Some("Ctrl+Shift+A")),
+        spec(CMD_NOTIFICATIONS, "Notification center", None),
+        spec(CMD_REPLAY, "Replay: start or play/pause", None),
+        spec(CMD_REPLAY_EXIT, "Replay: exit replay", None),
+        spec(CMD_REPLAY_TOGGLE, "Replay: play/pause", None),
+        spec(CMD_REPLAY_STEP, "Replay: step forward one bar", None),
+        spec(CMD_ALERT_NEW, "Alerts: new rule...", None),
         spec(CMD_STUDIES_PANEL, "Studies panel (active pane)", None),
         spec(CMD_DIAGNOSTICS, "Compute diagnostics...", None),
         spec(
