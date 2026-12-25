@@ -27,6 +27,11 @@ ochart-sdk DataAdapter):
   data-stream.binance.vision.
 - The placeholder adapter stays available as ochart_adapters::PlaceholderAdapter (an
   ochart-sdk DataAdapter). The venue registry is separate.
+- **App wiring (merged):** `apps/ochart/src/live_feed.rs` uses this registry on background
+  history/WebSocket worker threads, normalizing updates through `SeriesStore` and exposing
+  explicit per-pane feed states with reconnect/Retry (see [docs/user-guide.md](user-guide.md)
+  section 10). Automated tests use local mock HTTP/WebSocket servers; the manual 1-hour
+  real-endpoint soak per venue remains an open release check.
 
 ## 2. Public API
 

@@ -511,8 +511,9 @@ loop {
 Accessibility Insights for Windows or Narrator (names/roles of the top bar, watchlist rows,
 Settings and Alerts controls; Invoke a button, toggle Alert sound, SetValue on the symbol
 search, Select a watchlist row or the Alerts History tab, Focus a control). This manual pass is
-also part of the release checklist in [docs/testing.md](testing.md); the headless dispatch tests
-cover the same code paths in CI.
+also part of the release checklist in [docs/testing.md](testing.md) and **has not been run yet**
+on the merged reference machine; the headless dispatch tests cover the same code paths in the
+automated gate.
 
 ## 6. Tests
 
@@ -538,13 +539,13 @@ cover the same code paths in CI.
   `tests::window_test_lock()` so focus messages from one test's window cannot corrupt another
   test's event-sequence assertions (existing window tests take the same lock).
 * External check: `examples/uia_demo_verify.ps1` (section 4).
-* App wiring (`apps/ochart/tests/uia_flows.rs`, 5 tests): semantics -> `UiaTree` projection
+* App wiring (`apps/ochart/tests/uia_flows.rs`, 6 tests): semantics -> `UiaTree` projection
   (roles, names, values, bounds in physical pixels, states, actions, one node per semantics node,
   `take_uia_update` dedupe, disabled buttons keep actions), `Invoke` on top-bar and dialog
   buttons (Settings, Alerts, New rule, Save), `SetValue` on the symbol search and alert level
   draft, `Toggle` on Settings switches (magnet, sound), `Select` on the Alerts tab strip
   (Rules/History/Notifications) and a watchlist row (switches the active pane's symbol),
-  `Focus` on shell and modal widgets, and rejection of stale/disabled/unsupported requests.
+  `Focus` on shell and modal widgets, rejection of stale/disabled/unsupported requests, and an allocation-free virtual-list item index lookup beyond 5,000 realizations with a cap.
   Run with `cargo test -p ochart --test uia_flows --locked`.
 
 Recorded results (2026-12-26):

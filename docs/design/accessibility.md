@@ -33,7 +33,7 @@
 | `Ctrl+Shift+S` | Focus symbol search | Opens search popover; Esc restores previous symbol |
 | `Ctrl+Shift+I` | Import data... | Opens Import dialog |
 | `Ctrl+Shift+A` | New alert for the active pane symbol | M6 (#24); disabled in replay with tooltip |
-| `Ctrl+Shift+R` | Start replay / exit replay | M7 (#25); omitted from shortcut handling until wired |
+| `Ctrl+Shift+R` | Start replay / exit replay (M0 target) | Not bound in the shipped app; replay is opened from the top-bar Replay button, palette `app.replay`/`replay.exit`, or keys inside the active replay bar ([docs/shortcuts.md](../shortcuts.md)) |
 | `Ctrl+B` | Toggle watchlist | Collapses to 0 width; focus moves to chart when list hides |
 | `Ctrl+Z` / `Ctrl+Y` (`Ctrl+Shift+Z`) | Undo / redo in active context | Drawings when chart focused; workspace layout edits otherwise; text fields use native undo |
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy / cut / paste | Native in text fields; on a focused chart with a selected drawing, duplicates/removes/inserts it shifted one bar right (clamped to the replay cursor in replay) |
