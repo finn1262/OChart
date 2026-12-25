@@ -438,8 +438,18 @@ impl IndicatorRuntime {
     }
 
     /// Drains cancellation notifications recorded when pending jobs were superseded.
+    ///
+    /// The outcomes queue is bounded by [`RuntimeConfig::queue_capacity`]; when it is full the
+    /// oldest notification is dropped so an undrained queue cannot grow without limit.
     pub fn take_outcomes(&mut self) -> Vec<JobOutcome> {
         self.outcomes.drain(..).collect()
+    }
+
+    fn push_outcome(&mut self, outcome: JobOutcome) {
+        if self.outcomes.len() >= self.config.queue_capacity {
+            self.outcomes.pop_front();
+        }
+        self.outcomes.push_back(outcome);
     }
 
     /// Removes all cached studies for `series` and cancels its pending jobs.
@@ -452,8 +462,7 @@ impl IndicatorRuntime {
         while let Some(job) = self.pending.pop_front() {
             if job.request.series() == series {
                 job.token.cancel();
-                self.outcomes
-                    .push_back(JobOutcome::Cancelled { job_id: job.id });
+                self.push_outcome(JobOutcome::Cancelled { job_id: job.id });
             } else {
                 remaining.push_back(job);
             }
@@ -471,8 +480,7 @@ impl IndicatorRuntime {
     pub fn cancel_pending(&mut self) {
         while let Some(job) = self.pending.pop_front() {
             job.token.cancel();
-            self.outcomes
-                .push_back(JobOutcome::Cancelled { job_id: job.id });
+            self.push_outcome(JobOutcome::Cancelled { job_id: job.id });
         }
     }
 
@@ -547,8 +555,7 @@ impl IndicatorRuntime {
         while let Some(job) = self.pending.pop_front() {
             if job.request == *request {
                 job.token.cancel();
-                self.outcomes
-                    .push_back(JobOutcome::Cancelled { job_id: job.id });
+                self.push_outcome(JobOutcome::Cancelled { job_id: job.id });
             } else {
                 remaining.push_back(job);
             }
@@ -595,6 +602,7 @@ impl IndicatorRuntime {
                 entry.last_used = tick;
                 let old_len = entry.closed_len;
                 let backup = entry.state.snapshot();
+                let backup_forming = entry.forming_cache.clone();
                 entry.forming_cache = None;
                 let mut scratch = vec![f64::NAN; plot_count];
                 for bar in &bars[old_len..] {
@@ -603,6 +611,7 @@ impl IndicatorRuntime {
                         for values in &mut entry.values {
                             values.truncate(old_len);
                         }
+                        entry.forming_cache = backup_forming;
                         return Err(RuntimeError::Cancelled);
                     }
                     entry.state.update(bar);
@@ -1160,6 +1169,74 @@ mod tests {
         let outcomes = runtime.take_outcomes();
         assert_eq!(outcomes.len(), 1);
         assert_eq!(outcomes[0].job_id(), job);
+    }
+
+    #[test]
+    fn outcomes_queue_is_bounded_by_queue_capacity() {
+        let mut runtime = IndicatorRuntime::new(RuntimeConfig::new(4, 2)).expect("runtime");
+        let request = with_period("sma", 5);
+        let bars = Arc::new(vec![bar(0, 10.0), bar(1, 11.0)]);
+        let job1 = runtime
+            .submit(request.clone(), 1, Arc::clone(&bars), None)
+            .expect("job 1");
+        let job2 = runtime
+            .submit(request.clone(), 2, Arc::clone(&bars), None)
+            .expect("job 2");
+        let job3 = runtime
+            .submit(request.clone(), 3, Arc::clone(&bars), None)
+            .expect("job 3");
+        let job4 = runtime
+            .submit(request.clone(), 4, Arc::clone(&bars), None)
+            .expect("job 4");
+        let job5 = runtime
+            .submit(request.clone(), 5, Arc::clone(&bars), None)
+            .expect("job 5");
+        assert_eq!(job1.value() + 4, job5.value());
+        assert_eq!(runtime.pending_jobs(), 1);
+        // Four supersessions produced four cancellations, but the outcomes queue is capped at 2
+        // and keeps the two most recent notifications (for jobs 3 and 4).
+        let outcomes = runtime.take_outcomes();
+        assert_eq!(outcomes.len(), 2);
+        assert_eq!(outcomes[0].job_id(), job3);
+        assert_eq!(outcomes[1].job_id(), job4);
+        let _ = (job1, job2);
+        assert!(runtime.take_outcomes().is_empty());
+    }
+
+    #[test]
+    fn cancelled_append_restores_forming_cache_and_state() {
+        let mut runtime = runtime();
+        let request = with_period("sma", 5);
+        let bars: Vec<ClosedBar> = (0..12)
+            .map(|index| bar(index, 10.0 + index as f64))
+            .collect();
+        let forming = FormingBar::new(12 * 60_000, 22.0, 23.0, 21.0, 22.4, 5.0).expect("forming");
+        runtime
+            .apply(&request, 1, &bars, Some(&forming))
+            .expect("seed with forming");
+        let forming_before = runtime
+            .forming_values(&request)
+            .expect("cached forming values")
+            .to_vec();
+        let output_before = runtime.output(&request).expect("output");
+
+        let mut more = bars.clone();
+        more.push(bar(12, 30.0));
+        let token = CancelToken::new();
+        token.cancel();
+        let rejected = runtime
+            .apply_with_token(&request, 2, &more, Some(&forming), &token)
+            .expect_err("cancelled append");
+        assert_eq!(rejected, RuntimeError::Cancelled);
+        assert!(outputs_match(
+            &runtime.output(&request).expect("output after cancel"),
+            &output_before
+        ));
+        assert_eq!(runtime.cached_revision(&request), Some(1));
+        assert_eq!(
+            runtime.forming_values(&request),
+            Some(forming_before.as_slice())
+        );
     }
 
     #[test]

@@ -4,8 +4,10 @@ This document is the public reference for OChart's study system: the [`ochart-sd
 `IndicatorDefinition` contract, the nine built-in studies in `ochart-indicators`, the incremental runtime, the
 golden/property test methodology, the deterministic compute swarm, and measured performance numbers.
 
-Everything in this layer is pure computation: no UI, engine, storage, network, OS or clock access, no globals and
-no runtime dependencies outside the workspace (`ochart-core`, `ochart-sdk`, std only).
+Indicator math and the synchronous runtime are pure computation: no UI, engine, storage, network, OS service or
+clock access, no globals and no runtime dependencies outside the workspace (`ochart-core`, `ochart-sdk`, std
+only). The compute swarm uses `std::thread` and `std::time::Instant` only for worker scheduling and log timing;
+it performs no IO or network access and never runs inside indicator math.
 
 ## 1. SDK indicator contract (version 1)
 
@@ -42,9 +44,9 @@ passed to `update`, so forming previews built from a snapshot cannot leak into c
 | `vwap` | Volume Weighted Average Price | Overlay | `vwap` (Line) | `anchor` ("utc_day": `utc_day` / `continuous`) |
 | `bollinger` | Bollinger Bands | Overlay | `middle`, `upper`, `lower` (Line) | `period` (20, 2..=500, 1), `multiplier` (2.0, 0.1..=10.0, 0.1) |
 | `rsi` | Relative Strength Index | OwnPane | `rsi` (Line) | `period` (14, 1..=200, 1) |
-| `macd` | MACD | OwnPane | `macd` (Line), `signal` (Line), `histogram` (Histogram) | `fast_period` (12, 1..=200), `slow_period` (26, 2..=500), `signal_period` (9, 1..=200); requires fast < slow |
+| `macd` | MACD | OwnPane | `macd` (Line), `signal` (Line), `histogram` (Histogram) | `fast_period` (12, 1..=200, 1), `slow_period` (26, 2..=500, 1), `signal_period` (9, 1..=200, 1); requires fast < slow |
 | `atr` | Average True Range | OwnPane | `atr` (Line) | `period` (14, 1..=200, 1) |
-| `stochastic` | Stochastic Oscillator | OwnPane | `k` (Line), `d` (Line) | `k_period` (14, 1..=200), `k_smooth` (3, 1..=50), `d_period` (3, 1..=50) |
+| `stochastic` | Stochastic Oscillator | OwnPane | `k` (Line), `d` (Line) | `k_period` (14, 1..=200, 1), `k_smooth` (3, 1..=50, 1), `d_period` (3, 1..=50, 1) |
 | `volume` | Volume | OwnPane | `volume` (Histogram), `volume_ma` (Line) | `ma_period` (20, 1..=500, 1) |
 
 Default plot colors are declared in each descriptor (blue/orange/purple/amber palette).
@@ -169,15 +171,38 @@ count, last closed values, forming values, `recomputed` flag, `new_bars_applied`
   changes.
 - **Cancellation and supersession:** `CancelToken` wraps a shared `AtomicBool`. `apply_with_token` checks the
   token between bars and returns `RuntimeError::Cancelled` leaving the cache unchanged (a partially applied append
-  restores the state snapshot and truncates value vectors). Submitting or applying a newer request for the same
-  study cancels the older pending job (`JobOutcome::Cancelled`) and replaces it.
+  restores the state snapshot and forming preview cache and truncates value vectors). Submitting or applying a
+  newer request for the same study cancels the older pending job (`JobOutcome::Cancelled`) and replaces it.
 - **Bounded queue and backpressure:** `submit(request, revision, Arc<Vec<ClosedBar>>, forming)` enqueues a job
   (FIFO). When the queue is full and the request has no pending job to supersede it returns
   `RuntimeError::QueueFull { capacity }`. `run_next()` / `run_pending(max_jobs)` pop and execute jobs; work is
   checked for cancellation at bar boundaries, and cancelled jobs never update the cache. `take_outcomes()` drains
-  cancellation notifications; `invalidate_series` / `invalidate_all` / `cancel_pending` clear state.
+  cancellation notifications; that outcomes queue is also bounded by `queue_capacity` (oldest notification dropped
+  when full, so an undrained queue cannot grow without limit). `invalidate_series` / `invalidate_all` /
+  `cancel_pending` clear state.
 - Errors: unknown indicator ids, invalid/missing settings, MACD fast >= slow and bar conversion failures surface
   as `RuntimeError::Indicator`, never panics.
+
+### 4.1 Scope notes and follow-ups (plan M5 deviations)
+
+- **Warmup metadata is implicit, not a descriptor field.** `IndicatorDescriptor` and `PlotSpec` carry no
+  `warmup` value; warmup is the NaN prefix enforced by `IndicatorOutput::validate` plus the per-study warmup
+  indices documented in section 2. Adding optional warmup metadata is an additive, non-breaking contract change
+  for a later milestone.
+- **State serialization is in-memory only.** `IncrementalStudy::snapshot` clones state for forming previews and
+  cancellation rollback; there is no persisted/serialized state format yet (follow-up when saved sessions or
+  checkpoints need it).
+- **Runtime is single-owner and synchronous.** `IndicatorRuntime` provides the cache, bounded queue and
+  cancellation but no internal compute pool or batching; threaded execution lives in the compute swarm and in
+  the application's compute pool, which submits results back to the runtime on the owning thread. A dedicated
+  compute-pool scheduler with coalesced batching is a follow-up.
+- **Independence boundary of the reviewer.** The reviewer runs in its own thread with a fresh state through the
+  SDK batch contract `compute`, so it catches handoff corruption, wrong item/settings/state and drift. For
+  built-ins, batch `compute` runs the same `IncrementalStudy` implementation as producers, so algorithmic
+  formula independence comes from the Python golden reference, not from a second Rust implementation.
+- **Spawn-failure fallback path** (worker/reviewer thread spawn failure -> inline single-worker run) is
+  implemented but not exercised by a test because forcing `thread::Builder::spawn_scoped` to fail cannot be done
+  reliably without exhausting OS resources; executor failures and timeouts are covered by tests.
 
 ## 5. Deterministic compute swarm
 
@@ -196,10 +221,12 @@ network or OS services; the "token budget" is an explicit deterministic work-uni
   producer outcomes carry the item index, attempt, agent id, plot series, start offset and duration. Results are
   sorted by item id, findings by item id, errors by item id; logs keep execution order.
 - **Review:** the reviewer is never the producer. For every sampled item (every item when `reviewer_sample <= 1`;
-  otherwise positions 0, n, 2n, ...) it recomputes the study independently through the SDK batch contract
-  (`IndicatorDefinition::compute`) in a different thread and compares with `plots_agree` (NaN positions equal,
+  otherwise positions 0, n, 2n, ...) it recomputes the study from a fresh state through the SDK batch contract
+  (`IndicatorDefinition::compute`) in its own thread and compares with `plots_agree` (NaN positions equal,
   relative tolerance 1e-9, no infinities, plot ids/order/lengths exact). A mismatch yields a `ReviewFinding` with
-  `approved = false` and the first mismatch detail; the rejected result is excluded from `results`.
+  `approved = false` and the first mismatch detail; the rejected result is excluded from `results`. This
+  independent-agent check guards handoff corruption (tested by injecting a corrupted plot); formula independence
+  rests on the Python golden reference because built-in batch `compute` shares the incremental state code.
 - **Retries, timeouts, fallback:** an error outcome or a timeout (per-attempt deadline enforced by the
   orchestrator) is logged and retried up to `max_retries` times. When attempts are exhausted, the item goes to
   the single-worker fallback: the orchestrator thread runs it as `single-fallback` (counted as one more attempt).
@@ -208,8 +235,10 @@ network or OS services; the "token budget" is an explicit deterministic work-uni
   whenever any item used that path.
 - **Logs:** `AgentLogEntry { agent_id, role: Producer|Reviewer, task, started_ms, duration_ms, cost_units,
   attempts, outcome }` records every producer attempt (`ok`, `error: ...`, `timeout`) and every review
-  (`approved`, `rejected: ...`). `SwarmReport` exposes `results`, `review_findings`, `errors`,
-  `logs`, `total_cost_units`, `fallback_to_single` and `skipped_items`.
+  (`approved`, `rejected: ...`). Producer/reviewer durations are measured wall-clock milliseconds; for `timeout`
+  entries `duration_ms` is the configured `task_timeout_ms` deadline that expired (the hung thread itself keeps
+  running until it returns). `SwarmReport` exposes `results`, `review_findings`, `errors`, `logs`,
+  `total_cost_units`, `fallback_to_single` and `skipped_items`.
 - **Default executor and injection:** `StudyExecutor` implements the public `SwarmExecutor` trait; producers run
   incremental states, reviewers run batch `compute`. `run_with_executor` accepts custom executors, which is how
   tests prove: a deliberately corrupted result is rejected by the reviewer; worker failures retry and then

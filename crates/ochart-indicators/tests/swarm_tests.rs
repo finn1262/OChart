@@ -5,7 +5,7 @@
 
 mod support;
 
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use ochart_core::{ClosedBar, SeriesKey, Timeframe};
@@ -285,11 +285,47 @@ fn worker_failures_retry_then_fall_back_to_single_worker() {
     );
 }
 
-struct SlowFirstWorkerExecutor {
-    inner: StudyExecutor,
+/// Gate that blocks one deliberately slow attempt until the retry attempt has completed.
+struct RetryGate {
+    released: Mutex<bool>,
+    condvar: Condvar,
 }
 
-impl SwarmExecutor for SlowFirstWorkerExecutor {
+impl RetryGate {
+    fn new() -> Self {
+        Self {
+            released: Mutex::new(false),
+            condvar: Condvar::new(),
+        }
+    }
+
+    /// Waits until [`Self::release`] is called; the safety timeout only unblocks a failed test.
+    fn wait(&self, safety: Duration) -> bool {
+        let guard = self.released.lock().expect("gate lock");
+        if *guard {
+            return true;
+        }
+        let (guard, _) = self.condvar.wait_timeout(guard, safety).expect("gate wait");
+        *guard
+    }
+
+    fn release(&self) {
+        let mut guard = self.released.lock().expect("gate lock");
+        *guard = true;
+        self.condvar.notify_all();
+    }
+}
+
+/// Producer-1's first attempt blocks on a condition variable until producer-2 has computed the
+/// retry attempt and releases it. This removes the sleep-vs-deadline race under parallel load:
+/// the slow attempt never burns CPU, the timeout is enforced by the orchestrator deadline with
+/// generous headroom, and the retry attempt is not racing a short wall-clock timeout.
+struct GatedSlowExecutor {
+    inner: StudyExecutor,
+    gate: Arc<RetryGate>,
+}
+
+impl SwarmExecutor for GatedSlowExecutor {
     fn produce(
         &self,
         item: &WorkItem,
@@ -297,9 +333,19 @@ impl SwarmExecutor for SlowFirstWorkerExecutor {
         attempt: u32,
     ) -> Result<Vec<PlotSeries>, String> {
         if agent_id == "producer-1" && attempt == 1 {
-            std::thread::sleep(Duration::from_millis(60));
+            let released = self.gate.wait(Duration::from_secs(10));
+            if !released {
+                return Err("retry gate safety timeout".to_owned());
+            }
+            return self.inner.produce(item, agent_id, attempt);
         }
-        self.inner.produce(item, agent_id, attempt)
+        let result = self.inner.produce(item, agent_id, attempt);
+        if agent_id == "producer-2" && attempt >= 2 {
+            // The retry has been computed; release the blocked slow attempt so the worker
+            // finishes and its late result is ignored by the orchestrator.
+            self.gate.release();
+        }
+        result
     }
 
     fn review(&self, item: &WorkItem, plots: &[PlotSeries]) -> Result<(), String> {
@@ -309,14 +355,17 @@ impl SwarmExecutor for SlowFirstWorkerExecutor {
 
 #[test]
 fn timed_out_attempt_is_retried_on_another_worker() {
+    const TIMEOUT_MS: u64 = 300;
     let swarm = test_swarm(
         SwarmConfig::default()
             .with_max_workers(2)
             .with_max_retries(1)
-            .with_task_timeout_ms(5),
+            .with_task_timeout_ms(TIMEOUT_MS),
     );
-    let executor = SlowFirstWorkerExecutor {
+    let gate = Arc::new(RetryGate::new());
+    let executor = GatedSlowExecutor {
         inner: StudyExecutor::new().expect("executor"),
+        gate: Arc::clone(&gate),
     };
     let shared = bars(80, 41);
     let items = vec![
@@ -324,6 +373,10 @@ fn timed_out_attempt_is_retried_on_another_worker() {
         item(1, request("sma", &[]), &shared, 2),
     ];
     let report = swarm.run_with_executor(items, &executor);
+    assert!(
+        *gate.released.lock().expect("gate lock"),
+        "retry attempt must have released the blocked slow attempt"
+    );
     assert_eq!(report.results().len(), 2);
     assert!(!report.fallback_to_single());
     assert!(report.errors().is_empty());
@@ -342,6 +395,7 @@ fn timed_out_attempt_is_retried_on_another_worker() {
         .find(|result| result.item_id() == 1)
         .expect("item 1 result");
     assert_eq!(fast_item.attempts(), 1);
+    assert_eq!(fast_item.producer_agent(), "producer-2");
     assert!(
         report
             .review_findings()
@@ -356,13 +410,25 @@ fn timed_out_attempt_is_retried_on_another_worker() {
     assert_eq!(timeout_logs.len(), 1, "expected exactly one timeout log");
     assert_eq!(timeout_logs[0].agent_id(), "producer-1");
     assert_eq!(timeout_logs[0].attempts(), 1);
-    assert_eq!(timeout_logs[0].duration_ms(), 5);
-    assert!(
-        report
-            .logs()
-            .iter()
-            .any(|log| log.agent_id() == "producer-2" && log.outcome() == "ok")
-    );
+    assert_eq!(timeout_logs[0].duration_ms(), TIMEOUT_MS);
+    let retry_log = report
+        .logs()
+        .iter()
+        .find(|log| {
+            log.agent_id() == "producer-2"
+                && log.role() == AgentRole::Producer
+                && log.attempts() == 2
+                && log.outcome() == "ok"
+        })
+        .expect("retry attempt log");
+    assert_eq!(retry_log.cost_units(), 1);
+    // Producer logs: item 1 ok, item 0 timeout, item 0 retry ok. The late slow attempt is ignored.
+    let producer_ok = report
+        .logs()
+        .iter()
+        .filter(|log| log.role() == AgentRole::Producer && log.outcome() == "ok")
+        .count();
+    assert_eq!(producer_ok, 2);
 }
 
 #[test]
