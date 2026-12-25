@@ -1,10 +1,10 @@
 # Security Policy
 
-OChart is local-first desktop software. It has no server, no account system and no telemetry or automatic crash uploads.
+OChart is local-first desktop software. It has no server, no account system, no listening sockets, no telemetry and no automatic uploads. This policy covers the repository, the beta and later releases. The detailed threat model and controls are in [docs/security/threat-model.md](docs/security/threat-model.md).
 
 ## Supported versions
 
-OChart is in pre-release development (M0). No version has been released yet; security fixes target `main` and, once they exist, the latest pre-release.
+OChart is in pre-release development. The workspace version is `0.1.0-beta.1`, but **no version has been published or tagged yet**; the first beta release (installer, portable zip and `SHA256SUMS.txt`) is pending the native app shell merge, the full release gates and owner approval. Until a release exists, security fixes target `main`. Once pre-releases exist, fixes target the latest pre-release and `main`.
 
 ## Reporting a vulnerability
 
@@ -17,17 +17,30 @@ Use GitHub private vulnerability reporting: open the repository Security tab and
 - reproduction steps or a proof of concept;
 - any suggested remediation.
 
-Do not include real secrets, API keys, personal data or third-party confidential data in the report. We aim to acknowledge reports on a best-effort basis, investigate and coordinate disclosure after a fix is available. Please give us reasonable time to remediate before public disclosure.
+Do not include real secrets, API keys, webhook secrets, personal data or third-party confidential data in the report: never paste a real workspace file, crash dump or log containing secrets. We aim to acknowledge reports on a best-effort basis, investigate and coordinate disclosure after a fix is available. Please give us reasonable time to remediate before public disclosure.
+
+## Local data, logs and secrets
+
+- **No telemetry or automatic uploads.** The only outbound traffic is enabled data adapters (keyless public venue feeds, or CSV/JSON import which is offline) and webhooks the user configures. There is no analytics, advertising, crash reporting or update service.
+- **Local crash logs and optional minidumps.** Policy for the beta and v1: crash logs and optional minidumps are written **only** to a local folder under the per-user app data directory (`%LOCALAPPDATA%\OChart`). They are never uploaded automatically and are never sent anywhere unless the user explicitly attaches them to a report. They must not contain webhook secrets, credentials or other secrets; the user can inspect and delete them at any time. The crash-log writer is wired with the native app shell (issue #23); the policy is binding for the beta release.
+- **Secrets.** OChart ships no API keys, accounts or bundled secrets. Webhook secrets are stored only through DPAPI-protected local storage (or Windows Credential Manager) via the platform's `protect_secret`/`unprotect_secret` helpers; alert rules, persisted alert state, events and delivery logs keep only an opaque secret id. Delivery details are redacted (secret replaced by `[redacted]`, control characters removed, length capped), response bodies and URL paths/queries are never logged, and error reports redact sensitive fields. DPAPI-backed secret-store wiring in the app is confirmed before the beta release (tracked in the threat model).
+- **Local files.** Workspaces, datasets, alert state and logs live in `%LOCALAPPDATA%\OChart` and are protected by the normal per-user Windows file permissions. Uninstalling keeps user data unless the user confirms removal; silent uninstall keeps it. Corrupt files are quarantined as `workspace.corrupt.<n>.json` rather than deleted.
 
 ## In scope
 
-- Application and library code in this repository, including parsers for untrusted input (network frames, CSV/JSON imports, workspace and data files).
-- TLS certificate verification and outbound HTTP/WebSocket behavior.
-- Webhook URL validation, signing and secret handling.
-- Local storage, crash recovery and data-file integrity.
+- Application and library code in this repository, including parsers for untrusted input (network frames, CSV/JSON imports, `.ochb` data files, workspace snapshots/journals/import files).
+- TLS certificate verification and outbound HTTP/WebSocket behavior (Windows SChannel through `ochart-net`).
+- Webhook URL validation (SSRF), request signing and secret handling/redaction.
+- Local storage, crash recovery, data-file integrity and installer/uninstaller behavior.
+- Supply-chain issues in dependencies allowed by `deny.toml` and the release artifacts.
 
 ## Out of scope
 
 - Vulnerabilities in the operating system, GPU driver or other third-party components outside this repository.
 - Social engineering and physical access attacks.
 - Reports derived only from automated scanners without a concrete, reproducible impact.
+- Issues that require modifying the user's own build to compile malicious extension code (v1 extensions are source compiled into the workspace, not loaded at runtime).
+
+## Release integrity
+
+Release artifacts are accompanied by `SHA256SUMS.txt` (SHA-256 of the portable zip and the installer). Verify downloads with `Get-FileHash <file> -Algorithm SHA256`. Tags and GitHub releases are created only by the owner after `cargo xtask verify` passes; no release has been published yet.

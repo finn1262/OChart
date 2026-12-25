@@ -3,6 +3,22 @@
 version = 4
 
 [[package]]
+name = "example-adapter"
+version = "0.1.0-beta.1"
+dependencies = [
+ "ochart-core",
+ "ochart-sdk",
+]
+
+[[package]]
+name = "example-indicator"
+version = "0.1.0-beta.1"
+dependencies = [
+ "ochart-core",
+ "ochart-sdk",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -16,7 +32,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "ochart"
-version = "0.0.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "ochart-adapters",
  "ochart-core",
@@ -29,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "ochart-adapters"
-version = "0.0.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "ochart-core",
  "ochart-data",
@@ -40,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "ochart-alerts"
-version = "0.0.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "ochart-core",
  "ochart-net",
@@ -51,11 +67,11 @@ dependencies = [
 
 [[package]]
 name = "ochart-core"
-version = "0.0.0"
+version = "0.1.0-beta.1"
 
 [[package]]
 name = "ochart-data"
-version = "0.0.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "ochart-core",
  "serde",
@@ -64,7 +80,7 @@ dependencies = [
 
 [[package]]
 name = "ochart-engine"
-version = "0.0.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "ochart-core",
  "ochart-render",
@@ -72,11 +88,11 @@ dependencies = [
 
 [[package]]
 name = "ochart-gfx"
-version = "0.0.0"
+version = "0.1.0-beta.1"
 
 [[package]]
 name = "ochart-gfx-d3d11"
-version = "0.0.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "ochart-gfx",
  "windows",
@@ -84,7 +100,7 @@ dependencies = [
 
 [[package]]
 name = "ochart-indicators"
-version = "0.0.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "ochart-core",
  "ochart-sdk",
@@ -92,18 +108,18 @@ dependencies = [
 
 [[package]]
 name = "ochart-net"
-version = "0.0.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "windows",
 ]
 
 [[package]]
 name = "ochart-platform"
-version = "0.0.0"
+version = "0.1.0-beta.1"
 
 [[package]]
 name = "ochart-platform-windows"
-version = "0.0.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "ochart-platform",
  "windows",
@@ -111,28 +127,28 @@ dependencies = [
 
 [[package]]
 name = "ochart-render"
-version = "0.0.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "ochart-gfx",
 ]
 
 [[package]]
 name = "ochart-replay"
-version = "0.0.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "ochart-core",
 ]
 
 [[package]]
 name = "ochart-sdk"
-version = "0.0.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "ochart-core",
 ]
 
 [[package]]
 name = "ochart-storage"
-version = "0.0.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "ochart-core",
  "serde",
@@ -141,11 +157,11 @@ dependencies = [
 
 [[package]]
 name = "ochart-text"
-version = "0.0.0"
+version = "0.1.0-beta.1"
 
 [[package]]
 name = "ochart-text-directwrite"
-version = "0.0.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "ochart-text",
  "windows",
@@ -153,7 +169,7 @@ dependencies = [
 
 [[package]]
 name = "ochart-ui"
-version = "0.0.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "ochart-platform",
  "ochart-render",
@@ -346,7 +362,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.0.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "serde_json",
 ]

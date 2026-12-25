@@ -1,0 +1,111 @@
+# OChart threat model
+
+> **Status:** M8 security and privacy pass (issue #27), 2026-12-26. This document describes the trust boundaries and security controls of OChart `0.1.0-beta.1`. Controls marked **merged** exist in the crates on `main` and are covered by the named tests/gates. Controls marked **app wiring** depend on the native app shell (issue #23), which is being integrated in a separate PR: they are binding requirements from the approved plan and are marked for confirmation before the beta release. Nothing in this repository has been released yet.
+
+OChart is a local-first native Windows desktop application. It has **no server, no accounts, no listening sockets, no telemetry and no automatic uploads**. This removes whole classes of threats (account takeover, server-side multi-tenancy, hosted data redistribution) and concentrates the remaining risk in four places: untrusted input files, untrusted network data, outbound webhook requests, and local secret/log handling.
+
+## 1. Assets
+
+| Asset | Why it matters | Where it lives |
+|---|---|---|
+| Workspace data | Watchlists, layouts, studies, drawings, alert rules, imported dataset metadata. Losing or corrupting it breaks user trust. | `%LOCALAPPDATA%\OChart\workspace` (snapshot + journal), `.ochb` dataset files |
+| Webhook secrets | Possession lets someone sign requests that look like they came from the user's OChart. | DPAPI-encrypted local configuration / Windows Credential Manager; never in the workspace document or alerts state |
+| Local host and LAN | A webhook feature that can be pointed at arbitrary URLs could be abused for SSRF against the user's machine or network. | Outbound HTTP from `ochart-net` |
+| Integrity of the binary and its data | A malicious payload must not achieve code execution or crash the app. | `ochart.exe`, parsers, update-free distribution |
+| Privacy of user activity | Charts watched, alerts configured, webhook URLs. | Local files only; no telemetry |
+
+## 2. Trust boundaries and attacker model
+
+| Boundary | Untrusted input | Attacker capability |
+|---|---|---|
+| B1 File import | CSV/JSON OHLCV files, imported workspace JSON, external `.ochb` files | Can craft arbitrary bytes, huge files, pathological rows, reserved device names, zip/workspace bombs |
+| B2 Persistent state | `workspace.json`, `workspace.json.bak`, `journal.jsonl`, alerts state JSON, datasets | Can be corrupted by a crash, disk fault, or edited by another local process/user |
+| B3 Network ingest | HTTP responses and WebSocket frames from keyless public venues | A malicious or compromised endpoint, MITM without valid TLS, malformed/huge/fragmented frames |
+| B4 Webhook egress | User-configured webhook URLs, DNS answers, remote responses | A user tricked into adding a URL, a malicious DNS resolver (rebinding), a hostile webhook receiver |
+| B5 Local secrets and logs | Env vars, secret store, alert delivery logs, crash logs | Another local user/process reading unprotected files; accidental secret echo into logs or bug reports |
+| B6 Supply chain | Third-party crates, build tools | A malicious or vulnerable dependency, license contamination |
+
+Out of scope: an attacker with administrator rights or physical access to the unlocked machine, OS/GPU driver vulnerabilities, and users deliberately compiling untrusted Rust code into their own build (v1 extensions are source compiled into the binary, not loaded at runtime).
+
+## 3. Controls by boundary
+
+### B1 Untrusted CSV, JSON and workspace files (merged: `ochart-data`, `ochart-storage`)
+
+- **CSV/JSON import (`ochart-data`, see [docs/data-format.md](../data-format.md)):** streaming row parser with explicit limits: `MAX_IMPORT_BYTES = 512 MiB`, `MAX_LINE_BYTES = 1 MiB`, `DEFAULT_MAX_IMPORT_ROWS = 1_000_000` (configurable, exceeding returns `TooManyRows`). Every value is validated before it becomes a `ClosedBar` (finite OHLCV, consistent high/low ranges, non-negative volume); bad rows are skipped with line number and reason and reported in `ImportReport`. A malformed structure, missing columns, duplicate mapping or non-UTF-8 input returns an explicit `ImportError`; nothing is indexed unchecked and nothing panics. Imports poll a cancellation flag before every row and return no partial result when cancelled. Dataset names are restricted to safe file stems, reject reserved Windows device names (including `CON.x` style) and are written atomically (temp file + rename).
+- **Workspace documents (`ochart-storage`, see [docs/storage.md](../storage.md)):** the document size is capped at 16 MiB compact JSON; identifiers, names, symbols, timezones, paths and free text are validated against strict character/length rules; collection caps bound every array (for example 64 layouts, 20,000 drawings, 1,000 alerts); dataset paths must be relative, `/`-separated, with no `..`, backslash, colon or drive. Validation collects at most 64 issues with JSON paths and truncates untrusted strings in messages. `WorkspaceStore::open` never modifies a newer-schema file: it aborts before quarantining or cleanup when it sees an unsupported schema/format version.
+- **Recovery is non-destructive:** corrupt snapshots/backups are renamed to `workspace.corrupt.<n>.json` and never deleted; corrupt journal records are discarded, counted, summarised in one bounded warning and the pre-repair journal is copied to a quarantine slot first. Cleanup removes only leftover `*.tmp` files. Warnings are bounded (64 × 512 bytes); untrusted details are cut to a 160-byte preview.
+- **Workspace import/export:** import enforces `MAX_IMPORT_FILE_BYTES = 32 MiB` (file length checked before reading), migrates, validates and requires the compact document to fit 16 MiB; `Replace` and `Merge` both validate the resulting document. Exports are plain schema-version documents without envelopes.
+- **Verification:** crash-injection tests at every save/recovery point, truncated/corrupt/oversized/out-of-order journal records, corrupt snapshot fallback to `.bak`, quarantine tests, migration tests (v0 draft -> v1), export/import round trips, malformed CSV/JSON suites.
+
+### B2 Malformed network frames and outbound HTTP/WebSocket (merged: `ochart-net`, `ochart-adapters`)
+
+- **TLS:** all HTTPS/WSS connections verify the server certificate and host name through Windows SChannel (the approved TLS foundation); certificate verification is always on and cannot be disabled by configuration. There is no plaintext fallback for `https`/`wss` URLs.
+- **Own protocol clients:** HTTP/1.1 and RFC 6455 WebSocket are implemented in `ochart-net` (see [docs/adapters.md](../adapters.md)). Handshakes are validated (status 101 plus `Sec-WebSocket-Accept` computed from the key with our own SHA-1 + base64); client frames are masked; fragmented messages are reassembled; ping/close handling is explicit. Frame payloads are bounded (default 4 MiB, configurable) and oversized frames return an error. HTTP response bodies are size-capped, redirects are bounded by `max_redirects` (zero for webhooks), requests have timeouts, and cancellation is cooperative. Header and URL parsing reject malformed authorities, invalid ports, whitespace, control characters and backslashes.
+- **Venue adapters (`ochart-adapters`):** treat every payload as untrusted; parse defensively with explicit errors, never panic; enforce documented depth/bar caps and self-imposed client rate limits with one failing venue isolated from others. Tests use only synthetic provider-shaped payloads and local mock servers (ADR 0004); live smoke tests are opt-in, outside the gate, and their output is never committed.
+- **No listening sockets:** OChart never opens a TCP/UDP listener. All network activity is outbound client connections to enabled data adapters and user-configured webhooks.
+- **Verification:** `ochart-net` unit tests over local `TcpListener` mock servers (chunked/content-length/redirect/oversize/timeout/cancel; WS handshake/frame/fragment/ping/close/oversize), adapter fixture tests, opt-in live smoke.
+
+### B3 Webhook SSRF and delivery (`ochart-alerts`, merged; see [docs/alerts.md](../alerts.md))
+
+| Control | Behaviour |
+|---|---|
+| Scheme | Only `http` and `https` (case-insensitive); `ws`, `wss`, `ftp`, `file` and schemes without `://` are rejected. |
+| Userinfo | Rejected outright, including `https://public.example@127.0.0.1/` tricks; userinfo is never stored or sent. |
+| Syntax | Parsed with `ochart_net::Url::parse`; URLs over 2048 bytes, whitespace/control characters and malformed hosts are rejected. |
+| Address check | Immediately before **every** attempt: IP literals are classified directly and host names are resolved (`ToSocketAddrs`) — every resolved address must be public unicast. Blocked: unspecified, loopback, private, CGNAT/shared, link-local, documentation, unique-local, multicast, broadcast and reserved ranges, for IPv4, IPv6 and IPv4-mapped/compatible/NAT64 forms. |
+| Local endpoints | `allow_local` defaults to `false`; the explicit application setting "allow local webhook endpoints" is required for `127.0.0.1`/LAN receivers, and scheme/userinfo/syntax checks still apply. |
+| Redirects | Refused (`max_redirects = 0`); a 3xx with `Location` is recorded as blocked and not followed. |
+| Timeouts & retries | 10 s per attempt, at most 3 attempts, exponential backoff (base 500 ms) capped at 8 s, response body cap 64 KiB (never logged), exactly one HTTP request per logged attempt (fresh client per attempt so a hidden pool retry cannot duplicate a POST). Retries only for transport failures and 5xx. |
+| Signing | `X-OChart-Timestamp` (attempt start, UTC ms) + `X-OChart-Signature: sha256=<hex HMAC-SHA-256(secret, timestamp_ascii || body_bytes)>`; payloads never contain the URL, secret, response data or account data. |
+| Error text | Error messages never echo the URL path or query string. |
+
+**Residual risk (documented, accepted):** DNS rebinding TOCTOU. Validation resolves the host immediately before each attempt, but `ochart-net` resolves it again when opening the TCP connection; a malicious resolver could answer public during validation and private at connect time. Redirects are refused, TLS binds to the host name, every retry re-validates, and local endpoints are blocked by default. The remaining window is accepted and tracked in docs/alerts.md.
+
+### B4 Secrets, redaction and local secrets storage
+
+- **No bundled secrets:** no API keys, accounts or tokens ship with the binary. Wave-1 venues are keyless public feeds (ADR 0004). Future BYOK keys come from environment variables or user configuration only.
+- **Webhook secrets (`ochart-alerts` + `ochart-platform-windows`):** rules and alert state persist only an opaque `webhook_secret_id`; secret values never enter the workspace document, `AlertState`, events, log entries or error messages. The application implements `SecretStore::get_secret(id)` on top of DPAPI-protected local storage (or Windows Credential Manager). DPAPI helpers `protect_secret`/`unprotect_secret` are **merged** in `ochart-platform-windows` (`CryptProtectData`/`CryptUnprotectData` with `CRYPTPROTECT_UI_FORBIDDEN`, no prompts, empty input rejected, tampered ciphertext errors cleanly). The DPAPI-backed `SecretStore` and its settings UI are **app wiring** (issue #23) and must be confirmed before the beta release. `MemorySecretStore` exists for tests/headless only.
+- **Redaction:** delivery details stored in the log have every occurrence of the secret replaced with `[redacted]`, control characters removed and text truncated to 240 bytes on a UTF-8 boundary. Response bodies are never read into the log. `AlertEvent`'s `Debug` prints `<configured>` instead of the webhook URL. Debug/display of errors and logs must never include secret values; logs and error reports redact sensitive fields.
+- **Caveat:** the webhook URL itself is user configuration stored on the rule, so query-string tokens in a URL would be persisted and shown in rule settings; prefer the secret store for credentials and avoid tokens in URLs.
+- **Repository hygiene:** `.gitignore` excludes `.env*`, `*.pem`, `*.key`, `*.p12`, `secrets/`; `.env.example` keeps empty placeholders; gitleaks runs in `cargo xtask check` with `.gitleaks.toml`; issues/PRs are public and must never contain secrets or private data.
+
+### B5 Local logs, crash logs, privacy and no telemetry
+
+**Policy (binding for the beta and v1):**
+
+- OChart has **no telemetry, analytics, trackers, ads or automatic uploads**. The only outbound traffic is enabled data adapters and user-configured webhooks.
+- Crash logs and optional minidumps are written **only** to a local folder under the per-user app data directory (`%LOCALAPPDATA%\OChart`, for example `logs/` and `crashes/`). They are **never uploaded automatically** and are never sent anywhere unless the user explicitly attaches them to a report.
+- Local logs must not contain secrets, webhook secrets, full webhook URLs with query strings, or imported market data beyond bounded diagnostics. Log locations and retention are documented for the user; the user can delete them at any time.
+- No listening sockets, no local web server, no auto-update service, no cloud sync in v1.
+
+**Status:** the policy is fixed by AGENTS.md section 6, SECURITY.md and the approved plan. The panic hook / crash-log writer and its folder layout belong to the native app shell (**app wiring**, issue #23). The app PR is expected to add the local-only crash writer; this section will be updated with the exact file names and retention once it merges. The platform layer already provides `app_data_dir()` -> `%LOCALAPPDATA%\OChart` (merged).
+
+### B6 Supply chain and dependencies
+
+- Runtime dependencies are limited to the D8 foundation allowlist (`windows` 0.101.0, `serde`/`serde_json`, TLS via SChannel, own SHA-256/HMAC in `ochart-storage`). No charting, UI, windowing, async-runtime, webview or scripting crates.
+- `Cargo.lock` is committed; `cargo deny` runs in `cargo xtask check` and enforces the permissive license allowlist (MIT, Apache-2.0, BSD, ISC, MPL-2.0), advisory checks (yanked denied), wildcard/multiple-version bans and registry pinning. Workspace AGPL crates are listed explicitly; one narrow build-time exception exists for `unicode-ident` (Unicode-3.0 via `serde_derive`), recorded in ADR 0001 and [third-party-notices.md](../third-party-notices.md).
+- The repository has no git dependencies and no unknown registries (`deny.toml` sources section).
+- Packaging (`cargo xtask package`) uses only the standard library, the local Rust toolchain, the GNU `windres` resource compiler and Inno Setup 6 installed by the developer; generated artifacts go to the gitignored `dist/`.
+
+## 4. Residual risks and open items
+
+| Item | Status | Owner / milestone |
+|---|---|---|
+| DNS rebinding TOCTOU between webhook validation and connect | Accepted and documented (docs/alerts.md) | Alerts crate; revisit if a connect-time pinned resolver is added |
+| DPAPI-backed `SecretStore`, settings UI and secret redaction in app logs | **App wiring**: confirm after the app PR merges | App shell (issue #23), verify in M8 pass |
+| Local crash log / optional minidump writer (local only, never uploaded) | **App wiring**: confirm after the app PR merges | App shell (issue #23), verify in M8 pass |
+| System high-contrast theme mapping, UIA exposure and keyboard walkthrough | Specified in [docs/accessibility.md](../accessibility.md); verification pending the running app | M8 accessibility pass |
+| Windows 10 22H2 / Windows 11 clean-machine installer and uninstall checks | Manual checklist before the beta release | M8 release gate |
+| Real-venue live smoke tests | Opt-in, outside the gate; never commit responses | M4/M9 |
+
+## 5. Verification map
+
+| Gate or suite | Covers |
+|---|---|
+| `cargo xtask check` | rustfmt, clippy `-D warnings`, all workspace tests (including storage crash/corruption tests, net mock-server tests, alerts SSRF/redaction tests, example SDK tests), crate boundary check (crate metadata + source scan for unsafe and platform tokens), `cargo deny`, gitleaks |
+| `cargo xtask package` | Release build with embedded manifest/icon/version resource, portable zip and installer from the frozen tree, SHA-256 sums, packaged-executable smoke run |
+| Manual M8 security pass | Confirm app wiring items above, inspect a real crash log for secrets, verify no network traffic beyond enabled adapters/webhooks (for example with Resource Monitor or a local proxy), run the accessibility/UIA checklist |
+
+## 6. Reporting a vulnerability
+
+See [SECURITY.md](../../SECURITY.md). Report privately through GitHub security advisories; do not open public issues for vulnerabilities and do not include real secrets or personal data.
