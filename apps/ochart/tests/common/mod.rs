@@ -143,6 +143,29 @@ impl TestApp {
         }
     }
 
+    /// Renders frames until the background persistence worker has acknowledged every queued
+    /// save/snapshot and the status strip shows `Autosave: Saved`.
+    pub fn wait_saved(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            self.frame();
+            if !self.app.persistence_pending()
+                && *self.app.autosave_state() == ochart::state::AutosaveState::Saved
+            {
+                self.frame();
+                return;
+            }
+            if Instant::now() > deadline {
+                panic!(
+                    "persistence did not finish: pending={} state={:?}",
+                    self.app.persistence_pending(),
+                    self.app.autosave_state()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     /// Polls frames until `predicate` holds or panics after `timeout`.
     pub fn wait_until(&mut self, timeout: Duration, mut predicate: impl FnMut(&TestApp) -> bool) {
         let deadline = Instant::now() + timeout;
@@ -242,6 +265,58 @@ impl TestApp {
             y,
             modifiers: Modifiers::NONE,
         });
+    }
+
+    /// Queues a left mouse press with modifiers.
+    pub fn mouse_down_mods(&mut self, x: f32, y: f32, modifiers: Modifiers) {
+        self.events.push(InputEvent::MouseDown {
+            button: MouseButton::Left,
+            x,
+            y,
+            modifiers,
+        });
+    }
+
+    /// Queues a left mouse release with modifiers.
+    pub fn mouse_up_mods(&mut self, x: f32, y: f32, modifiers: Modifiers) {
+        self.events.push(InputEvent::MouseUp {
+            button: MouseButton::Left,
+            x,
+            y,
+            modifiers,
+        });
+    }
+
+    /// Left-drags from `from` to `to` in three rendered frames (press, moves, release).
+    pub fn drag(&mut self, from: (f32, f32), to: (f32, f32), modifiers: Modifiers) {
+        self.events.push(InputEvent::MouseMove {
+            x: from.0,
+            y: from.1,
+        });
+        self.frame();
+        self.mouse_down_mods(from.0, from.1, modifiers);
+        self.frame();
+        for step in 1..=4 {
+            let t = step as f32 / 4.0;
+            self.events.push(InputEvent::MouseMove {
+                x: from.0 + (to.0 - from.0) * t,
+                y: from.1 + (to.1 - from.1) * t,
+            });
+            self.frame();
+        }
+        self.mouse_up_mods(to.0, to.1, modifiers);
+        self.frame();
+        self.frame();
+    }
+
+    /// Ctrl+click at physical `(x, y)` (multi-selection toggle).
+    pub fn ctrl_click_at(&mut self, x: f32, y: f32) {
+        let ctrl = Modifiers::NONE.with_ctrl();
+        self.mouse_move(x, y);
+        self.mouse_down_mods(x, y, ctrl);
+        self.mouse_up_mods(x, y, ctrl);
+        self.frame();
+        self.frame();
     }
 
     /// Queues a mouse wheel event at physical `(x, y)`.

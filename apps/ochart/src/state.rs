@@ -1,19 +1,25 @@
-//! Application state: settings, layout modes, panes, feed states, dialogs, toasts and options.
+//! Application state: settings, layout modes, panes, feed states, dialogs, import/export
+//! state, study/drawing editing state, toasts and options.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ochart_core::{ClosedBar, FormingBar, SeriesKey, Timeframe};
-use ochart_data::ImportFormat;
-use ochart_engine::{Chart, ChartTheme};
+use ochart_data::{ImportFormat, TimestampUnit};
+use ochart_engine::{Chart, ChartTheme, Drawing, DrawingId};
+use ochart_indicators::BuiltinCatalog;
 use ochart_platform::Clipboard;
 use ochart_render::{Color, Rect};
+
+use ochart_storage::WorkspaceDocument;
 use ochart_ui::{BuiltinIcon, Id, StatusKind, Theme, ThemeKind as UiThemeKind, id};
 
-use crate::commands::{CommandStack, ViewSnapshot};
+use crate::commands::CommandStack;
+use crate::export::ExportDialogState;
 use crate::feed::CancelToken;
 use crate::probe::WorkHook;
+use crate::studies::{StudyEditorState, StudyInstance, SwarmCompareResult, SwarmRunInfo};
 
 /// Product name shown in the shell and About dialog.
 pub const APP_NAME: &str = "OChart";
@@ -21,6 +27,8 @@ pub const APP_NAME: &str = "OChart";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Venue identifier used by the deterministic synthetic demo feed.
 pub const DEMO_VENUE: &str = "DEMO";
+/// Venue identifier shown for panes showing a local imported dataset.
+pub const DATASET_VENUE: &str = "DATASET";
 /// Demo symbols offered by symbol search and the watchlist picker.
 pub const DEMO_SYMBOLS: [&str; 8] = [
     "BTCUSD", "ETHUSD", "SOLUSD", "XRPUSD", "ADAUSD", "DOGEUSD", "BNBUSD", "LTCUSD",
@@ -288,7 +296,7 @@ impl FeedState {
             }
             Self::Stale => "No fresh data within the expected interval.",
             Self::Delayed => "Streaming, but data is behind venue time.",
-            Self::Offline => "Offline: cached bars may be shown and are not live.",
+            Self::Offline => "Offline: cached or local data may be shown and are not live.",
             Self::Replay => "Replay: only bars up to the replay cursor are visible.",
         }
     }
@@ -310,12 +318,14 @@ pub enum PaneLoadState {
 /// Persisted symbol and timeframe configuration of one pane.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PaneConfig {
-    /// Instrument symbol such as `BTCUSD`.
+    /// Instrument symbol such as `BTCUSD`, or the dataset name for dataset panes.
     pub symbol: String,
-    /// Venue identifier; the Phase A synthetic feed uses `DEMO`.
+    /// Venue identifier; demo panes use `DEMO`, dataset panes use `DATASET`.
     pub venue: String,
     /// Timeframe shown by the pane.
     pub timeframe: Timeframe,
+    /// Local imported dataset name when the pane shows a `.ochb` dataset.
+    pub dataset: Option<String>,
 }
 
 impl Default for PaneConfig {
@@ -324,6 +334,7 @@ impl Default for PaneConfig {
             symbol: String::from("BTCUSD"),
             venue: String::from(DEMO_VENUE),
             timeframe: Timeframe::M1,
+            dataset: None,
         }
     }
 }
@@ -335,17 +346,50 @@ impl PaneConfig {
             symbol: symbol.into(),
             venue: String::from(DEMO_VENUE),
             timeframe,
+            dataset: None,
         }
+    }
+
+    /// Creates a pane config showing an imported dataset.
+    pub fn dataset(name: impl Into<String>, timeframe: Timeframe) -> Self {
+        let name = name.into();
+        Self {
+            symbol: name.clone(),
+            venue: String::from(DATASET_VENUE),
+            timeframe,
+            dataset: Some(name),
+        }
+    }
+
+    /// True when the pane shows an imported dataset rather than the demo feed.
+    pub fn is_dataset(&self) -> bool {
+        self.dataset.is_some()
     }
 
     /// Canonical series key for the configured pane.
     pub fn series_key(&self) -> Option<SeriesKey> {
-        SeriesKey::new(self.venue.as_str(), self.symbol.as_str(), self.timeframe).ok()
+        if let Some(dataset) = &self.dataset {
+            SeriesKey::new(DATASET_VENUE, dataset.as_str(), self.timeframe).ok()
+        } else {
+            SeriesKey::new(self.venue.as_str(), self.symbol.as_str(), self.timeframe).ok()
+        }
     }
 
-    /// Display label such as `DEMO:BTCUSD 1m`.
+    /// Display label such as `DEMO:BTCUSD 1m` or `DATASET:imported_1m`.
     pub fn display_key(&self) -> String {
-        format!("{}:{} {}", self.venue, self.symbol, self.timeframe.code())
+        if let Some(dataset) = &self.dataset {
+            format!("{DATASET_VENUE}:{dataset}")
+        } else {
+            format!("{}:{} {}", self.venue, self.symbol, self.timeframe.code())
+        }
+    }
+
+    /// Source label shown in pane headers and the status strip.
+    pub fn source_label(&self) -> String {
+        match &self.dataset {
+            Some(dataset) => format!("{DATASET_VENUE} {dataset} local dataset"),
+            None => format!("{} {}", self.venue, self.symbol),
+        }
     }
 }
 
@@ -362,12 +406,22 @@ pub struct PaneRuntime {
     pub bars: Vec<ClosedBar>,
     /// Optional provisional forming bar from the feed.
     pub forming: Option<FormingBar>,
-    /// Request identifier of the in-flight history job.
+    /// Request identifier of the in-flight history/dataset job.
     pub request_id: u64,
     /// Engine chart instance for this pane.
     pub chart: Chart,
     /// Physical client rectangle reported by the last rendered chart marker.
     pub chart_rect: Rect,
+    /// Studies configured on this pane (in display order).
+    pub studies: Vec<StudyInstance>,
+    /// Series revision incremented on history replacement and by one per appended closed bar.
+    pub series_revision: u64,
+    /// Identifier of the latest submitted study compute job.
+    pub study_job_id: u64,
+    /// Whether the last completed study compute for this pane was incremental.
+    pub last_study_incremental: Option<bool>,
+    /// Worker elapsed milliseconds of the last completed study batch.
+    pub last_study_elapsed_ms: Option<u64>,
 }
 
 impl PaneRuntime {
@@ -381,6 +435,11 @@ impl PaneRuntime {
             request_id: 0,
             chart: Chart::empty(Rect::new(0.0, 0.0, 1.0, 1.0), ChartTheme::dark()),
             chart_rect: Rect::new(0.0, 0.0, 1.0, 1.0),
+            studies: Vec::new(),
+            series_revision: 0,
+            study_job_id: 0,
+            last_study_incremental: None,
+            last_study_elapsed_ms: None,
         }
     }
 
@@ -430,6 +489,18 @@ pub enum Dialog {
     Alerts,
     /// Workspace recovery details dialog.
     Recovery,
+    /// Studies panel for the active pane.
+    Studies,
+    /// Descriptor-driven study settings editor.
+    StudySettings,
+    /// Compute-swarm diagnostics and comparison dialog.
+    Diagnostics,
+    /// Export / workspace transfer dialog.
+    Export,
+    /// Text editor for the text drawing tool.
+    DrawingText,
+    /// Confirmation modal for applying an imported workspace.
+    WorkspaceImportConfirm,
 }
 
 impl Dialog {
@@ -441,6 +512,12 @@ impl Dialog {
             Self::Import => id("dlg.import"),
             Self::Alerts => id("dlg.alerts"),
             Self::Recovery => id("dlg.recovery"),
+            Self::Studies => id("dlg.studies"),
+            Self::StudySettings => id("dlg.study_settings"),
+            Self::Diagnostics => id("dlg.diagnostics"),
+            Self::Export => id("dlg.export"),
+            Self::DrawingText => id("dlg.drawing_text"),
+            Self::WorkspaceImportConfirm => id("dlg.ws_import"),
         }
     }
 
@@ -452,6 +529,12 @@ impl Dialog {
             Self::Import => "Import data",
             Self::Alerts => "Alerts",
             Self::Recovery => "Workspace recovery",
+            Self::Studies => "Studies",
+            Self::StudySettings => "Study settings",
+            Self::Diagnostics => "Compute diagnostics",
+            Self::Export => "Export and import",
+            Self::DrawingText => "Drawing text",
+            Self::WorkspaceImportConfirm => "Import workspace",
         }
     }
 }
@@ -490,6 +573,120 @@ impl ImportFormatChoice {
     }
 }
 
+/// Timestamp unit choice for the Import dialog (auto or explicit override).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimestampUnitChoice {
+    /// Detect from leading rows.
+    Auto,
+    /// Unix epoch seconds.
+    Seconds,
+    /// Unix epoch milliseconds.
+    Millis,
+    /// Unix epoch microseconds.
+    Micros,
+}
+
+impl TimestampUnitChoice {
+    /// Choices in dropdown order.
+    pub const ALL: [Self; 4] = [Self::Auto, Self::Seconds, Self::Millis, Self::Micros];
+
+    /// Label shown in the dropdown.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto-detect",
+            Self::Seconds => "Seconds (s)",
+            Self::Millis => "Milliseconds (ms)",
+            Self::Micros => "Microseconds (us)",
+        }
+    }
+
+    /// Maps to `ochart_data::TimestampUnit`.
+    pub const fn to_unit(self) -> TimestampUnit {
+        match self {
+            Self::Auto => TimestampUnit::Auto,
+            Self::Seconds => TimestampUnit::Seconds,
+            Self::Millis => TimestampUnit::Millis,
+            Self::Micros => TimestampUnit::Micros,
+        }
+    }
+}
+
+/// Duplicate timestamp policy choice for the Import dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DuplicatePolicyChoice {
+    /// Keep the last row for a duplicate timestamp.
+    KeepLatest,
+    /// Keep the first row for a duplicate timestamp.
+    KeepFirst,
+    /// Reject duplicate rows and report them as skipped.
+    Reject,
+}
+
+impl DuplicatePolicyChoice {
+    /// Choices in dropdown order.
+    pub const ALL: [Self; 3] = [Self::KeepLatest, Self::KeepFirst, Self::Reject];
+
+    /// Label shown in the dropdown.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::KeepLatest => "Keep latest",
+            Self::KeepFirst => "Keep first",
+            Self::Reject => "Reject duplicates",
+        }
+    }
+
+    /// Maps to `ochart_data::DuplicatePolicy`.
+    pub const fn to_policy(self) -> ochart_data::DuplicatePolicy {
+        match self {
+            Self::KeepLatest => ochart_data::DuplicatePolicy::KeepLatest,
+            Self::KeepFirst => ochart_data::DuplicatePolicy::KeepFirst,
+            Self::Reject => ochart_data::DuplicatePolicy::Reject,
+        }
+    }
+}
+
+/// Column map field indices used by the Import dialog and tests.
+pub const COLUMN_MAP_FIELDS: [&str; 6] = ["time", "open", "high", "low", "close", "volume"];
+
+/// First valid rows and validation report produced by a background import preview.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportPreview {
+    /// Detected/source column names.
+    pub headers: Vec<String>,
+    /// Whether header names came from the input.
+    pub header_detected: bool,
+    /// Detected timestamp unit/format description.
+    pub detected_unit: String,
+    /// First valid bars (up to five).
+    pub rows: Vec<ClosedBar>,
+    /// Data rows read.
+    pub rows_read: usize,
+    /// Rows accepted before duplicate collapsing.
+    pub rows_accepted: usize,
+    /// Rows skipped in total.
+    pub rows_skipped: usize,
+    /// Duplicate rows removed.
+    pub duplicates_removed: usize,
+    /// First skipped-row details.
+    pub skipped_details: Vec<String>,
+}
+
+/// Preview phase of the Import dialog.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ImportPreviewState {
+    /// No preview requested yet.
+    Idle,
+    /// Preview job running on the data worker.
+    Running {
+        /// Matching job id.
+        job_id: u64,
+    },
+    /// Preview finished with first valid rows and a validation report.
+    Done(ImportPreview),
+    /// Preview failed with a message.
+    Failed(String),
+}
+
 /// Result summary of one import job.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImportSummary {
@@ -509,6 +706,8 @@ pub struct ImportSummary {
     pub rows_skipped: usize,
     /// Duplicate rows removed.
     pub duplicates_removed: usize,
+    /// Detected or overridden timestamp unit/format.
+    pub detected_unit: String,
     /// First few skipped rows as `line N: reason` strings.
     pub skipped_details: Vec<String>,
     /// Failure reason when `ok` is false.
@@ -538,7 +737,16 @@ pub struct ImportDialogState {
     pub dataset_name: String,
     /// Selected format override.
     pub format: ImportFormatChoice,
-    /// Current phase.
+    /// Optional explicit column mapping fields (`time, open, high, low, close, volume`); all empty
+    /// means auto-detection.
+    pub column_map: [String; 6],
+    /// Timestamp unit override.
+    pub timestamp_unit: TimestampUnitChoice,
+    /// Duplicate timestamp policy.
+    pub duplicate_policy: DuplicatePolicyChoice,
+    /// Preview state.
+    pub preview: ImportPreviewState,
+    /// Current import phase.
     pub phase: ImportPhase,
 }
 
@@ -548,8 +756,24 @@ impl Default for ImportDialogState {
             path: String::new(),
             dataset_name: String::from("imported_1m"),
             format: ImportFormatChoice::Auto,
+            column_map: std::array::from_fn(|_| String::new()),
+            timestamp_unit: TimestampUnitChoice::Auto,
+            duplicate_policy: DuplicatePolicyChoice::KeepLatest,
+            preview: ImportPreviewState::Idle,
             phase: ImportPhase::Configure,
         }
+    }
+}
+
+impl ImportDialogState {
+    /// True when any column map field is non-empty.
+    pub fn has_partial_column_map(&self) -> bool {
+        self.column_map.iter().any(|field| !field.trim().is_empty())
+    }
+
+    /// True when all six column map fields are filled.
+    pub fn has_full_column_map(&self) -> bool {
+        self.column_map.iter().all(|field| !field.trim().is_empty())
     }
 }
 
@@ -569,7 +793,7 @@ pub struct RecoveryNotice {
 pub enum AutosaveState {
     /// All changes are persisted.
     Saved,
-    /// Changes are waiting for the autosave debounce.
+    /// Changes are waiting for autosave or the persistence worker.
     Pending,
     /// The last persistence attempt failed.
     Failed(String),
@@ -605,16 +829,23 @@ pub struct AppSettings {
     pub timezone: String,
     /// Reduce motion in the toolkit (spinner static, etc.).
     pub reduced_motion: bool,
-    /// Play a sound when alerts fire (Phase B delivery).
+    /// Play a sound when alerts fire (Phase B2 delivery).
     pub sound: bool,
     /// Snap drawing anchors and the crosshair to OHLC values.
     pub magnet: bool,
-    /// Explicit opt-in for local/private webhook endpoints (Phase B delivery).
+    /// Explicit opt-in for local/private webhook endpoints (Phase B2 delivery).
     pub local_webhook_opt_in: bool,
-    /// Placeholder swarm concurrency (worker count) persisted for Phase B.
+    /// Compute-swarm concurrency (producer worker count).
     pub swarm_workers: u32,
-    /// Placeholder swarm work budget in deterministic work units.
+    /// Compute-swarm work budget in deterministic work units.
     pub swarm_budget_units: u64,
+    /// Execute studies through `ochart_indicators::ComputeSwarm` instead of the incremental
+    /// runtime.
+    pub study_swarm_enabled: bool,
+    /// Default PNG export scale (true = 2x).
+    pub export_scale_2x: bool,
+    /// Default PNG export includes drawings.
+    pub export_include_drawings: bool,
 }
 
 impl Default for AppSettings {
@@ -628,6 +859,9 @@ impl Default for AppSettings {
             local_webhook_opt_in: false,
             swarm_workers: 4,
             swarm_budget_units: 10_000,
+            study_swarm_enabled: false,
+            export_scale_2x: false,
+            export_include_drawings: true,
         }
     }
 }
@@ -705,10 +939,31 @@ impl AppOptions {
     }
 }
 
+/// Kind of file chosen through the platform save dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SaveFileKind {
+    /// PNG image.
+    Png,
+    /// CSV data.
+    Csv,
+    /// Exported workspace JSON.
+    Workspace,
+}
+
 /// Platform services needed by the app shell that are not part of the pure headless path.
 pub trait PlatformHooks: Send {
     /// Shows a native open-file dialog for picking an import file; returns the chosen path.
     fn pick_import_file(&mut self) -> Option<String>;
+
+    /// Shows a native open-file dialog for picking a workspace JSON file to import.
+    fn pick_workspace_file(&mut self) -> Option<String> {
+        None
+    }
+
+    /// Shows a native save-file dialog; returns the chosen path.
+    fn pick_save_file(&mut self, _kind: SaveFileKind, _default_name: &str) -> Option<String> {
+        None
+    }
 }
 
 /// Simple in-memory clipboard used by headless runs and tests.
@@ -739,6 +994,18 @@ impl Clipboard for MemoryClipboard {
     }
 }
 
+/// State of the compute-swarm comparison run in the diagnostics dialog.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SwarmCompareState {
+    /// No comparison run yet.
+    Idle,
+    /// Comparison running on the study worker.
+    Running {
+        /// Request identifier.
+        request_id: u64,
+    },
+}
+
 /// Complete mutable app state shared by the shell renderer, dialogs and event handlers.
 pub(crate) struct AppData {
     pub dirs: AppDirs,
@@ -755,13 +1022,15 @@ pub(crate) struct AppData {
     pub import: ImportDialogState,
     pub import_cancel: Option<CancelToken>,
     pub import_next_id: u64,
+    pub last_import: Option<ImportSummary>,
     pub recovery_notice: Option<RecoveryNotice>,
+    pub load_warnings: Vec<String>,
     pub toasts: Vec<Toast>,
     pub next_toast_id: u64,
     pub show_watchlist: bool,
     pub hide_drawings: bool,
     pub lock_drawings: bool,
-    pub undo: CommandStack<ViewSnapshot>,
+    pub history: CommandStack<crate::commands::EditSnapshot>,
     pub autosave: AutosaveState,
     pub dirty: bool,
     pub last_change_ms: i64,
@@ -773,11 +1042,46 @@ pub(crate) struct AppData {
     pub backend_name: String,
     pub request_counter: u64,
     pub pending_jobs: usize,
+    pub catalog: BuiltinCatalog,
+    pub base_document: WorkspaceDocument,
+    pub studies_panel_add: usize,
+    pub study_editor: Option<StudyEditorState>,
+    pub swarm_last: Option<SwarmRunInfo>,
+    pub swarm_compare: Option<SwarmCompareState>,
+    pub swarm_compare_result: Option<SwarmCompareResult>,
+    pub swarm_compare_error: Option<String>,
+    pub selected_drawings: Vec<DrawingId>,
+    pub drawing_clipboard: Vec<Drawing>,
+    pub drawing_text_draft: String,
+    pub drawing_text_target: Option<(usize, DrawingId)>,
+    pub export: ExportDialogState,
+    // Persistence worker bookkeeping (UI thread only).
+    pub persist_in_flight: bool,
+    pub persist_seq: u64,
+    pub persist_sent_seq: u64,
+    pub persist_pending_snapshot: bool,
+    pub persist_notify_save: bool,
+    pub persist_unsnapshotted: bool,
+    pub study_job_counter: u64,
+    pub export_request_ids: BTreeMap<u64, ExportRequestKind>,
+}
+
+/// Which export entry a background request id belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportRequestKind {
+    /// PNG export.
+    Png,
+    /// CSV export.
+    Csv,
+    /// Workspace JSON export.
+    WorkspaceExport,
+    /// Workspace JSON import parse.
+    WorkspaceImport,
 }
 
 impl AppData {
     /// Creates default state for the given dirs before workspace restore runs.
-    pub fn new(dirs: AppDirs, demo_bars: usize, end_time_ms: i64) -> Self {
+    pub fn new(dirs: AppDirs, demo_bars: usize, end_time_ms: i64, catalog: BuiltinCatalog) -> Self {
         let mut panes = Vec::with_capacity(MAX_PANES);
         for symbol in PANE_DEFAULT_SYMBOLS {
             panes.push(PaneRuntime::new(PaneConfig::demo(symbol, Timeframe::M1)));
@@ -797,13 +1101,15 @@ impl AppData {
             import: ImportDialogState::default(),
             import_cancel: None,
             import_next_id: 0,
+            last_import: None,
             recovery_notice: None,
+            load_warnings: Vec::new(),
             toasts: Vec::new(),
             next_toast_id: 1,
             show_watchlist: true,
             hide_drawings: false,
             lock_drawings: false,
-            undo: CommandStack::with_default_capacity(),
+            history: CommandStack::with_default_capacity(),
             autosave: AutosaveState::Saved,
             dirty: false,
             last_change_ms: 0,
@@ -815,6 +1121,27 @@ impl AppData {
             backend_name: String::from("CPU reference (headless)"),
             request_counter: 1,
             pending_jobs: 0,
+            catalog,
+            base_document: WorkspaceDocument::default(),
+            studies_panel_add: 0,
+            study_editor: None,
+            swarm_last: None,
+            swarm_compare: None,
+            swarm_compare_result: None,
+            swarm_compare_error: None,
+            selected_drawings: Vec::new(),
+            drawing_clipboard: Vec::new(),
+            drawing_text_draft: String::new(),
+            drawing_text_target: None,
+            export: ExportDialogState::default(),
+            persist_in_flight: false,
+            persist_seq: 0,
+            persist_sent_seq: 0,
+            persist_pending_snapshot: false,
+            persist_notify_save: false,
+            persist_unsnapshotted: false,
+            study_job_counter: 1,
+            export_request_ids: BTreeMap::new(),
         }
     }
 

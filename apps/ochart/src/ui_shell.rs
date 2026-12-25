@@ -213,7 +213,11 @@ pub(crate) fn build(ui: &mut UiFrame<'_>, data: &AppData) {
             |ui| body(ui, data),
             |ui| status_strip(ui, data),
         );
-        toasts(ui, data);
+        // Toasts float above the shell; while a modal dialog is open they are suppressed so
+        // their overlay can never cover or intercept modal footer buttons.
+        if data.dialog.is_none() {
+            toasts(ui, data);
+        }
         crate::dialogs::build(ui, data);
     });
 }
@@ -268,7 +272,7 @@ fn top_bar(ui: &mut UiFrame<'_>, data: &AppData) {
         ui.menu_button(ids::top_indicator(), "Indicator", |ui| {
             for (key, label, placement) in BUILTIN_STUDIES {
                 ui.menu_item_with(
-                    id(&format!("top.indicator.{key}")),
+                    ids::indicator_item(key),
                     MenuItemOptions::new(label).shortcut(placement),
                 );
             }
@@ -296,10 +300,19 @@ fn top_bar(ui: &mut UiFrame<'_>, data: &AppData) {
                 );
             }
         });
-        ui.button_with_icon(ids::top_replay(), BuiltinIcon::Play, "Replay");
-        ui.button_with_icon(ids::top_alerts(), BuiltinIcon::Bell, "Alerts");
+        ui.tooltip("Replay (arrives in the next update)", |ui| {
+            ui.icon_button(ids::top_replay(), BuiltinIcon::Play, "Replay");
+        });
+        ui.tooltip("Alerts (arrives in the next update)", |ui| {
+            ui.icon_button(ids::top_alerts(), BuiltinIcon::Bell, "Alerts");
+        });
+        ui.tooltip("Studies panel (active pane)", |ui| {
+            ui.icon_button(ids::top_studies(), BuiltinIcon::List, "Studies");
+        });
+        ui.tooltip("Export and import", |ui| {
+            ui.icon_button(ids::top_export(), BuiltinIcon::Folder, "Export and import");
+        });
         ui.spacer();
-        ui.styled_text("Ctrl+K", TypeToken::Caption, theme.text.muted);
         ui.tooltip("Command palette (Ctrl+K)", |ui| {
             ui.icon_button(ids::top_palette(), BuiltinIcon::Search, "Command palette");
         });
@@ -593,26 +606,27 @@ fn rail(ui: &mut UiFrame<'_>, data: &AppData) {
             });
             ui.space(0.0, 4.0);
             let undo_tip = data
-                .undo
+                .history
                 .next_undo_label()
                 .map(|label| format!("Undo {label}"))
                 .unwrap_or_else(|| String::from("Nothing to undo"));
-            ui.with_enabled(data.undo.undo_depth() > 0, |ui| {
+            ui.with_enabled(data.history.undo_depth() > 0, |ui| {
                 ui.tooltip(&undo_tip, |ui| {
                     ui.icon_button(ids::rail_undo(), BuiltinIcon::ChevronLeft, "Undo");
                 });
             });
             let redo_tip = data
-                .undo
+                .history
                 .next_redo_label()
                 .map(|label| format!("Redo {label}"))
                 .unwrap_or_else(|| String::from("Nothing to redo"));
-            ui.with_enabled(data.undo.redo_depth() > 0, |ui| {
+            ui.with_enabled(data.history.redo_depth() > 0, |ui| {
                 ui.tooltip(&redo_tip, |ui| {
                     ui.icon_button(ids::rail_redo(), BuiltinIcon::ChevronRight, "Redo");
                 });
             });
-            let has_selection = active_pane.chart.selection.is_some();
+            let has_selection =
+                active_pane.chart.selection.is_some() || !data.selected_drawings.is_empty();
             ui.with_enabled(has_selection, |ui| {
                 ui.tooltip("Delete the selected drawing", |ui| {
                     ui.icon_button(ids::rail_delete(), BuiltinIcon::Trash, "Delete drawing");
@@ -635,10 +649,23 @@ fn status_strip(ui: &mut UiFrame<'_>, data: &AppData) {
     let delay = delay_text(data);
     let clock = format_clock(data.now_ms, &data.settings.timezone);
     let autosave = autosave_text(data);
+    let active_studies = data.panes[data.active_index()].studies.len();
     let jobs = if data.pending_jobs == 1 {
         String::from("1 job")
     } else {
         format!("{} jobs", data.pending_jobs)
+    };
+    let swarm = if data.settings.study_swarm_enabled {
+        String::from("Swarm: on")
+    } else {
+        String::from("Swarm: off")
+    };
+    let studies_label = if active_studies == 0 {
+        String::new()
+    } else if active_studies == 1 {
+        String::from("1 study")
+    } else {
+        format!("{active_studies} studies")
     };
     ui.frame_box(
         id("status.frame"),
@@ -659,6 +686,9 @@ fn status_strip(ui: &mut UiFrame<'_>, data: &AppData) {
                     active.symbol,
                     active.timeframe.code()
                 ));
+                if !studies_label.is_empty() {
+                    ui.styled_text(&studies_label, TypeToken::Caption, theme.accent.text);
+                }
                 ui.styled_text("|", TypeToken::Caption, theme.borders.strong);
                 ui.dropdown_with(
                     ids::status_timezone(),
@@ -681,6 +711,7 @@ fn status_strip(ui: &mut UiFrame<'_>, data: &AppData) {
                         );
                     });
                 }
+                ui.styled_text(&swarm, TypeToken::Caption, theme.text.secondary);
                 ui.caption(&autosave);
                 ui.caption(&jobs);
             });
@@ -805,11 +836,16 @@ fn pane_body(ui: &mut UiFrame<'_>, data: &AppData, pane: &PaneRuntime, index: us
                     .gap(0.0),
                 |ui| {
                     ui.space(0.0, 36.0);
-                    let hint = format!(
-                        "Generating {} deterministic demo bars for {} on a background worker.",
-                        data.demo_bars,
-                        pane.config.display_key()
-                    );
+                    let hint = match &pane.config.dataset {
+                        Some(dataset) => format!(
+                            "Loading dataset '{dataset}' from the local datasets folder on a background worker."
+                        ),
+                        None => format!(
+                            "Generating {} deterministic demo bars for {} on a background worker.",
+                            data.demo_bars,
+                            pane.config.display_key()
+                        ),
+                    };
                     ui.empty_state(
                         ids::pane_body(index).child("loading"),
                         EmptyStateOptions::new(BuiltinIcon::Refresh, "Loading history...", &hint),

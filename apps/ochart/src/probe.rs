@@ -1,15 +1,16 @@
 //! Injected work hooks used to prove that heavy data work never runs on the UI thread.
 //!
-//! Application data jobs (deterministic demo history generation, quote sampling and CSV/JSON
-//! imports) run on dedicated worker threads. Every job calls a [`WorkHook`] before touching the
-//! data layer. The production app installs [`NoopHook`]; tests install a [`BlockingProbe`]
-//! that records the calling thread for every job so a regression that moves work onto the UI
-//! thread fails the test.
+//! Application data jobs (deterministic demo history generation, quote sampling, CSV/JSON
+//! imports, dataset loads, workspace persistence, study computation/swarm runs, PNG renders and
+//! export file writes) run on dedicated worker threads. Every job calls a [`WorkHook`] before
+//! touching the data layer. The production app installs [`NoopHook`]; tests install a
+//! [`BlockingProbe`] that records the calling thread for every job so a regression that moves
+//! work onto the UI thread fails the test.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::ThreadId;
 
-/// Kind of background data work reported to a [`WorkHook`].
+/// Kind of background work reported to a [`WorkHook`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WorkKind {
     /// Deterministic demo history generation for a chart pane.
@@ -18,6 +19,16 @@ pub enum WorkKind {
     Quotes,
     /// CSV or JSON import and dataset save.
     Import,
+    /// Import preview/validation on the background worker.
+    ImportPreview,
+    /// Loading an imported `.ochb` dataset into a pane.
+    Dataset,
+    /// Workspace journal/snapshot/preferences/export/import file work.
+    Persistence,
+    /// Indicator computation (runtime or compute swarm).
+    Studies,
+    /// PNG frame rendering, encoding and export file writes.
+    Export,
 }
 
 impl WorkKind {
@@ -27,11 +38,16 @@ impl WorkKind {
             Self::History => "history",
             Self::Quotes => "quotes",
             Self::Import => "import",
+            Self::ImportPreview => "import_preview",
+            Self::Dataset => "dataset",
+            Self::Persistence => "persistence",
+            Self::Studies => "studies",
+            Self::Export => "export",
         }
     }
 }
 
-/// Hook invoked on the worker thread before each data-layer job starts.
+/// Hook invoked on the worker thread before each background job starts.
 ///
 /// Implementations must be cheap and thread-safe and must never call back into the app.
 pub trait WorkHook: Send + Sync {
@@ -60,6 +76,11 @@ pub struct BlockingProbe {
     history: AtomicUsize,
     quotes: AtomicUsize,
     import: AtomicUsize,
+    import_preview: AtomicUsize,
+    dataset: AtomicUsize,
+    persistence: AtomicUsize,
+    studies: AtomicUsize,
+    export: AtomicUsize,
 }
 
 impl BlockingProbe {
@@ -72,6 +93,11 @@ impl BlockingProbe {
             history: AtomicUsize::new(0),
             quotes: AtomicUsize::new(0),
             import: AtomicUsize::new(0),
+            import_preview: AtomicUsize::new(0),
+            dataset: AtomicUsize::new(0),
+            persistence: AtomicUsize::new(0),
+            studies: AtomicUsize::new(0),
+            export: AtomicUsize::new(0),
         }
     }
 
@@ -99,6 +125,31 @@ impl BlockingProbe {
     pub fn import_calls(&self) -> usize {
         self.import.load(Ordering::SeqCst)
     }
+
+    /// Number of import preview jobs observed on worker threads.
+    pub fn import_preview_calls(&self) -> usize {
+        self.import_preview.load(Ordering::SeqCst)
+    }
+
+    /// Number of dataset load jobs observed on worker threads.
+    pub fn dataset_calls(&self) -> usize {
+        self.dataset.load(Ordering::SeqCst)
+    }
+
+    /// Number of persistence jobs (journal/snapshot/prefs/transfer) observed on worker threads.
+    pub fn persistence_calls(&self) -> usize {
+        self.persistence.load(Ordering::SeqCst)
+    }
+
+    /// Number of study compute/swarm jobs observed on worker threads.
+    pub fn studies_calls(&self) -> usize {
+        self.studies.load(Ordering::SeqCst)
+    }
+
+    /// Number of export jobs observed on worker threads.
+    pub fn export_calls(&self) -> usize {
+        self.export.load(Ordering::SeqCst)
+    }
 }
 
 impl Default for BlockingProbe {
@@ -118,6 +169,11 @@ impl WorkHook for BlockingProbe {
             WorkKind::History => &self.history,
             WorkKind::Quotes => &self.quotes,
             WorkKind::Import => &self.import,
+            WorkKind::ImportPreview => &self.import_preview,
+            WorkKind::Dataset => &self.dataset,
+            WorkKind::Persistence => &self.persistence,
+            WorkKind::Studies => &self.studies,
+            WorkKind::Export => &self.export,
         }
         .fetch_add(1, Ordering::SeqCst);
     }

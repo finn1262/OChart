@@ -1,11 +1,24 @@
 //! Small app-preferences sidecar stored next to the workspace.
 //!
 //! The workspace document carries the standard preferences (theme, timezone, magnet, watchlist,
-//! layouts and pane series). Phase A also persists a handful of UI-only switches (reduced
-//! motion, sound, local webhook opt-in, swarm placeholders and watchlist visibility) in a
-//! `key=value` sidecar beside the workspace store so no storage schema change is required.
+//! layouts and pane series). The app also persists UI-only switches that have no slot in the
+//! merged workspace schema (reduced motion, sound, local webhook opt-in, swarm execution
+//! settings and export defaults) in a `key=value` sidecar written atomically (temp file,
+//! `sync_all`, rename) beside the workspace store. Writes run on the persistence worker thread.
+//!
+//! Theme mapping between the workspace document and the sidecar:
+//!
+//! - `Dark` -> `theme = dark` in the workspace and `theme=dark` in the sidecar;
+//! - `Light` -> `theme = light` in the workspace and `theme=light` in the sidecar;
+//! - `HighContrast` -> `theme = system` in the workspace (the only remaining variant; reserved
+//!   for high contrast by OChart) and `theme=high_contrast` in the sidecar.
+//!
+//! Reading therefore stays lossless even when the sidecar is missing (the workspace `System`
+//! value maps back to high contrast) and when the sidecar is present it disambiguates all three
+//! palettes explicitly.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::Path;
 
 use crate::state::{AppSettings, AppThemeKind};
@@ -24,12 +37,18 @@ pub struct StoredPrefs {
     pub sound: bool,
     /// Local webhook opt-in.
     pub local_webhook: bool,
-    /// Swarm worker placeholder.
+    /// Swarm worker count.
     pub swarm_workers: u32,
-    /// Swarm budget placeholder.
+    /// Swarm work budget in deterministic work units.
     pub swarm_budget: u64,
     /// Whether the watchlist column is shown.
     pub show_watchlist: bool,
+    /// Whether studies run through the compute swarm by default.
+    pub study_swarm: bool,
+    /// PNG export defaults to 2x scale.
+    pub export_scale_2x: bool,
+    /// PNG exports include drawings.
+    pub export_include_drawings: bool,
 }
 
 impl Default for StoredPrefs {
@@ -43,6 +62,9 @@ impl Default for StoredPrefs {
             swarm_workers: defaults.swarm_workers,
             swarm_budget: defaults.swarm_budget_units,
             show_watchlist: true,
+            study_swarm: defaults.study_swarm_enabled,
+            export_scale_2x: defaults.export_scale_2x,
+            export_include_drawings: defaults.export_include_drawings,
         }
     }
 }
@@ -106,21 +128,31 @@ pub fn load_prefs(workspace_dir: &Path) -> StoredPrefs {
                     prefs.show_watchlist = flag;
                 }
             }
+            "study_swarm" => {
+                if let Some(flag) = parse_bool(value) {
+                    prefs.study_swarm = flag;
+                }
+            }
+            "export_scale_2x" => {
+                if let Some(flag) = parse_bool(value) {
+                    prefs.export_scale_2x = flag;
+                }
+            }
+            "export_include_drawings" => {
+                if let Some(flag) = parse_bool(value) {
+                    prefs.export_include_drawings = flag;
+                }
+            }
             _ => {}
         }
     }
     prefs
 }
 
-/// Writes the sidecar next to the workspace, creating the directory when missing.
-pub fn save_prefs(
-    workspace_dir: &Path,
-    settings: &AppSettings,
-    show_watchlist: bool,
-) -> std::io::Result<()> {
-    fs::create_dir_all(workspace_dir)?;
-    let text = format!(
-        "# OChart app preferences (generated)\ntheme={}\nreduced_motion={}\nsound={}\nlocal_webhook={}\nswarm_workers={}\nswarm_budget={}\nshow_watchlist={}\n",
+/// Serializes the preferences sidecar text.
+pub fn format_prefs(settings: &AppSettings, show_watchlist: bool) -> String {
+    format!(
+        "# OChart app preferences (generated)\ntheme={}\nreduced_motion={}\nsound={}\nlocal_webhook={}\nswarm_workers={}\nswarm_budget={}\nshow_watchlist={}\nstudy_swarm={}\nexport_scale_2x={}\nexport_include_drawings={}\n",
         settings.theme.id(),
         u8::from(settings.reduced_motion),
         u8::from(settings.sound),
@@ -128,6 +160,35 @@ pub fn save_prefs(
         settings.swarm_workers,
         settings.swarm_budget_units,
         u8::from(show_watchlist),
-    );
-    fs::write(workspace_dir.join(PREFS_FILE_NAME), text)
+        u8::from(settings.study_swarm_enabled),
+        u8::from(settings.export_scale_2x),
+        u8::from(settings.export_include_drawings),
+    )
+}
+
+/// Writes the sidecar atomically (temp file, `sync_all`, rename) next to the workspace,
+/// creating the directory when missing.
+pub fn save_prefs(
+    workspace_dir: &Path,
+    settings: &AppSettings,
+    show_watchlist: bool,
+) -> std::io::Result<()> {
+    fs::create_dir_all(workspace_dir)?;
+    let text = format_prefs(settings, show_watchlist);
+    let target = workspace_dir.join(PREFS_FILE_NAME);
+    let temp = workspace_dir.join(format!("{PREFS_FILE_NAME}.tmp"));
+    let mut file = File::create(&temp)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&temp, &target)
+}
+
+/// Removes the sidecar (used by tests of the lossless workspace mapping).
+pub fn remove_prefs(workspace_dir: &Path) -> std::io::Result<()> {
+    match fs::remove_file(workspace_dir.join(PREFS_FILE_NAME)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }

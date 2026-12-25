@@ -9,15 +9,20 @@
 pub mod app;
 pub mod cli;
 pub mod commands;
+pub mod crashlog;
 mod dialogs;
+pub mod drawings_ui;
+pub mod export;
 pub mod feed;
 pub mod fetch;
 pub mod gfx_loop;
 pub mod ids;
+pub mod persist;
 pub mod prefs;
 pub mod probe;
 pub mod spike_a;
 pub mod state;
+pub mod studies;
 pub mod testkit;
 mod ui_shell;
 

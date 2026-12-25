@@ -1,42 +1,60 @@
-//! Application orchestrator: headless-testable state machine, workspace persistence, background
-//! worker integration, command dispatch, chart input routing and display-list assembly.
+//! Application orchestrator: headless-testable state machine, workspace persistence on a
+//! background worker, background data/study/export workers, command dispatch, chart input
+//! routing and display-list assembly.
 
 use std::fmt;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use ochart_core::civil::TimeZone;
 use ochart_core::{ClosedBar, FormingBar, SeriesKey, Timeframe};
 use ochart_engine::{
-    Chart, ChartTheme, DrawingTool, InputModifiers, SeriesData, SeriesKind,
+    Chart, ChartTheme, Drawing, DrawingId, DrawingTool, InputModifiers, SeriesData, SeriesKind,
     ThemeKind as ChartThemeKind, TimeScale,
 };
-use ochart_platform::{Clipboard, InputEvent, Key, Modifiers, MouseButton};
-use ochart_render::{Color, DisplayItem, Point, Rect};
+use ochart_indicators::{BuiltinCatalog, CancelToken};
+use ochart_platform::{Clipboard, InputEvent, Key, Modifiers};
+use ochart_render::{Color, Rect};
 use ochart_storage::{
-    Layout, Pane as StoredPane, RecoveryReport, SCHEMA_VERSION, SeriesRef, Theme as StoredTheme,
-    Watchlist as StoredWatchlist, WorkspaceDocument, WorkspaceStore,
+    DrawingAnchor, Layout, Pane as StoredPane, RecoveryReport, SCHEMA_VERSION, SeriesRef,
+    StudyInstance as StoredStudy, Theme as StoredTheme, Watchlist as StoredWatchlist,
+    WorkspaceDocument, WorkspaceStore,
 };
 use ochart_text::TextRasterizer;
-use ochart_ui::{FrameInput, Id, Role, StatusKind, Ui, UiAction, UiOutput};
+use ochart_ui::{FrameInput, Id, Ui, UiOutput};
 
 use crate::commands::{
-    self, CMD_ABOUT, CMD_ALERTS, CMD_IMPORT, CMD_LAYOUT_GRID, CMD_LAYOUT_HORIZONTAL,
-    CMD_LAYOUT_SINGLE, CMD_LAYOUT_VERTICAL, CMD_PALETTE, CMD_REDO, CMD_REPLAY, CMD_RESET_VIEW,
-    CMD_SAVE_SNAPSHOT, CMD_SETTINGS, CMD_THEME_DARK, CMD_THEME_HIGH_CONTRAST, CMD_THEME_LIGHT,
-    CMD_TOGGLE_THEME, CMD_TOGGLE_WATCHLIST, CMD_UNDO, CMD_ZOOM_IN, CMD_ZOOM_OUT, ViewSnapshot,
+    self, CMD_ABOUT, CMD_ALERTS, CMD_DIAGNOSTICS, CMD_DRAW_DELETE, CMD_DRAW_FRONT, CMD_EXPORT,
+    CMD_IMPORT, CMD_IMPORT_OPEN, CMD_LAYOUT_GRID, CMD_LAYOUT_HORIZONTAL, CMD_LAYOUT_SINGLE,
+    CMD_LAYOUT_VERTICAL, CMD_PALETTE, CMD_REDO, CMD_REPLAY, CMD_RESET_VIEW, CMD_SAVE_SNAPSHOT,
+    CMD_SETTINGS, CMD_STUDIES_PANEL, CMD_STUDY_TOGGLE_SWARM, CMD_SWARM_COMPARE, CMD_THEME_DARK,
+    CMD_THEME_HIGH_CONTRAST, CMD_THEME_LIGHT, CMD_TOGGLE_THEME, CMD_TOGGLE_WATCHLIST, CMD_UNDO,
+    CMD_ZOOM_IN, CMD_ZOOM_OUT, EditSnapshot, ViewSnapshot,
 };
+use crate::drawings_ui;
+use crate::export::{ExportJobState, PendingWorkspaceImport, WorkspaceImportMode};
 use crate::feed::{self, FeedManager, WorkerMessage};
 use crate::ids;
-use crate::prefs::{self, load_prefs};
+use crate::persist::{PersistManager, PersistMessage};
+use crate::prefs::load_prefs;
 use crate::probe::{NoopHook, WorkHook};
+use crate::state::SwarmCompareState;
 use crate::state::{
     APP_NAME, APP_VERSION, AppData, AppOptions, AppSettings, AppThemeKind, AutosaveState,
-    DEFAULT_BAR_WIDTH_DIP, DEFAULT_WATCHLIST, DEMO_VENUE, Dialog, FeedState, ImportFormatChoice,
-    ImportPhase, LayoutMode, MAX_PANES, MemoryClipboard, PaneConfig, PaneLoadState, PaneRuntime,
+    BUILTIN_STUDIES, DEFAULT_BAR_WIDTH_DIP, DEFAULT_WATCHLIST, DEMO_SYMBOLS, DEMO_VENUE, Dialog,
+    FeedState, ImportFormatChoice, ImportPhase, ImportPreviewState, ImportSummary, LayoutMode,
+    MAX_PANES, MemoryClipboard, PANE_DEFAULT_SYMBOLS, PaneConfig, PaneLoadState, PaneRuntime,
     PlatformHooks, Quote, RecoveryNotice, Toast, Viewport,
 };
+use crate::studies::{
+    self, StudyEditorState, StudyExecMode, StudyInstance, StudyManager, StudyMessage, StudyOutcome,
+    StudyRequestMsg, StudySpec, snapshot_studies,
+};
 use crate::ui_shell;
+
+#[path = "app_actions.rs"]
+mod actions;
+#[path = "app_input.rs"]
+mod input;
 
 /// Autosave debounce after the last change, in milliseconds.
 pub const AUTOSAVE_DEBOUNCE_MS: i64 = 250;
@@ -44,6 +62,8 @@ pub const AUTOSAVE_DEBOUNCE_MS: i64 = 250;
 pub const AUTOSAVE_SNAPSHOT_INTERVAL_MS: i64 = 30_000;
 /// Maximum visible/demo toasts kept in memory.
 const MAX_TOASTS: usize = 8;
+/// Maximum number of persisted history entries (undo capacity is at least 100).
+pub const DEFAULT_HISTORY_CAPACITY: usize = 200;
 
 /// Error returned when the application cannot be opened.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,23 +92,35 @@ impl fmt::Display for AppError {
 
 impl std::error::Error for AppError {}
 
+/// Application-level drag tracking for multi-selected drawings.
+pub(crate) struct DrawingDrag {
+    pub(crate) pane: usize,
+    pub(crate) before: Vec<Drawing>,
+    pub(crate) dragged: DrawingId,
+    pub(crate) multi: bool,
+}
+
 /// OChart application instance. Runs windowed (driven by `gfx_loop`) or headless (tests).
 pub struct App {
-    ui: Ui,
-    clipboard: Box<dyn Clipboard>,
-    store: WorkspaceStore,
-    data: AppData,
-    feed: FeedManager,
-    platform: Option<Box<dyn PlatformHooks>>,
-    interaction_pane: Option<usize>,
-    modifiers: Modifiers,
+    pub(crate) ui: Ui,
+    pub(crate) clipboard: Box<dyn Clipboard>,
+    pub(crate) data: AppData,
+    pub(crate) feed: FeedManager,
+    pub(crate) persist: PersistManager,
+    pub(crate) study_mgr: StudyManager,
+    pub(crate) export_mgr: crate::export::ExportManager,
+    pub(crate) platform: Option<Box<dyn PlatformHooks>>,
+    pub(crate) interaction_pane: Option<usize>,
+    pub(crate) modifiers: Modifiers,
+    pub(crate) drawing_drag: Option<DrawingDrag>,
+    pub(crate) study_tokens: [Option<CancelToken>; MAX_PANES],
 }
 
 fn trimmed_name(value: &str) -> String {
     value.trim().to_owned()
 }
 
-fn chart_theme(kind: ChartThemeKind, dpi: f32, active: bool) -> ChartTheme {
+pub(crate) fn chart_theme(kind: ChartThemeKind, dpi: f32, active: bool) -> ChartTheme {
     let mut theme = ChartTheme::from_kind(kind);
     let scale = dpi.clamp(0.5, 4.0);
     theme.axis_font_px *= scale;
@@ -146,16 +178,30 @@ fn quote_from_bars(bars: &[ClosedBar]) -> Option<Quote> {
 }
 
 impl App {
-    /// Opens the workspace and starts the background data worker.
+    /// Opens the workspace, restores the saved document and starts the background workers.
     pub fn open(options: AppOptions) -> Result<Self, AppError> {
+        let catalog = BuiltinCatalog::new()
+            .map_err(|error| AppError::new(format!("indicator catalog init failed: {error}")))?;
         let (store, report) = WorkspaceStore::open(&options.dirs.workspace_dir)
             .map_err(|error| AppError::new(format!("workspace open failed: {error}")))?;
+        let base_document = store.document().clone();
+        let hook: Arc<dyn WorkHook> = options.work_hook.unwrap_or_else(|| Arc::new(NoopHook));
+        let feed = FeedManager::spawn(Arc::clone(&hook)).map_err(AppError::new)?;
+        let persist = PersistManager::spawn(store, Arc::clone(&hook)).map_err(AppError::new)?;
+        let study_mgr = StudyManager::spawn(Arc::clone(&hook)).map_err(AppError::new)?;
+        let export_mgr = crate::export::ExportManager::spawn(hook).map_err(AppError::new)?;
         let mut data = AppData::new(
             options.dirs.clone(),
             options.demo_bars.max(1),
             options.end_time_ms,
+            catalog,
         );
-        apply_document(&mut data, store.document());
+        let mut warnings: Vec<String> = Vec::new();
+        hydrate_document(&mut data, &base_document, &mut warnings);
+        data.base_document = base_document;
+        data.load_warnings = warnings.clone();
+        // UI-only sidecar preferences (theme disambiguates high contrast; the workspace
+        // `System` mapping is the lossless fallback when the sidecar is absent).
         let stored = load_prefs(&data.dirs.workspace_dir);
         if let Some(theme) = stored.theme {
             data.settings.theme = theme;
@@ -166,28 +212,31 @@ impl App {
         data.settings.swarm_workers = stored.swarm_workers;
         data.settings.swarm_budget_units = stored.swarm_budget;
         data.show_watchlist = stored.show_watchlist;
-        if let Some(notice) = recovery_notice(&report) {
-            data.recovery_notice = Some(notice);
-        }
+        data.settings.study_swarm_enabled = stored.study_swarm;
+        data.settings.export_scale_2x = stored.export_scale_2x;
+        data.settings.export_include_drawings = stored.export_include_drawings;
+        data.recovery_notice = build_recovery_notice(&report, &warnings);
         let mut ui = Ui::with_theme(data.settings.theme.theme());
         ui.set_reduced_motion(data.settings.reduced_motion);
         for spec in commands::command_specs() {
             ui.register_command(spec);
         }
-        let hook: Arc<dyn WorkHook> = options.work_hook.unwrap_or_else(|| Arc::new(NoopHook));
-        let feed = FeedManager::spawn(hook).map_err(AppError::new)?;
         let clipboard = options
             .clipboard
             .unwrap_or_else(|| Box::new(MemoryClipboard::new()));
         let mut app = Self {
             ui,
             clipboard,
-            store,
             data,
             feed,
+            persist,
+            study_mgr,
+            export_mgr,
             platform: options.platform,
             interaction_pane: None,
             modifiers: Modifiers::NONE,
+            drawing_drag: None,
+            study_tokens: std::array::from_fn(|_| None),
         };
         app.sync_visible_loads();
         app.request_quotes();
@@ -225,9 +274,25 @@ impl App {
             .map(|pane| pane.config.symbol.as_str())
     }
 
+    /// Dataset name configured for pane slot `index`, if it shows an imported dataset.
+    pub fn pane_dataset(&self, index: usize) -> Option<&str> {
+        self.data
+            .panes
+            .get(index)
+            .and_then(|pane| pane.config.dataset.as_deref())
+    }
+
     /// Timeframe configured for pane slot `index`.
     pub fn pane_timeframe(&self, index: usize) -> Option<Timeframe> {
         self.data.panes.get(index).map(|pane| pane.config.timeframe)
+    }
+
+    /// Venue configured for pane slot `index`.
+    pub fn pane_venue(&self, index: usize) -> Option<&str> {
+        self.data
+            .panes
+            .get(index)
+            .map(|pane| pane.config.venue.as_str())
     }
 
     /// Load state of pane slot `index`.
@@ -250,6 +315,90 @@ impl App {
         self.data.panes.get(index).map(|pane| pane.chart_rect)
     }
 
+    /// Studies configured on pane slot `index`.
+    pub fn pane_studies(&self, index: usize) -> &[StudyInstance] {
+        self.data
+            .panes
+            .get(index)
+            .map(|pane| pane.studies.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Legend lines (crosshair-aware) shown for the studies of pane `index`.
+    pub fn legend_lines(&self, index: usize) -> Vec<String> {
+        let Some(pane) = self.data.panes.get(index) else {
+            return Vec::new();
+        };
+        studies::legend_lines(pane, &self.data.catalog, pane_legend_decimals(pane))
+    }
+
+    /// Geometry-only legend lines without the pane header readout; same as [`Self::legend_lines`].
+    pub fn study_plot_count(&self, index: usize) -> usize {
+        self.data
+            .panes
+            .get(index)
+            .and_then(|pane| pane.chart.panes.first())
+            .map_or(0, |pane| pane.studies.len())
+    }
+
+    /// Last compute-swarm run information, when the swarm path ran on this worker.
+    pub fn swarm_last(&self) -> Option<&crate::studies::SwarmRunInfo> {
+        self.data.swarm_last.as_ref()
+    }
+
+    /// Swarm vs single comparison state.
+    pub fn swarm_compare_state(&self) -> Option<&SwarmCompareState> {
+        self.data.swarm_compare.as_ref()
+    }
+
+    /// Last completed swarm vs single comparison result.
+    pub fn swarm_compare_result(&self) -> Option<&crate::studies::SwarmCompareResult> {
+        self.data.swarm_compare_result.as_ref()
+    }
+
+    /// Latest validation error shown in the study settings editor, if any.
+    pub fn study_editor_error(&self) -> Option<&str> {
+        self.data
+            .study_editor
+            .as_ref()
+            .and_then(|editor| editor.error.as_deref())
+    }
+
+    /// Draft summary of the open study settings editor: `(pane, instance_id, summary)`.
+    pub fn study_editor_draft(&self) -> Option<(usize, String, String)> {
+        self.data.study_editor.as_ref().map(|editor| {
+            (
+                editor.pane,
+                editor.instance_id.clone(),
+                crate::studies::summary_of_settings(&editor.draft_settings()),
+            )
+        })
+    }
+
+    /// Currently selected drawing ids on the active pane.
+    pub fn selected_drawings(&self) -> &[DrawingId] {
+        &self.data.selected_drawings
+    }
+
+    /// True when the background study worker has a pending compute or comparison.
+    pub fn study_worker_busy(&self) -> bool {
+        self.data.swarm_compare.is_some()
+            || self.data.panes.iter().any(|pane| {
+                pane.studies
+                    .iter()
+                    .any(|study| study.status == crate::studies::StudyStatus::Loading)
+                    && pane.is_loaded()
+            })
+    }
+
+    /// Whether the last completed study batch on pane `index` was incremental.
+    pub fn last_study_incremental(&self, index: usize) -> Option<bool> {
+        self.data
+            .panes
+            .get(index)
+            .and_then(|pane| pane.last_study_incremental)
+    }
+
     /// Watchlist symbols in display order.
     pub fn watchlist(&self) -> &[String] {
         &self.data.watchlist
@@ -265,14 +414,39 @@ impl App {
         &self.data.import.phase
     }
 
+    /// State of the Import dialog (path, column map, unit, preview, phase).
+    pub fn import_dialog(&self) -> &crate::state::ImportDialogState {
+        &self.data.import
+    }
+
+    /// Last finished import summary regardless of whether the dialog was open when it arrived.
+    pub fn last_import_summary(&self) -> Option<&ImportSummary> {
+        self.data.last_import.as_ref()
+    }
+
+    /// Export / workspace transfer dialog state.
+    pub fn export_dialog(&self) -> &crate::export::ExportDialogState {
+        &self.data.export
+    }
+
+    /// Parsed workspace import waiting for confirmation, if any.
+    pub fn pending_workspace_import(&self) -> Option<&PendingWorkspaceImport> {
+        self.data.export.pending_workspace.as_ref()
+    }
+
     /// Feed state shown by the status chip and pane headers.
     pub fn feed_state(&self) -> FeedState {
         self.data.feed_state
     }
 
-    /// Active recovery notice, when the workspace was repaired on open.
+    /// Active recovery notice, when the workspace was repaired or records were skipped.
     pub fn recovery_notice(&self) -> Option<&RecoveryNotice> {
         self.data.recovery_notice.as_ref()
+    }
+
+    /// Load warnings collected while hydrating saved drawings/studies.
+    pub fn load_warnings(&self) -> &[String] {
+        &self.data.load_warnings
     }
 
     /// Autosave state.
@@ -280,22 +454,27 @@ impl App {
         &self.data.autosave
     }
 
+    /// True while a persistence request is queued or in flight.
+    pub fn persistence_pending(&self) -> bool {
+        self.data.persist_in_flight
+    }
+
     /// Number of undo steps available.
     pub fn undo_depth(&self) -> usize {
-        self.data.undo.undo_depth()
+        self.data.history.undo_depth()
     }
 
     /// Number of redo steps available.
     pub fn redo_depth(&self) -> usize {
-        self.data.undo.redo_depth()
+        self.data.history.redo_depth()
     }
 
     /// Undo stack capacity.
     pub fn undo_capacity(&self) -> usize {
-        self.data.undo.capacity()
+        self.data.history.capacity()
     }
 
-    /// Number of background jobs still pending.
+    /// Number of background data jobs still pending.
     pub fn pending_jobs(&self) -> usize {
         self.feed.pending_jobs()
     }
@@ -361,15 +540,15 @@ impl App {
 
     // ----- input & frame loop ------------------------------------------------------------
 
-    /// Pumps worker results and runs autosave. Called at the start of every frame.
+    /// Pumps worker results and schedules autosave. Called at the start of every frame.
     pub fn tick(&mut self, now_ms: i64) {
         self.data.now_ms = now_ms;
-        self.pump_worker();
+        self.pump_workers();
         self.maybe_autosave(now_ms);
     }
 
     /// Builds one frame: pumps workers, runs the UI toolkit, applies actions, routes chart
-    /// input and splices engine chart display lists into the shell display list.
+    /// input and splices engine chart display lists (plus study legends) into the shell list.
     pub fn frame(
         &mut self,
         events: &[InputEvent],
@@ -446,12 +625,32 @@ impl App {
             self.ui.set_text(ids::import_path(), &self.data.import.path);
             self.ui
                 .set_text(ids::import_dataset(), &self.data.import.dataset_name);
+            for index in 0..6 {
+                self.ui.set_text(
+                    ids::import_map_field(index),
+                    &self.data.import.column_map[index],
+                );
+            }
+        }
+        if self.data.dialog == Some(Dialog::Export) {
+            self.ui
+                .set_text(ids::export_png_path(), &self.data.export.png_path);
+            self.ui
+                .set_text(ids::export_csv_path(), &self.data.export.csv_path);
+            self.ui
+                .set_text(ids::export_ws_path(), &self.data.export.workspace_path);
+            self.ui
+                .set_text(ids::export_import_path(), &self.data.export.import_path);
+        }
+        if self.data.dialog == Some(Dialog::DrawingText) {
+            self.ui
+                .set_text(ids::drawing_text_input(), &self.data.drawing_text_draft);
         }
     }
 
-    // ----- persistence -------------------------------------------------------------------
+    // ----- persistence (background worker) ------------------------------------------------
 
-    fn capture_view(&self) -> ViewSnapshot {
+    pub(crate) fn capture_view(&self) -> ViewSnapshot {
         ViewSnapshot {
             watchlist: self.data.watchlist.clone(),
             layout_mode: self.data.layout_mode,
@@ -465,8 +664,9 @@ impl App {
         }
     }
 
-    fn build_document(&self) -> WorkspaceDocument {
-        let mut doc = self.store.document().clone();
+    pub(crate) fn build_document(&self) -> WorkspaceDocument {
+        let mut doc = self.data.base_document.clone();
+        doc.schema_version = SCHEMA_VERSION;
         doc.preferences.theme = match self.data.settings.theme {
             AppThemeKind::Dark => StoredTheme::Dark,
             AppThemeKind::Light => StoredTheme::Light,
@@ -496,99 +696,180 @@ impl App {
                 })
                 .collect(),
         }];
-        let visible = self.data.visible_panes();
-        let panes: Vec<StoredPane> = (0..visible)
-            .map(|index| {
-                let config = &self.data.panes[index].config;
-                StoredPane {
-                    id: format!("pane{index}"),
-                    title: None,
-                    series: Some(SeriesRef {
+        let layout_id = self.data.layout_mode.layout_id().to_owned();
+        let panes: Vec<StoredPane> = self
+            .data
+            .panes
+            .iter()
+            .enumerate()
+            .take(MAX_PANES)
+            .map(|(index, pane)| {
+                let config = &pane.config;
+                let series = match &config.dataset {
+                    Some(dataset) => SeriesRef {
+                        symbol: dataset.clone(),
+                        venue: Some(String::from(crate::state::DATASET_VENUE)),
+                        timeframe: config.timeframe.code().to_owned(),
+                        dataset_id: Some(dataset.clone()),
+                    },
+                    None => SeriesRef {
                         symbol: config.symbol.clone(),
                         venue: Some(config.venue.clone()),
                         timeframe: config.timeframe.code().to_owned(),
                         dataset_id: None,
-                    }),
+                    },
+                };
+                StoredPane {
+                    id: format!("pane{index}"),
+                    title: None,
+                    series: Some(series),
                 }
             })
             .collect();
         let layout = Layout {
-            id: self.data.layout_mode.layout_id().to_owned(),
+            id: layout_id.clone(),
             name: String::from("Main"),
-            active_pane: self.data.active_index().min(visible.saturating_sub(1)),
+            active_pane: self.data.active_index().min(panes.len().saturating_sub(1)),
             panes,
         };
         doc.active_layout = Some(layout.id.clone());
         doc.layouts = vec![layout];
+        // Studies of every pane slot (including hidden panes) bound to pane ids.
+        let mut stored_studies = Vec::new();
+        for (index, pane) in self.data.panes.iter().enumerate().take(MAX_PANES) {
+            for study in &pane.studies {
+                stored_studies.push(StoredStudy {
+                    id: format!("p{index}-{}", study.id),
+                    indicator_id: study.indicator_id.clone(),
+                    layout_id: Some(layout_id.clone()),
+                    pane_id: Some(format!("pane{index}")),
+                    label: None,
+                    visible: study.visible,
+                    settings: studies::settings_to_storage(&study.settings),
+                });
+            }
+        }
+        doc.studies = stored_studies;
+        // Drawings of every pane slot in data space.
+        let mut stored_drawings = Vec::new();
+        for (index, pane) in self.data.panes.iter().enumerate().take(MAX_PANES) {
+            for drawing in pane.chart.snapshot_drawings() {
+                if let Some(stored) = drawings_ui::drawing_to_storage(index, &layout_id, &drawing) {
+                    stored_drawings.push(stored);
+                }
+            }
+        }
+        doc.drawings = stored_drawings;
         doc
     }
 
-    fn persist(&mut self, snapshot: bool, now_ms: i64) -> Result<(), String> {
-        let doc = self.build_document();
-        self.store
-            .save_document(&doc)
-            .map_err(|error| error.to_string())?;
-        if snapshot {
-            self.store.snapshot().map_err(|error| error.to_string())?;
-            self.data.last_snapshot_ms = now_ms;
+    pub(crate) fn enqueue_persist(&mut self, snapshot: bool) {
+        if self.data.persist_in_flight {
+            self.data.persist_pending_snapshot |= snapshot;
+            self.data.autosave = AutosaveState::Pending;
+            return;
         }
-        prefs::save_prefs(
-            &self.data.dirs.workspace_dir,
-            &self.data.settings,
+        let seq = self.data.persist_seq.wrapping_add(1).max(1);
+        self.data.persist_seq = seq;
+        let doc = self.build_document();
+        let sent = self.persist.save(
+            seq,
+            doc,
+            snapshot,
+            self.data.settings.clone(),
             self.data.show_watchlist,
-        )
-        .map_err(|error| format!("preferences save failed: {error}"))?;
-        self.data.dirty = false;
-        self.data.autosave = AutosaveState::Saved;
-        Ok(())
+            self.data.now_ms,
+        );
+        if sent {
+            self.data.persist_in_flight = true;
+            self.data.persist_sent_seq = seq;
+            self.data.dirty = false;
+            self.data.autosave = AutosaveState::Pending;
+        } else {
+            self.data.autosave =
+                AutosaveState::Failed(String::from("persistence worker is not running"));
+            self.push_error_toast(
+                "Save failed",
+                "The background persistence worker is not running.",
+            );
+        }
     }
 
-    fn mark_dirty(&mut self) {
+    pub(crate) fn mark_dirty(&mut self) {
         self.data.dirty = true;
         self.data.autosave = AutosaveState::Pending;
         self.data.last_change_ms = self.data.now_ms;
     }
 
     fn maybe_autosave(&mut self, now_ms: i64) {
-        if !self.data.dirty {
+        if self.data.persist_in_flight {
             return;
         }
-        if now_ms.saturating_sub(self.data.last_change_ms) < AUTOSAVE_DEBOUNCE_MS {
-            return;
-        }
-        let snapshot =
-            now_ms.saturating_sub(self.data.last_snapshot_ms) >= AUTOSAVE_SNAPSHOT_INTERVAL_MS;
-        if let Err(error) = self.persist(snapshot, now_ms) {
-            self.data.autosave = AutosaveState::Failed(error.clone());
-            self.data.dirty = false;
-            self.push_error_toast("Autosave failed", error);
-        }
-    }
-
-    /// Persists the workspace and writes a snapshot to disk immediately.
-    pub fn save_snapshot(&mut self) -> Result<(), String> {
-        let now = self.data.now_ms;
-        self.persist(true, now)
-    }
-
-    /// Flushes pending changes and takes a final snapshot; call before exiting the app.
-    pub fn shutdown(&mut self) {
-        self.pump_worker();
-        if self.data.dirty || self.store.has_unsnapshotted_changes() {
-            let now = self.data.now_ms;
-            if let Err(error) = self.persist(true, now) {
-                self.data.autosave = AutosaveState::Failed(error);
+        if self.data.dirty {
+            if now_ms.saturating_sub(self.data.last_change_ms) < AUTOSAVE_DEBOUNCE_MS {
+                return;
             }
+            let snapshot =
+                now_ms.saturating_sub(self.data.last_snapshot_ms) >= AUTOSAVE_SNAPSHOT_INTERVAL_MS;
+            self.enqueue_persist(snapshot);
         }
     }
 
-    fn viewport_dpi(&self) -> f32 {
+    /// Enqueues a workspace snapshot on the persistence worker (never blocks the UI thread).
+    pub fn save_snapshot(&mut self) -> Result<(), String> {
+        self.data.persist_notify_save = true;
+        if self.data.persist_in_flight {
+            self.data.persist_pending_snapshot = true;
+            self.data.autosave = AutosaveState::Pending;
+            return Ok(());
+        }
+        self.enqueue_persist(true);
+        if self.data.persist_in_flight {
+            Ok(())
+        } else {
+            Err(String::from("persistence worker is not running"))
+        }
+    }
+
+    /// Flushes pending changes, writes a final snapshot and joins the persistence worker.
+    /// Only called when the app exits (never from the frame loop).
+    pub fn shutdown(&mut self) {
+        self.pump_workers();
+        let needs_final = self.data.dirty
+            || self.data.persist_in_flight
+            || self.data.persist_pending_snapshot
+            || self.data.persist_unsnapshotted;
+        if needs_final {
+            let seq = self.data.persist_seq.wrapping_add(1);
+            self.data.persist_seq = seq;
+            let doc = self.build_document();
+            let _ = self.persist.save(
+                seq,
+                doc,
+                true,
+                self.data.settings.clone(),
+                self.data.show_watchlist,
+                self.data.now_ms,
+            );
+        }
+        self.persist.shutdown_and_join();
+    }
+
+    // ----- worker pumps ------------------------------------------------------------------
+
+    pub(crate) fn viewport_dpi(&self) -> f32 {
         self.data.viewport.dpi_scale.max(0.5)
     }
 
-    // ----- worker results -----------------------------------------------------------------
+    fn pump_workers(&mut self) {
+        self.pump_feed();
+        self.pump_persist();
+        self.pump_studies();
+        self.pump_exports();
+        self.data.pending_jobs = self.feed.pending_jobs();
+    }
 
-    fn pump_worker(&mut self) {
+    fn pump_feed(&mut self) {
         let messages = self.feed.poll();
         for message in messages {
             match message {
@@ -608,9 +889,351 @@ impl App {
                 WorkerMessage::ImportDone { job_id, summary } => {
                     self.on_import_done(job_id, summary);
                 }
+                WorkerMessage::ImportPreviewDone { job_id, result } => {
+                    if self.data.import.preview == (ImportPreviewState::Running { job_id }) {
+                        self.data.import.preview = match result {
+                            Ok(preview) => ImportPreviewState::Done(preview),
+                            Err(error) => ImportPreviewState::Failed(error),
+                        };
+                    }
+                }
+                WorkerMessage::DatasetLoaded {
+                    job_id,
+                    pane,
+                    dataset,
+                    result,
+                } => self.on_dataset_loaded(job_id, pane, dataset, result),
             }
         }
         self.data.pending_jobs = self.feed.pending_jobs();
+    }
+
+    fn pump_persist(&mut self) {
+        let messages = self.persist.poll();
+        for message in messages {
+            match message {
+                PersistMessage::Saved {
+                    seq,
+                    snapshot,
+                    now_ms,
+                } => {
+                    if seq == self.data.persist_sent_seq {
+                        self.data.persist_in_flight = false;
+                    }
+                    if snapshot {
+                        self.data.last_snapshot_ms = now_ms.max(self.data.now_ms);
+                        self.data.persist_unsnapshotted = false;
+                    } else {
+                        self.data.persist_unsnapshotted = true;
+                    }
+                    if self.data.dirty {
+                        self.data.autosave = AutosaveState::Pending;
+                    } else {
+                        self.data.autosave = AutosaveState::Saved;
+                    }
+                    let notify = self.data.persist_notify_save;
+                    let pending_snapshot = self.data.persist_pending_snapshot;
+                    if snapshot && notify && !pending_snapshot {
+                        self.data.persist_notify_save = false;
+                        self.push_toast(
+                            ochart_ui::StatusKind::Success,
+                            "Workspace saved",
+                            "Snapshot written to the local workspace by the background worker.",
+                            None,
+                        );
+                    }
+                    if pending_snapshot && !self.data.persist_in_flight {
+                        self.data.persist_pending_snapshot = false;
+                        self.enqueue_persist(true);
+                    }
+                }
+                PersistMessage::SaveFailed {
+                    seq,
+                    snapshot,
+                    error,
+                } => {
+                    if seq == self.data.persist_sent_seq {
+                        self.data.persist_in_flight = false;
+                    }
+                    self.data.autosave = AutosaveState::Failed(error.clone());
+                    self.data.persist_pending_snapshot = false;
+                    self.data.persist_notify_save = false;
+                    let _ = snapshot;
+                    self.push_error_toast("Autosave failed", error);
+                }
+                PersistMessage::Exported {
+                    request_id,
+                    path,
+                    result,
+                } => self.on_workspace_exported(request_id, path, result),
+                PersistMessage::Imported {
+                    request_id,
+                    path,
+                    result,
+                } => self.on_workspace_imported(request_id, path, result.map(|doc| *doc)),
+            }
+        }
+    }
+
+    fn pump_studies(&mut self) {
+        let messages = self.study_mgr.poll();
+        for message in messages {
+            match message {
+                StudyMessage::Done {
+                    job_id,
+                    pane,
+                    revision,
+                    results,
+                    swarm,
+                    elapsed_ms,
+                    cancelled,
+                } => {
+                    if let Some(info) = swarm {
+                        self.data.swarm_last = Some(info);
+                    }
+                    let Some(pane_runtime) = self.data.panes.get(pane) else {
+                        continue;
+                    };
+                    if pane_runtime.study_job_id != job_id
+                        || pane_runtime.series_revision != revision
+                    {
+                        continue;
+                    }
+                    if cancelled {
+                        // A superseded job never publishes values; its replacement job owns the
+                        // Loading state and will fill values when it finishes.
+                        continue;
+                    }
+                    let mut any_recomputed = false;
+                    let mut any_result = false;
+                    for item in results {
+                        any_result = true;
+                        any_recomputed |= item.recomputed;
+                        if let Some(instance) = self.data.panes[pane]
+                            .studies
+                            .iter_mut()
+                            .find(|study| study.id == item.instance_id)
+                        {
+                            match item.outcome {
+                                StudyOutcome::Ok(plots) => {
+                                    instance.plots = plots;
+                                    instance.status = studies::StudyStatus::Ready;
+                                    instance.revision = revision;
+                                }
+                                StudyOutcome::Err(message) => {
+                                    instance.plots.clear();
+                                    instance.status = studies::StudyStatus::Error(message);
+                                    instance.revision = 0;
+                                }
+                            }
+                        }
+                    }
+                    if any_result {
+                        self.data.panes[pane].last_study_incremental = Some(!any_recomputed);
+                        self.data.panes[pane].last_study_elapsed_ms = Some(elapsed_ms);
+                    }
+                    self.rebuild_pane_study_plots(pane);
+                    // A study added while the job was running may have no result: resubmit.
+                    let missing = self.data.panes[pane]
+                        .studies
+                        .iter()
+                        .any(|study| study.status == studies::StudyStatus::Loading);
+                    if missing && self.data.panes[pane].is_loaded() {
+                        self.submit_studies(pane);
+                    }
+                }
+                StudyMessage::Compared { request_id, result } => {
+                    if self.data.swarm_compare == Some(SwarmCompareState::Running { request_id }) {
+                        self.data.swarm_compare_result = Some(result);
+                        self.data.swarm_compare = None;
+                    }
+                }
+                StudyMessage::CompareFailed { request_id, error } => {
+                    if self.data.swarm_compare == Some(SwarmCompareState::Running { request_id }) {
+                        self.data.swarm_compare = None;
+                        self.data.swarm_compare_result = None;
+                        self.data.swarm_compare_error = Some(error);
+                    }
+                }
+            }
+        }
+    }
+
+    fn pump_exports(&mut self) {
+        let messages = self.export_mgr.poll();
+        for message in messages {
+            match message {
+                crate::export::ExportMessage::Done { job_id, result } => {
+                    self.on_export_done(job_id, result);
+                }
+            }
+        }
+    }
+
+    // ----- history helpers ---------------------------------------------------------------
+
+    fn rebuild_pane_study_plots(&mut self, pane: usize) {
+        let catalog = &self.data.catalog;
+        if let Some(pane_runtime) = self.data.panes.get_mut(pane) {
+            studies::rebuild_chart_study_plots(
+                &mut pane_runtime.chart,
+                &pane_runtime.studies,
+                catalog,
+            );
+        }
+    }
+
+    fn prune_selection(&mut self) {
+        let active = self.data.active_index();
+        let Some(pane) = self.data.panes.get(active) else {
+            self.data.selected_drawings.clear();
+            return;
+        };
+        let existing: Vec<DrawingId> = pane.chart.drawings.iter().map(|d| d.id).collect();
+        let current_selection = pane.chart.selection;
+        self.data
+            .selected_drawings
+            .retain(|id| existing.contains(id));
+        if let Some(primary) = current_selection
+            && !existing.contains(&primary)
+        {
+            let next = self.data.selected_drawings.last().copied();
+            let chart = &mut self.data.panes[active].chart;
+            let _ = chart.select_drawing(next);
+        }
+        let selection = self.data.panes[active].chart.selection;
+        if self.data.selected_drawings.is_empty()
+            && let Some(primary) = selection
+        {
+            self.data.selected_drawings.push(primary);
+        }
+    }
+
+    /// Appends one newly closed bar to pane `index` (live/replay style update), bumps the series
+    /// revision by one so studies update incrementally, and never keeps stale study values.
+    pub fn append_closed_bar(&mut self, index: usize, bar: ClosedBar) -> bool {
+        let Some(pane) = self.data.panes.get(index) else {
+            return false;
+        };
+        if let Some(last) = pane.bars.last()
+            && bar.time() <= last.time()
+        {
+            return false;
+        }
+        if pane.bars.is_empty() || !pane.is_loaded() {
+            return false;
+        }
+        let Some(pane) = self.data.panes.get_mut(index) else {
+            return false;
+        };
+        pane.bars.push(bar);
+        pane.series_revision = pane.series_revision.saturating_add(1);
+        let key = pane.config.display_key();
+        let series = SeriesData::new(key, SeriesKind::Candles, pane.bars.clone())
+            .with_volume(true)
+            .with_forming(pane.forming);
+        if let Some(model) = pane.chart.panes.first_mut() {
+            model.series = series;
+        }
+        pane.chart.refresh_scales();
+        for study in &mut pane.studies {
+            study.mark_calculating();
+        }
+        self.rebuild_pane_study_plots(index);
+        self.submit_studies(index);
+        self.mark_dirty();
+        true
+    }
+
+    pub(crate) fn submit_studies(&mut self, pane_index: usize) {
+        if let Some(token) = self.study_tokens[pane_index].take() {
+            token.cancel();
+        }
+        let prepared = {
+            let Some(pane) = self.data.panes.get(pane_index) else {
+                return;
+            };
+            if pane.studies.is_empty() || !pane.is_loaded() || pane.bars.is_empty() {
+                return;
+            }
+            pane.config.series_key().map(|series| {
+                let specs: Vec<StudySpec> = pane
+                    .studies
+                    .iter()
+                    .map(|study| StudySpec {
+                        instance_id: study.id.clone(),
+                        indicator_id: study.indicator_id.clone(),
+                        settings: study.settings.clone(),
+                    })
+                    .collect();
+                (
+                    series,
+                    pane.series_revision,
+                    Arc::new(pane.bars.clone()),
+                    pane.forming,
+                    specs,
+                )
+            })
+        };
+        let Some((series, revision, bars, forming, specs)) = prepared else {
+            return;
+        };
+        let job_id = self.data.study_job_counter;
+        self.data.study_job_counter = self.data.study_job_counter.wrapping_add(1).max(1);
+        self.study_mgr.set_latest(pane_index, job_id);
+        self.data.panes[pane_index].study_job_id = job_id;
+        let mode = if self.data.settings.study_swarm_enabled {
+            StudyExecMode::Swarm {
+                workers: self.data.settings.swarm_workers as usize,
+                budget_units: self.data.settings.swarm_budget_units,
+            }
+        } else {
+            StudyExecMode::Runtime
+        };
+        let cancel = CancelToken::new();
+        let request = StudyRequestMsg::Compute {
+            job_id,
+            pane: pane_index,
+            series,
+            revision,
+            bars,
+            forming,
+            mode,
+            specs,
+            cancel: cancel.clone(),
+        };
+        self.study_tokens[pane_index] = Some(cancel);
+        if !self.study_mgr.request_compute(request) {
+            for study in &mut self.data.panes[pane_index].studies {
+                study.status =
+                    studies::StudyStatus::Error(String::from("study worker is not running"));
+                study.plots.clear();
+            }
+        }
+    }
+
+    pub(crate) fn reset_pane_runtime(&mut self, index: usize) {
+        let dpi = self.viewport_dpi();
+        let theme_kind = self.data.settings.theme.chart_kind();
+        let Some(pane) = self.data.panes.get_mut(index) else {
+            return;
+        };
+        let drawings = pane.chart.snapshot_drawings();
+        let selection = pane.chart.selection;
+        pane.request_id = 0;
+        pane.load = PaneLoadState::Loading;
+        pane.bars.clear();
+        pane.forming = None;
+        pane.series_revision = pane.series_revision.saturating_add(1);
+        pane.study_job_id = 0;
+        for study in &mut pane.studies {
+            study.mark_calculating();
+        }
+        pane.chart = Chart::empty(pane.chart_rect, chart_theme(theme_kind, dpi, true));
+        pane.chart.restore_drawings(drawings);
+        if let Some(id) = selection {
+            let _ = pane.chart.select_drawing(Some(id));
+        }
     }
 
     fn on_history_done(
@@ -637,17 +1260,24 @@ impl App {
                     pane.config.symbol,
                     pane.config.timeframe.code()
                 ));
+                for study in &mut pane.studies {
+                    study.mark_calculating();
+                }
+                self.rebuild_pane_study_plots(pane_index);
             }
             return;
         }
         if let Some(quote) = quote_from_bars(&bars) {
-            self.data.quotes.insert(series.symbol().to_owned(), quote);
+            // Dataset panes do not overwrite demo watchlist quotes.
+            if self.data.panes[pane_index].config.dataset.is_none() {
+                self.data.quotes.insert(series.symbol().to_owned(), quote);
+            }
         }
         let settings = self.data.settings.clone();
         let Some(pane) = self.data.panes.get_mut(pane_index) else {
             return;
         };
-        let chart = build_chart(
+        let mut chart = build_chart(
             &settings,
             &pane.config,
             &bars,
@@ -655,41 +1285,122 @@ impl App {
             pane.chart_rect,
             dpi,
         );
+        let drawings = pane.chart.snapshot_drawings();
+        let selection = pane.chart.selection;
+        chart.restore_drawings(drawings);
+        if let Some(id) = selection {
+            let _ = chart.select_drawing(Some(id));
+        }
         pane.bars = bars;
         pane.forming = forming;
         pane.load = PaneLoadState::Loaded;
         pane.chart = chart;
+        pane.series_revision = pane.series_revision.saturating_add(1);
+        pane.study_job_id = 0;
+        for study in &mut pane.studies {
+            study.mark_calculating();
+        }
+        self.rebuild_pane_study_plots(pane_index);
+        self.prune_selection();
+        self.submit_studies(pane_index);
     }
 
-    fn on_import_done(&mut self, job_id: u64, summary: crate::state::ImportSummary) {
-        if self.data.dialog != Some(Dialog::Import) {
-            if summary.ok {
-                self.push_toast(
-                    StatusKind::Success,
-                    "Import complete",
-                    format!("{} bars saved to dataset {}", summary.bars, summary.dataset),
-                    None,
-                );
+    fn on_dataset_loaded(
+        &mut self,
+        job_id: u64,
+        pane_index: usize,
+        dataset: String,
+        result: Result<Vec<ClosedBar>, String>,
+    ) {
+        let matches = self.data.panes.get(pane_index).is_some_and(|pane| {
+            pane.request_id == job_id && pane.config.dataset.as_deref() == Some(dataset.as_str())
+        });
+        if !matches {
+            return;
+        }
+        match result {
+            Ok(bars) if !bars.is_empty() => {
+                let dpi = self.data.viewport.dpi_scale;
+                let settings = self.data.settings.clone();
+                let Some(pane) = self.data.panes.get_mut(pane_index) else {
+                    return;
+                };
+                let mut chart =
+                    build_chart(&settings, &pane.config, &bars, None, pane.chart_rect, dpi);
+                let drawings = pane.chart.snapshot_drawings();
+                let selection = pane.chart.selection;
+                chart.restore_drawings(drawings);
+                if let Some(id) = selection {
+                    let _ = chart.select_drawing(Some(id));
+                }
+                pane.bars = bars;
+                pane.forming = None;
+                pane.load = PaneLoadState::Loaded;
+                pane.chart = chart;
+                pane.series_revision = pane.series_revision.saturating_add(1);
+                pane.study_job_id = 0;
+                for study in &mut pane.studies {
+                    study.mark_calculating();
+                }
+                self.rebuild_pane_study_plots(pane_index);
+                // A local dataset is cached data, never live: show OFFLINE explicitly.
+                self.data.feed_state = FeedState::Offline;
+                self.prune_selection();
+                self.submit_studies(pane_index);
             }
-            return;
+            Ok(_) => {
+                if let Some(pane) = self.data.panes.get_mut(pane_index) {
+                    pane.load = PaneLoadState::Empty(format!(
+                        "Dataset '{dataset}' contains no closed bars."
+                    ));
+                }
+            }
+            Err(error) => {
+                if let Some(pane) = self.data.panes.get_mut(pane_index) {
+                    pane.load = PaneLoadState::Error(format!("Dataset load failed: {error}"));
+                }
+            }
         }
-        if self.data.import.phase != (ImportPhase::Running { job_id }) {
-            return;
+    }
+
+    fn on_import_done(&mut self, job_id: u64, summary: ImportSummary) {
+        // Always keep the latest report, even when the dialog was closed or the import was
+        // cancelled while the worker was finishing (the dataset may already be on disk).
+        self.data.last_import = Some(summary.clone());
+        let success_toast = summary.ok;
+        if self.data.dialog == Some(Dialog::Import) {
+            let phase = self.data.import.phase.clone();
+            if phase == (ImportPhase::Running { job_id }) || phase == ImportPhase::Configure {
+                self.data.import.phase = ImportPhase::Done(summary.clone());
+                self.data.import_cancel = None;
+                if success_toast {
+                    self.push_toast(
+                        ochart_ui::StatusKind::Success,
+                        "Import complete",
+                        format!("{} bars saved to dataset {}", summary.bars, summary.dataset),
+                        None,
+                    );
+                } else {
+                    let message = summary
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| String::from("Import failed"));
+                    self.push_error_toast("Import failed", message);
+                }
+                return;
+            }
         }
-        self.data.import.phase = ImportPhase::Done(summary.clone());
-        self.data.import_cancel = None;
-        if summary.ok {
+        if success_toast {
             self.push_toast(
-                StatusKind::Success,
+                ochart_ui::StatusKind::Success,
                 "Import complete",
-                format!("{} bars saved to dataset {}", summary.bars, summary.dataset),
+                format!(
+                    "{} bars saved to dataset {} (report kept in the last import summary).",
+                    summary.bars, summary.dataset
+                ),
                 None,
             );
-        } else {
-            let message = summary
-                .error
-                .clone()
-                .unwrap_or_else(|| String::from("Import failed"));
+        } else if let Some(message) = summary.error.clone() {
             self.push_error_toast("Import failed", message);
         }
     }
@@ -701,30 +1412,44 @@ impl App {
         let demo_bars_count = self.data.demo_bars;
         let end_time_ms = self.data.end_time_ms;
         let theme = self.data.settings.theme.chart_kind();
-        let settings = self.data.settings.clone();
         let Some(pane) = self.data.panes.get_mut(index) else {
             return;
         };
+        let drawings = pane.chart.snapshot_drawings();
+        let selection = pane.chart.selection;
         pane.request_id = job_id;
         pane.bars.clear();
         pane.forming = None;
         pane.load = PaneLoadState::Loading;
+        pane.series_revision = pane.series_revision.saturating_add(1);
+        pane.study_job_id = 0;
+        for study in &mut pane.studies {
+            study.mark_calculating();
+        }
         pane.chart = Chart::empty(pane.chart_rect, chart_theme(theme, dpi, true));
+        pane.chart.restore_drawings(drawings);
+        if let Some(id) = selection {
+            let _ = pane.chart.select_drawing(Some(id));
+        }
         let Some(series) = pane.config.series_key() else {
             pane.load = PaneLoadState::Error(String::from("Invalid series identifier"));
             return;
         };
-        let _ = settings;
-        let sent = self
-            .feed
-            .request_history(job_id, index, series, demo_bars_count, end_time_ms);
-        if !sent {
+        let sent = if let Some(dataset) = pane.config.dataset.clone() {
+            self.feed
+                .request_dataset(job_id, index, dataset, self.data.dirs.datasets_dir.clone())
+        } else {
+            self.feed
+                .request_history(job_id, index, series, demo_bars_count, end_time_ms)
+        };
+        if !sent && let Some(pane) = self.data.panes.get_mut(index) {
             pane.load = PaneLoadState::Error(String::from("Data worker is not running"));
         }
+        self.rebuild_pane_study_plots(index);
         self.data.pending_jobs = self.feed.pending_jobs();
     }
 
-    fn sync_visible_loads(&mut self) {
+    pub(crate) fn sync_visible_loads(&mut self) {
         let visible = self.data.visible_panes();
         for index in 0..visible {
             if self
@@ -738,11 +1463,9 @@ impl App {
         }
     }
 
-    fn request_quotes(&mut self) {
+    pub(crate) fn request_quotes(&mut self) {
         let symbols = self.data.watchlist.clone();
         let end_time_ms = self.data.end_time_ms;
-        // Sample the same deterministic bar count the chart panes load so a watchlist quote
-        // always matches the last close a pane shows for that symbol.
         let bars = self.data.demo_bars;
         if self.feed.request_quotes(symbols, bars, end_time_ms) {
             self.data.pending_jobs = self.feed.pending_jobs();
@@ -751,84 +1474,228 @@ impl App {
 
     // ----- edits, undo/redo ---------------------------------------------------------------
 
-    fn record_edit(&mut self, label: &str, before: ViewSnapshot) {
-        let after = self.capture_view();
+    pub(crate) fn capture_edit(&self) -> EditSnapshot {
+        EditSnapshot {
+            view: self.capture_view(),
+            drawings: self
+                .data
+                .panes
+                .iter()
+                .map(|pane| pane.chart.snapshot_drawings())
+                .collect(),
+            studies: self
+                .data
+                .panes
+                .iter()
+                .map(|pane| snapshot_studies(&pane.studies))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn record_edit(&mut self, label: &str, before: EditSnapshot) {
+        let after = self.capture_edit();
         if after != before {
-            self.data.undo.record(label, before);
+            self.data.history.record(label, before);
             self.mark_dirty();
         }
     }
 
-    fn restore_view(&mut self, snapshot: ViewSnapshot) {
-        let view = snapshot.sanitized();
-        let dpi = self.data.viewport.dpi_scale;
-        let theme = self.data.settings.theme.chart_kind();
+    fn apply_view_snapshot(&mut self, view: ViewSnapshot) -> Vec<usize> {
+        let view = view.sanitized();
         let old_watchlist = self.data.watchlist.clone();
         self.data.watchlist = view.watchlist;
         self.data.layout_mode = view.layout_mode;
         self.data.active_pane = view
             .active_pane
             .min(view.layout_mode.pane_count().max(1) - 1);
+        let mut reloaded = Vec::new();
         for (index, config) in view.panes.into_iter().enumerate() {
-            if let Some(pane) = self.data.panes.get_mut(index)
-                && pane.config != config
-            {
-                pane.config = config;
-                pane.request_id = 0;
-                pane.load = PaneLoadState::Loading;
-                pane.bars.clear();
-                pane.forming = None;
-                pane.chart = Chart::empty(pane.chart_rect, chart_theme(theme, dpi, true));
+            let changed = self
+                .data
+                .panes
+                .get(index)
+                .is_some_and(|pane| pane.config != config);
+            if changed {
+                self.data.panes[index].config = config;
+                self.reset_pane_runtime(index);
+                reloaded.push(index);
             }
         }
-        self.sync_visible_loads();
         if self.data.watchlist != old_watchlist {
             self.request_quotes();
         }
+        reloaded
+    }
+
+    fn restore_edit(&mut self, target: EditSnapshot) {
+        let _reloaded = self.apply_view_snapshot(target.view);
+        for index in 0..self.data.panes.len().min(MAX_PANES) {
+            let target_drawings = target.drawings.get(index).cloned().unwrap_or_default();
+            let current_drawings = self.data.panes[index].chart.snapshot_drawings();
+            if current_drawings != target_drawings {
+                self.data.panes[index]
+                    .chart
+                    .restore_drawings(target_drawings);
+            }
+            let target_studies = target.studies.get(index).cloned().unwrap_or_default();
+            let current_studies = snapshot_studies(&self.data.panes[index].studies);
+            if current_studies != target_studies {
+                self.data.panes[index].studies = studies::restore_studies(&target_studies);
+                self.rebuild_pane_study_plots(index);
+                self.submit_studies(index);
+            }
+        }
+        self.data.selected_drawings.clear();
+        if let Some(primary) = self.data.panes[self.data.active_index()].chart.selection {
+            self.data.selected_drawings.push(primary);
+        }
+        self.sync_visible_loads();
         self.mark_dirty();
     }
 
-    /// Undoes the most recent undoable view edit.
+    /// Undoes the most recent undoable edit (view, drawings or studies).
     pub fn undo(&mut self) -> bool {
-        let current = self.capture_view();
-        let Some((_label, target)) = self.data.undo.undo(&current) else {
+        let current = self.capture_edit();
+        let Some((_label, target)) = self.data.history.undo(&current) else {
             return false;
         };
-        self.restore_view(target);
+        self.restore_edit(target);
         true
     }
 
     /// Redoes the most recently undone edit.
     pub fn redo(&mut self) -> bool {
-        let current = self.capture_view();
-        let Some((_label, target)) = self.data.undo.redo(&current) else {
+        let current = self.capture_edit();
+        let Some((_label, target)) = self.data.history.redo(&current) else {
             return false;
         };
-        self.restore_view(target);
+        self.restore_edit(target);
         true
     }
 
-    fn set_pane_symbol_impl(&mut self, index: usize, symbol: &str, label: &str) {
-        let before = self.capture_view();
+    // ----- toasts -------------------------------------------------------------------------
+
+    pub(crate) fn push_toast(
+        &mut self,
+        kind: ochart_ui::StatusKind,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        action: Option<(Id, String)>,
+    ) -> Id {
+        let id = ids::toast(self.data.next_toast_id);
+        self.data.next_toast_id = self.data.next_toast_id.wrapping_add(1);
+        self.data.toasts.push(Toast {
+            id,
+            kind,
+            title: title.into(),
+            message: message.into(),
+            action,
+        });
+        if self.data.toasts.len() > MAX_TOASTS {
+            let overflow = self.data.toasts.len() - MAX_TOASTS;
+            self.data.toasts.drain(0..overflow);
+        }
+        id
+    }
+
+    pub(crate) fn push_error_toast(
+        &mut self,
+        title: impl Into<String>,
+        message: impl Into<String>,
+    ) {
+        let id = ids::toast(self.data.next_toast_id);
+        self.data.next_toast_id = self.data.next_toast_id.wrapping_add(1);
+        let action = Some((ids::toast_dismiss(id), String::from("Dismiss")));
+        self.data.toasts.push(Toast {
+            id,
+            kind: ochart_ui::StatusKind::Error,
+            title: title.into(),
+            message: message.into(),
+            action,
+        });
+        if self.data.toasts.len() > MAX_TOASTS {
+            let overflow = self.data.toasts.len() - MAX_TOASTS;
+            self.data.toasts.drain(0..overflow);
+        }
+    }
+
+    // ----- commands -----------------------------------------------------------------------
+
+    /// Executes a registered command id directly; returns true when the command was known.
+    pub fn run_command(&mut self, command: &str) -> bool {
+        let now = self.data.now_ms;
+        self.execute_command(command, now)
+    }
+
+    // ----- dialogs ------------------------------------------------------------------------
+
+    /// Opens a modal dialog.
+    pub fn open_dialog(&mut self, dialog: Dialog) {
+        self.data.dialog = Some(dialog);
+    }
+
+    /// Closes the open dialog, cancelling a running import job.
+    pub fn close_dialog(&mut self) {
+        if self.data.dialog == Some(Dialog::Import) {
+            if let Some(token) = self.data.import_cancel.take() {
+                token.cancel();
+            }
+            if !matches!(self.data.import.phase, ImportPhase::Configure) {
+                self.data.import.phase = ImportPhase::Configure;
+            }
+        }
+        if self.data.dialog == Some(Dialog::StudySettings) {
+            self.data.study_editor = None;
+        }
+        if self.data.dialog == Some(Dialog::DrawingText) {
+            self.data.drawing_text_target = None;
+            self.data.drawing_text_draft.clear();
+        }
+        if self.data.dialog == Some(Dialog::WorkspaceImportConfirm) {
+            self.data.export.pending_workspace = None;
+        }
+        self.data.dialog = None;
+    }
+
+    /// Text currently held by the app clipboard.
+    pub fn clipboard_text(&mut self) -> Option<String> {
+        self.clipboard.get_text()
+    }
+
+    // ----- chart edits used by commands ---------------------------------------------------
+
+    pub(crate) fn set_pane_symbol_impl(&mut self, index: usize, symbol: &str, label: &str) {
+        let before = self.capture_edit();
         let Some(pane) = self.data.panes.get_mut(index) else {
             return;
         };
-        if pane.config.symbol == symbol {
+        let was_dataset = pane.config.dataset.is_some();
+        if pane.config.symbol == symbol && !was_dataset {
             return;
         }
         pane.config.symbol = symbol.to_owned();
-        pane.request_id = 0;
-        pane.load = PaneLoadState::Loading;
-        pane.bars.clear();
-        pane.forming = None;
+        pane.config.dataset = None;
+        if pane.config.venue == crate::state::DATASET_VENUE {
+            pane.config.venue = String::from(DEMO_VENUE);
+        }
+        if was_dataset {
+            // Leaving a cached dataset pane returns to the demo feed state.
+            self.data.feed_state = FeedState::Live;
+        }
+        self.reset_pane_runtime(index);
         if index < self.data.visible_panes() {
             self.request_pane_history(index);
         }
         self.record_edit(label, before);
     }
 
-    fn set_pane_timeframe_impl(&mut self, index: usize, timeframe: Timeframe, label: &str) {
-        let before = self.capture_view();
+    pub(crate) fn set_pane_timeframe_impl(
+        &mut self,
+        index: usize,
+        timeframe: Timeframe,
+        label: &str,
+    ) {
+        let before = self.capture_edit();
         let Some(pane) = self.data.panes.get_mut(index) else {
             return;
         };
@@ -836,21 +1703,18 @@ impl App {
             return;
         }
         pane.config.timeframe = timeframe;
-        pane.request_id = 0;
-        pane.load = PaneLoadState::Loading;
-        pane.bars.clear();
-        pane.forming = None;
+        self.reset_pane_runtime(index);
         if index < self.data.visible_panes() {
             self.request_pane_history(index);
         }
         self.record_edit(label, before);
     }
 
-    fn set_layout_mode_impl(&mut self, mode: LayoutMode) {
+    pub(crate) fn set_layout_mode_impl(&mut self, mode: LayoutMode) {
         if self.data.layout_mode == mode {
             return;
         }
-        let before = self.capture_view();
+        let before = self.capture_edit();
         self.data.layout_mode = mode;
         let visible = mode.pane_count();
         if self.data.active_pane >= visible {
@@ -862,7 +1726,7 @@ impl App {
 
     /// Sets the symbol of the active pane and starts loading its demo history.
     pub fn set_active_pane_symbol(&mut self, symbol: &str) -> bool {
-        if !crate::state::DEMO_SYMBOLS.contains(&symbol) {
+        if !DEMO_SYMBOLS.contains(&symbol) {
             return false;
         }
         let index = self.data.active_index();
@@ -888,18 +1752,23 @@ impl App {
         let clamped = index.min(max_index);
         if self.data.active_pane != clamped {
             self.data.active_pane = clamped;
+            self.data.selected_drawings.clear();
+            self.drawing_drag = None;
+            let primary = self.data.panes[self.data.active_index()].chart.selection;
+            if let Some(id) = primary {
+                self.data.selected_drawings.push(id);
+            }
             self.mark_dirty();
         }
     }
 
     /// Adds a demo symbol to the watchlist as an undoable edit.
     pub fn add_watchlist_symbol(&mut self, symbol: &str) -> bool {
-        if !crate::state::DEMO_SYMBOLS.contains(&symbol)
-            || self.data.watchlist.iter().any(|item| item == symbol)
+        if !DEMO_SYMBOLS.contains(&symbol) || self.data.watchlist.iter().any(|item| item == symbol)
         {
             return false;
         }
-        let before = self.capture_view();
+        let before = self.capture_edit();
         self.data.watchlist.push(symbol.to_owned());
         let candidates = self.data.add_candidates().len();
         self.data.wl_candidate = self.data.wl_candidate.min(candidates.saturating_sub(1));
@@ -913,13 +1782,13 @@ impl App {
         let Some(index) = self.data.watchlist.iter().position(|item| item == symbol) else {
             return false;
         };
-        let before = self.capture_view();
+        let before = self.capture_edit();
         self.data.watchlist.remove(index);
         let candidates = self.data.add_candidates().len();
         self.data.wl_candidate = self.data.wl_candidate.min(candidates.saturating_sub(1));
         self.record_edit("Remove symbol", before);
         self.push_toast(
-            StatusKind::Info,
+            ochart_ui::StatusKind::Info,
             "Removed from watchlist",
             format!("{symbol} was removed from the watchlist."),
             Some((ids::toast_action_undo(), String::from("Undo"))),
@@ -970,6 +1839,43 @@ impl App {
         }
     }
 
+    /// Sets the compute-swarm worker count (1..=16) and work budget (100..=1_000_000 units).
+    pub fn set_swarm_config(&mut self, workers: u32, budget_units: u64) {
+        let workers = workers.clamp(1, 16);
+        let budget_units = budget_units.clamp(100, 1_000_000);
+        if self.data.settings.swarm_workers != workers
+            || self.data.settings.swarm_budget_units != budget_units
+        {
+            self.data.settings.swarm_workers = workers;
+            self.data.settings.swarm_budget_units = budget_units;
+            self.mark_dirty();
+        }
+    }
+
+    /// Sets whether studies execute through the compute swarm.
+    pub fn set_study_swarm_enabled(&mut self, on: bool) {
+        if self.data.settings.study_swarm_enabled != on {
+            self.data.settings.study_swarm_enabled = on;
+            self.mark_dirty();
+        }
+    }
+
+    /// Sets default PNG export scale (true = 2x).
+    pub fn set_export_scale_2x(&mut self, on: bool) {
+        if self.data.settings.export_scale_2x != on {
+            self.data.settings.export_scale_2x = on;
+            self.mark_dirty();
+        }
+    }
+
+    /// Sets whether PNG export includes drawings.
+    pub fn set_export_include_drawings(&mut self, on: bool) {
+        if self.data.settings.export_include_drawings != on {
+            self.data.settings.export_include_drawings = on;
+            self.mark_dirty();
+        }
+    }
+
     /// Overrides the feed state chip (used by feed layers and tests).
     pub fn set_feed_state(&mut self, state: FeedState) {
         self.data.feed_state = state;
@@ -982,783 +1888,258 @@ impl App {
             pane.bars.clear();
             pane.forming = None;
             pane.request_id = 0;
+            for study in &mut pane.studies {
+                study.mark_calculating();
+            }
             let dpi = self.data.viewport.dpi_scale;
             let theme = self.data.settings.theme.chart_kind();
+            let drawings = pane.chart.snapshot_drawings();
             pane.chart = Chart::empty(pane.chart_rect, chart_theme(theme, dpi, true));
+            pane.chart.restore_drawings(drawings);
         }
-    }
-
-    /// Opens a modal dialog.
-    pub fn open_dialog(&mut self, dialog: Dialog) {
-        self.data.dialog = Some(dialog);
-    }
-
-    /// Closes the open dialog, cancelling a running import job.
-    pub fn close_dialog(&mut self) {
-        if self.data.dialog == Some(Dialog::Import) {
-            if let Some(token) = self.data.import_cancel.take() {
-                token.cancel();
-            }
-            if matches!(self.data.import.phase, ImportPhase::Done(_)) {
-                self.data.import.phase = ImportPhase::Configure;
-            }
-        }
-        self.data.dialog = None;
-    }
-
-    /// Text currently held by the app clipboard.
-    pub fn clipboard_text(&mut self) -> Option<String> {
-        self.clipboard.get_text()
-    }
-
-    // ----- toasts -------------------------------------------------------------------------
-
-    fn push_toast(
-        &mut self,
-        kind: StatusKind,
-        title: impl Into<String>,
-        message: impl Into<String>,
-        action: Option<(Id, String)>,
-    ) -> Id {
-        let id = ids::toast(self.data.next_toast_id);
-        self.data.next_toast_id = self.data.next_toast_id.wrapping_add(1);
-        self.data.toasts.push(Toast {
-            id,
-            kind,
-            title: title.into(),
-            message: message.into(),
-            action,
-        });
-        if self.data.toasts.len() > MAX_TOASTS {
-            let overflow = self.data.toasts.len() - MAX_TOASTS;
-            self.data.toasts.drain(0..overflow);
-        }
-        id
-    }
-
-    fn push_error_toast(&mut self, title: impl Into<String>, message: impl Into<String>) {
-        let id = ids::toast(self.data.next_toast_id);
-        self.data.next_toast_id = self.data.next_toast_id.wrapping_add(1);
-        let action = Some((ids::toast_dismiss(id), String::from("Dismiss")));
-        self.data.toasts.push(Toast {
-            id,
-            kind: StatusKind::Error,
-            title: title.into(),
-            message: message.into(),
-            action,
-        });
-        if self.data.toasts.len() > MAX_TOASTS {
-            let overflow = self.data.toasts.len() - MAX_TOASTS;
-            self.data.toasts.drain(0..overflow);
-        }
-    }
-
-    // ----- commands -----------------------------------------------------------------------
-
-    /// Executes a registered command id directly; returns true when the command was known.
-    pub fn run_command(&mut self, command: &str) -> bool {
-        let now = self.data.now_ms;
-        self.execute_command(command, now)
-    }
-
-    fn execute_command(&mut self, command: &str, now_ms: i64) -> bool {
-        match command {
-            CMD_PALETTE => self.ui.open_command_palette(),
-            CMD_IMPORT => self.open_dialog(Dialog::Import),
-            CMD_SETTINGS => self.open_dialog(Dialog::Settings),
-            CMD_ABOUT => self.open_dialog(Dialog::About),
-            CMD_ALERTS => self.open_dialog(Dialog::Alerts),
-            CMD_REPLAY => {
-                let _ = self.push_toast(
-                    StatusKind::Info,
-                    "Replay",
-                    "Replay mode arrives in the next update.",
-                    None,
-                );
-            }
-            CMD_SAVE_SNAPSHOT => self.save_snapshot_command(now_ms),
-            CMD_UNDO => {
-                self.undo();
-            }
-            CMD_REDO => {
-                self.redo();
-            }
-            CMD_TOGGLE_THEME => {
-                let next = match self.data.settings.theme {
-                    AppThemeKind::Dark => AppThemeKind::Light,
-                    AppThemeKind::Light | AppThemeKind::HighContrast => AppThemeKind::Dark,
-                };
-                self.set_theme(next);
-            }
-            CMD_THEME_DARK => self.set_theme(AppThemeKind::Dark),
-            CMD_THEME_LIGHT => self.set_theme(AppThemeKind::Light),
-            CMD_THEME_HIGH_CONTRAST => self.set_theme(AppThemeKind::HighContrast),
-            CMD_LAYOUT_SINGLE => self.set_layout_mode_impl(LayoutMode::Single),
-            CMD_LAYOUT_VERTICAL => self.set_layout_mode_impl(LayoutMode::TwoVertical),
-            CMD_LAYOUT_HORIZONTAL => self.set_layout_mode_impl(LayoutMode::TwoHorizontal),
-            CMD_LAYOUT_GRID => self.set_layout_mode_impl(LayoutMode::FourGrid),
-            CMD_TOGGLE_WATCHLIST => {
-                self.data.show_watchlist = !self.data.show_watchlist;
-                self.mark_dirty();
-            }
-            CMD_ZOOM_IN => {
-                self.data.active_pane_mut().chart.zoom_in();
-            }
-            CMD_ZOOM_OUT => {
-                self.data.active_pane_mut().chart.zoom_out();
-            }
-            CMD_RESET_VIEW => {
-                let dpi = self.viewport_dpi();
-                let chart = &mut self.data.active_pane_mut().chart;
-                chart.reset_view();
-                for pane in &mut chart.panes {
-                    let mut scale =
-                        TimeScale::with_bar_width(DEFAULT_BAR_WIDTH_DIP * dpi.clamp(0.5, 4.0));
-                    scale.right_offset = 5.0;
-                    pane.time_scale = scale;
-                }
-                chart.refresh_scales();
-            }
-            _ => return false,
-        }
-        true
-    }
-
-    fn save_snapshot_command(&mut self, now_ms: i64) {
-        match self.persist(true, now_ms) {
-            Ok(()) => {
-                let _ = self.push_toast(
-                    StatusKind::Success,
-                    "Workspace saved",
-                    "Snapshot written to the local workspace.",
-                    None,
-                );
-            }
-            Err(error) => self.push_error_toast("Save failed", error),
-        }
-    }
-
-    fn diagnostics_text(&self) -> String {
-        format!(
-            "{APP_NAME} {APP_VERSION}\nBackend: {}\nTheme: {}\nTimezone: {}\nDPI scale: {:.2}\nViewport: {}x{}\nReduced motion: {}\nLayout: {}\nActive pane: {} {} {}\nWorkspace schema: {}\n",
-            self.data.backend_name,
-            self.data.settings.theme.id(),
-            self.data.settings.timezone,
-            self.data.viewport.dpi_scale,
-            self.data.viewport.width_px,
-            self.data.viewport.height_px,
-            self.data.settings.reduced_motion,
-            self.data.layout_mode.label(),
-            self.data.panes[self.data.active_index()].config.venue,
-            self.data.panes[self.data.active_index()].config.symbol,
-            self.data.panes[self.data.active_index()]
-                .config
-                .timeframe
-                .code(),
-            SCHEMA_VERSION,
-        )
-    }
-
-    // ----- action handling ----------------------------------------------------------------
-
-    fn handle_actions(&mut self, actions: &[UiAction], now_ms: i64) {
-        for action in actions {
-            match action {
-                UiAction::Clicked(widget) => self.handle_click(*widget, now_ms),
-                UiAction::Toggled { id: widget, value } => {
-                    self.handle_toggle(*widget, *value);
-                }
-                UiAction::TextChanged { id: widget, text } => {
-                    self.handle_text_changed(*widget, text);
-                }
-                UiAction::TextSubmitted { id: widget, text } => {
-                    self.handle_text_submitted(*widget, text, now_ms);
-                }
-                UiAction::DropdownSelected { id: widget, index } => {
-                    self.handle_dropdown(*widget, *index, now_ms);
-                }
-                UiAction::NumericChanged { id: widget, value } => {
-                    self.handle_numeric(*widget, *value);
-                }
-                UiAction::ListSelected { id: widget, index }
-                | UiAction::ListItemActivated { id: widget, index }
-                    if *widget == ids::wl_list() =>
-                {
-                    self.select_watchlist_index(*index, now_ms);
-                }
-                UiAction::Command(command) => {
-                    self.execute_command(command, now_ms);
-                }
-                UiAction::ModalClosed(modal) => {
-                    if self.data.dialog.map(Dialog::modal_id) == Some(*modal) {
-                        self.close_dialog();
-                    }
-                }
-                UiAction::ToastDismissed(toast_id) => {
-                    self.data.toasts.retain(|toast| toast.id != *toast_id);
-                }
-                UiAction::ToastAction { toast, action } => {
-                    self.handle_toast_action(*toast, *action, now_ms);
-                }
-                _ => {}
-            }
-        }
-        self.data.pending_jobs = self.feed.pending_jobs();
-    }
-
-    fn handle_toast_action(&mut self, toast: Id, action: Id, _now_ms: i64) {
-        if action == ids::toast_action_undo() {
-            self.undo();
-            self.data.toasts.retain(|item| item.id != toast);
-        } else if action == ids::toast_dismiss(toast) {
-            self.data.toasts.retain(|item| item.id != toast);
-        }
-    }
-
-    fn handle_click(&mut self, widget: Id, now_ms: i64) {
-        if widget == ids::top_palette() {
-            self.ui.open_command_palette();
-        } else if widget == ids::top_settings() {
-            self.open_dialog(Dialog::Settings);
-        } else if widget == ids::top_alerts() {
-            self.open_dialog(Dialog::Alerts);
-        } else if widget == ids::top_replay() {
-            self.execute_command(CMD_REPLAY, now_ms);
-        } else if widget == ids::layout_single() {
-            self.set_layout_mode_impl(LayoutMode::Single);
-        } else if widget == ids::layout_vertical() {
-            self.set_layout_mode_impl(LayoutMode::TwoVertical);
-        } else if widget == ids::layout_horizontal() {
-            self.set_layout_mode_impl(LayoutMode::TwoHorizontal);
-        } else if widget == ids::layout_grid() {
-            self.set_layout_mode_impl(LayoutMode::FourGrid);
-        } else if widget == ids::wl_add() {
-            let candidates = self.data.add_candidates();
-            if let Some(symbol) = candidates
-                .get(
-                    self.data
-                        .wl_candidate
-                        .min(candidates.len().saturating_sub(1)),
-                )
-                .copied()
-            {
-                self.add_watchlist_symbol(symbol);
-            }
-        } else if widget == ids::wl_remove() {
-            if let Some(index) = self.data.active_watchlist_index()
-                && let Some(symbol) = self.data.watchlist.get(index).cloned()
-            {
-                self.remove_watchlist_symbol(&symbol);
-            }
-        } else if widget == ids::notice_details() || widget == ids::status_recovered() {
-            if self.data.recovery_notice.is_some() {
-                self.open_dialog(Dialog::Recovery);
-            }
-        } else if widget == ids::notice_dismiss() {
-            self.data.recovery_notice = None;
-        } else if widget == ids::settings_done()
-            || widget == ids::about_close()
-            || widget == ids::alerts_close()
-            || widget == ids::recovery_close()
-        {
-            self.close_dialog();
-        } else if widget == ids::about_copy() {
-            let text = self.diagnostics_text();
-            self.clipboard.set_text(&text);
-            self.push_toast(
-                StatusKind::Success,
-                "Diagnostics copied",
-                "App version, theme, renderer and layout details copied to the clipboard.",
-                None,
-            );
-        } else if widget == ids::import_browse() {
-            self.browse_import_file();
-        } else if widget == ids::import_run() {
-            self.start_import(now_ms);
-        } else if widget == ids::import_cancel() {
-            match &self.data.import.phase {
-                ImportPhase::Running { .. } => {
-                    if let Some(token) = self.data.import_cancel.take() {
-                        token.cancel();
-                    }
-                    self.data.import.phase = ImportPhase::Configure;
-                }
-                ImportPhase::Done(_) => {
-                    self.data.import.phase = ImportPhase::Configure;
-                }
-                ImportPhase::Configure => {}
-            }
-        } else if widget == ids::import_close() {
-            self.close_dialog();
-        } else if widget == ids::rail_undo() {
-            self.undo();
-        } else if widget == ids::rail_redo() {
-            self.redo();
-        } else if widget == ids::rail_delete() {
-            let removed = {
-                let chart = &mut self.data.active_pane_mut().chart;
-                chart
-                    .selection
-                    .is_some_and(|selected| chart.delete_drawing(selected).is_some())
-            };
-            if removed {
-                self.push_toast(
-                    StatusKind::Info,
-                    "Drawing deleted",
-                    "The selected drawing was removed from this pane.",
-                    None,
-                );
-            }
-        } else {
-            // Indicator menu placeholders.
-            for (key, label, placement) in crate::state::BUILTIN_STUDIES {
-                if widget == ochart_ui::id(&format!("top.indicator.{key}")) {
-                    self.push_toast(
-                        StatusKind::Info,
-                        format!("{label} indicator"),
-                        format!(
-                            "{label} ({placement}) is planned for Phase B; this build ships the chart shell only."
-                        ),
-                        None,
-                    );
-                    return;
-                }
-            }
-            // Tool rail buttons.
-            for (index, tool) in DrawingTool::ALL.iter().enumerate() {
-                if widget == ids::rail_tool(index) {
-                    let chart = &mut self.data.active_pane_mut().chart;
-                    chart.set_drawing_tool(*tool);
-                    return;
-                }
-            }
-            // Pane retry buttons.
-            for index in 0..self.data.visible_panes() {
-                if widget == ids::pane_retry(index) {
-                    self.request_pane_history(index);
-                    return;
-                }
-            }
-        }
-    }
-
-    fn handle_toggle(&mut self, widget: Id, value: bool) {
-        if widget == ids::settings_magnet() || widget == ids::rail_magnet() {
-            self.set_magnet(value);
-        } else if widget == ids::settings_reduced_motion() {
-            self.set_reduced_motion(value);
-        } else if widget == ids::settings_sound() {
-            if self.data.settings.sound != value {
-                self.data.settings.sound = value;
-                self.mark_dirty();
-            }
-        } else if widget == ids::settings_webhook() {
-            if self.data.settings.local_webhook_opt_in != value {
-                self.data.settings.local_webhook_opt_in = value;
-                self.mark_dirty();
-            }
-        } else if widget == ids::rail_hide() {
-            self.data.hide_drawings = value;
-            self.apply_drawing_flags();
-        } else if widget == ids::rail_lock() {
-            self.data.lock_drawings = value;
-            self.apply_drawing_flags();
-        }
-    }
-
-    fn apply_drawing_flags(&mut self) {
-        let hide = self.data.hide_drawings;
-        let lock = self.data.lock_drawings;
-        for pane in &mut self.data.panes {
-            let ids: Vec<_> = pane
-                .chart
-                .drawings
-                .iter()
-                .map(|drawing| drawing.id)
-                .collect();
-            for id in ids {
-                pane.chart.set_drawing_visible(id, !hide);
-                pane.chart.set_drawing_locked(id, lock);
-            }
-        }
-    }
-
-    fn handle_text_changed(&mut self, widget: Id, text: &str) {
-        if widget == ids::top_search() {
-            self.data.search_text = text.to_owned();
-        } else if widget == ids::import_path() {
-            self.data.import.path = text.to_owned();
-        } else if widget == ids::import_dataset() {
-            self.data.import.dataset_name = text.to_owned();
-        }
-    }
-
-    fn clear_search(&mut self) {
-        self.data.search_text.clear();
-        self.ui.set_text(ids::top_search(), "");
-    }
-
-    fn handle_text_submitted(&mut self, widget: Id, _text: &str, now_ms: i64) {
-        if widget == ids::top_search() {
-            if let Some(symbol) = ui_shell::filtered_symbols(&self.data.search_text)
-                .first()
-                .copied()
-            {
-                let index = self.data.active_index();
-                self.set_pane_symbol_impl(index, symbol, "Change symbol");
-                self.clear_search();
-            }
-        } else if widget == ids::import_path() || widget == ids::import_dataset() {
-            self.start_import(now_ms);
-        }
-    }
-
-    fn handle_dropdown(&mut self, widget: Id, index: usize, _now_ms: i64) {
-        if widget == ids::top_symbol() {
-            let matches = ui_shell::filtered_symbols(&self.data.search_text);
-            if let Some(symbol) = matches.get(index).copied() {
-                let pane_index = self.data.active_index();
-                self.set_pane_symbol_impl(pane_index, symbol, "Change symbol");
-                self.clear_search();
-            }
-        } else if widget == ids::top_timeframe() {
-            if let Some(timeframe) = Timeframe::ALL.get(index).copied() {
-                let pane_index = self.data.active_index();
-                self.set_pane_timeframe_impl(pane_index, timeframe, "Change timeframe");
-            }
-        } else if widget == ids::status_timezone() || widget == ids::settings_timezone() {
-            if let Some(zone) = TimeZone::available().get(index).copied() {
-                self.set_timezone(zone);
-            }
-        } else if widget == ids::settings_theme() {
-            if let Some(kind) = AppThemeKind::ALL.get(index).copied() {
-                self.set_theme(kind);
-            }
-        } else if widget == ids::import_format() {
-            if let Some(choice) = ImportFormatChoice::ALL.get(index).copied() {
-                self.data.import.format = choice;
-            }
-        } else if widget == ids::wl_candidate() {
-            let candidates = self.data.add_candidates();
-            self.data.wl_candidate = index.min(candidates.len().saturating_sub(1));
-        }
-    }
-
-    fn handle_numeric(&mut self, widget: Id, value: f64) {
-        if !value.is_finite() {
-            return;
-        }
-        if widget == ids::settings_swarm_workers() {
-            let workers = value.round().clamp(1.0, 16.0) as u32;
-            if self.data.settings.swarm_workers != workers {
-                self.data.settings.swarm_workers = workers;
-                self.mark_dirty();
-            }
-        } else if widget == ids::settings_swarm_budget() {
-            let budget = ((value / 100.0).round() * 100.0).clamp(100.0, 1_000_000.0) as u64;
-            if self.data.settings.swarm_budget_units != budget {
-                self.data.settings.swarm_budget_units = budget;
-                self.mark_dirty();
-            }
-        }
-    }
-
-    fn select_watchlist_index(&mut self, index: usize, now_ms: i64) {
-        let _ = now_ms;
-        let Some(symbol) = self.data.watchlist.get(index).cloned() else {
-            return;
-        };
-        let pane_index = self.data.active_index();
-        self.set_pane_symbol_impl(pane_index, &symbol, "Change symbol");
-    }
-
-    // ----- import -------------------------------------------------------------------------
-
-    fn browse_import_file(&mut self) {
-        let picked = self
-            .platform
-            .as_mut()
-            .and_then(|platform| platform.pick_import_file());
-        if let Some(path) = picked {
-            self.data.import.path = path;
-            self.ui.set_text(ids::import_path(), &self.data.import.path);
-        } else if self.platform.is_none() {
-            self.push_toast(
-                StatusKind::Info,
-                "File picker unavailable",
-                "Type a file path, or run the desktop window for the native dialog.",
-                None,
-            );
-        }
-    }
-
-    fn start_import(&mut self, _now_ms: i64) {
-        if self.data.dialog != Some(Dialog::Import) {
-            return;
-        }
-        if !matches!(self.data.import.phase, ImportPhase::Configure) {
-            return;
-        }
-        let path = trimmed_name(&self.data.import.path);
-        if path.is_empty() {
-            self.push_error_toast("Import", "Enter a file path or pick a file first.");
-            return;
-        }
-        let mut dataset = trimmed_name(&self.data.import.dataset_name);
-        if dataset.is_empty() {
-            dataset = String::from("imported_1m");
-        }
-        let job_id = self.data.import_next_id.max(1);
-        self.data.import_next_id = job_id.wrapping_add(1);
-        let cancel = ochart_data::CancelToken::new();
-        self.data.import_cancel = Some(cancel.clone());
-        self.data.import.phase = ImportPhase::Running { job_id };
-        let format = self.data.import.format.to_format();
-        let sent = self.feed.request_import(
-            job_id,
-            PathBuf::from(path),
-            format,
-            dataset,
-            self.data.dirs.datasets_dir.clone(),
-            cancel,
-        );
-        if !sent {
-            self.data.import.phase = ImportPhase::Configure;
-            self.data.import_cancel = None;
-            self.push_error_toast("Import", "The background data worker is not running.");
-        }
-        self.data.pending_jobs = self.feed.pending_jobs();
-    }
-
-    // ----- chart input --------------------------------------------------------------------
-
-    fn pane_at_point(&self, x: f32, y: f32, dpi: f32, include_header: bool) -> Option<usize> {
-        let header_h = if include_header {
-            crate::state::PANE_HEADER_HEIGHT * dpi
-        } else {
-            0.0
-        };
-        for index in 0..self.data.visible_panes() {
-            let Some(pane) = self.data.panes.get(index) else {
-                continue;
-            };
-            let rect = pane.chart_rect;
-            if rect.w <= 1.0 || rect.h <= 1.0 {
-                continue;
-            }
-            let top = rect.y - header_h;
-            if x >= rect.x && x <= rect.right() && y >= top && y <= rect.bottom() {
-                return Some(index);
-            }
-        }
-        None
-    }
-
-    fn handle_chart_input(&mut self, events: &[InputEvent], out: &UiOutput, dpi: f32) {
-        let overlay_open =
-            out.active_modal.is_some() || out.palette_open || has_popup_semantics(out);
-        for event in events {
-            match event {
-                InputEvent::KeyDown { key, modifiers, .. } => {
-                    self.modifiers = *modifiers;
-                    if *key == Key::Escape && !overlay_open {
-                        let chart = &mut self.data.active_pane_mut().chart;
-                        chart.cancel_pending();
-                        if chart.drawing_tool != DrawingTool::Select {
-                            chart.set_drawing_tool(DrawingTool::Select);
-                        } else {
-                            chart.cancel_interaction();
-                        }
-                    }
-                }
-                InputEvent::KeyUp { modifiers, .. } => {
-                    self.modifiers = *modifiers;
-                }
-                InputEvent::Focused(false) => {
-                    for pane in &mut self.data.panes {
-                        pane.chart.pointer_leave();
-                    }
-                    self.interaction_pane = None;
-                }
-                InputEvent::MouseDown {
-                    button: MouseButton::Left,
-                    x,
-                    y,
-                    modifiers,
-                } => {
-                    self.modifiers = *modifiers;
-                    if overlay_open {
-                        continue;
-                    }
-                    let Some(index) = self.pane_at_point(*x, *y, dpi, true) else {
-                        continue;
-                    };
-                    if self.data.active_pane != index {
-                        self.data.active_pane = index;
-                        self.mark_dirty();
-                    }
-                    let Some(pane) = self.data.panes.get_mut(index) else {
-                        continue;
-                    };
-                    if *y < pane.chart_rect.y {
-                        // Click in the pane header: activation only.
-                        continue;
-                    }
-                    let event = pane
-                        .chart
-                        .pointer_down(Point::new(*x, *y), engine_modifiers(*modifiers));
-                    self.interaction_pane = Some(index);
-                    if matches!(event, Some(ochart_engine::ChartEvent::DrawingCreated(_))) {
-                        pane.chart.set_drawing_tool(DrawingTool::Select);
-                    }
-                }
-                InputEvent::MouseMove { x, y } => {
-                    if overlay_open {
-                        continue;
-                    }
-                    if let Some(index) = self.interaction_pane {
-                        if let Some(pane) = self.data.panes.get_mut(index) {
-                            pane.chart
-                                .pointer_move(Point::new(*x, *y), engine_modifiers(self.modifiers));
-                        }
-                    } else if let Some(index) = self.pane_at_point(*x, *y, dpi, false) {
-                        for (other, pane) in self.data.panes.iter_mut().enumerate() {
-                            if other == index {
-                                pane.chart.pointer_move(
-                                    Point::new(*x, *y),
-                                    engine_modifiers(self.modifiers),
-                                );
-                            } else {
-                                pane.chart.pointer_leave();
-                            }
-                        }
-                    } else {
-                        for pane in &mut self.data.panes {
-                            pane.chart.pointer_leave();
-                        }
-                    }
-                }
-                InputEvent::MouseUp {
-                    button: MouseButton::Left,
-                    x,
-                    y,
-                    modifiers,
-                } => {
-                    self.modifiers = *modifiers;
-                    if let Some(index) = self.interaction_pane.take()
-                        && let Some(pane) = self.data.panes.get_mut(index)
-                    {
-                        pane.chart
-                            .pointer_up(Point::new(*x, *y), engine_modifiers(*modifiers));
-                    }
-                }
-                InputEvent::Wheel {
-                    x,
-                    y,
-                    delta_y,
-                    modifiers,
-                    ..
-                } => {
-                    self.modifiers = *modifiers;
-                    if overlay_open {
-                        continue;
-                    }
-                    if let Some(index) = self.pane_at_point(*x, *y, dpi, false)
-                        && let Some(pane) = self.data.panes.get_mut(index)
-                    {
-                        let _ = pane.chart.wheel(
-                            Point::new(*x, *y),
-                            *delta_y,
-                            engine_modifiers(*modifiers),
-                        );
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    // ----- display-list assembly ----------------------------------------------------------
-
-    fn attach_charts(&mut self, out: &mut UiOutput, dpi: f32) {
-        let mut marker_rects: [Option<Rect>; MAX_PANES] = [None; MAX_PANES];
-        for item in &out.display_list.items {
-            if let DisplayItem::Rect {
-                rect,
-                radius,
-                fill: Some(fill),
-                border: None,
-            } = item
-                && *radius == 0.0
-                && let Some(index) = ui_shell::marker_index(*fill)
-                && index < MAX_PANES
-            {
-                marker_rects[index] = Some(*rect);
-            }
-        }
-        let mut lists: Vec<Option<ochart_render::DisplayList>> = vec![None; MAX_PANES];
-        let active_index = self.data.active_index();
-        let theme_kind = self.data.settings.theme.chart_kind();
-        let timezone = self.data.settings.timezone.clone();
-        let magnet = self.data.settings.magnet;
-        let visible = self.data.visible_panes();
-        for index in 0..visible.min(MAX_PANES) {
-            let Some(rect) = marker_rects[index] else {
-                continue;
-            };
-            let Some(pane) = self.data.panes.get_mut(index) else {
-                continue;
-            };
-            if pane.chart_rect != rect {
-                pane.chart_rect = rect;
-            }
-            if pane.chart.area != rect {
-                pane.chart.set_area(rect);
-            }
-            pane.chart
-                .set_theme(chart_theme(theme_kind, dpi, index == active_index));
-            let _ = pane.chart.set_timezone(&timezone);
-            pane.chart.magnet = magnet;
-            lists[index] = Some(pane.chart.build_display_list());
-        }
-        let old_items = std::mem::take(&mut out.display_list.items);
-        let mut merged = Vec::with_capacity(old_items.len());
-        for item in old_items {
-            let mut replaced = false;
-            if let DisplayItem::Rect {
-                rect,
-                radius,
-                fill: Some(fill),
-                border: None,
-            } = &item
-                && *radius == 0.0
-                && let Some(index) = ui_shell::marker_index(*fill)
-                && index < MAX_PANES
-                && marker_rects[index] == Some(*rect)
-            {
-                if let Some(list) = lists[index].as_ref() {
-                    merged.extend(list.items.iter().cloned());
-                }
-                replaced = true;
-            }
-            if !replaced {
-                merged.push(item);
-            }
-        }
-        out.display_list.items = merged;
+        self.rebuild_pane_study_plots(index);
     }
 }
 
-fn has_popup_semantics(out: &UiOutput) -> bool {
-    let mut found = false;
-    if let Some(root) = out.semantics_root() {
-        root.visit(&mut |node| {
-            if node.role == Role::Menu || (node.role == Role::List && node.name == "Options") {
-                found = true;
-            }
-        });
+fn pane_legend_decimals(pane: &PaneRuntime) -> u32 {
+    let start = pane.bars.len().saturating_sub(120);
+    let mut low = f64::INFINITY;
+    let mut high = f64::NEG_INFINITY;
+    for bar in &pane.bars[start..] {
+        low = low.min(bar.low());
+        high = high.max(bar.high());
     }
-    found
+    if low.is_finite() && high.is_finite() {
+        ochart_core::format::decimals_for_range(low, high).clamp(2, 4)
+    } else {
+        2
+    }
+}
+
+fn hydrate_document(data: &mut AppData, document: &WorkspaceDocument, warnings: &mut Vec<String>) {
+    data.settings.magnet = document.preferences.snap_to_ohlc;
+    if TimeZone::bundled(&document.preferences.timezone).is_some() {
+        data.settings.timezone = document.preferences.timezone.clone();
+    } else {
+        data.settings.timezone = String::from("UTC");
+    }
+    data.settings.theme = match document.preferences.theme {
+        StoredTheme::Dark => AppThemeKind::Dark,
+        StoredTheme::Light => AppThemeKind::Light,
+        StoredTheme::System => AppThemeKind::HighContrast,
+    };
+    if let Some(list) = document
+        .watchlists
+        .iter()
+        .find(|list| list.id == "default")
+        .or_else(|| document.watchlists.first())
+    {
+        let mut symbols: Vec<String> = Vec::new();
+        for entry in &list.entries {
+            let symbol = entry.symbol.trim();
+            if !symbol.is_empty() && !symbols.iter().any(|item| item == symbol) {
+                symbols.push(symbol.to_owned());
+            }
+        }
+        data.watchlist = symbols;
+    } else {
+        data.watchlist = DEFAULT_WATCHLIST
+            .iter()
+            .map(|symbol| (*symbol).to_owned())
+            .collect();
+    }
+    let layout = document
+        .active_layout
+        .as_deref()
+        .and_then(|id| document.layouts.iter().find(|layout| layout.id == id))
+        .or_else(|| {
+            document
+                .layouts
+                .iter()
+                .find(|layout| layout.id.starts_with("main."))
+        });
+    let mut doc_layout_id: Option<String> = None;
+    if let Some(layout) = layout {
+        doc_layout_id = Some(layout.id.clone());
+        data.layout_mode =
+            LayoutMode::from_layout_id(&layout.id).unwrap_or(match layout.panes.len() {
+                1 => LayoutMode::Single,
+                2 => LayoutMode::TwoVertical,
+                4 => LayoutMode::FourGrid,
+                _ => LayoutMode::Single,
+            });
+        // Reset pane configs to defaults for all four slots, then apply persisted panes.
+        for (index, symbol) in PANE_DEFAULT_SYMBOLS.iter().enumerate() {
+            data.panes[index].config = PaneConfig::demo(*symbol, Timeframe::M1);
+        }
+        for (index, pane) in layout.panes.iter().take(MAX_PANES).enumerate() {
+            if let Some(series) = &pane.series {
+                let timeframe = series
+                    .timeframe
+                    .parse::<Timeframe>()
+                    .unwrap_or(Timeframe::M1);
+                if let Some(dataset) = series
+                    .dataset_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                {
+                    data.panes[index].config = PaneConfig::dataset(dataset, timeframe);
+                } else if !series.symbol.trim().is_empty() {
+                    let venue = series
+                        .venue
+                        .clone()
+                        .filter(|venue| !venue.trim().is_empty())
+                        .unwrap_or_else(|| String::from(DEMO_VENUE));
+                    data.panes[index].config = PaneConfig {
+                        symbol: series.symbol.trim().to_owned(),
+                        venue,
+                        timeframe,
+                        dataset: None,
+                    };
+                }
+            }
+        }
+        data.active_pane = layout
+            .active_pane
+            .min(data.visible_panes().saturating_sub(1));
+    } else {
+        data.layout_mode = LayoutMode::Single;
+        data.active_pane = 0;
+    }
+    let target_layout = data.layout_mode.layout_id().to_owned();
+    // Reset every pane runtime and clear studies/drawings before hydrating.
+    let theme_kind = data.settings.theme.chart_kind();
+    for pane in &mut data.panes {
+        pane.studies.clear();
+        pane.bars.clear();
+        pane.forming = None;
+        pane.request_id = 0;
+        pane.load = PaneLoadState::Loading;
+        pane.series_revision = pane.series_revision.saturating_add(1);
+        pane.study_job_id = 0;
+        pane.last_study_incremental = None;
+        pane.last_study_elapsed_ms = None;
+        pane.chart = Chart::empty(pane.chart_rect, chart_theme(theme_kind, 1.0, true));
+    }
+    // Studies bound to the active layout (including hidden pane slots).
+    for stored in &document.studies {
+        let bound_ok = match stored.layout_id.as_deref() {
+            None => true,
+            Some(id) => {
+                id == target_layout
+                    || doc_layout_id.as_deref() == Some(id)
+                    || stored.pane_id.is_some()
+            }
+        };
+        if !bound_ok {
+            continue;
+        }
+        let pane_index = match stored.pane_id.as_deref() {
+            Some(pane_id) => match drawings_ui::pane_index_from_id(pane_id) {
+                Some(index) => index,
+                None => {
+                    warnings.push(format!(
+                        "Skipped study '{}': unknown pane '{}'.",
+                        stored.id, pane_id
+                    ));
+                    continue;
+                }
+            },
+            None => data.active_index(),
+        };
+        let settings = match studies::settings_from_storage(
+            &data.catalog,
+            &stored.indicator_id,
+            &stored.settings,
+        ) {
+            Ok(settings) => settings,
+            Err(reason) => {
+                warnings.push(format!("Skipped study '{}': {reason}.", stored.id));
+                continue;
+            }
+        };
+        let Some(descriptor) = data
+            .catalog
+            .get(&stored.indicator_id)
+            .map(|definition| definition.descriptor().clone())
+        else {
+            warnings.push(format!(
+                "Skipped study '{}': unknown indicator '{}'.",
+                stored.id, stored.indicator_id
+            ));
+            continue;
+        };
+        let prefix = format!("p{pane_index}-");
+        let mut base_id = stored
+            .id
+            .strip_prefix(&prefix)
+            .unwrap_or(stored.id.as_str())
+            .to_owned();
+        if base_id.is_empty() {
+            base_id = String::from("Study");
+        }
+        let mut instance_id = base_id.clone();
+        let mut suffix = 1u32;
+        while data.panes[pane_index]
+            .studies
+            .iter()
+            .any(|study| study.id == instance_id)
+        {
+            suffix += 1;
+            instance_id = format!("{base_id}.{suffix}");
+        }
+        let mut instance = StudyInstance::loading(
+            instance_id,
+            stored.indicator_id.clone(),
+            descriptor.name().to_owned(),
+            settings,
+        );
+        instance.visible = stored.visible;
+        data.panes[pane_index].studies.push(instance);
+    }
+    // Drawings: allowed layout ids are the active document layout id and target layout id.
+    let mut allowed_layouts: Vec<&str> = vec![target_layout.as_str()];
+    if let Some(doc_id) = doc_layout_id.as_deref() {
+        allowed_layouts.push(doc_id);
+    }
+    let restored =
+        drawings_ui::restore_stored_drawings(&document.drawings, &allowed_layouts, warnings);
+    for (index, drawings) in restored.into_iter().enumerate() {
+        if !drawings.is_empty() {
+            data.panes[index].chart.restore_drawings(drawings);
+        }
+    }
+}
+
+fn build_recovery_notice(report: &RecoveryReport, skipped: &[String]) -> Option<RecoveryNotice> {
+    let mut notice = recovery_notice(report);
+    if skipped.is_empty() {
+        return notice;
+    }
+    let summary = format!(
+        "Skipped {} invalid saved record(s); open Details.",
+        skipped.len()
+    );
+    match &mut notice {
+        Some(existing) => {
+            existing.details.push(summary.clone());
+            existing.warnings.extend(skipped.iter().cloned());
+            existing.summary = format!("{} {}", existing.summary, summary);
+        }
+        None => {
+            let mut warnings = skipped.to_vec();
+            if warnings.is_empty() {
+                warnings.push(summary.clone());
+            }
+            notice = Some(RecoveryNotice {
+                summary,
+                details: skipped.to_vec(),
+                warnings,
+            });
+        }
+    }
+    notice
 }
 
 fn recovery_notice(report: &RecoveryReport) -> Option<RecoveryNotice> {
@@ -1818,84 +2199,11 @@ fn recovery_notice(report: &RecoveryReport) -> Option<RecoveryNotice> {
     })
 }
 
-fn apply_document(data: &mut AppData, document: &WorkspaceDocument) {
-    // Preferences that map directly onto workspace preferences.
-    data.settings.magnet = document.preferences.snap_to_ohlc;
-    if TimeZone::bundled(&document.preferences.timezone).is_some() {
-        data.settings.timezone = document.preferences.timezone.clone();
-    } else {
-        data.settings.timezone = String::from("UTC");
-    }
-    data.settings.theme = match document.preferences.theme {
-        StoredTheme::Dark => AppThemeKind::Dark,
-        StoredTheme::Light => AppThemeKind::Light,
-        StoredTheme::System => AppThemeKind::HighContrast,
-    };
-    // Watchlist restore: an existing "default" watchlist wins even when emptied.
-    if let Some(list) = document
-        .watchlists
-        .iter()
-        .find(|list| list.id == "default")
-        .or_else(|| document.watchlists.first())
-    {
-        let mut symbols: Vec<String> = Vec::new();
-        for entry in &list.entries {
-            let symbol = entry.symbol.trim();
-            if !symbol.is_empty() && !symbols.iter().any(|item| item == symbol) {
-                symbols.push(symbol.to_owned());
-            }
-        }
-        data.watchlist = symbols;
-    } else {
-        data.watchlist = DEFAULT_WATCHLIST
-            .iter()
-            .map(|symbol| (*symbol).to_owned())
-            .collect();
-    }
-    // Layout restore.
-    let layout = document
-        .active_layout
-        .as_deref()
-        .and_then(|id| document.layouts.iter().find(|layout| layout.id == id))
-        .or_else(|| {
-            document
-                .layouts
-                .iter()
-                .find(|layout| layout.id.starts_with("main."))
-        });
-    if let Some(layout) = layout {
-        if let Some(mode) = LayoutMode::from_layout_id(&layout.id) {
-            data.layout_mode = mode;
-        } else {
-            data.layout_mode = match layout.panes.len() {
-                1 => LayoutMode::Single,
-                2 => LayoutMode::TwoVertical,
-                4 => LayoutMode::FourGrid,
-                _ => LayoutMode::Single,
-            };
-        }
-        for (index, pane) in layout.panes.iter().take(MAX_PANES).enumerate() {
-            if let Some(series) = &pane.series
-                && !series.symbol.trim().is_empty()
-            {
-                let timeframe = series
-                    .timeframe
-                    .parse::<Timeframe>()
-                    .unwrap_or(Timeframe::M1);
-                let venue = series
-                    .venue
-                    .clone()
-                    .filter(|venue| !venue.trim().is_empty())
-                    .unwrap_or_else(|| String::from(DEMO_VENUE));
-                data.panes[index].config = PaneConfig {
-                    symbol: series.symbol.trim().to_owned(),
-                    venue,
-                    timeframe,
-                };
-            }
-        }
-        data.active_pane = layout
-            .active_pane
-            .min(data.visible_panes().saturating_sub(1));
-    }
+// Keep otherwise unused imports referenced for documentation/tests builds.
+#[allow(dead_code)]
+fn _keep_imports(
+    _: Option<DrawingAnchor>,
+    _: Option<WorkspaceImportMode>,
+    _: Option<ExportJobState>,
+) {
 }

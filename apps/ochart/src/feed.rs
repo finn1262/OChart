@@ -1,9 +1,10 @@
-//! Background data worker for demo history, watchlist quotes and CSV/JSON imports.
+//! Background data worker for demo history, watchlist quotes, CSV/JSON import/preview and
+//! imported dataset loading.
 //!
 //! One named worker thread owns every data-layer job. The UI thread only sends requests and
 //! drains result messages from a bounded set of channel messages; it never blocks on data
-//! generation, file reading or parsing. Phase B replaces the demo history request with venue
-//! adapters on the same worker contract.
+//! generation, file reading or parsing. Live venue adapters (Phase B2) plug into the same worker
+//! contract.
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -14,12 +15,12 @@ use std::time::Instant;
 
 use ochart_core::{ClosedBar, FormingBar, SeriesKey, Timeframe};
 use ochart_data::{
-    CancelToken as DataCancelToken, ImportFormat, ImportOptions, demo_bars, import_reader,
-    save_imported_dataset,
+    CancelToken as DataCancelToken, DetectedTimestampUnit, ImportOptions, demo_bars, import_reader,
+    load_dataset, save_imported_dataset,
 };
 
 use crate::probe::{WorkHook, WorkKind};
-use crate::state::{DEMO_VENUE, ImportSummary, Quote};
+use crate::state::{DEMO_VENUE, ImportPreview, ImportSummary, Quote};
 
 /// Re-exported cooperative cancellation token used by import jobs.
 pub type CancelToken = DataCancelToken;
@@ -54,14 +55,34 @@ pub enum WorkerRequest {
         job_id: u64,
         /// Source file path.
         path: PathBuf,
-        /// Format override.
-        format: ImportFormat,
+        /// Import options (format, optional column map, timestamp unit, duplicate policy).
+        options: ImportOptions,
         /// Dataset name to write.
         dataset_name: String,
         /// Target datasets directory.
         datasets_dir: PathBuf,
         /// Cooperative cancel flag.
         cancel: CancelToken,
+    },
+    /// Parse a CSV/JSON file and return the first valid rows plus the validation report.
+    ImportPreview {
+        /// Request identifier.
+        job_id: u64,
+        /// Source file path.
+        path: PathBuf,
+        /// Import options.
+        options: ImportOptions,
+    },
+    /// Load an imported `.ochb` dataset into a pane.
+    LoadDataset {
+        /// Request identifier.
+        job_id: u64,
+        /// Target pane slot.
+        pane: usize,
+        /// Dataset name under the datasets directory.
+        dataset: String,
+        /// Datasets directory.
+        datasets_dir: PathBuf,
     },
     /// Stop the worker thread after earlier requests finish.
     Shutdown,
@@ -95,6 +116,24 @@ pub enum WorkerMessage {
         job_id: u64,
         /// Summary of the import.
         summary: ImportSummary,
+    },
+    /// Import preview finished.
+    ImportPreviewDone {
+        /// Matching request identifier.
+        job_id: u64,
+        /// Preview or an error message.
+        result: Result<ImportPreview, String>,
+    },
+    /// Dataset load finished.
+    DatasetLoaded {
+        /// Matching request identifier.
+        job_id: u64,
+        /// Target pane slot.
+        pane: usize,
+        /// Dataset name.
+        dataset: String,
+        /// Closed bars or an error message.
+        result: Result<Vec<ClosedBar>, String>,
     },
 }
 
@@ -131,13 +170,24 @@ fn sample_quotes(symbols: &[String], bars: usize, end_time_ms: i64) -> Vec<(Stri
     updates
 }
 
+/// Human-readable label of a detected timestamp unit.
+pub fn detected_unit_label(unit: Option<DetectedTimestampUnit>) -> String {
+    match unit {
+        Some(DetectedTimestampUnit::Seconds) => String::from("seconds"),
+        Some(DetectedTimestampUnit::Millis) => String::from("milliseconds"),
+        Some(DetectedTimestampUnit::Micros) => String::from("microseconds"),
+        Some(DetectedTimestampUnit::Iso8601) => String::from("ISO-8601"),
+        None => String::from("unknown (set a timestamp unit)"),
+    }
+}
+
 /// Runs a CSV/JSON import on the calling thread and saves the dataset.
 ///
 /// Never panics on untrusted input: all failures are reported in the returned summary.
 pub fn run_import(
     hook: &dyn WorkHook,
     path: &Path,
-    format: ImportFormat,
+    options: &ImportOptions,
     dataset_name: &str,
     datasets_dir: &Path,
     cancel: &CancelToken,
@@ -152,6 +202,7 @@ pub fn run_import(
         rows_accepted: 0,
         rows_skipped: 0,
         duplicates_removed: 0,
+        detected_unit: String::from("unknown"),
         skipped_details: Vec::new(),
         error: None,
     };
@@ -162,11 +213,7 @@ pub fn run_import(
             return summary;
         }
     };
-    let options = ImportOptions {
-        format,
-        ..ImportOptions::default()
-    };
-    let result = match import_reader(file, &options, cancel) {
+    let result = match import_reader(file, options, cancel) {
         Ok(result) => result,
         Err(error) => {
             summary.error = Some(error.to_string());
@@ -178,6 +225,7 @@ pub fn run_import(
     summary.rows_accepted = report.rows_accepted;
     summary.rows_skipped = report.rows_skipped_total;
     summary.duplicates_removed = report.duplicates_removed;
+    summary.detected_unit = detected_unit_label(report.detected_unit);
     summary.bars = result.bars.len();
     summary.skipped_details = report
         .rows_skipped
@@ -205,6 +253,36 @@ pub fn run_import(
     }
 }
 
+/// Runs import parsing on the calling thread without saving anything, returning the first valid
+/// rows and the validation report for the Import dialog preview.
+pub fn run_import_preview(
+    hook: &dyn WorkHook,
+    path: &Path,
+    options: &ImportOptions,
+) -> Result<ImportPreview, String> {
+    hook.on_work(WorkKind::ImportPreview);
+    let file = File::open(path).map_err(|error| format!("cannot open file: {error}"))?;
+    let result = import_reader(file, options, &|| false).map_err(|error| error.to_string())?;
+    let report = &result.report;
+    let rows = result.bars.iter().take(5).cloned().collect();
+    Ok(ImportPreview {
+        headers: report.headers.clone(),
+        header_detected: report.header_detected,
+        detected_unit: detected_unit_label(report.detected_unit),
+        rows,
+        rows_read: report.rows_read,
+        rows_accepted: report.rows_accepted,
+        rows_skipped: report.rows_skipped_total,
+        duplicates_removed: report.duplicates_removed,
+        skipped_details: report
+            .rows_skipped
+            .iter()
+            .take(8)
+            .map(|row| format!("line {}: {}", row.line, row.reason))
+            .collect(),
+    })
+}
+
 fn worker_loop(
     receiver: Receiver<WorkerRequest>,
     sender: Sender<WorkerMessage>,
@@ -225,7 +303,7 @@ fn worker_loop(
                 // The demo feed publishes closed history only: ochart-data's standalone
                 // `demo_forming` helper is seeded independently and is not continuous with
                 // `demo_bars`, so attaching it to a generated series would stretch the price
-                // scale. A continuous forming bar arrives with live venue feeds in Phase B.
+                // scale. Live forming bars arrive with live venue feeds in Phase B2.
                 let forming: Option<FormingBar> = None;
                 let message = WorkerMessage::HistoryDone {
                     job_id,
@@ -253,7 +331,7 @@ fn worker_loop(
             WorkerRequest::Import {
                 job_id,
                 path,
-                format,
+                options,
                 dataset_name,
                 datasets_dir,
                 cancel,
@@ -261,13 +339,47 @@ fn worker_loop(
                 let summary = run_import(
                     hook.as_ref(),
                     &path,
-                    format,
+                    &options,
                     &dataset_name,
                     &datasets_dir,
                     &cancel,
                 );
                 if sender
                     .send(WorkerMessage::ImportDone { job_id, summary })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            WorkerRequest::ImportPreview {
+                job_id,
+                path,
+                options,
+            } => {
+                let result = run_import_preview(hook.as_ref(), &path, &options);
+                if sender
+                    .send(WorkerMessage::ImportPreviewDone { job_id, result })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            WorkerRequest::LoadDataset {
+                job_id,
+                pane,
+                dataset,
+                datasets_dir,
+            } => {
+                hook.on_work(WorkKind::Dataset);
+                let result =
+                    load_dataset(&datasets_dir, &dataset).map_err(|error| error.to_string());
+                if sender
+                    .send(WorkerMessage::DatasetLoaded {
+                        job_id,
+                        pane,
+                        dataset,
+                        result,
+                    })
                     .is_err()
                 {
                     break;
@@ -355,7 +467,7 @@ impl FeedManager {
         &mut self,
         job_id: u64,
         path: PathBuf,
-        format: ImportFormat,
+        options: ImportOptions,
         dataset_name: String,
         datasets_dir: PathBuf,
         cancel: CancelToken,
@@ -365,10 +477,54 @@ impl FeedManager {
             .send(WorkerRequest::Import {
                 job_id,
                 path,
-                format,
+                options,
                 dataset_name,
                 datasets_dir,
                 cancel,
+            })
+            .is_ok();
+        if sent {
+            self.pending += 1;
+        }
+        sent
+    }
+
+    /// Submits an import preview job.
+    pub fn request_import_preview(
+        &mut self,
+        job_id: u64,
+        path: PathBuf,
+        options: ImportOptions,
+    ) -> bool {
+        let sent = self
+            .sender
+            .send(WorkerRequest::ImportPreview {
+                job_id,
+                path,
+                options,
+            })
+            .is_ok();
+        if sent {
+            self.pending += 1;
+        }
+        sent
+    }
+
+    /// Submits a dataset load job.
+    pub fn request_dataset(
+        &mut self,
+        job_id: u64,
+        pane: usize,
+        dataset: String,
+        datasets_dir: PathBuf,
+    ) -> bool {
+        let sent = self
+            .sender
+            .send(WorkerRequest::LoadDataset {
+                job_id,
+                pane,
+                dataset,
+                datasets_dir,
             })
             .is_ok();
         if sent {

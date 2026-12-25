@@ -1,143 +1,205 @@
-# OChart keyboard shortcuts (Phase A app shell)
+# OChart keyboard shortcuts (Phase B1 app shell, studies, drawings, exports)
 
-> Status: matches the Phase A desktop shell shipped with issue #23 part 1. Every shortcut listed
-> here is registered in the `ochart-ui` command registry (`ochart::commands::command_specs`) and
-> appears in the command palette (`Ctrl+K`). The palette itself and all shortcuts are also
-> documented in the in-app Settings dialog (future) and this file must be updated whenever a
-> command spec changes.
+> Status: matches the Phase B1 desktop app (issue #23 part 2a). This file separates what the
+> `ochart-ui` toolkit implements for every widget from the commands the app registers in the
+> command registry (`ochart::commands::command_specs`), which are the commands shown in the
+> command palette (`Ctrl+K`). Update this file whenever a command spec changes.
 
-## Global commands
+## Built into the UI toolkit (`ochart-ui`)
 
-| Shortcut | Command | Behaviour |
+These keys are handled by the toolkit itself and apply to every app dialog and widget:
+
+| Key | Built-in behaviour |
+|---|---|
+| `Ctrl+K` | Open or close the command palette (closes the palette when already open; ignored while another modal is open). |
+| `Esc` | Close the command palette, dropdown, menu or (dismissible) modal; revert the focused text/numeric field first; in the chart area cancel a pending drawing preview and return the active tool to Select. `Esc` never closes the main window. |
+| Menu / dropdown keys | `Space`/`Enter`/`Down` opens a popup; `Up`/`Down`/`Home`/`End` navigate; `Enter`/`Space` activates; `Esc` closes without choosing; `Tab` leaves and closes it. |
+| Text field keys | `Left`/`Right` (with `Ctrl`: by word), `Home`/`End`, `Shift`+arrows or click-drag selects, `Ctrl+A` select all, `Ctrl+C`/`Ctrl+X`/`Ctrl+V` copy/cut/paste, `Backspace`/`Delete` (with `Ctrl`: by word), `Ctrl+Z`/`Ctrl+Y` text undo/redo, `Enter` submits, `Esc` reverts the buffer to its value on focus. |
+| Numeric input keys | `Up`/`Down` step (`Shift`: x10), `+`/`-` buttons step, `Enter` commits (clamped to range), `Esc` reverts. |
+| Virtual list keys | `Up`/`Down`, `PageUp`/`PageDown`, `Home`/`End`, `Enter` activate. |
+| Modal focus | `Tab`/`Shift+Tab` cycle focus inside a modal (focus is trapped and restored on close); clicking the scrim or the title-bar close button closes a dismissible modal. |
+| Toast | Clicking a toast action (for example **Undo** or **Dismiss**) runs that action; toasts are suppressed while a modal is open so they cannot cover dialog controls. |
+
+While a text or numeric field is focused, single-key shortcuts are suppressed; only `Ctrl`/`Alt`
+chords and function keys fire, and editing chords are consumed by the field first. A modal
+suppresses global app shortcuts while it is open.
+
+## App-registered global commands
+
+Every row below is a `CommandSpec` registered by the app and appears in the palette:
+
+| Shortcut | Command id | Behaviour |
 |---|---|---|
-| `Ctrl+K` | Command palette | Opens the searchable command palette (built into `ochart-ui`). Type to filter registered commands; `Enter` runs the highlighted command. |
-| `Ctrl+O` | Import data... | Opens the Import dialog. |
-| `Ctrl+,` | Open Settings | Opens the Settings dialog. |
-| `F1` | About OChart | Opens the About dialog (version, licences, adapter notices, diagnostics copy). |
-| `Ctrl+S` | Save workspace snapshot | Writes the journal record and an atomic workspace snapshot immediately. |
-| `Ctrl+Z` | Undo | Reverts the most recent undoable view edit (symbol, timeframe, layout, watchlist add/remove). |
-| `Ctrl+Y` | Redo | Reapplies the most recently undone edit. |
-| `Ctrl+Shift+T` | Toggle dark / light theme | Switches between the dark and light palettes (from high contrast it returns to dark). |
-| `Ctrl+B` | Toggle watchlist | Shows or hides the left watchlist column. |
-| `Ctrl+=` | Zoom in active pane | Zooms the active pane's time scale in. |
-| `Ctrl+-` | Zoom out active pane | Zooms the active pane's time scale out. |
-| `Ctrl+0` | Reset active chart view | Restores the default bar width and auto price scale for the active pane. |
-| `Esc` | Cancel | Closes the command palette/dropdown/menu/modal, reverts an edited field first, or (on the chart) cancels a pending drawing and returns the active tool to Select. `Esc` never closes the main window. |
+| `Ctrl+O` | `app.import` | Open the Import data dialog. |
+| `Ctrl+Shift+E` | `app.export` | Open the Export and import dialog (PNG, CSV, workspace export/import). |
+| `Ctrl+,` | `app.settings` | Open Settings. |
+| `F1` | `app.about` | Open About OChart (version, licences, adapter notices, copy diagnostics). |
+| `Ctrl+S` | `app.save_snapshot` | Enqueue a workspace snapshot on the background persistence worker; the status strip shows `Autosave: Saving...` and **Workspace saved** appears when acknowledged. |
+| `Ctrl+Z` | `app.undo` | Undo the most recent view, drawing or study edit (200 retained steps). |
+| `Ctrl+Y` | `app.redo` | Redo the most recently undone edit. |
+| `Ctrl+Shift+T` | `app.toggle_theme` | Toggle dark / light (from high contrast returns to dark). |
+| `Ctrl+B` | `app.toggle_watchlist` | Show or hide the watchlist column. |
+| `Ctrl+=` | `app.zoom_in` | Zoom the active pane's time scale in. |
+| `Ctrl+-` | `app.zoom_out` | Zoom the active pane's time scale out. |
+| `Ctrl+0` | `app.reset_view` | Reset the active pane's default bar width and auto price scale. |
 
-Save, snapshot and undo history:
+Other global commands without default shortcuts (reachable from the palette and buttons):
 
-- `Ctrl+S` always snapshots the current view (preferences, watchlist, layout, pane symbols and
-  timeframes, plus the Phase A settings sidecar in the workspace directory).
-- Other edits are autosaved to the workspace journal after a 250 ms debounce and snapshotted
-  automatically every 30 seconds while editing; closing the window flushes a final snapshot.
-- The undo stack retains 200 edits (more than the required 100); a new edit clears the redo stack.
+- `app.studies` **Studies panel (active pane)**; `app.diagnostics` **Compute diagnostics...**;
+  `studies.toggle_swarm` **Studies: toggle compute swarm**; `studies.compare` **Studies: compare
+  swarm vs single**; `app.palette` **Command palette**.
+- `app.theme_dark`, `app.theme_light`, `app.theme_high_contrast`.
+- `app.layout_single`, `app.layout_vertical`, `app.layout_horizontal`, `app.layout_grid`
+  (shortcuts in the table below).
+- `app.alerts` and `app.replay`: placeholders that open the Alerts notice or a Replay toast
+  (alert delivery and replay UI arrive in the Phase B2 update).
 
-## Layout shortcuts
+### Layout shortcuts
 
 | Shortcut | Command | Layout |
 |---|---|---|
-| `Ctrl+Shift+1` | Layout: Single pane | One full-size chart pane. |
-| `Ctrl+Shift+2` | Layout: 2 panes vertical | Two panes stacked top/bottom with a draggable splitter. |
-| `Ctrl+Shift+3` | Layout: 2 panes horizontal | Two panes side by side with a draggable splitter. |
-| `Ctrl+Shift+4` | Layout: 4 panes grid | 2x2 grid of panes. |
+| `Ctrl+Shift+1` | `app.layout_single` | Single pane. |
+| `Ctrl+Shift+2` | `app.layout_vertical` | Two panes stacked (draggable splitter). |
+| `Ctrl+Shift+3` | `app.layout_horizontal` | Two panes side by side. |
+| `Ctrl+Shift+4` | `app.layout_grid` | 2x2 grid of four panes. |
 
-Each layout also has a checkable item in the top-bar **Layout** menu. Newly visible panes load
-their deterministic demo history on the background worker. Switching layouts and panes is
-undoable (`Ctrl+Z`).
+All four pane slots persist their symbol, timeframe and dataset source even when the current
+layout hides a slot.
 
-## Command palette
+## Studies commands
+
+| Command id | Palette label | Action |
+|---|---|---|
+| `studies.add.sma` | Add study: SMA | Add Simple Moving Average to the active pane (overlay). |
+| `studies.add.ema` | Add study: EMA | Exponential Moving Average (overlay). |
+| `studies.add.vwap` | Add study: VWAP | Volume Weighted Average Price (overlay). |
+| `studies.add.bollinger` | Add study: Bollinger Bands | Bollinger Bands (three overlay plots). |
+| `studies.add.rsi` | Add study: RSI | Relative Strength Index (own pane). |
+| `studies.add.macd` | Add study: MACD | MACD (own pane, line + signal + histogram). |
+| `studies.add.atr` | Add study: ATR | Average True Range (own pane). |
+| `studies.add.stochastic` | Add study: Stochastic | Stochastic oscillator (own pane). |
+| `studies.add.volume` | Add study: Volume | Volume + moving average (own pane). |
+
+The same nine entries are in the top-bar **Indicator** menu (one click adds the study) and in
+the **Studies** panel (dropdown + **Add**). Inside the panel each study row has **Up**, **Down**,
+**Settings** and **Remove** buttons; add, remove, reorder and settings changes are undoable
+(`Ctrl+Z`/`Ctrl+Y`). The study settings editor is keyboard operable with `Tab` between its
+descriptor-driven inputs (numeric inputs with min/max/step, toggles, choice dropdowns), **Reset
+to defaults**, **Cancel** (`Esc`) and **Apply** (`Enter` in a text/numeric field commits the
+value; it does not apply the dialog). **Compute diagnostics...** opens the swarm log/cost panel
+and its **Run comparison** button.
+
+## Drawing commands
+
+| Shortcut | Command id | Palette label / behaviour |
+|---|---|---|
+| `Ctrl+C` | `drawing.copy` | Copy the selected drawing(s). |
+| `Ctrl+X` | `drawing.cut` | Cut the selected drawing(s). |
+| `Ctrl+V` | `drawing.paste` | Paste copied drawings into the active pane shifted one bar later; pasted drawings become the selection. |
+| `Ctrl+D` | `drawing.duplicate` | Duplicate the selected drawing(s) one bar later (unlocked, on top). |
+| `Delete` | `drawing.delete` | Delete the selected drawing(s). |
+| `F2` | `drawing.edit_text` | Edit the text of the selected Text drawing (dialog; `Enter` applies). |
+| `Ctrl+L` | `drawing.lock` | Lock or unlock the selected drawing(s). |
+| `Ctrl+Shift+]` | `drawing.bring_front` | Bring the selection to the front (top of z-order). |
+| `Ctrl+Shift+[` | `drawing.send_back` | Send the selection to the back. |
+| — | `drawing.raise`, `drawing.lower` | Raise / lower the selection one z-order step (palette). |
+| — | `drawing.hide` | Hide the selected drawing(s) and clear the selection. |
+| — | `drawing.show_all` | Show every drawing on the active pane again. |
+| — | `drawing.unlock_all` | Unlock every drawing on the active pane. |
+| — | `tool.select`, `tool.trend_line`, `tool.ray`, `tool.horizontal_line`, `tool.vertical_line`, `tool.rectangle`, `tool.fibonacci`, `tool.text`, `tool.measure` | Select a drawing tool (same as the right tool-rail buttons). |
+
+Locked drawings and hidden drawings cannot be hit-tested or edited; use **Unlock all** /
+**Show all** (or the rail toggles) to make them editable again.
+
+## Export and import commands
+
+| Command id | Palette label | Behaviour |
+|---|---|---|
+| `export.png` | Export PNG (active pane) | Render the active pane on the export worker with the dialog options (1x/2x, include/exclude drawings) and write it via the WIC `ImageCodec`. |
+| `export.csv` | Export CSV (active pane bars + studies) | Write the active pane's displayed bars and one column per study plot on the export worker. |
+| `export.workspace` | Export workspace JSON | Write a pretty-printed, schema-validated workspace document of the current state on the persistence worker. |
+| `import.open_dataset` | Open imported dataset in active pane | Load the last successfully saved dataset from the datasets folder as the active pane's series. |
+
+The three export commands use the output paths typed in the Export and import dialog; when a
+path is empty the dialog opens with an error entry. Workspace import is started from that
+dialog (choose **Replace** or **Merge**, click **Import workspace...**, then confirm in the
+modal; `Esc` cancels). **Browse...** buttons use the native Windows dialogs in the windowed
+app.
+
+## Command palette keys
 
 | Key | Action |
 |---|---|
-| `Ctrl+K` | Open or close focus into the palette. |
+| `Ctrl+K` | Open the palette (toolkit). |
 | `Up` / `Down` | Move the selection (wraps). |
-| `PageUp` / `PageDown` | Move the selection by 8 rows. |
-| `Home` / `End` | Jump to the first / last match. |
+| `PageUp` / `PageDown` | Move by 8 rows. |
+| `Home` / `End` | First / last match. |
 | `Enter` | Run the selected command. |
 | `Esc` | Close and restore focus. |
-| Printable characters | Filter commands by case-insensitive subsequence match (for example `hc` or `contrast` finds **Theme: High contrast**). |
+| Printable characters | Case-insensitive subsequence filter (for example `hc` finds Theme: High contrast, `fib` finds Tool: Fibonacci). |
 
-## Text fields (search, import path, dataset name, settings inputs)
+## Text fields
 
-| Key | Action |
-|---|---|
-| `Tab` / `Shift+Tab` | Leave the field (moves the focus stop). |
-| `Left` / `Right` | Move the caret (with `Ctrl`: by word). |
-| `Home` / `End` | Line start / end. |
-| `Shift` + arrows / click | Extend the selection. |
-| `Ctrl+A` | Select all. |
-| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy / cut / paste (single-line fields strip line breaks). |
-| `Backspace` / `Delete` | Delete selection or character (with `Ctrl`: by word). |
-| `Ctrl+Z` / `Ctrl+Y` | Undo / redo text edits inside the field. |
-| `Enter` | Submit (`Enter` in the top symbol search opens the first matching demo symbol; in the import dialog it runs the import). |
-| `Esc` | Revert the field to its value when focus was gained and cancel the edit; in a dialog a focused text field consumes this first `Esc`, so press `Esc` again to close the dialog (for example the Import dialog opens with focus in the file path field). |
+Text fields appear in: top-bar symbol search, Import dialog (file path, dataset name, six
+optional column-mapping fields), Export and import dialog (PNG/CSV/workspace paths), and the
+drawing text dialog. Their editing keys are the toolkit keys listed at the top. In the Import
+dialog the file path is the first focus stop, so the first `Esc` reverts that field and a
+second `Esc` closes the dialog. `Enter` in the top symbol search opens the first matching demo
+symbol; `Enter` in the import file path or dataset name runs the import.
 
-While a text or numeric field is focused, single-key character shortcuts are suppressed by the
-toolkit; only `Ctrl`/`Alt` chords and function keys fire, and editing chords are consumed by the
-field first.
+## Numeric inputs
 
-## Numeric inputs (swarm placeholders in Settings)
-
-| Key | Action |
-|---|---|
-| `Up` / `Down` | Step by the field step (`Shift`: step x10). |
-| `+` / `-` buttons | Step by the field step (`Shift`: step x10). |
-| `Enter` | Commit the typed value (clamped to the valid range). |
-| `Esc` | Revert to the committed value. |
+Numeric inputs appear in Settings (swarm workers 1-16, swarm budget 100-1,000,000 units) and in
+the study settings editor for integer and floating-point descriptor inputs (bounds and step
+come from the descriptor). `Up`/`Down` step, `Enter` commits the clamped value, `Esc`
+reverts; changing a study input revalidates the draft immediately.
 
 ## Charts
 
-Charts are rendered from the OChart engine display list inside the active pane's chart area.
-
 | Input | Action |
 |---|---|
-| Mouse move over the plot | Crosshair with snapped bar time/price; pane header OHLC readout follows the hovered bar. |
-| Mouse wheel | Zoom time around the pointer on the pane under the cursor. |
-| `Ctrl` + wheel | Zoom the price axis of the pane under the cursor (switches it to a manual scale). |
-| Left drag on the plot (Select tool) | Pan the visible bars. |
-| Click a pane body or header | Make that pane active (accent bar + selected header fill + engine outline). |
-| Drawings tool + clicks | The 8 drawing tools on the right rail create engine drawings (two-click tools arm a preview; `Shift` constrains trend line/ray angles to 45 degrees). After a drawing is placed the tool returns to Select; `Esc` cancels a pending preview. |
-| `Delete` tool button | Deletes the selected drawing. |
-| Magnet toggle | `Settings -> Magnet snap` or the rail `MAG` toggle; snaps drawing anchors and crosshair price to OHLC values. |
+| Mouse move over the plot | Crosshair with snapped bar time/price; the pane header OHLC readout and the crosshair-aware study legend follow the hovered bar (values before warmup show `--`). |
+| Mouse wheel | Zoom time around the pointer. |
+| `Ctrl` + wheel | Zoom the price axis of the pane (switches it to a manual scale). |
+| Left drag on empty plot (Select tool) | Pan the visible bars. |
+| Click a pane body or header | Activate that pane. |
+| Tool + clicks/drag | Trend line, Ray, Horizontal line, Vertical line, Rectangle, Fibonacci, Text and Measure create data-space drawings on the primary pane (two-click tools arm a preview; `Shift` constrains trend line/ray angles to 45 degrees; the Text tool opens the text dialog; the tool returns to Select after placing). `Esc` cancels a pending preview and returns to Select. |
+| Click a drawing (Select tool) | Select it; its anchor handles (8x8 squares) appear. |
+| `Ctrl` + click a drawing | Toggle it in the multi-selection without starting a drag. |
+| Drag a drawing body | Move the drawing (or the whole multi-selection by the same data-space delta); one undo step per drag. |
+| Drag an anchor handle | Resize that anchor (`Shift` keeps the 45-degree constraint for lines/rays). |
+| `MAG` / Settings magnet | Snap drawing anchors and crosshair price to the nearest OHLC value of the bar under the pointer. |
+
+Drawings are bound to the pane slot they were drawn on and persist in the workspace document as
+data-space anchors (UTC milliseconds + price, prices rounded to four decimals on save). Invalid
+saved drawing or study records are skipped with a visible recovery notice and Details dialog.
 
 ## Watchlist
 
 | Input | Action |
 |---|---|
-| Click row / `Up` / `Down` | Select a row and open that symbol in the active pane. |
-| `PageUp` / `PageDown` / `Home` / `End` | Move the selection by viewport / first / last (the list is virtualized; only visible rows plus four overscan rows are built). |
-| `Enter` | Open the selected symbol in the active pane. |
-| Candidate dropdown + **Add** | Add a demo symbol to the watchlist. |
-| Trash icon button (enabled when the active symbol is listed) | Remove the active symbol; a toast offers **Undo**. |
-
-## Menus, dropdowns and dialogs
-
-| Input | Action |
-|---|---|
-| `Space` / `Enter` / `Down` on a dropdown or menu button | Open the popup. |
-| `Up` / `Down` / `Home` / `End` | Navigate popup items (disabled items skipped). |
-| `Enter` / `Space` | Activate the highlighted item. |
-| `Esc` | Close the popup without choosing. |
-| `Tab` | Leaves a popup and closes it. |
-| `Tab` / `Shift+Tab` in a modal | Cycle focus inside the dialog (focus is trapped; focus returns to the invoking control on close). |
-| `Esc` or the title-bar close button in a modal | Close a dismissible dialog (from a focused text field, press `Esc` twice; the command palette and any modal suppress global shortcuts while open). |
+| Click row / `Up` / `Down` | Open that symbol in the active pane (loads demo history on the worker). |
+| `PageUp` / `PageDown` / `Home` / `End` | Move selection by viewport / first / last. |
+| `Enter` | Activate the selected symbol. |
+| Candidate dropdown + **Add** | Add a demo symbol; removing shows an **Undo** toast. |
 
 ## Tab order and visible focus
 
-- `Tab` / `Shift+Tab` traverse every focusable control in build order: top bar (search, symbol,
-  timeframe, Indicator menu, Layout menu, Replay, Alerts, command palette, Settings), watchlist
-  (candidate dropdown, Add, Remove, virtual list), pane controls, the right tool rail (9 tool
-  buttons, MAG/HIDE/LOCK toggles, Undo, Redo, Delete), status bar (timezone dropdown, recovery),
-  and the open dialog.
-- Focus is always visible: keyboard focus draws the toolkit's dual focus ring (2 DIP inner +
-  2 DIP outer) around the focused control; pointer focus shows caret/selection in text fields.
-- All core Phase A flows are reachable from the keyboard: open/close dialogs and the palette,
-  change theme, switch layouts, toggle the watchlist, save, undo/redo, zoom/reset charts, select
-  drawing tools and submit imports.
+- `Tab` / `Shift+Tab` traverse the shell in build order: top bar (search, symbol, timeframe,
+  Indicator menu, Layout menu, Replay, Alerts, Studies, Export and import, command palette,
+  Settings), watchlist (candidate dropdown, Add, Remove, virtual list), the right tool rail
+  (9 tool buttons, MAG/HIDE/LOCK toggles, Undo, Redo, Delete), status strip (timezone dropdown,
+  Recovered button when present), and the open modal.
+- Keyboard focus draws the toolkit's dual focus ring; pointer focus shows the caret/selection in
+  text fields. All core flows (import, export, workspace transfer, studies, drawings, layouts,
+  themes, snapshots) are reachable from the keyboard.
+- Top-bar **Replay**, **Alerts**, **Studies** and **Export and import** are icon buttons with
+  tooltips and accessible names (the top bar was compacted so it fits the minimum 1024 px window
+  width). `Ctrl+K` is shown in the palette tooltip instead of a permanent text hint.
 
-## Reserved for Phase B
+## Reserved for Phase B2
 
-Shortcuts and commands planned for the next phase (not active in this build): `Ctrl+Shift+A`
-new alert, `Ctrl+Shift+R` replay entry, replay transport keys (`Space`, arrows, `Home`/`End`),
-drawing copy/paste/duplicate, study settings shortcuts, and CSV/PNG export shortcuts. Placeholder
-buttons for Indicators, Replay and Alerts are present in the top bar and explain that status.
+Not active in this build: `Ctrl+Shift+A` new alert, `Ctrl+Shift+R` replay entry, replay
+transport keys (`Space`, arrows, `Home`/`End`), live venue feed selection, keyboard chart
+crosshair navigation, and an in-app shortcuts screen. The Replay and Alerts controls remain
+explicit placeholders until the Phase B2 update.
