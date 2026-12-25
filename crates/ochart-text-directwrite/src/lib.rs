@@ -1,9 +1,19 @@
 //! OChart DirectWrite text backend.
 //!
-//! M0 spike scope: rasterize crisp labels through DirectWrite glyph runs onto an opaque BGRA
-//! bitmap that the Direct3D 11 spike uploads as an axis-strip texture. Production shaping, the
-//! text-layout contract and the runtime glyph atlas arrive with M1.
+//! [`DirectWriteRasterizer`] implements the `ochart-text` [`TextRasterizer`] contract with
+//! DirectWrite font faces at physical pixel sizes and returns grayscale coverage bitmaps for the
+//! renderer's glyph atlas. [`LabelRenderer`], [`TextCanvas`] and [`TextLabel`] keep the M0 spike A
+//! BGRA label-strip API compiling. All DirectWrite calls stay inside this backend crate.
 
+mod engine;
 mod labels;
+mod rasterizer;
 
-pub use labels::{LabelRenderer, TextAlign, TextCanvas, TextError, TextLabel};
+#[cfg(test)]
+mod tests;
+
+pub use labels::{LabelRenderer, TextCanvas, TextLabel};
+pub use ochart_text::{
+    RasterizedText, TextAlign, TextError, TextMetrics, TextRasterizer, TextStyle,
+};
+pub use rasterizer::DirectWriteRasterizer;

@@ -1,6 +1,6 @@
 # ADR 0002 (spike C) - Network foundation: own HTTP/1.1 + RFC 6455 WebSocket over SChannel TLS
 
-- **Status:** Implemented in the issue #18 workstream (closes M0 spike C, issue #5); pending independent review and merge
+- **Status:** Accepted - merged via PR #36 (commit `03d5ae9`, closes issues #18 and #5); independent review approved
 - **Date:** 2026-12-25
 - **Related:** issue #18 (M4 `ochart-net`), issue #5 (M0 spike C), ADR 0001 (architecture, crate boundaries, D8 allowlist), ADR 0004 (keyless-first data sources), `plan.md` M0 and M4
 
