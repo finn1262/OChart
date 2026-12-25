@@ -227,7 +227,8 @@ pub enum SkipReason {
         /// Canonical field name (`time`, `open`, `high`, `low`, `close` or `volume`).
         column: &'static str,
     },
-    /// The timestamp could not be parsed or is out of range for the selected unit.
+    /// The timestamp could not be parsed, is out of range for the selected unit, or the unit
+    /// could not be auto-detected so the timestamp was not decoded.
     InvalidTimestamp,
     /// The named canonical field was not a parseable number.
     InvalidNumber {
@@ -276,15 +277,22 @@ pub struct ImportReport {
     /// Total number of skipped rows (equals `rows_read - rows_accepted`), even when the detail
     /// list is capped.
     pub rows_skipped_total: usize,
-    /// Number of accepted rows not present in the final bars because of duplicate timestamps.
+    /// Number of rows discarded because their timestamp duplicated an earlier row: for
+    /// [DuplicatePolicy::KeepLatest] and [DuplicatePolicy::KeepFirst] the accepted rows collapsed
+    /// out of the final bars; for [DuplicatePolicy::Reject] the duplicate rows that were rejected
+    /// and skipped.
     pub duplicates_removed: usize,
-    /// Timestamp unit/format used for decoding; `None` when auto-detection found no valid
-    /// timestamp among the sampled rows.
+    /// Timestamp unit/format used for decoding; `None` when auto-detection found no parseable
+    /// timestamp among the sampled rows. In that case no row is decoded (every data row is
+    /// skipped as [SkipReason::InvalidTimestamp]); set [ImportOptions::timestamp_unit] explicitly
+    /// to import the file.
     pub detected_unit: Option<DetectedTimestampUnit>,
     /// Column names in source order (the header row for CSV, the keys of the first object row
     /// for JSON objects, or the canonical positional names for headerless inputs).
     pub headers: Vec<String>,
-    /// Whether a header row (CSV) or header name array (JSON) was recognised.
+    /// Whether column names came from the input instead of the canonical positional defaults: a
+    /// CSV header row, a JSON header-name array row, or the object keys of the first JSON object
+    /// row.
     pub header_detected: bool,
 }
 
@@ -387,14 +395,24 @@ pub fn import_reader(
 ) -> Result<ImportResult, ImportError> {
     let stripped = strip_bom(reader).map_err(ImportError::Io)?;
     let mut buffered = BufReader::new(stripped);
-    let format = match options.format {
-        ImportFormat::Auto => sniff_format(&mut buffered)?,
-        ImportFormat::Csv => ImportFormat::Csv,
-        ImportFormat::Json => ImportFormat::Json,
-    };
-    match format {
+    match options.format {
+        ImportFormat::Auto => {
+            let sniffed = sniff_format(&mut buffered)?;
+            match sniffed.format {
+                ImportFormat::Json => {
+                    json::import_after_whitespace(buffered, options, cancel, sniffed.skipped_bytes)
+                }
+                ImportFormat::Csv | ImportFormat::Auto => csv::import_buffered_from(
+                    buffered,
+                    options,
+                    cancel,
+                    sniffed.skipped_bytes,
+                    sniffed.skipped_newlines,
+                ),
+            }
+        }
         ImportFormat::Json => json::import_buffered(buffered, options, cancel),
-        ImportFormat::Csv | ImportFormat::Auto => csv::import_buffered(buffered, options, cancel),
+        ImportFormat::Csv => csv::import_buffered(buffered, options, cancel),
     }
 }
 
@@ -523,6 +541,7 @@ pub(crate) struct ImportSink<'a> {
     cancel: &'a dyn CancelFlag,
     resolved_unit: Option<DetectedTimestampUnit>,
     detected_unit: Option<DetectedTimestampUnit>,
+    detection_done: bool,
     pending: Vec<PendingItem>,
     bars: BTreeMap<Time, ClosedBar>,
     rows_read: usize,
@@ -536,19 +555,22 @@ pub(crate) struct ImportSink<'a> {
 
 impl<'a> ImportSink<'a> {
     pub(crate) fn new(options: &'a ImportOptions, cancel: &'a dyn CancelFlag) -> Self {
-        let (resolved_unit, detected_unit) = match options.timestamp_unit {
-            TimestampUnit::Auto => (None, None),
+        let (resolved_unit, detected_unit, detection_done) = match options.timestamp_unit {
+            TimestampUnit::Auto => (None, None, false),
             TimestampUnit::Seconds => (
                 Some(DetectedTimestampUnit::Seconds),
                 Some(DetectedTimestampUnit::Seconds),
+                true,
             ),
             TimestampUnit::Millis => (
                 Some(DetectedTimestampUnit::Millis),
                 Some(DetectedTimestampUnit::Millis),
+                true,
             ),
             TimestampUnit::Micros => (
                 Some(DetectedTimestampUnit::Micros),
                 Some(DetectedTimestampUnit::Micros),
+                true,
             ),
         };
         Self {
@@ -556,6 +578,7 @@ impl<'a> ImportSink<'a> {
             cancel,
             resolved_unit,
             detected_unit,
+            detection_done,
             pending: Vec::new(),
             bars: BTreeMap::new(),
             rows_read: 0,
@@ -595,7 +618,7 @@ impl<'a> ImportSink<'a> {
     }
 
     pub(crate) fn push_raw(&mut self, row: RawRow<'_>) -> Result<(), ImportError> {
-        if self.resolved_unit.is_none() {
+        if !self.detection_done {
             return self.push_item(PendingItem::Row(OwnedRawRow::from_row(row)));
         }
         self.process_row(row);
@@ -604,7 +627,7 @@ impl<'a> ImportSink<'a> {
 
     /// Records a skipped row while preserving chronological report order with buffered rows.
     pub(crate) fn push_skip(&mut self, line: u64, reason: SkipReason) -> Result<(), ImportError> {
-        if self.resolved_unit.is_none() {
+        if !self.detection_done {
             return self.push_item(PendingItem::Skip { line, reason });
         }
         self.skip(line, reason);
@@ -614,7 +637,7 @@ impl<'a> ImportSink<'a> {
     fn push_item(&mut self, item: PendingItem) -> Result<(), ImportError> {
         self.pending.push(item);
         if self.pending.len() >= UNIT_SAMPLE_ROWS {
-            self.resolve_auto_unit();
+            self.finish_detection();
             self.flush_pending()?;
         }
         Ok(())
@@ -630,15 +653,22 @@ impl<'a> ImportSink<'a> {
         }
     }
 
-    fn resolve_auto_unit(&mut self) {
+    /// Resolves the timestamp unit once from the buffered leading rows.
+    ///
+    /// When auto-detection finds no parseable timestamp, the unit stays unresolved: rows are
+    /// never decoded with a guessed unit (which would silently mis-scale milliseconds or
+    /// microseconds as seconds) and are skipped as `InvalidTimestamp` instead.
+    fn finish_detection(&mut self) {
+        if self.detection_done {
+            return;
+        }
         let detected = detect_timestamp_unit(self.pending.iter().filter_map(|item| match item {
             PendingItem::Row(row) => Some(row.time.as_str()),
             PendingItem::Skip { .. } => None,
         }));
         self.detected_unit = detected;
-        // With no parseable sample every pending row is skipped as an invalid timestamp, so the
-        // fallback unit only affects how those invalid rows are reported.
-        self.resolved_unit = Some(detected.unwrap_or(DetectedTimestampUnit::Seconds));
+        self.resolved_unit = detected;
+        self.detection_done = true;
     }
 
     fn flush_pending(&mut self) -> Result<(), ImportError> {
@@ -652,7 +682,12 @@ impl<'a> ImportSink<'a> {
     }
 
     fn process_row(&mut self, raw: RawRow<'_>) {
-        let unit = self.resolved_unit.unwrap_or(DetectedTimestampUnit::Seconds);
+        // Without a resolved unit (auto-detection found no parseable sample) no timestamp can be
+        // decoded; skip the row instead of guessing a unit that could mis-scale it.
+        let Some(unit) = self.resolved_unit else {
+            self.skip(raw.line, SkipReason::InvalidTimestamp);
+            return;
+        };
         let Some(time) = decode_time(raw.time, unit) else {
             self.skip(raw.line, SkipReason::InvalidTimestamp);
             return;
@@ -722,9 +757,7 @@ impl<'a> ImportSink<'a> {
     }
 
     pub(crate) fn finish(mut self) -> Result<ImportResult, ImportError> {
-        if self.resolved_unit.is_none() {
-            self.resolve_auto_unit();
-        }
+        self.finish_detection();
         self.flush_pending()?;
         let bars: Vec<ClosedBar> = self.bars.into_values().collect();
         Ok(ImportResult {
@@ -815,22 +848,56 @@ fn strip_bom<R: Read>(mut reader: R) -> io::Result<PrefixReader<R>> {
     })
 }
 
+/// Outcome of peeking at the first non-whitespace byte of an import input.
+struct Sniffed {
+    format: ImportFormat,
+    /// Leading whitespace bytes consumed while sniffing; counted toward [MAX_IMPORT_BYTES].
+    skipped_bytes: u64,
+    /// Leading newline bytes consumed while sniffing; keeps CSV line numbers physical.
+    skipped_newlines: u64,
+}
+
 /// Peeks at the first non-whitespace byte to choose between JSON and CSV.
-fn sniff_format<R: BufRead>(reader: &mut R) -> Result<ImportFormat, ImportError> {
+///
+/// Only the leading whitespace before that byte is consumed. The consumed byte and newline counts
+/// are handed to the parser so CSV physical line numbers and the import byte budget stay exact
+/// without buffering the whitespace, however many reader fills it spans.
+fn sniff_format<R: BufRead>(reader: &mut R) -> Result<Sniffed, ImportError> {
+    let mut skipped_bytes = 0u64;
+    let mut skipped_newlines = 0u64;
     loop {
         let available = reader.fill_buf()?;
         if available.is_empty() {
-            return Err(ImportError::EmptyInput);
+            return if skipped_bytes > MAX_IMPORT_BYTES {
+                Err(ImportError::LimitExceeded("import size"))
+            } else {
+                Err(ImportError::EmptyInput)
+            };
         }
-        if let Some(&byte) = available.iter().find(|byte| !byte.is_ascii_whitespace()) {
+        let whitespace = available
+            .iter()
+            .position(|byte| !byte.is_ascii_whitespace())
+            .unwrap_or(available.len());
+        let chunk = available.get(..whitespace).unwrap_or(&[]);
+        skipped_bytes = skipped_bytes.saturating_add(chunk.len() as u64);
+        skipped_newlines = skipped_newlines
+            .saturating_add(chunk.iter().filter(|&&byte| byte == b'\n').count() as u64);
+        if skipped_bytes > MAX_IMPORT_BYTES {
+            return Err(ImportError::LimitExceeded("import size"));
+        }
+        let first_byte = available.get(whitespace).copied();
+        reader.consume(whitespace);
+        if let Some(byte) = first_byte {
             let format = match byte {
                 b'{' | b'[' => ImportFormat::Json,
                 _ => ImportFormat::Csv,
             };
-            return Ok(format);
+            return Ok(Sniffed {
+                format,
+                skipped_bytes,
+                skipped_newlines,
+            });
         }
-        let length = available.len();
-        reader.consume(length);
     }
 }
 
@@ -1006,6 +1073,75 @@ mod tests {
         );
         assert_eq!(result.bars[0].time(), 1_700_000_000_123);
         assert_eq!(result.bars[1].time(), 1_700_000_060_123);
+    }
+
+    #[test]
+    fn failed_timestamp_auto_detection_never_guesses_seconds() {
+        // The first 16 data rows carry unparseable timestamps, then valid millisecond timestamps
+        // arrive. Auto-detection must not fall back to seconds and turn 1700000000123 into
+        // 1700000000123000: the unit stays unknown and every row is skipped as InvalidTimestamp.
+        let mut text = String::from(HEADER);
+        for _ in 0..UNIT_SAMPLE_ROWS {
+            text.push_str("bad,10,12,9,11,100\n");
+        }
+        text.push_str("1700000000123,10,12,9,11,100\n");
+        text.push_str("1700000060123,10,12,9,11,100\n");
+        let result = csv(&text, &options()).expect("import completes with skipped rows");
+        assert!(result.bars.is_empty());
+        assert_eq!(result.report.detected_unit, None);
+        assert_eq!(result.report.rows_read, UNIT_SAMPLE_ROWS + 2);
+        assert_eq!(result.report.rows_accepted, 0);
+        assert_eq!(result.report.rows_skipped_total, UNIT_SAMPLE_ROWS + 2);
+        assert!(
+            result
+                .report
+                .rows_skipped
+                .iter()
+                .all(|row| row.reason == SkipReason::InvalidTimestamp)
+        );
+        assert!(
+            result
+                .bars
+                .iter()
+                .all(|bar| bar.time() != 1_700_000_000_123_000)
+        );
+
+        // An explicit unit override decodes the same file.
+        let explicit =
+            csv(&text, &options().with_timestamp_unit(TimestampUnit::Millis)).expect("import");
+        assert_eq!(explicit.bars.len(), 2);
+        assert_eq!(explicit.bars[0].time(), 1_700_000_000_123);
+        assert_eq!(explicit.bars[1].time(), 1_700_000_060_123);
+        assert_eq!(
+            explicit.report.detected_unit,
+            Some(DetectedTimestampUnit::Millis)
+        );
+        assert_eq!(explicit.report.rows_skipped_total, UNIT_SAMPLE_ROWS);
+
+        // The same rule applies to JSON rows after the sample window.
+        let mut json_text = String::from("[");
+        for index in 0..UNIT_SAMPLE_ROWS {
+            if index > 0 {
+                json_text.push(',');
+            }
+            json_text
+                .push_str(r#"{"time":"bad","open":10,"high":12,"low":9,"close":11,"volume":100}"#);
+        }
+        json_text.push_str(
+            r#",{"time":1700000000123,"open":10,"high":12,"low":9,"close":11,"volume":100}]"#,
+        );
+        let result = json(&json_text, &options()).expect("import");
+        assert!(result.bars.is_empty());
+        assert_eq!(result.report.detected_unit, None);
+        assert_eq!(result.report.rows_skipped_total, UNIT_SAMPLE_ROWS + 1);
+        assert_eq!(
+            result
+                .report
+                .rows_skipped
+                .last()
+                .map(|row| row.reason.clone()),
+            Some(SkipReason::InvalidTimestamp)
+        );
     }
 
     #[test]
@@ -1285,7 +1421,7 @@ mod tests {
     }
 
     #[test]
-    fn json_object_wrapper_ignores_metadata_arrays_and_finds_row_like_fields() {
+    fn json_object_wrapper_selects_rows_by_key_regardless_of_order() {
         // Metadata arrays before the rows array must not be mistaken for rows.
         let text = r#"{
             "symbol": "BTCUSD",
@@ -1300,12 +1436,37 @@ mod tests {
         assert_eq!(result.bars.len(), 2);
         assert_eq!(result.report.rows_read, 2);
 
-        // A non-conventional key holding object rows is still recognised.
-        let text = r#"{"tags": ["x"], "payload": [{"time": 1700000000, "open": 10, "high": 12, "low": 9, "close": 11, "volume": 100}]}"#;
+        // Arrays of objects under non-rows keys are ignored even when they come first in the
+        // document or sort before the rows key, so the selection is order-independent.
+        let text = r#"{
+            "warnings": [{"code": 1}],
+            "alerts": [{"symbol": "X", "level": 10}],
+            "bars": [
+                {"time": 1700000000, "open": 10, "high": 12, "low": 9, "close": 11, "volume": 100}
+            ]
+        }"#;
         let result = json(text, &options()).expect("import");
         assert_eq!(result.bars.len(), 1);
+        assert_eq!(result.report.rows_read, 1);
 
-        // A non-conventional key holding scalar arrays only is metadata, not rows.
+        let text = r#"{
+            "alerts": [{"code": 1}, {"code": 2}],
+            "data": [
+                {"time": 1700000000, "open": 10, "high": 12, "low": 9, "close": 11, "volume": 100},
+                {"time": 1700000060, "open": 11, "high": 13, "low": 10, "close": 12, "volume": 200}
+            ]
+        }"#;
+        let result = json(text, &options()).expect("import");
+        assert_eq!(result.bars.len(), 2);
+
+        // A non-conventional key is not treated as rows; the error explains the expected keys.
+        let text = r#"{"payload": [{"time": 1700000000, "open": 10, "high": 12, "low": 9, "close": 11, "volume": 100}]}"#;
+        match json(text, &options()) {
+            Err(ImportError::InvalidStructure(message)) => {
+                assert!(message.contains("bars"));
+            }
+            other => panic!("unexpected result {other:?}"),
+        }
         let text = r#"{"numbers": [1, 2, 3], "tags": ["a", "b"]}"#;
         assert!(matches!(
             json(text, &options()),
@@ -1518,6 +1679,40 @@ mod tests {
             reader(json_text, &options().with_format(ImportFormat::Csv)),
             Err(ImportError::Csv { .. }) | Err(ImportError::MissingColumns { .. })
         ));
+    }
+
+    #[test]
+    fn auto_sniff_keeps_csv_line_numbers_across_large_leading_whitespace() {
+        // More leading whitespace than one BufReader fill (8 KiB): 9000 newlines.
+        let prefix = "\n".repeat(9000);
+        let body = format!("{HEADER}1700000000,10,12,9,11,100\nbad,10,12,9,11,100\n");
+        let text = format!("{prefix}{body}");
+        let auto = reader(&text, &options()).expect("auto import");
+        let direct = import_csv(text.as_bytes(), &options(), &|| false).expect("csv import");
+        assert_eq!(auto.bars, direct.bars);
+        assert_eq!(auto.bars.len(), 1);
+        // 9000 blank lines -> header on line 9001, good row on 9002, bad row on 9003.
+        assert_eq!(direct.report.rows_skipped[0].line, 9003);
+        assert_eq!(auto.report.rows_skipped[0].line, 9003);
+        assert_eq!(auto.report.rows_read, 2);
+        assert_eq!(auto.report.headers, direct.report.headers);
+        assert_eq!(auto.report.rows_skipped_total, 1);
+
+        // Leading spaces without newlines keep the same physical line number too.
+        let spaces = format!("{}{HEADER}bad,10,12,9,11,100\n", " ".repeat(10_000));
+        let auto = reader(&spaces, &options()).expect("auto import");
+        let direct = import_csv(spaces.as_bytes(), &options(), &|| false).expect("csv import");
+        assert_eq!(auto.report.rows_skipped[0].line, 2);
+        assert_eq!(direct.report.rows_skipped[0].line, 2);
+
+        // A JSON document with large leading whitespace still sniffs as JSON.
+        let json_text = format!(
+            "{}{}",
+            " \n".repeat(5000),
+            r#"[{"time":1700000000,"open":10,"high":12,"low":9,"close":11,"volume":100}]"#
+        );
+        let auto = reader(&json_text, &options()).expect("auto json");
+        assert_eq!(auto.bars.len(), 1);
     }
 
     #[test]

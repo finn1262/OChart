@@ -116,8 +116,11 @@ Explicit limits: `MAX_ROWS_PER_SEGMENT = 65_536`, `MAX_TOTAL_ROWS = 10_000_000`,
 ```
 
 Dataset names are restricted to safe file stems: 1–64 bytes of ASCII letters, digits, `_`,
-`-` and `.`, starting and ending with a letter or digit, and never a reserved Windows device
-name (`CON`, `NUL`, `COM1`, `LPT1`, ...). Both files are written to temporary names and
+`-` and `.`, starting and ending with a letter or digit, and never starting with a reserved
+Windows device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, case-insensitive).
+The device check applies to the component before the first dot, so names such as `CON.x`,
+`NUL.1m` or `COM1.btc` (which Windows would resolve to the device even as `CON.x.ochb`) are
+rejected, while `conx` or `a.con` are accepted. Both files are written to temporary names and
 atomically renamed into place (bar file first, metadata second). `load_dataset` validates the
 metadata schema and checks that the bar count and time range match the `.ochb` file.
 
@@ -138,10 +141,13 @@ metadata schema and checks that the bar count and time range match the `.ochb` f
 ### 3.2 JSON
 
 - The root is either an array of rows or an object containing an array of rows.
-  - In an object root, an array field named `bars`, `data`, `candles`, `klines`, `result`,
-    `values`, `ohlcv`, `rows`, `records` or `items` (case/separator-insensitive) is streamed
-    as rows; any other array field is streamed only when its first element is an object or array,
-    so metadata arrays such as `"tags": ["a", "b"]` are ignored. Other fields are ignored.
+  - In an object root, the rows array is the first array field whose key is a conventional rows
+    key: `bars`, `data`, `candles`, `klines`, `result`, `values`, `ohlcv`, `rows`, `records`
+    or `items` (case/separator-insensitive). Every other field is ignored regardless of its
+    contents or position — including metadata arrays such as `"tags": ["a", "b"]` and arrays
+    of objects under other keys such as `"warnings": [...]` — so the selection is independent
+    of key order. An object root without a conventional rows array is rejected with
+    `ImportError::InvalidStructure`; use a top-level array for non-conventional shapes.
 - Rows are objects keyed by column name, or arrays in positional order. All rows must have the
   same shape (object or array).
 - A leading array row made only of header-like strings (no numeric fields, first field not an
@@ -174,7 +180,10 @@ import with `ImportError::MissingColumns`.
   `UNIT_SAMPLE_ROWS = 16`): the first parseable sample selects numeric epochs or ISO-8601; for
   numeric epochs the largest absolute magnitude selects the unit — `>= 1e14` is microseconds,
   `>= 1e11` is milliseconds, anything smaller is seconds. `ImportOptions::timestamp_unit`
-  overrides detection explicitly.
+  overrides detection explicitly. When the sampled rows contain no parseable timestamp, the
+  unit stays unknown (`detected_unit = None`): no row is decoded with a guessed unit and every
+  data row (including later rows that would parse) is skipped as `InvalidTimestamp`. Set an
+  explicit `timestamp_unit` to import such files.
 - Conversion: seconds multiply by 1000 (checked), microseconds divide by 1000 (truncating),
   decimal values round to the nearest millisecond. Out-of-range values are skipped as
   `InvalidTimestamp`.
@@ -190,14 +199,18 @@ import with `ImportError::MissingColumns`.
   `DuplicatePolicy::Reject`, duplicate rows are skipped and not counted here.
 - `rows_skipped`: details (line number + reason) for up to `MAX_RECORDED_SKIPS = 1000` skipped
   rows; `rows_skipped_total` is the exact count and always equals `rows_read - rows_accepted`.
-- `duplicates_removed`: accepted rows not present in the final bars because of duplicate
-  timestamps. `bars.len() == rows_accepted - duplicates_removed` for `KeepLatest` and
-  `KeepFirst`; for `Reject`, rejected duplicates are skipped rows and
-  `bars.len() == rows_accepted`.
+- `duplicates_removed`: rows discarded because their timestamp duplicated an earlier row. For
+  `KeepLatest` and `KeepFirst` these are accepted rows collapsed out of the final bars
+  (`bars.len() == rows_accepted - duplicates_removed`); for `Reject` these are the duplicate
+  rows that were rejected and skipped (they also count in `rows_skipped_total`, and
+  `bars.len() == rows_accepted`).
 - `detected_unit`: the unit/format used (the explicit override when set); `None` when
-  auto-detection found no valid timestamp.
-- `headers` / `header_detected`: source column names and whether a header row was recognised.
-  Headerless inputs report the canonical positional names.
+  auto-detection found no parseable timestamp among the sampled rows (see 3.4; no row is then
+  decoded).
+- `headers` / `header_detected`: source column names and whether column names came from the
+  input rather than the canonical positional defaults: a CSV header row, a JSON header-name
+  array row, or the object keys of the first JSON object row. Headerless inputs report the
+  canonical positional names with `header_detected = false`.
 
 Skip reasons: `MissingField`, `InvalidTimestamp`, `InvalidNumber`, `InvalidBar(BarError)`
 (non-finite value, negative volume or inconsistent high/low range) and `DuplicateTimestamp`.
@@ -216,13 +229,16 @@ Cancellation is polled before every row and again at finish through `CancelFlag`
 - **Aggregation** groups bars into epoch-aligned UTC buckets of the target timeframe (weeks start
   on epoch-aligned Thursdays, consistent with `Timeframe::bucket_start`). Only complete buckets
   (exactly one closed source bar per source slot) become closed target bars; incomplete buckets
-  are omitted. A forming bar newer than the last closed bar is aggregated with the closed bars
-  that precede it in its target bucket and returned as the target forming bar.
+  are omitted. A forming bar that is aligned to the source timeframe grid and newer than the
+  last closed bar is aggregated with the closed bars that precede it in its target bucket and
+  returned as the target forming bar; a forming bar whose open time is not aligned to the
+  source grid is ignored, so a forming bar can never duplicate a closed target bucket.
 - **SeriesStore** keeps closed history strictly ascending and unique, never mixes forming bars
   into closed history, finalizes a forming bar exactly once when a closed bar with the same
   timestamp arrives, treats identical updates as idempotent (no revision bump), rejects
   conflicting or out-of-order closed bars and evicts the oldest closed bars beyond the per-series
-  cap.
+  cap. `insert_history` with an empty history for an unknown series is a no-op (no entry is
+  created and the revision does not advance).
 - **Gap detection** reports each run of missing bar slots between consecutive closed bars of a
   normalized series. **History merge** adds fetched bars that are missing from existing history
   (including older bars that fill gaps), keeps identical overlaps once, and reports conflicting

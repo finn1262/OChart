@@ -397,10 +397,13 @@ pub fn read_ochb(path: &Path) -> Result<Vec<ClosedBar>, OchbError> {
     if file_len > MAX_FILE_BYTES {
         return Err(OchbError::LimitExceeded("file size"));
     }
-    let estimate = usize::try_from(file_len / ROW_BYTES as u64)
+    // Bound the initial allocation to one segment's worth of rows: a crafted large file must not
+    // trigger a huge allocation before its header, segments and checksums are validated. The
+    // vector grows only as validated rows are decoded.
+    let initial_capacity = usize::try_from(file_len / ROW_BYTES as u64)
         .unwrap_or(0)
-        .min(usize::try_from(MAX_TOTAL_ROWS).unwrap_or(usize::MAX));
-    let mut bars = Vec::with_capacity(estimate);
+        .min(MAX_ROWS_PER_SEGMENT);
+    let mut bars = Vec::with_capacity(initial_capacity);
     let mut reader = BufReader::new(file);
     scan_ochb(&mut reader, file_len, |bar| bars.push(bar))?;
     Ok(bars)

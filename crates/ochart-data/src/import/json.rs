@@ -3,11 +3,12 @@
 //! Rows are deserialized one at a time through `serde` visitors, so memory stays bounded by the
 //! largest single row rather than the file size. The accepted shapes are:
 //!
-//! - a top-level array of rows, or a top-level object with an array field (an array field with a
-//!   conventional name such as `bars`, `data`, `candles`, `klines`, `result`, `values`,
-//!   `ohlcv`, `rows`, `records` or `items` is streamed as rows; any other array field is
-//!   streamed only when its first element is an object or array, so metadata arrays such as
-//!   `"tags": ["a", "b"]` are ignored; every non-array field is ignored);
+//! - a top-level array of rows, or a top-level object containing an array field with a
+//!   conventional rows key (`bars`, `data`, `candles`, `klines`, `result`, `values`, `ohlcv`,
+//!   `rows`, `records` or `items`, matched case- and separator-insensitively). The first such
+//!   array field in object order is streamed as rows; every other field - including arrays under
+//!   other keys such as `"tags": ["a", "b"]` or `"warnings": [...]` - is ignored regardless
+//!   of its contents or position, so the selection is independent of key order;
 //! - object rows keyed by column name, or array rows in positional order with an optional leading
 //!   array of header names.
 
@@ -31,19 +32,22 @@ pub(crate) fn import_buffered<R: BufRead>(
     options: &ImportOptions,
     cancel: &dyn CancelFlag,
 ) -> Result<ImportResult, ImportError> {
-    // Skip leading whitespace and reject blank input early with a precise error.
-    loop {
-        let available = reader.fill_buf()?;
-        if available.is_empty() {
-            return Err(ImportError::EmptyInput);
-        }
-        if available.iter().any(|byte| !byte.is_ascii_whitespace()) {
-            break;
-        }
-        let length = available.len();
-        reader.consume(length);
-    }
-    let mut limited = LimitedRead::new(reader, MAX_IMPORT_BYTES);
+    let skipped_bytes = skip_leading_whitespace(&mut reader)?;
+    import_after_whitespace(reader, options, cancel, skipped_bytes)
+}
+
+/// Continues a JSON import after `skipped_bytes` of leading whitespace were already consumed by
+/// format sniffing; the skipped bytes still count toward [MAX_IMPORT_BYTES].
+pub(crate) fn import_after_whitespace<R: BufRead>(
+    reader: R,
+    options: &ImportOptions,
+    cancel: &dyn CancelFlag,
+    skipped_bytes: u64,
+) -> Result<ImportResult, ImportError> {
+    let Some(remaining) = MAX_IMPORT_BYTES.checked_sub(skipped_bytes) else {
+        return Err(ImportError::LimitExceeded("import size"));
+    };
+    let mut limited = LimitedRead::new(reader, remaining);
     let mut stream = JsonStream::new(options, cancel);
     let outcome = {
         let mut deserializer = serde_json::Deserializer::from_reader(&mut limited);
@@ -72,6 +76,33 @@ pub(crate) fn import_buffered<R: BufRead>(
         return Err(ImportError::Json(error.to_string()));
     }
     stream.finish()
+}
+
+/// Skips leading whitespace and returns how many bytes were consumed.
+///
+/// Returns [`ImportError::EmptyInput`] for blank input and [`ImportError::LimitExceeded`] when
+/// the whitespace alone exceeds [`MAX_IMPORT_BYTES`].
+fn skip_leading_whitespace<R: BufRead>(reader: &mut R) -> Result<u64, ImportError> {
+    let mut skipped = 0u64;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Err(ImportError::EmptyInput);
+        }
+        let whitespace = available
+            .iter()
+            .position(|byte| !byte.is_ascii_whitespace())
+            .unwrap_or(available.len());
+        skipped = skipped.saturating_add(whitespace as u64);
+        if skipped > MAX_IMPORT_BYTES {
+            return Err(ImportError::LimitExceeded("import size"));
+        }
+        let done = whitespace < available.len();
+        reader.consume(whitespace);
+        if done {
+            return Ok(skipped);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,8 +160,7 @@ impl<'a> JsonStream<'a> {
 
     fn invalid_root<E: de::Error>(&mut self) -> Result<(), E> {
         self.fail(ImportError::InvalidStructure(
-            "JSON root must be an array of rows or an object containing an array of rows"
-                .to_owned(),
+            ROWS_CONTAINER_EXPECTATION.to_owned(),
         ))
     }
 
@@ -384,8 +414,7 @@ impl<'a> JsonStream<'a> {
     fn finish(self) -> Result<ImportResult, ImportError> {
         if !self.found_rows_container {
             return Err(ImportError::InvalidStructure(
-                "JSON input must be an array of rows or an object containing an array of rows"
-                    .to_owned(),
+                ROWS_CONTAINER_EXPECTATION.to_owned(),
             ));
         }
         self.sink.finish()
@@ -508,6 +537,9 @@ impl<'de, 'a, 's> Visitor<'de> for RootVisitor<'a, 's> {
     }
 }
 
+/// Error text used when a JSON document has no array of rows or no conventional rows array.
+const ROWS_CONTAINER_EXPECTATION: &str = "JSON input must be an array of rows or an object with a rows array under a conventional key (bars, data, candles, klines, result, values, ohlcv, rows, records or items)";
+
 /// Returns whether a root-object key conventionally names the rows array.
 fn is_rows_key(key: &str) -> bool {
     matches!(
@@ -544,9 +576,9 @@ impl<'de, 'a, 's> DeserializeSeed<'de> for FieldSeed<'a, 's> {
     }
 }
 
-/// Accepts any JSON value for non-row fields of a root object. One array field is streamed as
-/// rows: the first array with a conventional rows key, or otherwise the first array whose first
-/// element is an object or array.
+/// Accepts any JSON value for fields of a root object. Only an array field whose key is a
+/// conventional rows key is streamed as rows (the first such field); every other value is
+/// ignored.
 struct FieldVisitor<'a, 's> {
     stream: &'s mut JsonStream<'a>,
     preferred: bool,
@@ -563,24 +595,9 @@ impl<'de, 'a, 's> Visitor<'de> for FieldVisitor<'a, 's> {
     where
         A: SeqAccess<'de>,
     {
-        if self.stream.found_rows_container {
+        if !self.preferred || self.stream.found_rows_container {
             while seq.next_element::<IgnoredAny>()?.is_some() {}
             return Ok(());
-        }
-        if !self.preferred {
-            // Metadata arrays such as `"tags": ["a", "b"]` are not rows; an array whose first
-            // element is an object or array is treated as the rows array.
-            let Some(first) = seq.next_element::<Value>()? else {
-                return Ok(());
-            };
-            if !matches!(first, Value::Object(_) | Value::Array(_)) {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                return Ok(());
-            }
-            self.stream.found_rows_container = true;
-            self.stream.row_ordinal = self.stream.row_ordinal.saturating_add(1);
-            self.stream.handle_row::<A::Error>(first)?;
-            return self.stream.drain_rows(&mut seq);
         }
         self.stream.found_rows_container = true;
         self.stream.drain_rows(&mut seq)

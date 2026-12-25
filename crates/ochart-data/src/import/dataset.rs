@@ -142,7 +142,10 @@ impl From<serde_json::Error> for DatasetError {
 ///
 /// Returns [`DatasetError::InvalidName`] when the name is empty, longer than 64 bytes, contains
 /// characters outside ASCII letters, digits, `_`, `-` and `.`, starts or ends with a non
-/// alphanumeric character, or matches a reserved Windows device name.
+/// alphanumeric character, or starts with a reserved Windows device name. The device check
+/// covers the component before the first dot, because Windows maps names such as `CON.x`,
+/// `NUL.1m` or `COM1.btc` (and therefore `CON.x.ochb`) to the device regardless of directory
+/// or extension.
 pub fn validate_dataset_name(name: &str) -> Result<(), DatasetError> {
     if name.is_empty() || name.len() > MAX_DATASET_NAME_BYTES {
         return Err(DatasetError::InvalidName);
@@ -163,9 +166,12 @@ pub fn validate_dataset_name(name: &str) -> Result<(), DatasetError> {
     {
         return Err(DatasetError::InvalidName);
     }
+    // Windows resolves "<device>.<anything>" to the device regardless of directory or extension,
+    // so the component before the first dot is what must not be a reserved device name.
+    let device_component = name.split('.').next().unwrap_or(name);
     if RESERVED_NAMES
         .iter()
-        .any(|reserved| name.eq_ignore_ascii_case(reserved))
+        .any(|reserved| device_component.eq_ignore_ascii_case(reserved))
     {
         return Err(DatasetError::InvalidName);
     }
@@ -498,11 +504,61 @@ mod tests {
             validate_dataset_name(&long),
             Err(DatasetError::InvalidName)
         ));
-        for name in ["a", "A1", "btc-usd.1m", "x_y-z", &"a".repeat(64)] {
+        for name in [
+            "a",
+            "A1",
+            "btc-usd.1m",
+            "x_y-z",
+            "conx",
+            "a.con",
+            "com1x",
+            "console.data",
+            "null.data",
+            "lpt10.data",
+            &"a".repeat(64),
+        ] {
             assert!(
                 validate_dataset_name(name).is_ok(),
                 "expected valid: {name}"
             );
+        }
+    }
+
+    #[test]
+    fn reserved_device_names_are_rejected_with_any_suffix_or_extension() {
+        // Windows maps "<device>.<anything>" to the device, so these would resolve to CON, NUL,
+        // COM1, ... instead of files inside the dataset directory.
+        for name in [
+            "CON.x",
+            "con.anything",
+            "nul.data",
+            "NUL.1m",
+            "COM1.1m",
+            "com1.btc",
+            "COM9.x.y",
+            "LPT1.a.b",
+            "lpt9.1m",
+            "PRN.x",
+            "aux.1m",
+            "AUX.data",
+        ] {
+            assert!(
+                matches!(validate_dataset_name(name), Err(DatasetError::InvalidName)),
+                "expected invalid reserved device name: {name:?}"
+            );
+            let dir = TempDir::new("reserved-device");
+            assert!(matches!(
+                save_imported_dataset(dir.path(), name, &[]),
+                Err(DatasetError::InvalidName)
+            ));
+            assert!(matches!(
+                read_dataset_metadata(dir.path(), name),
+                Err(DatasetError::InvalidName)
+            ));
+            assert!(matches!(
+                load_dataset(dir.path(), name),
+                Err(DatasetError::InvalidName)
+            ));
         }
     }
 

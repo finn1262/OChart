@@ -71,7 +71,8 @@ impl SeriesSnapshot {
 /// Result of replacing a series' closed history with [`SeriesStore::insert_history`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HistoryOutcome {
-    /// Per-series revision after the call.
+    /// Per-series revision after the call (0 when an empty history was inserted for an unknown
+    /// series and no entry was created).
     pub revision: u64,
     /// Whether the stored state changed; when false the revision did not advance.
     pub changed: bool,
@@ -259,7 +260,8 @@ impl SeriesStore {
     /// When more than the per-series cap remain, the oldest bars are dropped. A forming bar is
     /// kept only when it is strictly newer than the newest closed bar after the insert; otherwise
     /// it is cleared because history now covers its timestamp. The revision advances only when the
-    /// resulting state differs from the stored state.
+    /// resulting state differs from the stored state. Inserting an empty history for an unknown
+    /// series is a no-op: no series entry is created and the revision does not advance.
     pub fn insert_history(&mut self, key: SeriesKey, bars: Vec<ClosedBar>) -> HistoryOutcome {
         let normalized = normalize_closed_bars(bars);
         let duplicates_removed = normalized.report().duplicates_removed();
@@ -269,7 +271,34 @@ impl SeriesStore {
             bars.drain(..truncated);
         }
         let last_time = bars.last().map(ClosedBar::time);
-        let index = self.entry_index(key);
+        let Some(index) = self.find(&key) else {
+            if bars.is_empty() {
+                return HistoryOutcome {
+                    revision: 0,
+                    changed: false,
+                    bars: 0,
+                    duplicates_removed,
+                    truncated: 0,
+                    forming_cleared: false,
+                };
+            }
+            let revision = self.bump_revision();
+            let bar_count = bars.len();
+            self.entries.push(SeriesEntry {
+                key,
+                bars: bars.into_iter().collect(),
+                forming: None,
+                revision,
+            });
+            return HistoryOutcome {
+                revision,
+                changed: true,
+                bars: bar_count,
+                duplicates_removed,
+                truncated,
+                forming_cleared: false,
+            };
+        };
         let entry = &mut self.entries[index];
         let mut changed = entry.bars.len() != bars.len()
             || entry.bars.iter().zip(bars.iter()).any(|(a, b)| a != b);
@@ -424,19 +453,6 @@ impl SeriesStore {
 
     fn find(&self, key: &SeriesKey) -> Option<usize> {
         self.entries.iter().position(|entry| &entry.key == key)
-    }
-
-    fn entry_index(&mut self, key: SeriesKey) -> usize {
-        if let Some(index) = self.find(&key) {
-            return index;
-        }
-        self.entries.push(SeriesEntry {
-            key,
-            bars: VecDeque::new(),
-            forming: None,
-            revision: 0,
-        });
-        self.entries.len() - 1
     }
 
     fn bump_revision(&mut self) -> u64 {
@@ -668,6 +684,41 @@ mod tests {
         assert!(!again.changed);
         assert_eq!(again.revision, 1);
         assert_eq!(store.revision(), 1);
+    }
+
+    #[test]
+    fn insert_history_empty_on_unknown_key_does_not_create_a_series() {
+        let mut store = SeriesStore::new();
+        let outcome = store.insert_history(key(), Vec::new());
+        assert!(!outcome.changed);
+        assert_eq!(outcome.revision, 0);
+        assert_eq!(outcome.bars, 0);
+        assert_eq!(outcome.truncated, 0);
+        assert!(!outcome.forming_cleared);
+        assert_eq!(store.revision(), 0);
+        assert!(store.is_empty());
+        assert_eq!(store.len(), 0);
+        assert_eq!(store.keys().count(), 0);
+        assert!(!store.contains_key(&key()));
+        assert!(store.snapshot(&key()).is_none());
+
+        // The first non-empty history creates the series at the first revision.
+        let outcome = store.insert_history(key(), vec![closed(0, 100.0)]);
+        assert!(outcome.changed);
+        assert_eq!(outcome.revision, 1);
+        assert_eq!(outcome.bars, 1);
+        assert_eq!(store.revision(), 1);
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.keys().count(), 1);
+        assert_eq!(store.series_revision(&key()), Some(1));
+
+        // Clearing an existing series with an empty history still advances the revision.
+        let outcome = store.insert_history(key(), Vec::new());
+        assert!(outcome.changed);
+        assert_eq!(outcome.revision, 2);
+        assert_eq!(outcome.bars, 0);
+        assert_eq!(store.snapshot(&key()).expect("snapshot").bars.len(), 0);
+        assert_eq!(store.revision(), 2);
     }
 
     #[test]

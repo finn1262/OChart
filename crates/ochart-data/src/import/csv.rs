@@ -21,7 +21,20 @@ pub(crate) fn import_buffered<R: BufRead>(
     options: &ImportOptions,
     cancel: &dyn CancelFlag,
 ) -> Result<ImportResult, ImportError> {
-    let mut lines = LineReader::new(reader);
+    import_buffered_from(reader, options, cancel, 0, 0)
+}
+
+/// Like [`import_buffered`], continuing after leading whitespace that format sniffing already
+/// consumed: `skipped_bytes` keeps the byte budget cumulative and `skipped_newlines` keeps
+/// reported line numbers physical.
+pub(crate) fn import_buffered_from<R: BufRead>(
+    reader: R,
+    options: &ImportOptions,
+    cancel: &dyn CancelFlag,
+    skipped_bytes: u64,
+    skipped_newlines: u64,
+) -> Result<ImportResult, ImportError> {
+    let mut lines = LineReader::new(reader, skipped_bytes, skipped_newlines);
     let Some((first_line, first_text)) = lines.next_line()? else {
         return Err(ImportError::EmptyInput);
     };
@@ -117,11 +130,11 @@ struct LineReader<R: BufRead> {
 }
 
 impl<R: BufRead> LineReader<R> {
-    fn new(reader: R) -> Self {
+    fn new(reader: R, bytes_read: u64, line: u64) -> Self {
         Self {
             reader,
-            bytes_read: 0,
-            line: 0,
+            bytes_read,
+            line,
         }
     }
 
@@ -191,23 +204,24 @@ fn detect_delimiter(line: &str) -> char {
     best.0
 }
 
-/// Parses one CSV record into `fields`, reusing the strings already in the vector so repeated
-/// calls allocate nothing for plain unquoted rows.
+/// Parses one CSV record into `fields`, reusing the strings already in the vector (by index)
+/// so repeated calls allocate nothing for plain unquoted rows.
 fn parse_csv_record_into(
     line: &str,
     delimiter: char,
     fields: &mut Vec<String>,
 ) -> Result<(), String> {
-    fields.clear();
-    fields.push(String::new());
+    let mut field_count = 1usize;
+    reset_field(fields, 0);
     let mut characters = line.chars().peekable();
     let mut in_quotes = false;
     let mut quoted_field = false;
     let mut field_started = false;
     let mut after_quote = false;
     while let Some(character) = characters.next() {
+        let current_index = field_count - 1;
         if in_quotes {
-            let Some(current) = fields.last_mut() else {
+            let Some(current) = fields.get_mut(current_index) else {
                 return Err("CSV record buffer is unavailable".to_owned());
             };
             if character == '"' {
@@ -224,8 +238,9 @@ fn parse_csv_record_into(
             continue;
         }
         if character == delimiter {
-            trim_field(fields, quoted_field);
-            fields.push(String::new());
+            trim_field(fields, current_index, quoted_field);
+            field_count += 1;
+            reset_field(fields, current_index + 1);
             quoted_field = false;
             field_started = false;
             after_quote = false;
@@ -239,7 +254,7 @@ fn parse_csv_record_into(
                 "unexpected character '{character}' after closing quote"
             ));
         }
-        let Some(current) = fields.last_mut() else {
+        let Some(current) = fields.get_mut(current_index) else {
             return Err("CSV record buffer is unavailable".to_owned());
         };
         if character == '"' && !field_started && current.trim().is_empty() {
@@ -257,16 +272,25 @@ fn parse_csv_record_into(
     if in_quotes {
         return Err("unterminated quoted field".to_owned());
     }
-    trim_field(fields, quoted_field);
+    trim_field(fields, field_count - 1, quoted_field);
+    fields.truncate(field_count);
     Ok(())
 }
 
-/// Trims an unquoted field in place; quoted fields keep their content verbatim.
-fn trim_field(fields: &mut [String], quoted: bool) {
+/// Clears the string at `index`, pushing a fresh one when the buffer is shorter.
+fn reset_field(fields: &mut Vec<String>, index: usize) {
+    match fields.get_mut(index) {
+        Some(field) => field.clear(),
+        None => fields.push(String::new()),
+    }
+}
+
+/// Trims the unquoted field at `index` in place; quoted fields keep their content verbatim.
+fn trim_field(fields: &mut [String], index: usize, quoted: bool) {
     if quoted {
         return;
     }
-    let Some(current) = fields.last_mut() else {
+    let Some(current) = fields.get_mut(index) else {
         return;
     };
     let trimmed = current.trim();
@@ -328,6 +352,24 @@ mod tests {
     fn malformed_records_are_rejected() {
         assert!(parse_csv_record("\"unterminated,10", ',').is_err());
         assert!(parse_csv_record("\"closed\"x,10", ',').is_err());
+    }
+
+    #[test]
+    fn parse_into_reuses_buffers_and_truncates_stale_fields() {
+        let mut fields = Vec::new();
+        parse_csv_record_into("a,b,c", ',', &mut fields).expect("parse");
+        let capacity_before = fields[0].capacity();
+        assert!(capacity_before >= 1);
+        let pointers: Vec<*const u8> = fields.iter().map(|field| field.as_ptr()).collect();
+        parse_csv_record_into("x,y", ',', &mut fields).expect("parse");
+        assert_eq!(fields, vec!["x", "y"]);
+        let pointers_after: Vec<*const u8> = fields.iter().map(|field| field.as_ptr()).collect();
+        assert_eq!(pointers[..2], pointers_after[..2]);
+        // Growing past the previous field count still works and truncates afterwards.
+        parse_csv_record_into("1,2,3,4", ',', &mut fields).expect("parse");
+        assert_eq!(fields, vec!["1", "2", "3", "4"]);
+        parse_csv_record_into("only", ',', &mut fields).expect("parse");
+        assert_eq!(fields, vec!["only"]);
     }
 
     #[test]

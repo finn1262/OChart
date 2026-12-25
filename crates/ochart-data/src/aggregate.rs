@@ -94,7 +94,9 @@ pub fn try_aggregate_closed(
 /// with the closed source bars that lie in the same target bucket and precede it; its open is the
 /// first such closed bar's open (or the forming bar's own open when none precede it), its close is
 /// the forming bar's close, high/low are the extremes and volume is the sum. A forming bar that is
-/// not newer than the last closed source bar is stale and dropped. The forming bar's target bucket
+/// not newer than the last closed source bar is stale and dropped. A forming bar whose open time
+/// is not aligned to the source timeframe grid is invalid and ignored, so an unaligned forming
+/// bar can never share a target bucket with a complete closed bar: the forming bar's target bucket
 /// is never emitted as closed.
 ///
 /// Returns `(Vec::new(), None)` when the timeframe pair is not aggregable; use
@@ -126,7 +128,7 @@ pub fn try_aggregate_with_forming(
             target: target_tf,
         })?;
     let sorted = normalize_closed_bars(closed.iter().copied()).into_bars();
-    let forming_out = forming.and_then(|bar| aggregate_forming(target_tf, &sorted, bar));
+    let forming_out = forming.and_then(|bar| aggregate_forming(source_tf, target_tf, &sorted, bar));
     let closed_out = if ratio == 1 {
         sorted
     } else {
@@ -206,10 +208,16 @@ fn combine_closed_group(
 }
 
 fn aggregate_forming(
+    source_tf: Timeframe,
     target_tf: Timeframe,
     sorted: &[ClosedBar],
     forming: &FormingBar,
 ) -> Option<FormingBar> {
+    // Ignore forming bars that are not aligned to the source timeframe grid: they are not valid
+    // source bars and could otherwise collide with a complete closed target bucket.
+    if source_tf.bucket_start(forming.time()) != Some(forming.time()) {
+        return None;
+    }
     if let Some(last) = sorted.last()
         && forming.time() <= last.time()
     {
@@ -487,6 +495,40 @@ mod tests {
         assert_eq!(forming_out.low(), 76.0);
         assert_eq!(forming_out.close(), 77.5);
         assert_eq!(forming_out.volume(), 2.0);
+    }
+
+    #[test]
+    fn unaligned_forming_bar_is_ignored_and_cannot_duplicate_a_closed_bucket() {
+        // Closed 1m bars 0..=4m fill the 5m bucket at 0. A forming bar at 4m30s is not aligned
+        // to the 1m source grid; it must not be reported at bucket 0 alongside the closed bar.
+        let bars = series_bars(Timeframe::M1, 5, 0);
+        let unaligned = forming(4 * MINUTE + 30_000, 200.0, 250.0, 150.0, 210.0, 5.0);
+        let (closed, forming_out) =
+            aggregate_with_forming(Timeframe::M1, Timeframe::M5, &bars, Some(&unaligned));
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].time(), 0);
+        assert!(forming_out.is_none());
+        assert!(
+            closed
+                .iter()
+                .all(|bar| forming_out.is_none_or(|f| f.time() != bar.time()))
+        );
+
+        // The same holds for an unaligned forming bar in the next bucket and for identity
+        // aggregation; aligned forming bars keep working.
+        let next_bucket = forming(5 * MINUTE + 30_000, 200.0, 250.0, 150.0, 210.0, 5.0);
+        let (closed, forming_out) =
+            aggregate_with_forming(Timeframe::M1, Timeframe::M5, &bars, Some(&next_bucket));
+        assert_eq!(closed.len(), 1);
+        assert!(forming_out.is_none());
+        let (closed, forming_out) =
+            aggregate_with_forming(Timeframe::M1, Timeframe::M1, &bars, Some(&unaligned));
+        assert_eq!(closed.len(), 5);
+        assert!(forming_out.is_none());
+        let aligned = forming(5 * MINUTE, 200.0, 250.0, 150.0, 210.0, 5.0);
+        let (_, forming_out) =
+            aggregate_with_forming(Timeframe::M1, Timeframe::M1, &bars, Some(&aligned));
+        assert_eq!(forming_out, Some(aligned));
     }
 
     #[test]
