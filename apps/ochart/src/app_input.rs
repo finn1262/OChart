@@ -10,7 +10,51 @@ use ochart_platform::MouseButton;
 use ochart_render::Point;
 use ochart_ui::UiAction;
 
+/// Distance in logical pixels the pointer may move while Ctrl is held on a drawing before the
+/// press stops being a Ctrl+click multi-selection toggle and becomes a snapped drag.
+const CTRL_CLICK_DRAG_THRESHOLD_DIP: f32 = 3.0;
+
 impl App {
+    /// Stores the latest modifier snapshot and pushes the snap modifier state to every pane
+    /// chart, then re-applies an active multi-selection drag so every selected drawing follows
+    /// the primary drawing's snap state immediately (including on Ctrl release without a move).
+    pub(crate) fn apply_modifiers(&mut self, modifiers: Modifiers) {
+        self.modifiers = modifiers;
+        let held = modifiers.ctrl;
+        let mut changed = false;
+        for pane in &mut self.data.panes {
+            changed |= pane.chart.set_snap_modifier(held);
+        }
+        if changed {
+            self.reapply_multi_drag();
+        }
+    }
+
+    /// Re-applies the multi-selection drag translation from the stored press-time snapshots.
+    /// Called after the snap modifier changes so other selected drawings follow the primary
+    /// drawing's snapped or free translation without waiting for another pointer move.
+    fn reapply_multi_drag(&mut self) {
+        let Some(drag) = &self.drawing_drag else {
+            return;
+        };
+        if !drag.multi {
+            return;
+        }
+        let index = drag.pane;
+        let dragged = drag.dragged;
+        let before = drag.before.clone();
+        let others: Vec<DrawingId> = self
+            .data
+            .selected_drawings
+            .iter()
+            .copied()
+            .filter(|id| *id != dragged)
+            .collect();
+        if let Some(pane) = self.data.panes.get_mut(index) {
+            drawings_ui::apply_multi_drag(&mut pane.chart, dragged, &others, &before);
+        }
+    }
+
     pub(crate) fn pane_at_point(
         &self,
         x: f32,
@@ -54,7 +98,7 @@ impl App {
         for event in events {
             match event {
                 InputEvent::KeyDown { key, modifiers, .. } => {
-                    self.modifiers = *modifiers;
+                    self.apply_modifiers(*modifiers);
                     if context_menu_consumed {
                         continue;
                     }
@@ -91,6 +135,7 @@ impl App {
                     }
                     if *key == Key::Escape && !overlay_open {
                         self.drawing_drag = None;
+                        self.pending_ctrl_click = None;
                         self.interaction_pane = None;
                         let pane = self.data.active_index();
                         let chart = &mut self.data.panes[pane].chart;
@@ -103,9 +148,16 @@ impl App {
                     }
                 }
                 InputEvent::KeyUp { modifiers, .. } => {
-                    self.modifiers = *modifiers;
+                    self.apply_modifiers(*modifiers);
+                }
+                InputEvent::ModifiersChanged(modifiers) => {
+                    self.apply_modifiers(*modifiers);
                 }
                 InputEvent::Focused(false) => {
+                    // The window lost focus: treated as Ctrl released so snapping ends now and a
+                    // missed modifier key-up cannot leave the snap modifier latched.
+                    self.apply_modifiers(Modifiers::NONE);
+                    self.pending_ctrl_click = None;
                     for pane in &mut self.data.panes {
                         pane.chart.pointer_leave();
                     }
@@ -118,7 +170,7 @@ impl App {
                     y,
                     modifiers,
                 } => {
-                    self.modifiers = *modifiers;
+                    self.apply_modifiers(*modifiers);
                     if out.active_modal.is_some() || out.palette_open {
                         continue;
                     }
@@ -130,7 +182,7 @@ impl App {
                     y,
                     modifiers,
                 } => {
-                    self.modifiers = *modifiers;
+                    self.apply_modifiers(*modifiers);
                     if overlay_open || context_menu_consumed {
                         continue;
                     }
@@ -153,43 +205,23 @@ impl App {
                     }
                     let point = Point::new(*x, *y);
                     let mods = engine_modifiers(*modifiers);
-                    // Ctrl+click on a drawing toggles multi-selection without starting a drag.
-                    if self.data.panes[index].chart.drawing_tool == DrawingTool::Select
-                        && modifiers.ctrl
-                    {
-                        let hit_id = {
-                            let chart = &self.data.panes[index].chart;
-                            chart.transform(0).and_then(|tf| {
-                                chart
-                                    .drawings
-                                    .iter()
-                                    .rev()
-                                    .find(|drawing| {
-                                        hit_test(drawing, &tf, point, DEFAULT_HIT_TOLERANCE)
-                                            .is_some()
-                                    })
-                                    .map(|drawing| drawing.id)
-                            })
-                        };
-                        if let Some(id) = hit_id {
-                            if let Some(position) = self
-                                .data
-                                .selected_drawings
-                                .iter()
-                                .position(|selected| *selected == id)
-                            {
-                                self.data.selected_drawings.remove(position);
-                            } else {
-                                self.data.selected_drawings.push(id);
-                            }
-                            let next_primary = self.data.selected_drawings.last().copied();
-                            let _ = self.data.panes[index].chart.select_drawing(next_primary);
-                            continue;
-                        }
-                        self.data.selected_drawings.clear();
-                    }
-                    let edit_before = self.capture_edit();
                     let selected_snapshot = self.data.selected_drawings.clone();
+                    // Ctrl+click on a drawing toggles multi-selection, but only when the press
+                    // stays inside the click threshold; Ctrl+drag moves/resizes the drawing with
+                    // OHLC snapping. Handles of the selected drawing always start a snapped resize.
+                    let ctrl_toggle = if modifiers.ctrl
+                        && self.data.panes[index].chart.drawing_tool == DrawingTool::Select
+                    {
+                        ctrl_toggle_candidate(
+                            index,
+                            &self.data.panes[index].chart,
+                            point,
+                            &selected_snapshot,
+                        )
+                    } else {
+                        None
+                    };
+                    let edit_before = self.capture_edit();
                     let (tool_at_press, before_drawings, drag_start, event) = {
                         let chart = &mut self.data.panes[index].chart;
                         let tool = chart.drawing_tool;
@@ -210,7 +242,15 @@ impl App {
                             self.record_edit("Create drawing", edit_before);
                         }
                         Some(ChartEvent::DrawingSelected(Some(id))) => {
-                            self.data.selected_drawings = vec![id];
+                            // A Ctrl press on a drawing that is already part of a multi-selection
+                            // keeps the whole selection so the drag (or the click toggle on
+                            // release) applies to the stored multi-selection snapshot.
+                            let keep_multi = ctrl_toggle.as_ref().is_some_and(|pending| {
+                                pending.was_selected && pending.multi_before.len() > 1
+                            });
+                            if !keep_multi {
+                                self.data.selected_drawings = vec![id];
+                            }
                         }
                         Some(ChartEvent::DrawingSelected(None)) => {
                             self.data.selected_drawings.clear();
@@ -219,6 +259,7 @@ impl App {
                     }
                     if let Some(id) = created_id {
                         self.drawing_drag = None;
+                        self.pending_ctrl_click = None;
                         if tool_at_press == DrawingTool::Text {
                             self.data.drawing_text_draft = String::from("Text");
                             self.data.drawing_text_target = Some((index, id));
@@ -239,13 +280,27 @@ impl App {
                         } else {
                             self.drawing_drag = None;
                         }
+                        self.pending_ctrl_click = ctrl_toggle;
                     } else {
                         self.drawing_drag = None;
+                        self.pending_ctrl_click = ctrl_toggle;
                     }
                 }
                 InputEvent::MouseMove { x, y } => {
                     if overlay_open || context_menu_consumed {
                         continue;
+                    }
+                    if let Some(pending) = &self.pending_ctrl_click {
+                        let dx = *x - pending.press.x;
+                        let dy = *y - pending.press.y;
+                        let threshold = CTRL_CLICK_DRAG_THRESHOLD_DIP * dpi.max(0.5);
+                        if dx * dx + dy * dy <= threshold * threshold {
+                            // Still a click: freeze the drawing and the crosshair until the
+                            // pointer leaves the click threshold or releases.
+                            continue;
+                        }
+                        // The press became a drag: subsequent moves are snapped body drags.
+                        self.pending_ctrl_click = None;
                     }
                     if let Some(index) = self.interaction_pane {
                         let point = Point::new(*x, *y);
@@ -297,13 +352,40 @@ impl App {
                     y,
                     modifiers,
                 } => {
-                    self.modifiers = *modifiers;
+                    self.apply_modifiers(*modifiers);
                     if context_menu_consumed {
                         continue;
                     }
                     if let Some(index) = self.interaction_pane.take() {
                         let point = Point::new(*x, *y);
                         let mods = engine_modifiers(*modifiers);
+                        let pending_click = self
+                            .pending_ctrl_click
+                            .take()
+                            .filter(|pending| pending.pane == index);
+                        if let Some(pending) = pending_click {
+                            // Ctrl+click release without dragging: end the inert drag and toggle
+                            // the drawing in the multi-selection relative to the press snapshot.
+                            if let Some(pane) = self.data.panes.get_mut(index) {
+                                pane.chart.pointer_up(point, mods);
+                            }
+                            self.drawing_drag = None;
+                            let mut next = pending.multi_before;
+                            if pending.was_selected {
+                                if let Some(position) =
+                                    next.iter().position(|selected| *selected == pending.id)
+                                {
+                                    next.remove(position);
+                                }
+                            } else if !next.contains(&pending.id) {
+                                next.push(pending.id);
+                            }
+                            self.data.selected_drawings = next;
+                            let next_primary = self.data.selected_drawings.last().copied();
+                            let _ = self.data.panes[index].chart.select_drawing(next_primary);
+                            self.prune_selection();
+                            continue;
+                        }
                         if let Some(pane) = self.data.panes.get_mut(index) {
                             pane.chart.pointer_up(point, mods);
                         }
@@ -329,7 +411,7 @@ impl App {
                     modifiers,
                     ..
                 } => {
-                    self.modifiers = *modifiers;
+                    self.apply_modifiers(*modifiers);
                     if overlay_open || context_menu_consumed {
                         continue;
                     }
@@ -373,6 +455,7 @@ impl App {
         }
         self.interaction_pane = None;
         self.drawing_drag = None;
+        self.pending_ctrl_click = None;
         if self.data.active_index() != index {
             self.set_active_pane(index);
         }
@@ -395,6 +478,34 @@ impl App {
             self.ui.close_popup();
         }
     }
+}
+
+/// Returns the Ctrl+click toggle candidate for a press at `point` in Select mode, or `None`
+/// when the press is not on a drawing or is on a handle of the selected drawing (which always
+/// starts a snapped resize).
+fn ctrl_toggle_candidate(
+    pane: usize,
+    chart: &Chart,
+    point: Point,
+    selected_snapshot: &[DrawingId],
+) -> Option<CtrlClickPending> {
+    let tf = chart.transform(0)?;
+    if let Some(selected) = chart.selection
+        && let Some(drawing) = chart.drawing(selected)
+        && hit_handle(drawing, &tf, point, HANDLE_HIT_TOLERANCE).is_some()
+    {
+        return None;
+    }
+    let (id, _hit) = chart.drawings.iter().rev().find_map(|drawing| {
+        hit_test(drawing, &tf, point, DEFAULT_HIT_TOLERANCE).map(|hit| (drawing.id, hit))
+    })?;
+    Some(CtrlClickPending {
+        pane,
+        id,
+        press: point,
+        was_selected: selected_snapshot.contains(&id),
+        multi_before: selected_snapshot.to_vec(),
+    })
 }
 
 fn drawing_drag_start(

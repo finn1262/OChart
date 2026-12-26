@@ -232,8 +232,13 @@ pub fn copy_drawings(chart: &Chart, selected: &[DrawingId]) -> DrawingClipboard 
         .collect()
 }
 
-/// Averages the data-space displacement of the dragged drawing's anchors and applies it to the
-/// other selected drawings (skipping locked ones).
+/// Applies the data-space displacement of the dragged drawing's anchors to the other selected
+/// drawings (skipping locked ones), each computed from its press-time snapshot in `before`.
+///
+/// A zero displacement (the primary drawing returned to its press position, for example when
+/// Ctrl is released at the same pixel or the drag returns to its start) resets the other
+/// drawings to their snapshots too. Only drawings whose anchors actually differ are rewritten;
+/// returns `true` when any other drawing changed.
 pub fn apply_multi_drag(
     chart: &mut Chart,
     dragged: DrawingId,
@@ -257,12 +262,6 @@ pub fn apply_multi_drag(
         .zip(current.anchors.iter())
         .map(|(old, new)| (new.time.saturating_sub(old.time), new.price - old.price))
         .collect();
-    if deltas
-        .iter()
-        .all(|(time, price)| *time == 0 && *price == 0.0)
-    {
-        return false;
-    }
     let mut updates: Vec<(DrawingId, Vec<DataAnchor>)> = Vec::new();
     for id in others {
         if *id == dragged {
@@ -285,7 +284,10 @@ pub fn apply_multi_drag(
                 moved = true;
             }
         }
-        if moved {
+        let already_current = chart
+            .drawing(*id)
+            .is_some_and(|drawing| drawing.anchors == anchors);
+        if moved && !already_current {
             updates.push((*id, anchors));
         }
     }

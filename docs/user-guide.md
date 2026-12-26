@@ -10,8 +10,10 @@
 > crosshair-aware legend, background computation, optional deterministic compute swarm with
 > diagnostics and a swarm vs single comparison); **drawings** (all eight tools plus Select,
 > data-space anchors persisted in the workspace, move/resize handles, Ctrl multi-select,
-> multi-drag, duplicate, copy/cut/paste, lock/unlock, hide/show, z-order, text editing, magnet
-> snapping, Shift 45° constraint, measure stats, Fibonacci levels, 100+ step undo/redo);
+> multi-drag, duplicate, copy/cut/paste, lock/unlock, hide/show, z-order, text editing, Ctrl-held
+> OHLC snapping (create, resize, body move, crosshair; release returns to free movement
+> immediately) plus persistent magnet snapping, Shift 45° constraint, measure stats, Fibonacci
+> levels, 100+ step undo/redo);
 > **alerts** (rule editor with series picker, level, direction, once/every, missed-bar policy,
 > sound toggle, masked optional webhook URL + DPAPI-encrypted signing secret stored only under
 > `secrets/<id>.bin`; closed-bar-only evaluation across loaded panes; persisted dedupe state in
@@ -228,7 +230,10 @@ status strip chip shows `OFFLINE` (local cached bars, never live).
 
 Interactions: pointer move for the crosshair; wheel zooms time; `Ctrl`+wheel zooms the price
 axis; left-drag on empty plot pans with the Select tool; clicking a pane header or body
-activates it. `Ctrl+=` / `Ctrl+-` zoom and `Ctrl+0` resets the active pane. The chart canvas
+activates it. Hold `Ctrl` while hovering, placing drawing points or dragging a drawing to snap
+the active point to the nearest OHLC of the bar under the pointer; releasing `Ctrl` returns to
+free movement immediately at the same pixel. `Ctrl+=` / `Ctrl+-` zoom and `Ctrl+0` resets the
+active pane. The chart canvas
 itself is not a UI Automation element in this build; the shell semantics tree (top bar, venue
 and symbol dropdowns, watchlist rows, left drawing toolbar, status strip, dialogs, alerts tabs
 and rule controls) is projected to Windows UI Automation by the app window loop (see
@@ -242,9 +247,10 @@ watchlist).
 - **TOOL** code (`SEL`, `TL`, `RAY`, `HL`, `VL`, `BOX`, `FIB`, `TXT`, `MEA`) and nine tool
   buttons: **Select** plus **Trend line**, **Ray**, **Horizontal line**, **Vertical line**,
   **Rectangle**, **Fibonacci**, **Text** and **Measure**.
-- **MAG** toggle (magnet snap to nearest OHLC for drawing anchors and the crosshair), **HIDE**
-  and **LOCK** switches (hide/lock all drawings in every pane), **Undo**, **Redo** and
-  **Delete** (removes the selected drawing(s)).
+- **MAG** toggle (persistent always-snap magnet: drawing anchors and the crosshair snap to the
+  nearest bar OHLC with or without `Ctrl`; default off, where movement is free and holding
+  `Ctrl` snaps), **HIDE** and **LOCK** switches (hide/lock all drawings in every pane),
+  **Undo**, **Redo** and **Delete** (removes the selected drawing(s)).
 
 ### Bottom status strip
 
@@ -347,8 +353,9 @@ to the next candle's duration.
 ## 5. Navigating charts
 
 - **Mouse:** pointer move shows the crosshair and updates the pane OHLC readout and study legend;
-  wheel zooms time; `Ctrl`+wheel zooms the price axis; left-drag on empty plot pans with the
-  Select tool.
+  hold `Ctrl` to snap the crosshair price to the nearest OHLC of the bar under the pointer
+  (releasing `Ctrl` reverts immediately without moving the mouse); wheel zooms time;
+  `Ctrl`+wheel zooms the price axis; left-drag on empty plot pans with the Select tool.
 - **Keyboard:** `Ctrl+=` zoom in, `Ctrl+-` zoom out, `Ctrl+0` reset view, `Esc` cancels a
   pending drawing preview / interaction and returns to Select. Keyboard chart crosshair
   navigation is still a follow-up ([docs/accessibility.md](accessibility.md)).
@@ -451,15 +458,24 @@ The left drawing toolbar (the leftmost shell column) offers Select plus eight dr
 - **Create:** choose a tool (toolbar button or palette `tool.<id>`), then click one point for
   horizontal/vertical line and Text, or two points for the two-click tools (trend line, ray,
   rectangle, Fibonacci, measure). Two-click tools arm a pending preview; `Shift` constrains
-  trend line/ray angles to 45° steps; magnet snap (toolbar **MAG** or Settings) snaps anchors and
-  the crosshair to the nearest bar OHLC values. Text opens a text dialog (up to 512 bytes of UTF-8;
-  empty text renders a placeholder). After placing a drawing the tool returns to Select; `Esc`
-  cancels a pending preview and returns to Select.
+  trend line/ray angles to 45° steps. Hold `Ctrl` while placing points to snap each point (and
+  the live preview) to the nearest open, high, low or close of the candle under the pointer;
+  releasing `Ctrl` returns the preview to free movement immediately at the same pixel. Persistent
+  magnet snap (toolbar **MAG** or Settings) keeps snapping on with or without `Ctrl`. Text opens a
+  text dialog (up to 512 bytes of UTF-8; empty text renders a placeholder). After placing a drawing
+  the tool returns to Select; `Esc` cancels a pending preview and returns to Select.
 - **Select:** click a drawing (or its handle) with Select; its anchor handles (8×8 squares) are
-  drawn. `Ctrl`+click toggles drawings in a multi-selection without starting a drag.
+  drawn. `Ctrl`+click toggles drawings in a multi-selection when the press releases without
+  moving past the 3 px click threshold; drag past it to move the drawing with snapping instead.
+  `Ctrl`+drag on a handle of the selected drawing always resizes it (no toggle).
 - **Move / resize:** drag a drawing body to move it (with several drawings selected, all
   unlocked selected drawings move by the same data-space displacement); drag an anchor handle to
-  resize. Each drag is one undo step.
+  resize. Hold `Ctrl` while dragging a body to land the grabbed point on the nearest OHLC of the
+  candle under the pointer (every selected drawing follows by the same data-space delta, keeping
+  its shape), or while dragging a handle to snap that anchor to the nearest OHLC/bar time.
+  Releasing `Ctrl` mid-drag returns to the free translation from the drag-start pixel immediately,
+  without committing or losing the drag, and pressing `Ctrl` mid-drag snaps the active point.
+  Losing window focus counts as releasing `Ctrl`. Each drag is one undo step.
 - **Clipboard / duplicate / delete:** `Ctrl+C`, `Ctrl+X`, `Ctrl+V` (paste into the active pane,
   shifted one bar later), `Ctrl+D` duplicate (one bar later, unlocked), `Delete` or `Backspace`
   (when the chart has focus and no text/numeric field is focused), or the toolbar Delete button. Also
@@ -883,7 +899,7 @@ background persistence worker, and **Done** or `Esc` closes the dialog:
 |---|---|
 | Theme | Dark / Light / High contrast. `Ctrl+Shift+T` toggles dark/light (from high contrast it returns to dark); the palette offers all three. |
 | Display timezone | Same list as the status-strip dropdown; applies to axes, legend/readouts and clock immediately (view-only). |
-| Magnet snap | Snaps drawing anchors and crosshair price to OHLC values (same as the left drawing toolbar `MAG` toggle). |
+| Magnet snap | Persistent always-snap mode (same as the left drawing toolbar `MAG` toggle): drawing anchors and crosshair price snap to the nearest bar OHLC with or without `Ctrl`. Off by default: movement is free and holding `Ctrl` snaps temporarily. |
 | Reduce motion | Stops the toolkit's rotating busy spinner and disables motion. |
 | Alert sound | Master switch for the alert beep: a triggering rule beeps only when both its own **Play sound on trigger** switch and this setting are on. Native notifications always fire. |
 | Allow local/private webhook endpoints | Explicit opt-in for the webhook SSRF policy: when on, rule webhook URLs may target loopback/private/link-local addresses (for example a local test receiver); when off they are rejected in the editor and again before every delivery attempt. |

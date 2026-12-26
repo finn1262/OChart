@@ -321,6 +321,19 @@ impl TestApp {
         self.frame();
     }
 
+    /// Queues a modifier-state change (Ctrl/Shift/Alt press or release) and renders two frames.
+    pub fn modifiers_changed(&mut self, modifiers: Modifiers) {
+        self.events.push(InputEvent::ModifiersChanged(modifiers));
+        self.frame();
+        self.frame();
+    }
+
+    /// Queues a raw pointer move and renders one frame.
+    pub fn mouse_move_frame(&mut self, x: f32, y: f32) {
+        self.mouse_move(x, y);
+        self.frame();
+    }
+
     /// Queues a mouse wheel event at physical `(x, y)`.
     pub fn wheel_event(&mut self, x: f32, y: f32, delta_y: f32) {
         self.events.push(InputEvent::Wheel {

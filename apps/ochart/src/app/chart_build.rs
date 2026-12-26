@@ -103,6 +103,7 @@ impl App {
         let active_index = self.data.active_index();
         let timezone = self.data.settings.timezone.clone();
         let magnet = self.data.settings.magnet;
+        let snap_held = self.modifiers.ctrl;
         let visible = self.data.visible_panes();
         let active_theme = resolved_chart_theme(&self.data.settings, dpi, true);
         let inactive_theme = resolved_chart_theme(&self.data.settings, dpi, false);
@@ -141,6 +142,9 @@ impl App {
             pane.chart.set_theme(theme.clone());
             let _ = pane.chart.set_timezone(&timezone);
             pane.chart.magnet = magnet;
+            // Keep the modifier snap state in sync even when a chart was rebuilt while Ctrl is
+            // held (the press path already calls set_snap_modifier; this is a no-op then).
+            let _ = pane.chart.set_snap_modifier(snap_held);
             pane.chart.countdown = countdowns[index];
             let mut list = pane.chart.build_display_list();
             let decimals = pane.price_decimals();
