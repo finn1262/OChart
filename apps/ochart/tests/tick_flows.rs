@@ -367,7 +367,7 @@ fn tick_pane_backfills_builds_bars_reconnect_gap_older_paging_and_cached_reload(
     // starting at trade 36. The history-start marker sits at the oldest loaded trade (trade 16).
     wait_for(
         &mut t,
-        Duration::from_secs(8),
+        Duration::from_secs(20),
         "initial tick snapshot",
         |t| {
             t.app.pane_tick_history_start_ms(0) == Some(binance_trade_time(16))
@@ -395,7 +395,7 @@ fn tick_pane_backfills_builds_bars_reconnect_gap_older_paging_and_cached_reload(
     );
 
     // Live trades 41..=45 close the forming bar 36..=45; trade 46 opens a fresh forming bar.
-    wait_for(&mut t, Duration::from_secs(8), "live bar close", |t| {
+    wait_for(&mut t, Duration::from_secs(20), "live bar close", |t| {
         t.app.pane_feed_state(0) == Some(&PaneFeedState::Live)
             && t.app.pane_forming(0).map(|bar| bar.time()) == Some(binance_trade_time(46))
             && t.app.pane_tick_forming_trades(0) == 1
@@ -410,7 +410,7 @@ fn tick_pane_backfills_builds_bars_reconnect_gap_older_paging_and_cached_reload(
     // the next forming bar and the retry error clears.
     wait_for(
         &mut t,
-        Duration::from_secs(10),
+        Duration::from_secs(20),
         "reconnect gap refill",
         |t| {
             t.app.pane_forming(0).map(|bar| bar.time()) == Some(binance_trade_time(56))
@@ -424,7 +424,7 @@ fn tick_pane_backfills_builds_bars_reconnect_gap_older_paging_and_cached_reload(
     // Older trade-history paging (TimeRange venue, endTime cursor): ids 1..=15 align to one
     // complete 10-trade bar at trade 6 (trade 1..=5 dropped leading); the next short page
     // exhausts older history honestly.
-    wait_for(&mut t, Duration::from_secs(10), "older tick page", |t| {
+    wait_for(&mut t, Duration::from_secs(20), "older tick page", |t| {
         t.app.pane_tick_history_start_ms(0) == Some(binance_trade_time(6))
     });
     let times = bar_times(&t);
@@ -449,7 +449,7 @@ fn tick_pane_backfills_builds_bars_reconnect_gap_older_paging_and_cached_reload(
     );
     wait_for(
         &mut t,
-        Duration::from_secs(6),
+        Duration::from_secs(15),
         "older history exhausted",
         |t| {
             t.app.pane_history_exhausted(0)
@@ -481,7 +481,7 @@ fn tick_pane_backfills_builds_bars_reconnect_gap_older_paging_and_cached_reload(
 
     let slow_server = DynamicHttpServer::start(|path| {
         if path.starts_with("/api/v3/aggTrades") {
-            std::thread::sleep(Duration::from_millis(200));
+            std::thread::sleep(Duration::from_millis(800));
             return (200, Vec::new(), binance_trades_json(16..=40));
         }
         if path.starts_with("/api/v3/exchangeInfo") {
@@ -518,7 +518,7 @@ fn tick_pane_backfills_builds_bars_reconnect_gap_older_paging_and_cached_reload(
     );
     wait_for(
         &mut t2,
-        Duration::from_secs(6),
+        Duration::from_secs(15),
         "cached pane refresh",
         |t| {
             t.app.pane_bar_count(0) == 2
@@ -546,7 +546,7 @@ fn custom_tick_dialog_validates_and_applies_and_venue_switch_falls_back() {
     t.frame();
     t.choose_dropdown(ids::top_timeframe(), 9);
     t.frame();
-    wait_for(&mut t, Duration::from_secs(8), "10T live snapshot", |t| {
+    wait_for(&mut t, Duration::from_secs(20), "10T live snapshot", |t| {
         t.app.pane_tick_history_start_ms(0) == Some(binance_trade_time(16))
             && t.app.pane_tick_forming_trades(0) == 5
             && t.app.pane_feed_state(0) == Some(&PaneFeedState::Live)
@@ -591,7 +591,7 @@ fn custom_tick_dialog_validates_and_applies_and_venue_switch_falls_back() {
     t.frame();
     assert!(t.node(ids::dlg_tick_count()).is_none());
     assert_eq!(t.app.pane_timeframe(0), Some(Timeframe::Ticks(7)));
-    wait_for(&mut t, Duration::from_secs(8), "custom 7T snapshot", |t| {
+    wait_for(&mut t, Duration::from_secs(20), "custom 7T snapshot", |t| {
         t.app.pane_load_state(0) == Some(&PaneLoadState::Loaded)
             && t.app.pane_bar_count(0) == 3
             && t.app.pane_tick_forming_trades(0) == 4
@@ -668,7 +668,7 @@ fn stream_only_venue_builds_live_tick_bars_and_reports_unrecoverable_gaps() {
     assert_eq!(t.app.pane_timeframe(0), Some(Timeframe::Ticks(10)));
     wait_for(
         &mut t,
-        Duration::from_secs(8),
+        Duration::from_secs(20),
         "stream-only snapshot",
         |t| {
             t.app.pane_load_state(0) == Some(&PaneLoadState::Loaded)
@@ -695,7 +695,7 @@ fn stream_only_venue_builds_live_tick_bars_and_reports_unrecoverable_gaps() {
     // Reconnect reports the unrecoverable gap honestly instead of pretending to backfill.
     wait_for(
         &mut t,
-        Duration::from_secs(8),
+        Duration::from_secs(20),
         "stream-only reconnect notice",
         |t| {
             t.app

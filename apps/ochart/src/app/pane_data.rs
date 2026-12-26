@@ -596,9 +596,10 @@ impl App {
         pane.series_revision = pane.series_revision.saturating_add(1);
         pane.study_job_id = 0;
         // History is loaded, but the feed stays CONNECTING until the socket worker reports
-        // LIVE (or a pending subscription error is drained right after this call).
+        // LIVE (or a pending subscription error is drained right after this call). Keep any
+        // malformed-message detail already recorded from this connection's socket before the
+        // history result landed (request_pane_history cleared stale errors for the new request).
         pane.feed_state = PaneFeedState::Connecting;
-        pane.feed_error = None;
         pane.feed_last_message_ms = Some(now);
         pane.older_loading = false;
         pane.older_requested = 0;
