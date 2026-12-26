@@ -1618,12 +1618,13 @@ impl Chart {
     }
 
     /// Replaces the anchors of a drawing. Returns `false` when the drawing is missing, the
-    /// anchor count does not match the tool or a price is non-finite.
+    /// anchor count is invalid for the tool (`DrawingTool::valid_anchor_count`: exact count for
+    /// fixed tools, 2..=64 for Path/Brush) or a price is non-finite.
     pub fn set_drawing_anchors(&mut self, id: DrawingId, anchors: Vec<DataAnchor>) -> bool {
         let Some(drawing) = self.drawings.iter_mut().find(|drawing| drawing.id == id) else {
             return false;
         };
-        if anchors.len() != drawing.tool.anchor_count()
+        if !drawing.tool.valid_anchor_count(anchors.len())
             || anchors.iter().any(|anchor| !anchor.is_finite())
         {
             return false;
@@ -3035,6 +3036,92 @@ mod tests {
         assert_eq!(drawing.anchors[1].time, free_second.time);
         assert!((drawing.anchors[1].price - free_second.price).abs() < 1e-9);
         assert_ne!(drawing.anchors[1].price, bar12.low);
+    }
+
+    #[test]
+    fn ctrl_snap_path_vertices_and_brush_samples() {
+        // Path: every clicked vertex snaps to the nearest OHLC while Ctrl is held, and the
+        // finished Path has three snapped anchors.
+        let mut path_chart = chart();
+        let tf = path_chart.transform(0).expect("transform");
+        let bar5 = path_chart.panes[0].series.sample_at(5).expect("bar 5");
+        let bar12 = path_chart.panes[0].series.sample_at(12).expect("bar 12");
+        let bar20 = path_chart.panes[0].series.sample_at(20).expect("bar 20");
+        let p1 = pointer(tf.index_to_x(5.0) + 2.0, tf.price_to_y(bar5.high - 0.4));
+        let p2 = pointer(tf.index_to_x(12.0) - 2.0, tf.price_to_y(bar12.low + 0.4));
+        let p3 = pointer(tf.index_to_x(20.0) + 2.0, tf.price_to_y(bar20.high - 0.4));
+        let expected: Vec<DataAnchor> = [p1, p2, p3]
+            .into_iter()
+            .map(|pixel| snap_pixel(&path_chart.panes[0].series, &tf, pixel, true).anchor)
+            .collect();
+        assert_eq!(
+            (expected[0].time, expected[0].price),
+            (bar5.time, bar5.high)
+        );
+        assert_eq!(
+            (expected[1].time, expected[1].price),
+            (bar12.time, bar12.low)
+        );
+        assert_eq!(
+            (expected[2].time, expected[2].price),
+            (bar20.time, bar20.high)
+        );
+        path_chart.set_drawing_tool(DrawingTool::Path);
+        assert_eq!(path_chart.pointer_down(p1, InputModifiers::ctrl()), None);
+        assert_eq!(path_chart.pointer_down(p2, InputModifiers::ctrl()), None);
+        assert_eq!(path_chart.pointer_down(p3, InputModifiers::ctrl()), None);
+        let Some(ChartEvent::DrawingCreated(path_id)) = path_chart.finish_pending() else {
+            panic!("expected snapped path created");
+        };
+        let path = path_chart.drawing(path_id).expect("path");
+        assert_eq!(path.anchors, expected, "every Path vertex snaps under Ctrl");
+
+        // Brush: the press anchor, sampled drag points and the release endpoint snap under Ctrl.
+        let mut brush_chart = chart();
+        let tf = brush_chart.transform(0).expect("transform");
+        let bar5 = brush_chart.panes[0].series.sample_at(5).expect("bar 5");
+        let bar12 = brush_chart.panes[0].series.sample_at(12).expect("bar 12");
+        let bar20 = brush_chart.panes[0].series.sample_at(20).expect("bar 20");
+        let start = pointer(tf.index_to_x(5.0) + 2.0, tf.price_to_y(bar5.high - 0.4));
+        let middle = pointer(tf.index_to_x(12.0) - 2.0, tf.price_to_y(bar12.low + 0.4));
+        let end = pointer(tf.index_to_x(20.0) + 2.0, tf.price_to_y(bar20.high - 0.4));
+        let expected_start = snap_pixel(&brush_chart.panes[0].series, &tf, start, true).anchor;
+        let expected_middle = snap_pixel(&brush_chart.panes[0].series, &tf, middle, true).anchor;
+        let expected_end = snap_pixel(&brush_chart.panes[0].series, &tf, end, true).anchor;
+        brush_chart.set_drawing_tool(DrawingTool::Brush);
+        assert_eq!(
+            brush_chart.pointer_down(start, InputModifiers::ctrl()),
+            None
+        );
+        assert_eq!(
+            brush_chart.pointer_move(middle, InputModifiers::ctrl()),
+            None
+        );
+        assert_eq!(
+            brush_chart
+                .pending
+                .as_ref()
+                .expect("brush pending")
+                .points
+                .last()
+                .copied(),
+            Some(expected_middle),
+            "brush drag sample snaps under Ctrl"
+        );
+        let Some(ChartEvent::DrawingCreated(brush_id)) =
+            brush_chart.pointer_up(end, InputModifiers::ctrl())
+        else {
+            panic!("expected snapped brush created");
+        };
+        let brush = brush_chart.drawing(brush_id).expect("brush");
+        assert!(brush.anchors.len() >= 3);
+        assert_eq!(brush.anchors[0], expected_start, "brush start snaps");
+        assert_eq!(brush.anchors[1], expected_middle, "brush sample snaps");
+        assert_eq!(
+            *brush.anchors.last().expect("last anchor"),
+            expected_end,
+            "brush release endpoint snaps"
+        );
     }
 
     #[test]

@@ -8,8 +8,8 @@ use common::synthetic_bars;
 use ochart_engine::{
     Chart, ChartEvent, ChartTheme, DataAnchor, Drawing, DrawingId, DrawingStyle, DrawingTool,
     InputModifiers, LineStyle, PlotTransform, SeriesData, SeriesKind, TimeScale, ellipse_contains,
-    ellipse_points, handle_anchor_indices, hit_handle, hit_test, measure_stats, position_levels,
-    resize_drawing_handle, translate_drawing,
+    ellipse_points, handle_anchor_indices, handle_positions, hit_handle, hit_test, measure_stats,
+    position_levels, resize_drawing_handle, translate_drawing,
 };
 use ochart_render::{Color, DisplayItem, Point, Rect};
 
@@ -173,6 +173,12 @@ fn path_tool_clicks_finish_via_enter_double_click_first_last_and_cancel() {
         drawing.anchors[0].price,
         anchors_for(&tf, &[(20.0, 104.0)])[0].price
     );
+    // handle_positions mirrors handle_anchor_indices: every Path vertex is exposed.
+    let path_handles = handle_positions(drawing, &tf);
+    assert_eq!(path_handles.len(), 3);
+    for (point, anchor) in path_handles.iter().zip(drawing.anchors.iter()) {
+        assert_eq!(*point, tf.anchor_to_point(anchor));
+    }
 
     // Double-click at the second point finishes the path with 2 vertices.
     chart.set_drawing_tool(DrawingTool::Path);
@@ -306,11 +312,82 @@ fn brush_tool_samples_drag_distance_and_discards_plain_click() {
         handle_anchor_indices(drawing),
         vec![0, drawing.anchors.len() - 1]
     );
+    // handle_positions agrees with handle_anchor_indices: only first/last for a Brush.
+    let brush_handles = handle_positions(drawing, &tf);
+    assert_eq!(brush_handles.len(), 2);
+    assert_eq!(brush_handles[0], tf.anchor_to_point(&drawing.anchors[0]));
+    assert_eq!(
+        brush_handles[1],
+        tf.anchor_to_point(drawing.anchors.last().expect("last brush anchor"))
+    );
     assert_eq!(
         hit_handle(drawing, &tf, tf.anchor_to_point(&drawing.anchors[1]), 7.0),
         None,
         "interior brush samples do not expose handles"
     );
+}
+
+#[test]
+fn set_drawing_anchors_accepts_variable_anchor_tools_for_multi_drag() {
+    let mut chart = test_chart();
+    let tf = chart.transform(0).expect("transform");
+    // Path with four vertices and Brush with five samples both accept translated anchor lists.
+    let path_id = chart
+        .create_drawing(
+            DrawingTool::Path,
+            anchors_for(
+                &tf,
+                &[(10.0, 104.0), (14.0, 106.0), (18.0, 105.0), (22.0, 108.0)],
+            ),
+        )
+        .expect("path");
+    let brush_id = chart
+        .create_drawing(
+            DrawingTool::Brush,
+            anchors_for(
+                &tf,
+                &[
+                    (30.0, 104.0),
+                    (32.0, 105.0),
+                    (34.0, 106.0),
+                    (36.0, 105.0),
+                    (38.0, 107.0),
+                ],
+            ),
+        )
+        .expect("brush");
+    let trend_id = chart
+        .create_drawing(
+            DrawingTool::Trendline,
+            anchors_for(&tf, &[(40.0, 104.0), (50.0, 107.0)]),
+        )
+        .expect("trendline");
+    for id in [path_id, brush_id] {
+        let original = chart.drawing(id).expect("drawing").clone();
+        let mut translated = original.clone();
+        translate_drawing(&mut translated, &tf, 32.0, -18.0);
+        assert!(chart.set_drawing_anchors(id, translated.anchors.clone()));
+        let updated = chart.drawing(id).expect("updated").clone();
+        assert_eq!(updated.anchors, translated.anchors, "{:?}", original.tool);
+        assert_ne!(updated.anchors, original.anchors);
+        assert!(updated.is_valid());
+        // Invalid anchor counts are still rejected for variable tools (below 2 or above 64).
+        assert!(!chart.set_drawing_anchors(id, vec![updated.anchors[0]]));
+        let mut too_many = updated.anchors.clone();
+        while too_many.len() < 65 {
+            too_many.push(updated.anchors[0]);
+        }
+        assert!(!chart.set_drawing_anchors(id, too_many));
+    }
+    // Fixed tools still require their exact anchor count and finite prices.
+    let trend = chart.drawing(trend_id).expect("trendline").clone();
+    assert!(!chart.set_drawing_anchors(trend_id, vec![trend.anchors[0]]));
+    let mut extra = trend.anchors.clone();
+    extra.push(trend.anchors[0]);
+    assert!(!chart.set_drawing_anchors(trend_id, extra));
+    let mut bad = trend.anchors.clone();
+    bad[1].price = f64::NAN;
+    assert!(!chart.set_drawing_anchors(trend_id, bad));
 }
 
 #[test]

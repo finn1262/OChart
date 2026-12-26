@@ -776,11 +776,13 @@ pub fn handle_anchor_indices(drawing: &Drawing) -> Vec<usize> {
     }
 }
 
-/// Pixel positions of the anchor handles of a drawing.
+/// Pixel positions of the editable anchor handles of a drawing, in the same order as
+/// [`handle_anchor_indices`] (all anchors, or only the first and last for a Brush stroke with
+/// more than two sampled anchors).
 pub fn handle_positions(drawing: &Drawing, tf: &PlotTransform) -> Vec<Point> {
-    drawing
-        .anchors
-        .iter()
+    handle_anchor_indices(drawing)
+        .into_iter()
+        .filter_map(|index| drawing.anchors.get(index))
         .map(|anchor| tf.anchor_to_point(anchor))
         .collect()
 }
