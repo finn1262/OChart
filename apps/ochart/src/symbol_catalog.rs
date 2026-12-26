@@ -7,6 +7,8 @@
 //! channel drained by `App::pump_symbol_catalog`. Cache files live in the workspace directory
 //! as `symbols-<venue>.cache` (plain text, no secrets). They are validated line by line on
 //! load; corrupt files are ignored with a visible warning and quarantined as `.corrupt`.
+//! Hidden `.symbols-<venue>.cache.tmp.*` files left by an interrupted write are removed on
+//! startup and before the next save for that venue.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -552,7 +554,36 @@ pub fn parse_cache(venue: &str, text: &str) -> Result<(Vec<CanonicalSymbol>, i64
     Ok((sorted(symbols), fetched_at_ms))
 }
 
-/// Atomically writes a venue cache (temp file, `sync_all`, rename).
+/// Removes leftover hidden cache temp files from interrupted atomic writes.
+///
+/// Cache writes use a hidden `.symbols-<venue>.cache.tmp.<pid>.<ms>` sibling that is renamed
+/// over `symbols-<venue>.cache`. A crash between create and rename can leave the temp file
+/// behind, so startup cleanup removes every matching hidden temp file and a per-venue save
+/// removes leftovers for that venue before writing. Only files matching the hidden temp pattern
+/// are touched; cache and `.corrupt` files are never removed here.
+fn cleanup_stale_cache_temps(workspace_dir: &Path, venue: Option<&str>) {
+    let venue_prefix =
+        venue.map(|venue| format!(".symbols-{}.cache.tmp.", venue.to_ascii_lowercase()));
+    let Ok(entries) = fs::read_dir(workspace_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let matches = match &venue_prefix {
+            Some(prefix) => name.starts_with(prefix),
+            None => name.starts_with(".symbols-") && name.contains(".cache.tmp."),
+        };
+        if matches && entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Atomically writes a venue cache (temp file, `sync_all`, rename), removing leftover hidden
+/// temp files for the venue first.
 pub fn save_cache_atomic(
     workspace_dir: &Path,
     venue: &str,
@@ -560,6 +591,7 @@ pub fn save_cache_atomic(
     fetched_at_ms: i64,
 ) -> Result<(), String> {
     fs::create_dir_all(workspace_dir).map_err(|error| format!("create directory: {error}"))?;
+    cleanup_stale_cache_temps(workspace_dir, Some(venue));
     let venue_key = venue.to_ascii_uppercase();
     let text = format_cache(&venue_key, symbols, fetched_at_ms);
     let target = cache_file_path(workspace_dir, &venue_key);
@@ -585,14 +617,16 @@ pub fn save_cache_atomic(
 
 /// Loads every venue cache from the workspace directory.
 ///
-/// Missing files are normal (no warning). Corrupt files are quarantined as `.corrupt` and
-/// reported in warnings; valid files are validated against the adapter's canonical mapping
-/// when the provider has an adapter for the venue.
+/// Missing files are normal (no warning). Leftover hidden cache temp files from interrupted
+/// writes are removed. Corrupt files are quarantined as `.corrupt` and reported in warnings;
+/// valid files are validated against the adapter's canonical mapping when the provider has an
+/// adapter for the venue.
 pub fn load_cached_catalogs(
     workspace_dir: &Path,
     provider: &dyn AdapterProvider,
     venue_catalog: &[VenueInfo],
 ) -> LoadedCatalogs {
+    cleanup_stale_cache_temps(workspace_dir, None);
     let mut loaded = LoadedCatalogs::default();
     for info in venue_catalog {
         let venue = &info.code;
@@ -1022,6 +1056,78 @@ mod tests {
         );
         assert!(!cache.exists());
         assert!(dir.join("symbols-binance.cache.corrupt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_cache_temp_files_are_cleaned_on_load_and_save() {
+        struct NoAdapters;
+        impl AdapterProvider for NoAdapters {
+            fn adapter(
+                &self,
+                _venue: &str,
+            ) -> Option<std::sync::Arc<dyn ochart_adapters::VenueAdapter>> {
+                None
+            }
+        }
+        let info = vec![VenueInfo {
+            code: String::from("BINANCE"),
+            display_name: String::from("Binance"),
+            attribution: String::new(),
+            terms_class: String::new(),
+            terms_snapshot: String::new(),
+            docs_url: String::new(),
+            local_use_notice: String::new(),
+            history_note: String::new(),
+            rate_limit: String::new(),
+            symbols: vec![String::from("BTCUSDT")],
+            supports_history: true,
+            supports_live: true,
+        }];
+        let dir = std::env::temp_dir().join(format!(
+            "ochart-symbol-cache-temp-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let stale_binance = dir.join(".symbols-binance.cache.tmp.999999.1000");
+        let stale_bybit = dir.join(".symbols-bybit.cache.tmp.999999.2000");
+        let unrelated_hidden = dir.join(".symbols-notes.tmp");
+        let unrelated_visible = dir.join("symbols-binance.cache.tmp");
+        for path in [
+            &stale_binance,
+            &stale_bybit,
+            &unrelated_hidden,
+            &unrelated_visible,
+        ] {
+            fs::write(path, b"partial").expect("write stale temp");
+        }
+        let loaded = load_cached_catalogs(&dir, &NoAdapters, &info);
+        assert!(loaded.entries.is_empty());
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        assert!(
+            !stale_binance.exists() && !stale_bybit.exists(),
+            "startup cleanup removes hidden cache temp files"
+        );
+        assert!(unrelated_hidden.exists(), "unrelated hidden file kept");
+        assert!(unrelated_visible.exists(), "visible cache-like file kept");
+
+        // A per-venue save removes only that venue's leftover temp files.
+        fs::write(&stale_binance, b"partial").expect("stale binance temp");
+        fs::write(&stale_bybit, b"partial").expect("stale bybit temp");
+        save_cache_atomic(&dir, "BINANCE", &catalog(), 2_000).expect("save cache");
+        assert!(cache_file_path(&dir, "BINANCE").exists());
+        assert!(
+            !stale_binance.exists(),
+            "save cleans the venue's stale temp"
+        );
+        assert!(
+            stale_bybit.exists(),
+            "other venue temp is left for its own cleanup"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
