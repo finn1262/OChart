@@ -508,6 +508,7 @@ impl Route<'_, '_> {
             }
             InputEvent::Focused(true)
             | InputEvent::KeyUp { .. }
+            | InputEvent::ModifiersChanged(_)
             | InputEvent::Resize { .. }
             | InputEvent::CloseRequested
             | InputEvent::DpiChanged { .. } => {}

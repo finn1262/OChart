@@ -198,6 +198,30 @@ pub(crate) fn modifiers_now() -> Modifiers {
     }
 }
 
+/// True when `vk` is a modifier virtual key: Shift, Control or Alt, including their left and
+/// right variants (VK_SHIFT/VK_CONTROL/VK_MENU and VK_L*/VK_R*).
+pub(crate) fn is_modifier_vk(vk: u16) -> bool {
+    matches!(vk, 0x10..=0x12 | 0xA0..=0xA5)
+}
+
+/// Applies a modifier-key transition to a polled modifier state.
+///
+/// `vk` is the virtual-key code carried by the key message, `pressed` is `true` for key-down
+/// messages, and `polled` is the state read with [`modifiers_now`]. The transitioned modifier
+/// flag is forced to the new state so a key-up always reports the released modifier as up even
+/// if `GetKeyState` still lags behind the message, and a synthetic key-down reports the pressed
+/// modifier as down. Non-modifier virtual keys leave `polled` unchanged.
+pub(crate) fn modifiers_after_key(vk: u16, pressed: bool, polled: Modifiers) -> Modifiers {
+    let mut modifiers = polled;
+    match vk {
+        0x10 | 0xA0 | 0xA1 => modifiers.shift = pressed,
+        0x11 | 0xA2 | 0xA3 => modifiers.ctrl = pressed,
+        0x12 | 0xA4 | 0xA5 => modifiers.alt = pressed,
+        _ => {}
+    }
+    modifiers
+}
+
 /// Converts a raw wheel delta (120 units per notch) to logical pixels
 /// ([`WHEEL_PIXELS_PER_NOTCH`] per notch).
 pub(crate) fn wheel_delta_logical(raw_delta: i32) -> f32 {
@@ -296,6 +320,54 @@ mod tests {
             assert_eq!(key_for_vk(vk, scan), expected, "vk {vk:#x}");
         }
         assert_eq!(key_for_vk(0x1B, 0), Some(Key::Escape));
+    }
+
+    #[test]
+    fn modifier_virtual_keys_emit_expected_transitions() {
+        assert!(is_modifier_vk(0x10));
+        assert!(is_modifier_vk(0x11));
+        assert!(is_modifier_vk(0x12));
+        for vk in 0xA0..=0xA5 {
+            assert!(is_modifier_vk(vk), "vk {vk:#x}");
+        }
+        assert!(!is_modifier_vk(0x41));
+        assert!(!is_modifier_vk(0x5B));
+        assert!(!is_modifier_vk(0xE5));
+
+        let none = Modifiers::NONE;
+        let shift = Modifiers::NONE.with_shift();
+        let ctrl = Modifiers::NONE.with_ctrl();
+        let alt = Modifiers::NONE.with_alt();
+
+        // Ctrl press/release: generic VK_CONTROL and left/right variants. A release clears the
+        // flag even when the polled state still reports Ctrl down.
+        for vk in [0x11u16, 0xA2, 0xA3] {
+            let down = modifiers_after_key(vk, true, none);
+            assert!(down.ctrl && !down.shift && !down.alt, "vk {vk:#x} down");
+            let up = modifiers_after_key(vk, false, ctrl);
+            assert_eq!(up, none, "vk {vk:#x} up clears ctrl");
+        }
+        for vk in [0x10u16, 0xA0, 0xA1] {
+            assert_eq!(modifiers_after_key(vk, true, none), shift, "vk {vk:#x}");
+            assert_eq!(modifiers_after_key(vk, false, ctrl), ctrl, "vk {vk:#x}");
+        }
+        for vk in [0x12u16, 0xA4, 0xA5] {
+            assert_eq!(modifiers_after_key(vk, true, none), alt, "vk {vk:#x}");
+            assert_eq!(modifiers_after_key(vk, false, none), none, "vk {vk:#x}");
+        }
+        // Only the transitioned modifier changes; other polled flags are preserved.
+        let combo = Modifiers::new(true, true, true);
+        assert_eq!(
+            modifiers_after_key(0x11, false, combo),
+            Modifiers::new(true, false, true)
+        );
+        assert_eq!(
+            modifiers_after_key(0x10, true, Modifiers::NONE.with_ctrl()),
+            Modifiers::new(true, true, false)
+        );
+        // Non-modifier keys leave the polled state untouched.
+        assert_eq!(modifiers_after_key(0x41, true, none), none);
+        assert_eq!(modifiers_after_key(0x41, false, combo), combo);
     }
 
     #[test]
