@@ -37,6 +37,8 @@ pub enum WorkKind {
     AlertDelivery,
     /// Webhook URL validation (DNS) or DPAPI secret write/remove on the alert save worker.
     AlertSave,
+    /// Venue server-clock sample for the candle-close countdown on a clock worker thread.
+    SourceClock,
 }
 
 impl WorkKind {
@@ -55,6 +57,7 @@ impl WorkKind {
             Self::SymbolCatalog => "symbol_catalog",
             Self::AlertDelivery => "alert_delivery",
             Self::AlertSave => "alert_save",
+            Self::SourceClock => "source_clock",
         }
     }
 }
@@ -97,6 +100,7 @@ pub struct BlockingProbe {
     symbol_catalog: AtomicUsize,
     alert_delivery: AtomicUsize,
     alert_save: AtomicUsize,
+    source_clock: AtomicUsize,
 }
 
 impl BlockingProbe {
@@ -118,6 +122,7 @@ impl BlockingProbe {
             symbol_catalog: AtomicUsize::new(0),
             alert_delivery: AtomicUsize::new(0),
             alert_save: AtomicUsize::new(0),
+            source_clock: AtomicUsize::new(0),
         }
     }
 
@@ -190,6 +195,11 @@ impl BlockingProbe {
     pub fn alert_save_calls(&self) -> usize {
         self.alert_save.load(Ordering::SeqCst)
     }
+
+    /// Number of venue server-clock samples observed on worker threads.
+    pub fn source_clock_calls(&self) -> usize {
+        self.source_clock.load(Ordering::SeqCst)
+    }
 }
 
 impl Default for BlockingProbe {
@@ -218,6 +228,7 @@ impl WorkHook for BlockingProbe {
             WorkKind::SymbolCatalog => &self.symbol_catalog,
             WorkKind::AlertDelivery => &self.alert_delivery,
             WorkKind::AlertSave => &self.alert_save,
+            WorkKind::SourceClock => &self.source_clock,
         }
         .fetch_add(1, Ordering::SeqCst);
     }

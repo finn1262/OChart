@@ -519,6 +519,9 @@ pub struct DrawingContextMenu {
 pub enum Dialog {
     /// Settings dialog.
     Settings,
+    /// Chart appearance settings dialog (colours, background, grid, crosshair, scales, price
+    /// line, countdown, timezone, status OHLC, watermark).
+    ChartSettings,
     /// About dialog.
     About,
     /// Import data dialog.
@@ -550,6 +553,7 @@ impl Dialog {
     pub fn modal_id(self) -> Id {
         match self {
             Self::Settings => id("dlg.settings"),
+            Self::ChartSettings => id("dlg.chart_settings"),
             Self::About => id("dlg.about"),
             Self::Import => id("dlg.import"),
             Self::Alerts => id("dlg.alerts"),
@@ -569,6 +573,7 @@ impl Dialog {
     pub const fn title(self) -> &'static str {
         match self {
             Self::Settings => "Settings",
+            Self::ChartSettings => "Chart settings",
             Self::About => "About OChart",
             Self::Import => "Import data",
             Self::Alerts => "Alerts",
@@ -1006,6 +1011,9 @@ pub struct AppSettings {
     pub export_scale_2x: bool,
     /// Default PNG export includes drawings.
     pub export_include_drawings: bool,
+    /// Chart appearance settings (colours, background, grid, crosshair, scales, price line,
+    /// countdown, status-line OHLC, watermark); persisted in the preferences sidecar.
+    pub chart: crate::chart_settings::ChartSettings,
 }
 
 impl Default for AppSettings {
@@ -1022,6 +1030,7 @@ impl Default for AppSettings {
             study_swarm_enabled: false,
             export_scale_2x: false,
             export_include_drawings: true,
+            chart: crate::chart_settings::ChartSettings::default(),
         }
     }
 }
@@ -1314,6 +1323,14 @@ pub(crate) struct AppData {
     pub symbol_catalog: crate::symbol_catalog::SymbolCatalogStore,
     /// Recent per-pane feed state transitions (diagnostics and tests; bounded to 256 entries).
     pub feed_transitions: Vec<(usize, PaneFeedState)>,
+    /// Draft hex strings and validation errors for the open chart settings dialog.
+    pub chart_form: crate::chart_settings::ChartSettingsForm,
+    /// Per-venue source clock offsets sampled from venue server-time endpoints.
+    pub source_clock: crate::source_clock::SourceClockState,
+    /// Deterministic demo clock: `end_time_ms` plus app-clock time elapsed since start.
+    pub demo_now_ms: i64,
+    /// App-clock timestamp of the first tick (anchors the deterministic demo clock).
+    pub clock_started_ms: Option<i64>,
 }
 
 /// Which export entry a background request id belongs to.
@@ -1403,6 +1420,10 @@ impl AppData {
             venue_catalog,
             symbol_catalog,
             feed_transitions: Vec::new(),
+            chart_form: crate::chart_settings::ChartSettingsForm::new(),
+            source_clock: crate::source_clock::SourceClockState::default(),
+            demo_now_ms: end_time_ms,
+            clock_started_ms: None,
         }
     }
 

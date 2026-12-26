@@ -107,6 +107,12 @@ pub trait GfxBackend {
 `clear`, `push`, `rect`, `fill_rect`, `rounded_rect`, `line`, `polyline`, `polygon`, `text`,
 `text_with`, `push_clip`, `pop_clip` in addition to `len`/`is_empty`.
 
+Chart appearance effects added in issue #58 use only these existing primitives: the gradient
+plot background is emitted as 32 tiling horizontal `Rect` fills (interpolated top-to-bottom),
+the watermark and candle-close countdown are `Text` items, split candle colours change the
+`fill`/`border` of existing `Rect` items and hidden scales simply shrink/omit rects and lines.
+No new `DisplayItem` variant, shader or renderer capability is required.
+
 | Item | Rendering semantics |
 |---|---|
 | `Rect { rect, radius, fill, border }` | `radius` is clamped to half the smaller side; values `<= 0` or non-finite give sharp corners. Fill is drawn first, then `border` as an inset border inside `rect` bounds (border width clamped to half the smaller side; a thick border fills the whole shape). Invalid rectangles are skipped. |

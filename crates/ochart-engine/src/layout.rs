@@ -292,9 +292,19 @@ fn sub_plot_scale(pane: &PaneModel, study_id: &str, plot_width: f32) -> PriceSca
 /// Computes the layout of `chart` for its current area, panes and theme metrics.
 pub fn compute_layout(chart: &Chart) -> ChartLayout {
     let area = sanitize_area(chart.area);
-    let axis_width = sanitize_metric(chart.theme.axis_width, 68.0).min(area.w * 0.4);
+    // Hidden scales reserve no space: the plot expands into the axis column/strip while every
+    // transform, drawing and hit-test keeps using the same layout rects.
+    let axis_width = if chart.theme.show_price_axis {
+        sanitize_metric(chart.theme.axis_width, 68.0).min(area.w * 0.4)
+    } else {
+        0.0
+    };
     let plot_width = (area.w - axis_width).max(0.0);
-    let time_height = sanitize_metric(chart.theme.time_axis_height, 24.0).min(area.h);
+    let time_height = if chart.theme.show_time_axis {
+        sanitize_metric(chart.theme.time_axis_height, 24.0).min(area.h)
+    } else {
+        0.0
+    };
     let splitter_height = sanitize_metric(chart.theme.pane_gap, 6.0).min(24.0);
     let plot_height_total = (area.h - time_height).max(0.0);
     let time_axis = Rect::new(area.x, area.y + plot_height_total, plot_width, time_height);

@@ -5,6 +5,7 @@
 use ochart_ui::Id;
 
 mod alerts;
+mod chart;
 mod dialogs;
 mod drawings;
 mod export;
@@ -15,6 +16,7 @@ mod studies;
 mod watchlist;
 
 pub use alerts::*;
+pub use chart::*;
 pub use dialogs::*;
 pub use drawings::*;
 pub use export::*;

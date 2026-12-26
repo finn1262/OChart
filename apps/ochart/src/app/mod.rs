@@ -66,13 +66,15 @@ mod input;
 
 mod alerts;
 mod chart_build;
+mod chart_ui;
 mod document;
 mod pane_data;
 mod replay;
 mod workers;
 
 use chart_build::build_chart;
-pub(crate) use chart_build::chart_theme;
+pub(crate) use chart_build::{chart_theme, chart_watermark, resolved_chart_theme};
+pub(crate) use chart_ui::ChartToggle;
 use document::{apply_loaded_prefs, build_recovery_notice, hydrate_document};
 
 /// Autosave debounce after the last change, in milliseconds.
@@ -146,6 +148,7 @@ pub struct App {
     /// Latest non-Connecting socket state received before the history refresh completed.
     pub(crate) live_pending_state: [Option<(u64, PaneFeedState)>; MAX_PANES],
     pub(crate) symbol_catalog: crate::symbol_catalog::SymbolCatalogManager,
+    pub(crate) source_clock: crate::source_clock::SourceClockManager,
     pub(crate) notifier: Box<dyn AlertNotifier>,
     pub(crate) adapter_provider: Arc<dyn AdapterProvider>,
     pub(crate) live_options: LiveFeedOptions,
@@ -209,6 +212,10 @@ impl App {
             Arc::clone(&adapter_provider),
             Arc::clone(&hook),
             options.dirs.workspace_dir.clone(),
+        );
+        let source_clock = crate::source_clock::SourceClockManager::new(
+            Arc::clone(&adapter_provider),
+            Arc::clone(&hook),
         );
         let export_mgr = crate::export::ExportManager::spawn(hook).map_err(AppError::new)?;
         let mut data = AppData::new(
@@ -278,6 +285,7 @@ impl App {
             live_early_updates: std::array::from_fn(|_| Vec::new()),
             live_pending_state: [const { None }; MAX_PANES],
             symbol_catalog: symbol_catalog_mgr,
+            source_clock,
             notifier,
             adapter_provider,
             live_options: options.live_feed,
@@ -598,6 +606,13 @@ impl App {
     /// Pumps worker results and schedules autosave. Called at the start of every frame.
     pub fn tick(&mut self, now_ms: i64) {
         self.data.now_ms = now_ms;
+        // Deterministic demo clock: anchored at the configured data end time plus elapsed app
+        // time, so demo panes tick their candle-close countdown without wall-clock reads.
+        let started = *self.data.clock_started_ms.get_or_insert(now_ms);
+        self.data.demo_now_ms = self
+            .data
+            .end_time_ms
+            .saturating_add(now_ms.saturating_sub(started).max(0));
         self.live_feed.set_clock_ms(now_ms);
         self.pump_workers();
         self.maybe_autosave(now_ms);
@@ -772,6 +787,18 @@ impl App {
             self.ui
                 .set_text(ids::replay_start_input(), &self.data.replay_ui.start_input);
         }
+        if self.data.dialog == Some(Dialog::ChartSettings) {
+            for field in crate::chart_settings::ChartColorField::ALL {
+                self.ui.set_text(
+                    ids::chart_color_input(field.key()),
+                    self.data.chart_form.draft(field),
+                );
+            }
+            self.ui.set_text(
+                ids::chart_settings_watermark_text(),
+                self.data.chart_form.watermark_draft(),
+            );
+        }
         if self.replay.is_active() {
             self.ui
                 .set_text(ids::replay_jump_input(), &self.data.replay_ui.jump_input);
@@ -805,6 +832,7 @@ impl App {
         self.live_feed.shutdown_and_join();
         self.history_cache.flush_and_join();
         self.symbol_catalog.shutdown_and_join();
+        self.source_clock.shutdown_and_join();
         self.alerts.shutdown_and_join();
         self.persist.shutdown_and_join();
         self.study_mgr.shutdown_and_join();
@@ -880,6 +908,9 @@ impl App {
     /// Opens a modal dialog.
     pub fn open_dialog(&mut self, dialog: Dialog) {
         self.data.context_menu = None;
+        if dialog == Dialog::ChartSettings {
+            self.data.chart_form.sync_from(&self.data.settings.chart);
+        }
         self.data.dialog = Some(dialog);
     }
 

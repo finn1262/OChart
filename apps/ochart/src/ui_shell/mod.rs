@@ -1,6 +1,8 @@
-//! Immediate-mode shell renderer: top bar, watchlist, chart pane grid, right tool rail, notice
-//! banner, status strip and toasts. Built entirely from `ochart-ui` widgets plus small custom
-//! vector icons.
+//! Immediate-mode shell renderer: top bar, left drawing toolbar, chart pane grid, right
+//! watchlist, notice banner, status strip and toasts. Built entirely from `ochart-ui` widgets
+//! plus small custom vector icons. Layout: top toolbar across the top, drawing toolbar on the
+//! far left, chart column in the centre (right price scale, bottom time scale) and the watchlist
+//! on the right when shown.
 
 use ochart_alerts::AlertEngine;
 use ochart_core::Timeframe;
@@ -208,37 +210,29 @@ fn body(ui: &mut UiFrame<'_>, data: &AppData, replay: &ReplayController) {
     let rail_w = theme.sizes.rail_width;
     let watch_w = theme.sizes.watchlist_width;
     let handle = theme.sizes.splitter;
-    if data.show_watchlist {
-        let rest_w = (logical_w - watch_w - handle).max(200.0);
-        ui.split_h(
-            id("body.split"),
-            watch_w,
-            160.0,
-            420.0,
-            |ui| watchlist_panel(ui, data),
-            |ui| chart_rail_split(ui, data, replay, rest_w, logical_h, handle, rail_w),
-        );
-    } else {
-        chart_rail_split(ui, data, replay, logical_w, logical_h, handle, rail_w);
-    }
-}
-
-fn chart_rail_split(
-    ui: &mut UiFrame<'_>,
-    data: &AppData,
-    replay: &ReplayController,
-    avail_w: f32,
-    logical_h: f32,
-    handle: f32,
-    rail_w: f32,
-) {
-    let chart_w = (avail_w - handle - rail_w).max(220.0);
+    // TradingView-style shell: drawing toolbar on the far left, chart column in the centre,
+    // watchlist panel on the right when shown.
     ui.split_h(
-        id("chart.rail.split"),
-        chart_w,
-        220.0,
-        chart_w,
-        |ui| chart_column(ui, data, replay, chart_w, logical_h, handle),
+        id("body.split"),
+        rail_w,
+        rail_w,
+        rail_w,
         |ui| rail(ui, data),
+        |ui| {
+            let rest_w = (logical_w - rail_w - handle).max(220.0);
+            if data.show_watchlist {
+                let chart_w = (rest_w - handle - watch_w).max(220.0);
+                ui.split_h(
+                    id("chart.watch.split"),
+                    chart_w,
+                    220.0,
+                    chart_w,
+                    |ui| chart_column(ui, data, replay, chart_w, logical_h, handle),
+                    |ui| watchlist_panel(ui, data),
+                );
+            } else {
+                chart_column(ui, data, replay, rest_w, logical_h, handle);
+            }
+        },
     );
 }

@@ -890,6 +890,144 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
+/// HTTP/1.1 server whose response is produced by a per-request handler.
+///
+/// The handler receives the request path (for example `/api/v3/time`) and returns
+/// `(status_code, extra_headers, body)`. Used for venue server-time endpoints whose value must
+/// be computed when the request arrives (mock clock offset and failure tests).
+pub struct DynamicHttpServer {
+    pub base_url: String,
+    pub requests: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+    addr: SocketAddr,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl DynamicHttpServer {
+    pub fn start(
+        handler: impl Fn(&str) -> (u16, Vec<(String, String)>, String) + Send + Sync + 'static,
+    ) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind dynamic mock");
+        let addr = listener.local_addr().expect("addr");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let stop = Arc::new(AtomicBool::new(false));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let stop_flag = Arc::clone(&stop);
+        let recorded = Arc::clone(&requests);
+        let handler = Arc::new(handler);
+        let handle = thread::Builder::new()
+            .name(String::from("mock-dynamic-http"))
+            .spawn(move || {
+                while !stop_flag.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(1500)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_millis(1500)));
+                            let mut raw: Vec<u8> = Vec::new();
+                            let mut scratch = [0u8; 4096];
+                            let mut header_end: Option<usize> = None;
+                            let mut content_length = 0usize;
+                            loop {
+                                if let Some(end) = header_end
+                                    && raw.len() >= end + content_length
+                                {
+                                    break;
+                                }
+                                if raw.len() > 128 * 1024 {
+                                    break;
+                                }
+                                match stream.read(&mut scratch) {
+                                    Ok(0) => break,
+                                    Ok(read) => {
+                                        raw.extend_from_slice(&scratch[..read]);
+                                        if header_end.is_none()
+                                            && let Some(pos) = find_subslice(&raw, b"\r\n\r\n")
+                                        {
+                                            header_end = Some(pos + 4);
+                                            let headers = String::from_utf8_lossy(&raw[..pos]).to_ascii_lowercase();
+                                            for line in headers.lines() {
+                                                if let Some(value) = line.strip_prefix("content-length:") {
+                                                    content_length =
+                                                        value.trim().parse::<usize>().unwrap_or(0);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(error)
+                                        if matches!(
+                                            error.kind(),
+                                            std::io::ErrorKind::Interrupted
+                                                | std::io::ErrorKind::WouldBlock
+                                                | std::io::ErrorKind::TimedOut
+                                        ) =>
+                                    {
+                                        if header_end.is_some() {
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            let text = String::from_utf8_lossy(&raw);
+                            let first_line = text.lines().next().unwrap_or("");
+                            let path = first_line
+                                .split_whitespace()
+                                .nth(1)
+                                .unwrap_or("/")
+                                .to_owned();
+                            recorded.lock().expect("requests").push(path.clone());
+                            let (status, headers, body) = handler(&path);
+                            let reason = if (200..300).contains(&status) { "OK" } else { "ERR" };
+                            let mut response = format!(
+                                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                                body.len()
+                            );
+                            for (name, value) in headers {
+                                response.push_str(&format!("{name}: {value}\r\n"));
+                            }
+                            response.push_str("\r\n");
+                            response.push_str(&body);
+                            let _ = stream.write_all(response.as_bytes());
+                            let _ = stream.flush();
+                            let _ = stream.shutdown(std::net::Shutdown::Both);
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(3));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+            .expect("spawn dynamic mock");
+        Self {
+            base_url: format!("http://{addr}"),
+            requests,
+            stop,
+            addr,
+            handle: Some(handle),
+        }
+    }
+
+    pub fn paths(&self) -> Vec<String> {
+        self.requests.lock().expect("requests").clone()
+    }
+
+    pub fn count(&self) -> usize {
+        self.requests.lock().expect("requests").len()
+    }
+}
+
+impl Drop for DynamicHttpServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Recording alert notifier for tests (never touches the OS notification APIs).
 #[derive(Clone, Default)]
 pub struct RecordingNotifier {

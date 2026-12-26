@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
-use ochart_engine::{Chart, ThemeKind as ChartThemeKind};
+use ochart_engine::Chart;
 use ochart_indicators::BuiltinCatalog;
 use ochart_platform::{ImageCodec, ImageData};
 use ochart_platform_windows::WicCodec;
@@ -18,7 +18,7 @@ use ochart_text::BitmapTextRasterizer;
 use ochart_ui::text_bridge::{BorrowedTextRasterizer, RenderTextBridge};
 
 use crate::probe::{WorkHook, WorkKind};
-use crate::state::PaneRuntime;
+use crate::state::{AppSettings, PaneRuntime};
 
 /// Selected mode of the workspace import confirmation modal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,9 +166,7 @@ pub fn build_pane_png_display(
     chart: &Chart,
     pane_rect: Rect,
     dpi: f32,
-    theme_kind: ChartThemeKind,
-    timezone: &str,
-    magnet: bool,
+    settings: &AppSettings,
     scale: u32,
     include_drawings: bool,
 ) -> Result<(u32, u32, Color, DisplayList), String> {
@@ -193,13 +191,16 @@ pub fn build_pane_png_display(
     }
     let mut export = chart.clone();
     export.set_area(Rect::new(0.0, 0.0, width as f32, height as f32));
-    export.set_theme(crate::app::chart_theme(theme_kind, dpi * factor, true));
+    let export_dpi = dpi * factor;
+    let base_theme = crate::app::chart_theme(settings.theme.chart_kind(), export_dpi, true);
+    export.set_theme(crate::app::resolved_chart_theme(settings, export_dpi, true));
+    export.watermark = crate::app::chart_watermark(&settings.chart, &base_theme);
     for pane in &mut export.panes {
         pane.time_scale.bar_width *= factor;
         pane.time_scale.right_offset *= factor;
     }
-    let _ = export.set_timezone(timezone);
-    export.magnet = magnet;
+    let _ = export.set_timezone(&settings.timezone);
+    export.magnet = settings.magnet;
     export.pointer_leave();
     export.cancel_pending();
     export.cancel_interaction();

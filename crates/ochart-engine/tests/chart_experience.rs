@@ -1,0 +1,713 @@
+//! Engine tests for the TradingView-style chart experience additions: split candle colors,
+//! gradient plot background, watermark, grid/crosshair/price-line/scale toggles, axis label
+//! override, hidden-scale layout and the candle-close countdown label.
+
+mod common;
+
+use common::*;
+use ochart_engine::{Chart, ChartTheme, InputModifiers, PriceScale, Watermark, format_countdown};
+use ochart_render::{Color, DisplayItem, Rect, TextAlign};
+
+const WIDTH: u32 = 600;
+const HEIGHT: u32 = 380;
+const AREA: Rect = Rect::new(0.0, 0.0, WIDTH as f32, HEIGHT as f32);
+
+fn golden(name: &str, chart: &Chart) {
+    let (items, image) = render_chart(chart, WIDTH, HEIGHT);
+    assert!(items > 10, "{name}: too few display items ({items})");
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("goldens");
+    let path = directory.join(name);
+    let update = std::env::var("UPDATE_GOLDENS").is_ok_and(|value| value == "1");
+    if update {
+        std::fs::create_dir_all(&directory).expect("goldens dir");
+        std::fs::write(&path, image.encode_png()).expect("write golden");
+    }
+    let bytes = std::fs::read(&path).unwrap_or_else(|error| {
+        panic!(
+            "missing golden {}: {error}; regenerate with UPDATE_GOLDENS=1",
+            path.display()
+        )
+    });
+    let (width, height, expected) = decode_stored_png(&bytes);
+    assert_eq!((width, height), (WIDTH, HEIGHT), "{name}: dimensions");
+    assert_eq!(expected, image.pixels, "{name}: pixel mismatch");
+}
+
+struct OwnedText {
+    index: usize,
+    x: f32,
+    y: f32,
+    max_width: Option<f32>,
+    text: String,
+    size_px: f32,
+    color: Color,
+    align: TextAlign,
+}
+
+fn owned_texts(chart: &Chart) -> Vec<OwnedText> {
+    chart
+        .build_display_list()
+        .items
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, item)| match item {
+            DisplayItem::Text {
+                x,
+                y,
+                max_width,
+                text,
+                style,
+                color,
+                align,
+                ..
+            } => Some(OwnedText {
+                index,
+                x,
+                y,
+                max_width,
+                text,
+                size_px: style.size_px,
+                color,
+                align,
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Small rounded fill-only rectangles: the last-price and crosshair axis tags.
+fn rounded_tag_rects(chart: &Chart) -> Vec<(usize, Rect, Option<Color>)> {
+    chart
+        .build_display_list()
+        .items
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, item)| match item {
+            DisplayItem::Rect {
+                rect,
+                radius,
+                fill,
+                border,
+            } if radius > 0.0 && border.is_none() => Some((index, rect, fill)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn countdown_sits_beneath_last_price_tag_and_avoids_tick_labels() {
+    let mut chart = golden_candle_chart(ChartTheme::dark(), 6.0, false);
+    chart.countdown = Some(75_000);
+    let layout = chart.layout();
+    let axis = layout.plots[0].price_axis;
+    let plot = layout.plots[0].main_plot;
+    let items = chart.build_display_list().items;
+
+    let tags = rounded_tag_rects(&chart);
+    assert_eq!(tags.len(), 1, "one last-price tag");
+    let (tag_index, tag_rect, tag_fill) = tags[0];
+    assert!(tag_fill.is_some());
+
+    let label_width = axis.w - 8.0;
+    let countdown = owned_texts(&chart)
+        .into_iter()
+        .find(|item| item.text == "01:15")
+        .expect("countdown label 01:15 rendered");
+    assert!(countdown.index > tag_index, "countdown draws after the tag");
+    assert_eq!(countdown.max_width, Some(label_width));
+    assert!((countdown.x - (axis.x + 2.0)).abs() < 0.01);
+    assert!(
+        countdown.y > tag_rect.bottom(),
+        "countdown below the tag when there is room"
+    );
+    assert!(countdown.y + countdown.size_px * 1.2 <= plot.bottom() + 0.01);
+    assert_eq!(countdown.color, chart.theme.axis_text);
+
+    // No axis-coloured tick label overlaps the countdown's vertical glyph band.
+    let countdown_top = countdown.y;
+    let countdown_bottom = countdown.y + countdown.size_px * 1.2;
+    let mut checked = 0usize;
+    for item in owned_texts(&chart) {
+        if item.index == countdown.index || item.index == tag_index || item.text.is_empty() {
+            continue;
+        }
+        if item.color != chart.theme.axis_text {
+            continue;
+        }
+        checked += 1;
+        let top = item.y;
+        let bottom = top + item.size_px * 1.2;
+        let overlaps = top < countdown_bottom - 0.01 && bottom > countdown_top + 0.01;
+        assert!(
+            !overlaps,
+            "tick label {:?} at y={top} overlaps countdown y={countdown_top}",
+            item.text
+        );
+    }
+    assert!(checked > 0, "tick labels were present to check");
+    let _ = items;
+}
+
+#[test]
+fn countdown_flips_above_tag_near_bottom_and_never_leaves_the_plot() {
+    let mut chart = golden_candle_chart(ChartTheme::dark(), 6.0, false);
+    let last_close = chart.panes[0].series.last_sample().expect("last bar").close;
+    // Manual scale pinning the last close 4% above the plot bottom.
+    let mut scale = PriceScale::manual(last_close - 1.0, last_close + 24.0).expect("scale");
+    scale.padding = 0.0;
+    chart.panes[0].price_scale = scale;
+    chart.countdown = Some(4_200_000); // 01:10:00
+    let layout = chart.layout();
+    let plot = layout.plots[0].main_plot;
+    let tags = rounded_tag_rects(&chart);
+    let (_, tag_rect, _) = tags[0];
+    assert!(tag_rect.bottom() > plot.bottom() - 20.0, "tag near bottom");
+    let cd = owned_texts(&chart)
+        .into_iter()
+        .find(|item| item.text == "01:10:00")
+        .expect("countdown rendered");
+    assert!(
+        cd.y + cd.size_px * 1.2 <= tag_rect.y,
+        "countdown flipped above the tag"
+    );
+    assert!(cd.y >= plot.y - 0.01, "countdown stays inside the plot");
+
+    // Top edge: last close pinned near the plot top keeps the countdown below the tag.
+    let mut scale = PriceScale::manual(last_close - 24.0, last_close + 1.0).expect("scale");
+    scale.padding = 0.0;
+    chart.panes[0].price_scale = scale;
+    chart.refresh_scales();
+    let tags = rounded_tag_rects(&chart);
+    let (_, tag_rect, _) = tags[0];
+    assert!(tag_rect.y < plot.y + 20.0, "tag near top");
+    let cd = owned_texts(&chart)
+        .into_iter()
+        .find(|item| item.text == "01:10:00")
+        .expect("countdown rendered");
+    assert!(cd.y > tag_rect.bottom(), "countdown below tag near the top");
+    assert!(cd.y + cd.size_px * 1.2 <= plot.bottom() + 0.01);
+}
+
+#[test]
+fn countdown_follows_price_line_and_axis_visibility_and_short_panes() {
+    let mut chart = golden_candle_chart(ChartTheme::dark(), 6.0, false);
+    chart.countdown = Some(59_000);
+    let axis = chart.layout().plots[0].price_axis;
+    let has_countdown = |chart: &Chart| {
+        owned_texts(chart)
+            .into_iter()
+            .any(|item| item.text == "00:59")
+    };
+    assert!(has_countdown(&chart));
+    let label_width = axis.w - 8.0;
+    assert!(
+        owned_texts(&chart)
+            .into_iter()
+            .any(|item| { item.text == "00:59" && item.max_width == Some(label_width) })
+    );
+
+    // Price line hidden: tag, label and countdown disappear together.
+    chart.theme.show_price_line = false;
+    assert!(!has_countdown(&chart));
+    let items = chart.build_display_list().items;
+    let last_close = chart.panes[0].series.last_sample().expect("bar").close;
+    let decimals = ochart_core::format::decimals_for_range(
+        chart.panes[0].price_scale.sanitized().0,
+        chart.panes[0].price_scale.sanitized().1,
+    );
+    let label = ochart_core::format::format_price(last_close, decimals);
+    assert!(
+        !items
+            .iter()
+            .any(|item| matches!(item, DisplayItem::Text { text, .. } if *text == label)),
+        "last-price tag label hidden"
+    );
+    assert!(rounded_tag_rects(&chart).is_empty(), "no tag rect");
+    let plot = chart.layout().plots[0].main_plot;
+    assert!(
+        !items.iter().any(|item| matches!(
+            item,
+            DisplayItem::Line { from, to, color, .. }
+                if *color == chart.theme.bullish
+                    && (from.y - to.y).abs() < 0.001
+                    && (from.x - plot.x).abs() < 0.5
+        )),
+        "no dashed last-price line"
+    );
+
+    // Price axis hidden: no axis column, countdown never rendered even with the tag enabled.
+    let mut chart = golden_candle_chart(ChartTheme::dark(), 6.0, false);
+    chart.countdown = Some(59_000);
+    chart.theme.show_price_axis = false;
+    let layout = chart.layout();
+    assert_eq!(layout.plots[0].price_axis.w, 0.0);
+    assert_eq!(layout.plots[0].main_plot.w, AREA.w);
+    assert!(!has_countdown(&chart));
+
+    // Plot too short for tag + countdown: label omitted.
+    let mut chart = golden_candle_chart(ChartTheme::dark(), 6.0, false);
+    chart.set_area(Rect::new(0.0, 0.0, 300.0, 26.0));
+    chart.countdown = Some(59_000);
+    let layout = chart.layout();
+    assert!(layout.plots[0].main_plot.h < 25.0);
+    assert!(!has_countdown(&chart));
+}
+
+#[test]
+fn countdown_text_formats_every_timeframe_duration() {
+    for tf in ochart_core::Timeframe::ALL {
+        let full = format_countdown(tf.duration_ms());
+        assert!(!full.is_empty());
+        assert!(full.chars().count() <= 10);
+    }
+    assert_eq!(format_countdown(60_000), "01:00");
+    assert_eq!(format_countdown(300_000), "05:00");
+    assert_eq!(format_countdown(3_600_000), "01:00:00");
+    assert_eq!(format_countdown(14_400_000), "04:00:00");
+    assert_eq!(format_countdown(86_400_000), "1d 00:00");
+    assert_eq!(format_countdown(604_800_000), "7d 00:00");
+}
+
+#[test]
+fn split_candle_body_border_and_wick_colors_are_independent() {
+    let mut theme = ChartTheme::dark();
+    let body_up = Color::rgb(0x1B, 0x3A, 0x6B);
+    let body_down = Color::rgb(0x5A, 0x1F, 0x2A);
+    let border_up = Color::rgb(0x7C, 0xC4, 0xFF);
+    let border_down = Color::rgb(0xFF, 0x8A, 0x9B);
+    let wick_up = Color::rgb(0x9A, 0xD8, 0xFF);
+    let wick_down = Color::rgb(0xFF, 0xB3, 0xBF);
+    theme.candle_body_up = body_up;
+    theme.candle_body_down = body_down;
+    theme.candle_border_up = border_up;
+    theme.candle_border_down = border_down;
+    theme.wick_up = wick_up;
+    theme.wick_down = wick_down;
+    let chart = golden_candle_chart(theme, 6.0, false);
+    let items = chart.build_display_list().items;
+    let has_body = |fill: Color, border: Color| {
+        items.iter().any(|item| {
+            matches!(
+                item,
+                DisplayItem::Rect {
+                    fill: Some(f),
+                    border: Some(b),
+                    ..
+                } if *f == fill && b.color == border
+            )
+        })
+    };
+    assert!(
+        has_body(body_up, border_up),
+        "bullish body uses its fill and border"
+    );
+    assert!(
+        has_body(body_down, border_down),
+        "bearish body uses its fill and border"
+    );
+    let has_line = |color: Color| {
+        items
+            .iter()
+            .any(|item| matches!(item, DisplayItem::Line { color: c, .. } if *c == color))
+    };
+    assert!(has_line(wick_up), "bullish wicks use wick_up");
+    assert!(has_line(wick_down), "bearish wicks use wick_down");
+
+    // Default theme keeps bullish bodies hollow (background fill) and bearish bodies filled.
+    let default = golden_candle_chart(ChartTheme::dark(), 6.0, false);
+    let default_theme = default.theme.clone();
+    let items = default.build_display_list().items;
+    assert!(items.iter().any(|item| matches!(
+        item,
+        DisplayItem::Rect { fill: Some(f), border: Some(b), .. }
+            if *f == default_theme.pane_background && b.color == default_theme.candle_border_up
+    )));
+    assert!(items.iter().any(|item| matches!(
+        item,
+        DisplayItem::Rect { fill: Some(f), border: Some(b), .. }
+            if *f == default_theme.candle_body_down && b.color == default_theme.candle_border_down
+    )));
+    // With a gradient background a transparent up-body fill leaves the body unfilled so the
+    // gradient bands show through.
+    let mut theme = ChartTheme::dark();
+    theme.pane_gradient = Some((Color::rgb(0x10, 0x10, 0x20), Color::rgb(0x04, 0x04, 0x08)));
+    let chart = golden_candle_chart(theme, 6.0, false);
+    let items = chart.build_display_list().items;
+    assert!(items.iter().any(|item| matches!(
+        item,
+        DisplayItem::Rect { fill: None, border: Some(b), .. } if b.color == ChartTheme::dark().candle_border_up
+    )));
+}
+
+#[test]
+fn gradient_background_bands_and_watermark_render_behind_grid() {
+    let top = Color::rgb(0x16, 0x22, 0x33);
+    let bottom = Color::rgb(0x08, 0x0C, 0x12);
+    let mut theme = ChartTheme::dark();
+    theme.pane_gradient = Some((top, bottom));
+    let mut chart = golden_candle_chart(theme, 6.0, false);
+    chart.watermark = Some(Watermark::new(
+        "  OChart\n Demo  ",
+        Color::rgba(0x80, 0x90, 0xA0, 0x38),
+    ));
+    let layout = chart.layout();
+    let plot = layout.plots[0].main_plot;
+    let items = chart.build_display_list().items;
+
+    // 32 horizontal bands interpolating top -> bottom exactly tile the plot.
+    let band_items: Vec<(usize, Rect, Color)> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| match item {
+            DisplayItem::Rect {
+                rect,
+                radius,
+                fill: Some(fill),
+                border: None,
+            } if *radius == 0.0
+                && (rect.x - plot.x).abs() < 0.01
+                && (rect.w - plot.w).abs() < 0.01
+                && rect.y >= plot.y - 0.01
+                && rect.bottom() <= plot.bottom() + 0.01
+                && rect.h < plot.h =>
+            {
+                Some((index, *rect, *fill))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(band_items.len(), 32, "gradient band count");
+    let band_h = plot.h / 32.0;
+    let mut cursor = plot.y;
+    for (band, &(_, rect, color)) in band_items.iter().enumerate() {
+        let t = band as f32 / 31.0;
+        assert!((rect.y - cursor).abs() < 0.02, "band {band} contiguous");
+        let expected_h = if band == 31 {
+            plot.bottom() - rect.y
+        } else {
+            band_h
+        };
+        assert!((rect.h - expected_h).abs() < 0.02);
+        assert_eq!(color, top.lerp(bottom, t), "band {band} color");
+        cursor = rect.bottom();
+    }
+    assert!((cursor - plot.bottom()).abs() < 0.02);
+    assert_eq!(band_items[0].2, top);
+    assert_eq!(band_items[31].2, bottom);
+
+    // Watermark: sanitized, centered, translucent, drawn after bands and before grid/series.
+    let watermark = owned_texts(&chart)
+        .into_iter()
+        .find(|item| item.text == "OChart Demo")
+        .expect("watermark text");
+    assert_eq!(watermark.align, TextAlign::Center);
+    assert_eq!(watermark.max_width, Some(plot.w));
+    assert!((watermark.x - plot.x).abs() < 0.01);
+    assert!(
+        watermark.size_px >= 24.0,
+        "watermark is large ({})",
+        watermark.size_px
+    );
+    assert_eq!(watermark.color, Color::rgba(0x80, 0x90, 0xA0, 0x38));
+    assert!(
+        watermark.index > band_items.last().expect("bands").0,
+        "watermark above bands"
+    );
+    let first_grid_line = items
+        .iter()
+        .position(|item| matches!(item, DisplayItem::Line { .. }))
+        .expect("grid lines");
+    assert!(
+        watermark.index < first_grid_line,
+        "watermark behind grid and candles"
+    );
+    let first_candle = items
+        .iter()
+        .position(|item| {
+            matches!(
+                item,
+                DisplayItem::Rect {
+                    border: Some(_),
+                    ..
+                }
+            )
+        })
+        .expect("candles");
+    assert!(watermark.index < first_candle);
+    // Vertically centered in the plot (text block height ~ size * 1.25).
+    let expected_y = plot.y + (plot.h - watermark.size_px * 1.25) * 0.5;
+    assert!((watermark.y - expected_y).abs() < 0.5);
+
+    // Empty / control-only watermark text renders nothing.
+    let mut chart = golden_candle_chart(ChartTheme::dark(), 6.0, false);
+    chart.watermark = Some(Watermark::new(" \n\t\u{0007} ", Color::WHITE));
+    assert!(
+        !chart
+            .build_display_list()
+            .items
+            .iter()
+            .any(|item| matches!(item, DisplayItem::Text { style, .. } if style.size_px > 20.0))
+    );
+}
+
+#[test]
+fn grid_crosshair_price_line_and_axis_color_switches() {
+    let base = golden_candle_chart(ChartTheme::dark(), 6.0, false);
+    let base_items = base.build_display_list().items;
+    let grid_lines = |items: &[DisplayItem], major: Color, minor: Color| {
+        items
+            .iter()
+            .filter(|item| {
+                matches!(item, DisplayItem::Line { color, .. } if *color == major || *color == minor)
+            })
+            .count()
+    };
+    let default_grid = grid_lines(&base_items, base.theme.grid_major, base.theme.grid_minor);
+    assert!(default_grid > 2, "default grid lines present");
+
+    // Grid hidden: no palette grid lines remain.
+    let mut hidden = golden_candle_chart(ChartTheme::dark(), 6.0, false);
+    hidden.theme.show_grid = false;
+    let hidden_items = hidden.build_display_list().items;
+    assert_eq!(
+        grid_lines(
+            &hidden_items,
+            hidden.theme.grid_major,
+            hidden.theme.grid_minor
+        ),
+        0
+    );
+
+    // Single grid color override paints both horizontal and vertical grid lines.
+    let grid_color = Color::rgb(0x33, 0x44, 0x55);
+    let mut custom = golden_candle_chart(ChartTheme::dark(), 6.0, false);
+    custom.theme.grid_color = Some(grid_color);
+    let custom_items = custom.build_display_list().items;
+    let override_lines = custom_items
+        .iter()
+        .filter(|item| matches!(item, DisplayItem::Line { color, .. } if *color == grid_color))
+        .count();
+    assert!(override_lines > 2, "override grid lines drawn");
+    assert_eq!(
+        grid_lines(
+            &custom_items,
+            custom.theme.grid_major,
+            custom.theme.grid_minor
+        ),
+        0
+    );
+
+    // Axis text override recolors tick labels but not price tags or drawings.
+    let axis_color = Color::rgb(0xF2, 0xD0, 0x6B);
+    let mut tinted = golden_candle_chart(ChartTheme::dark(), 6.0, false);
+    tinted.theme.axis_text_color = Some(axis_color);
+    let tick_labels: Vec<_> = owned_texts(&tinted)
+        .into_iter()
+        .filter(|item| item.x >= AREA.w - 68.0 && item.max_width == Some(68.0 - 8.0))
+        .collect();
+    assert!(!tick_labels.is_empty());
+    let tinted_count = tick_labels
+        .iter()
+        .filter(|item| item.color == axis_color)
+        .count();
+    assert!(tinted_count > 0, "tick labels use the override color");
+    let tag_labels = tick_labels
+        .iter()
+        .filter(|item| item.color != axis_color)
+        .count();
+    assert!(
+        tag_labels <= 1,
+        "only the last-price tag label keeps its color"
+    );
+    assert_eq!(tinted.theme.axis_text_color(), axis_color);
+
+    // Crosshair: hovering paints dashed crosshair lines and tags; disabling removes them
+    // completely, matching an unhovered chart item-for-item.
+    let mut hovered = golden_candle_chart(ChartTheme::dark(), 6.0, false);
+    let tf = hovered.transform(0).expect("transform");
+    let bar = hovered.panes[0].series.sample_at(40).expect("bar");
+    hovered.pointer_move(
+        ochart_render::Point::new(tf.index_to_x(40.0) + 0.5, tf.price_to_y(bar.close) + 1.0),
+        InputModifiers::NONE,
+    );
+    assert!(hovered.crosshair_info().is_some());
+    let hovered_items = hovered.build_display_list().items;
+    assert!(hovered_items.iter().any(
+        |item| matches!(item, DisplayItem::Line { color, .. } if *color == hovered.theme.crosshair)
+    ));
+    let mut crosshair_off = hovered.clone();
+    crosshair_off.theme.show_crosshair = false;
+    let off_items = crosshair_off.build_display_list().items;
+    assert!(!off_items.iter().any(
+        |item| matches!(item, DisplayItem::Line { color, .. } if *color == crosshair_off.theme.crosshair)
+    ));
+    let mut plain = golden_candle_chart(ChartTheme::dark(), 6.0, false);
+    plain.countdown = crosshair_off.countdown;
+    plain.watermark = crosshair_off.watermark.clone();
+    assert_eq!(off_items, plain.build_display_list().items);
+
+    // Price line color override paints line and tag fill with the chosen color and picks a
+    // readable label.
+    let line_color = Color::rgb(0xFF, 0xC8, 0x57);
+    let mut priced = golden_candle_chart(ChartTheme::dark(), 6.0, false);
+    priced.theme.price_line_color = Some(line_color);
+    let tags = rounded_tag_rects(&priced);
+    assert_eq!(tags.len(), 1);
+    assert_eq!(tags[0].2, Some(line_color));
+    let items = priced.build_display_list().items;
+    let dashed = items
+        .iter()
+        .filter(|item| matches!(item, DisplayItem::Line { color, .. } if *color == line_color))
+        .count();
+    assert!(dashed >= 2, "dashed line segments use the override");
+    let tag_rect = tags[0].1;
+    let label = owned_texts(&priced)
+        .into_iter()
+        .find(|item| {
+            item.x == tag_rect.x + 2.0 && item.y >= tag_rect.y && item.y < tag_rect.bottom()
+        })
+        .expect("tag label");
+    assert_eq!(
+        label.color,
+        Color::rgb(0x0D, 0x11, 0x17),
+        "light fill uses dark text"
+    );
+    let dark_fill = Color::rgb(0x10, 0x20, 0x30);
+    let mut priced = golden_candle_chart(ChartTheme::dark(), 6.0, false);
+    priced.theme.price_line_color = Some(dark_fill);
+    let tags = rounded_tag_rects(&priced);
+    let tag_rect = tags[0].1;
+    let label = owned_texts(&priced)
+        .into_iter()
+        .find(|item| {
+            item.x == tag_rect.x + 2.0 && item.y >= tag_rect.y && item.y < tag_rect.bottom()
+        })
+        .expect("tag label");
+    assert_eq!(label.color, Color::WHITE, "dark fill uses white text");
+}
+
+#[test]
+fn hidden_scales_expand_the_plot_and_keep_transforms_working() {
+    let mut chart = golden_candle_chart(ChartTheme::dark(), 6.0, false);
+    let full = chart.layout();
+    let plot_full = full.plots[0].main_plot;
+    assert_eq!(full.time_axis.h, 24.0);
+    assert!(full.plots[0].price_axis.w > 0.0);
+    let bar = chart.panes[0].series.sample_at(40).expect("bar");
+    let anchor_time = bar.time;
+    let anchor_price = bar.close;
+
+    chart.theme.show_price_axis = false;
+    chart.theme.show_time_axis = false;
+    let layout = chart.layout();
+    let axis = layout.plots[0].price_axis;
+    let plot = layout.plots[0].main_plot;
+    assert_eq!(axis.w, 0.0);
+    assert_eq!(layout.time_axis.h, 0.0);
+    assert_eq!(plot.w, AREA.w);
+    assert_eq!(plot.h, AREA.h);
+    assert_eq!(layout.plots[0].price_axis.x, AREA.w);
+
+    // Transforms, hit tests and drawings keep working on the expanded plot.
+    let tf = chart.transform(0).expect("transform");
+    assert_eq!(tf.plot, plot);
+    let point = chart
+        .data_to_pixel(0, anchor_time, anchor_price)
+        .expect("data to pixel");
+    assert!(plot.contains(point.x, point.y));
+    assert!(point.x < plot_full.x + plot_full.w);
+    let back = chart.pixel_to_data(0, point).expect("pixel to data");
+    assert!((back.price - anchor_price).abs() < 1e-6);
+    assert_eq!(back.time, anchor_time);
+    // Crosshair/cursor tags never render outside the missing scales.
+    chart.pointer_move(point, InputModifiers::NONE);
+    let items = chart.build_display_list().items;
+    assert!(
+        !items.iter().any(|item| match item {
+            DisplayItem::Text { x, .. } => *x >= AREA.w - 0.5,
+            _ => false,
+        }),
+        "no labels render where the price axis was removed"
+    );
+    assert!(
+        !items
+            .iter()
+            .any(|item| matches!(item, DisplayItem::Text { y, .. } if *y >= AREA.h - 0.5)),
+        "no time labels render below the removed time axis"
+    );
+    // Drawings created in data space still render clipped to the expanded plot.
+    chart
+        .create_drawing(
+            ochart_engine::DrawingTool::Rectangle,
+            vec![
+                ochart_engine::DataAnchor::new(anchor_time, anchor_price + 2.0),
+                ochart_engine::DataAnchor::new(anchor_time + 120_000, anchor_price - 1.0),
+            ],
+        )
+        .expect("drawing");
+    assert_eq!(chart.drawings.len(), 1);
+    assert!(!chart.build_display_list().is_empty());
+
+    // Price axis hidden alone: time axis and horizontal plot bounds stay intact.
+    let mut chart = golden_candle_chart(ChartTheme::dark(), 6.0, false);
+    chart.theme.show_price_axis = false;
+    let layout = chart.layout();
+    assert_eq!(layout.plots[0].main_plot.w, AREA.w);
+    assert_eq!(layout.plots[0].main_plot.h, AREA.h - 24.0);
+    assert_eq!(layout.time_axis.h, 24.0);
+    let mut chart = golden_candle_chart(ChartTheme::dark(), 6.0, false);
+    chart.theme.show_time_axis = false;
+    let layout = chart.layout();
+    assert_eq!(layout.plots[0].main_plot.h, AREA.h);
+    assert_eq!(layout.plots[0].main_plot.w, AREA.w - 68.0);
+}
+
+#[test]
+fn golden_custom_style_watermark_countdown() {
+    let mut theme = ChartTheme::dark();
+    let top = Color::rgb(0x16, 0x22, 0x33);
+    let bottom = Color::rgb(0x08, 0x0C, 0x12);
+    theme.pane_gradient = Some((top, bottom));
+    theme.background = top;
+    theme.candle_body_up = Color::rgb(0x1B, 0x3A, 0x6B);
+    theme.candle_body_down = Color::rgb(0x5A, 0x1F, 0x2A);
+    theme.candle_border_up = Color::rgb(0x7C, 0xC4, 0xFF);
+    theme.candle_border_down = Color::rgb(0xFF, 0x8A, 0x9B);
+    theme.wick_up = Color::rgb(0x9A, 0xD8, 0xFF);
+    theme.wick_down = Color::rgb(0xFF, 0xB3, 0xBF);
+    theme.grid_color = Some(Color::rgb(0x24, 0x33, 0x46));
+    theme.axis_text_color = Some(Color::rgb(0xD0, 0xD8, 0xE2));
+    theme.price_line_color = Some(Color::rgb(0xFF, 0xC8, 0x57));
+    let mut chart = golden_candle_chart(theme, 6.0, true);
+    chart.watermark = Some(Watermark::new(
+        "OCHART DEMO",
+        Color::rgba(0x8F, 0xB8, 0xE8, 0x40),
+    ));
+    chart.countdown = Some(75_000);
+    golden("custom_style_watermark_countdown.png", &chart);
+}
+
+#[test]
+fn golden_minimal_chart_hidden_scales_grid_crosshair_price_line() {
+    let mut theme = ChartTheme::dark();
+    theme.show_price_axis = false;
+    theme.show_time_axis = false;
+    theme.show_grid = false;
+    theme.show_crosshair = false;
+    theme.show_price_line = false;
+    let mut chart = golden_candle_chart(theme, 6.0, true);
+    chart.watermark = Some(Watermark::new(
+        "OCHART",
+        Color::rgba(0x95, 0xA4, 0xB6, 0x30),
+    ));
+    chart.countdown = Some(42_000);
+    let tf = chart.transform(0).expect("transform");
+    let bar = chart.panes[0].series.sample_at(40).expect("bar");
+    chart.pointer_move(
+        ochart_render::Point::new(tf.index_to_x(40.0), tf.price_to_y(bar.close)),
+        InputModifiers::NONE,
+    );
+    golden("minimal_chart_hidden_scales.png", &chart);
+}

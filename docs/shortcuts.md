@@ -36,18 +36,20 @@ Every row below is a `CommandSpec` registered by the app and appears in the pale
 | `Ctrl+Shift+E` | `app.export` | Open the Export and import dialog (PNG, CSV, workspace export/import). |
 | `Ctrl+Shift+A` | `app.alerts` | Open the Alerts dialog on the Rules tab (rule list, enable/edit/delete, re-arm). |
 | `Ctrl+,` | `app.settings` | Open Settings. |
+| - | `app.chart_settings` | Open the Chart settings dialog (also the top-bar **Chart settings** button and the **Chart settings...** button inside Settings); no default shortcut. |
 | `F1` | `app.about` | Open About OChart (version, licences, adapter notices, copy diagnostics). |
 | `Ctrl+S` | `app.save_snapshot` | Enqueue a workspace snapshot on the background persistence worker; the status strip shows `Autosave: Saving...` and **Workspace saved** appears when acknowledged. |
 | `Ctrl+Z` | `app.undo` | Undo the most recent view, drawing or study edit (200 retained steps). |
 | `Ctrl+Y` | `app.redo` | Redo the most recently undone edit. |
 | `Ctrl+Shift+T` | `app.toggle_theme` | Toggle dark / light (from high contrast returns to dark). |
-| `Ctrl+B` | `app.toggle_watchlist` | Show or hide the watchlist column. |
+| `Ctrl+B` | `app.toggle_watchlist` | Show or hide the right-side watchlist column (the chart expands into the freed width). |
 | `Ctrl+=` | `app.zoom_in` | Zoom the active pane's time scale in. |
 | `Ctrl+-` | `app.zoom_out` | Zoom the active pane's time scale out. |
 | `Ctrl+0` | `app.reset_view` | Reset the active pane's default bar width and auto price scale. |
 
 Other global commands without default shortcuts (reachable from the palette and buttons):
 
+- `app.chart_settings` **Open chart settings** (candles, background, grid, crosshair, scales, price line, countdown, timezone, status OHLC, watermark).
 - `app.studies` **Studies panel (active pane)**; `app.diagnostics` **Compute diagnostics...**;
   `studies.toggle_swarm` **Studies: toggle compute swarm**; `studies.compare` **Studies: compare
   swarm vs single**; `app.palette` **Command palette**.
@@ -143,10 +145,10 @@ and its **Run comparison** button.
 | — | `drawing.show_all` | Show every drawing on the active pane again. |
 | - | `drawing.unlock_all` | Unlock every drawing on the active pane. |
 | - | `drawing.delete_all` | Remove all drawings on the active pane (palette **Drawing: remove all on pane**, or the chart context menu); one undoable edit. |
-| — | `tool.select`, `tool.trend_line`, `tool.ray`, `tool.horizontal_line`, `tool.vertical_line`, `tool.rectangle`, `tool.fibonacci`, `tool.text`, `tool.measure` | Select a drawing tool (same as the right tool-rail buttons). |
+| — | `tool.select`, `tool.trend_line`, `tool.ray`, `tool.horizontal_line`, `tool.vertical_line`, `tool.rectangle`, `tool.fibonacci`, `tool.text`, `tool.measure` | Select a drawing tool (same as the left drawing toolbar buttons). |
 
 Locked drawings and hidden drawings cannot be hit-tested or edited; use **Unlock all** /
-**Show all** (or the rail toggles) to make them editable again.
+**Show all** (or the toolbar toggles) to make them editable again.
 
 **Delete / Backspace / context menu rules:** both `Delete` and `Backspace` are shortcuts of
 `drawing.delete`. They only remove drawings when the command fires at the top level: while any
@@ -229,6 +231,8 @@ reverts; changing a study input revalidates the draft immediately.
 | Drag a drawing body | Move the drawing (or the whole multi-selection by the same data-space delta); one undo step per drag. |
 | Drag an anchor handle | Resize that anchor (`Shift` keeps the 45-degree constraint for lines/rays). |
 | `MAG` / Settings magnet | Snap drawing anchors and crosshair price to the nearest OHLC value of the bar under the pointer. |
+| Chart settings dialog | Opens from the top-bar **Chart settings** button, the **Chart settings...** button in Settings or the palette command `app.chart_settings`. Every control applies to all panes immediately; hex inputs validate as you type (empty = theme default, `Esc` in a focused field reverts it, `Esc` elsewhere closes the dialog); **Reset defaults** restores theme colours and UTC timezone. |
+| Bottom status strip | Shows the active pane's hovered/latest bar as `O … H … L … C … +change (+%)%` while **Show status line OHLC** is on (default); the countdown under the last-price tag follows **Show countdown** and **Show last-price line**. |
 
 Drawings are bound to the pane slot they were drawn on and persist in the workspace document as
 data-space anchors (UTC milliseconds + price, prices rounded to four decimals on save). Invalid
@@ -247,16 +251,17 @@ saved drawing or study records are skipped with a visible recovery notice and De
 
 - `Tab` / `Shift+Tab` traverse the shell in build order: top bar (search, Venue, Symbol,
   Timeframe, Indicator menu, Layout menu, Replay, Alerts, Notification center, Studies, Export
-  and import, command palette, Settings), watchlist (candidate dropdown, Add, Remove, virtual
-  list), the right tool rail (9 tool buttons, MAG/HIDE/LOCK toggles, Undo, Redo, Delete), the
-  replay bar controls when replay is active (play/pause, step back, step forward, speed, jump
-  input, Jump, Exit replay), status strip (timezone dropdown, Recovered button when present),
-  and the open modal.
+  and import, Chart settings, command palette, Settings); the left drawing toolbar (9 tool
+  buttons, MAG/HIDE/LOCK toggles, Undo, Redo, Delete); the chart column (pane headers, plus the
+  replay bar controls when replay is active: play/pause, step back, step forward, speed, jump
+  input, Jump, Exit replay); the right watchlist when shown (candidate dropdown, Add, Remove,
+  virtual list); the status strip (timezone dropdown, Recovered button when present); and the
+  open modal (focus is trapped inside the modal and restored when it closes).
 - Keyboard focus draws the toolkit's dual focus ring; pointer focus shows the caret/selection in
   text fields. All core flows (import, export, workspace transfer, studies, drawings, layouts,
   themes, snapshots, alerts, replay, venue/symbol selection) are reachable from the keyboard.
-- Top-bar **Replay**, **Alerts**, **Notification center**, **Studies** and **Export and import**
-  are icon buttons with tooltips and accessible names. `Ctrl+K` is shown in the palette tooltip
+- Top-bar **Replay**, **Alerts**, **Notification center**, **Studies**, **Export and import**
+  and **Chart settings** are icon buttons with tooltips and accessible names. `Ctrl+K` is shown in the palette tooltip
   instead of a permanent text hint.
 - Live venue selection is keyboard operable through the Venue dropdown (options: `DEMO` and the
   seven wave-1 venue codes) and the Symbol dropdown filtered by the top-bar search field.
