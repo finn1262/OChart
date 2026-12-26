@@ -926,6 +926,66 @@ fn reconnecting_outage_never_reports_offline_or_retry_and_heals_on_its_own() {
     assert!(!labels.contains(&"OFFLINE"), "{labels:?}");
 }
 
+#[test]
+fn reselecting_same_venue_after_history_failure_retries_the_feed() {
+    let root = TestRoot::new();
+    let base = floor_minute(START_TIME_MS) - 2 * MINUTE;
+    let t2 = base + 2 * MINUTE;
+    // The first history fetch fails (HTTP 500 for every request): no cached bars exist, so the
+    // pane reports OFFLINE/ERROR with a Retry affordance. Transient socket failures never reach
+    // this state (they stay RECONNECTING), but a history failure still requires an explicit
+    // retry - selecting the same venue again on the recovered server must retry the feed.
+    let server = RangeHistoryServer::start(history_rows(base, 2), 0);
+    server.fail_all.store(true, Ordering::SeqCst);
+    let ws = MockWsServer::start(vec![vec![
+        WsStep::Text(binance_ws_kline(
+            "BTCUSDT", "1m", t2, 139.0, 141.0, 138.0, 140.0, 2.0, false,
+        )),
+        WsStep::Text(binance_ws_kline(
+            "BTCUSDT", "1m", t2, 139.0, 142.0, 138.0, 141.0, 3.0, false,
+        )),
+        WsStep::Sleep(5_000),
+    ]]);
+    let adapter = MockProvider {
+        rest: server.base_url.clone(),
+        ws: ws.url.clone(),
+    };
+    let mut t = launch_live(&root, 2, adapter, live_options(), None);
+    t.choose_dropdown(ids::top_venue(), 1);
+    wait_live_condition(&mut t, Duration::from_secs(15), |app| {
+        matches!(app.app.pane_feed_state(0), Some(PaneFeedState::Offline(_)))
+            && matches!(app.app.pane_load_state(0), Some(PaneLoadState::Error(_)))
+            && app.app.pane_feed_error(0).is_some()
+            && app.app.pane_bar_count(0) == 0
+    });
+    assert_eq!(t.app.feed_state(), FeedState::Offline);
+    assert!(matches!(
+        t.app.pane_feed_state(0),
+        Some(PaneFeedState::Offline(_))
+    ));
+    assert!(t.app.pane_feed_error(0).is_some());
+    // Venue recovers; selecting the same live venue again retries instead of doing nothing.
+    server.fail_all.store(false, Ordering::SeqCst);
+    t.choose_dropdown(ids::top_venue(), 1);
+    wait_live_condition(&mut t, Duration::from_secs(15), |app| {
+        app.app.pane_feed_state(0) == Some(&PaneFeedState::Live)
+            && app.app.pane_load_state(0) == Some(&PaneLoadState::Loaded)
+            && app.app.pane_bar_count(0) == 2
+            && app.app.pane_forming(0).map(|bar| bar.close()) == Some(141.0)
+    });
+    assert_eq!(t.app.pane_venue(0), Some("BINANCE"));
+    assert_eq!(t.app.pane_symbol(0), Some("BTCUSDT"));
+    assert!(t.app.pane_feed_error(0).is_none());
+    let labels: Vec<&str> = t
+        .app
+        .pane_feed_transitions(0)
+        .iter()
+        .map(|state| state.label())
+        .collect();
+    assert!(labels.contains(&"LIVE"), "{labels:?}");
+    assert!(!t.app.retry_pane_feed(0), "healthy feed needs no retry");
+}
+
 /// Binance adapter wrapper that advertises venue keepalive text and a keepalive interval.
 struct KeepaliveBinance {
     inner: BinanceAdapter,

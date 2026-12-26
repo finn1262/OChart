@@ -643,7 +643,8 @@ pub enum PaneFeedState {
     Stale,
     /// Streaming but behind the expected venue time.
     Delayed,
-    /// Feed gave up or history failed; cached bars may remain.
+    /// History fetch failed or the adapter/endpoint is unavailable; cached bars may remain.
+    /// Transient socket failures stay `Reconnecting` and retry automatically.
     Offline(String),
     /// Configuration/adapter error (unsupported symbol, missing adapter, ...).
     Error(String),

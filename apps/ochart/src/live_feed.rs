@@ -126,7 +126,9 @@ impl Default for LiveFeedOptions {
 /// at most one chart commit and one study submission.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LiveUpdateStats {
-    /// Coalesced live update batches delivered to a pane (one per pane per frame at most).
+    /// Coalesced live update batches delivered to a pane. Normally one per pane per frame;
+    /// an interleaved non-update message for the same pane flushes the pending updates first
+    /// to preserve arrival order, so a frame can record more than one batch for a pane.
     pub batches: u64,
     /// Bar updates carried by those batches.
     pub updates: u64,

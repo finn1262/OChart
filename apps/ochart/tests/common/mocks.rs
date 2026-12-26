@@ -524,7 +524,8 @@ pub enum WsStep {
     CloseAbrupt,
     CloseFrame,
     /// Close the TCP connection before completing the WebSocket handshake, so the client's
-    /// connect attempt fails (used to simulate a venue outage that exhausts reconnects).
+    /// connect attempt fails (used to simulate a venue outage while the script rejects
+    /// attempts; a later fallback script can end the outage).
     RejectHandshake,
     /// Wait up to `timeout_ms` for one client text frame (for example venue keepalive text) and
     /// append it to the server's `client_texts` / `client_text_times` logs. The script

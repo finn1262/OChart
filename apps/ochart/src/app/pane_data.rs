@@ -1825,7 +1825,8 @@ impl App {
 }
 
 impl App {
-    /// Retries a live venue pane whose feed failed or exhausted its reconnect attempts.
+    /// Retries a live venue pane whose history fetch failed or whose adapter/endpoint is
+    /// unavailable (`OFFLINE`/`ERROR`).
     ///
     /// Cancels any prior feed work, resets the pane runtime, starts a fresh history fetch and
     /// moves the pane to `CONNECTING` until the new WebSocket handshake succeeds. Returns false
