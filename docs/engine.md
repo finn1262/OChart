@@ -775,7 +775,7 @@ app sets it each frame for tick panes from the first loaded trade/oldest tick ba
 
 ## 10. Golden snapshots
 
-Thirteen CPU snapshots live under `crates/ochart-engine/tests/goldens/*.png` (600x380, RGBA). They are
+Fourteen CPU snapshots live under `crates/ochart-engine/tests/goldens/*.png` (600x380, RGBA). They are
 rendered through `ochart_render::Renderer` and the CPU reference rasterizer using a deterministic
 test-only bitmap `TextRasterizer` (3x5 glyphs at 2x scale, so glyph shapes differ from DirectWrite
 in production). Each image is compared pixel-for-pixel with the committed PNG (stored-deflate
@@ -808,7 +808,7 @@ visibility (every body/border/wick up/down flag alone and combined, outline-only
 borderless-fill rects, untranslated defaults and doji combined-switch rules), gradient bands
 tiling and colour interpolation, watermark sanitization/centering/z-order,
 grid/crosshair/price-line/axis-colour switches, price-line contrast labels, and hidden-scale
-layout with transforms and drawings. The 12 existing engine golden PNGs are unchanged by #70 and #72; #72 added `tick_history_start.png`.
+layout with transforms and drawings. The 13 engine golden PNGs that predate #72 (including #68's `drawings_full_tool_set.png`) are unchanged by #72; #72 added `tick_history_start.png` (14 total).
 
 Regenerate after an intentional visual change (then inspect every PNG before committing):
 

@@ -769,7 +769,6 @@ impl App {
                 form.text = text.to_owned();
                 form.error = None;
             }
-
         } else if widget == ids::tick_count_input() {
             self.data.tick_count_draft = text.to_owned();
             self.data.tick_count_error = None;
@@ -859,7 +858,6 @@ impl App {
             || widget == ids::drawing_prop_text()
         {
             self.apply_drawing_properties();
-
         } else if widget == ids::tick_count_input() {
             self.apply_tick_count();
         } else if widget == ids::import_path() || widget == ids::import_dataset() {
