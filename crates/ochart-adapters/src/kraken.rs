@@ -8,28 +8,30 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use ochart_core::{BarUpdate, ClosedBar, SeriesKey, Time, Timeframe};
+use ochart_core::{BarUpdate, ClosedBar, SeriesKey, Time, Timeframe, Trade, TradeSide};
 use ochart_net::{CancelToken, HttpClient, HttpRequest, HttpResponse, Url};
 use ochart_sdk::AdapterError;
 use serde_json::Value;
 
-use crate::adapter::{VenueAdapter, plan_series};
+use crate::adapter::{VenueAdapter, plan_series, plan_trade_series};
 use crate::descriptor::{
-    AssetClass, IntervalMode, RateLimitSpec, VenueDescriptor, VenueDescriptorBuilder,
+    AssetClass, IntervalMode, RateLimitSpec, TradeHistorySupport, VenueDescriptor,
+    VenueDescriptorBuilder,
 };
 use crate::discovery::{
     MAX_SERVER_TIME_BODY_BYTES, MAX_SYMBOLS_PAGE_BYTES, finalize_symbols, require_positive,
     require_success, server_time_get, symbols_get,
 };
 use crate::history::{
-    HistoryThrottle, endpoint_url, fetch_history as fetch_history_shared, history_get,
-    validate_rest_base, validate_ws_base,
+    HistoryThrottle, endpoint_url, fetch_history as fetch_history_shared,
+    fetch_trade_history as fetch_trade_history_shared, history_get, validate_rest_base,
+    validate_ws_base,
 };
 use crate::live::{Rollover, RolloverOutcome};
 use crate::parse::{
     BarStatus, RawBar, as_array, as_object, field, parse_json_limited, parse_json_text,
-    parse_json_value, parse_rfc3339_ms, raw_bar_from_fields, seconds_to_ms, updates_from_base,
-    value_f64, value_i64, value_str,
+    parse_json_value, parse_rfc3339_ms, raw_bar_from_fields, seconds_to_ms, trade_from_values,
+    updates_from_base, value_f64, value_i64, value_str,
 };
 use crate::subscription::LiveSubscription;
 use crate::symbol::{
@@ -42,6 +44,7 @@ const VENUE: &str = "KRAKEN";
 const REST_BASE: &str = "https://api.kraken.com";
 const WS_BASE: &str = "wss://ws.kraken.com/v2";
 const DEPTH_CAP: usize = 720;
+const TRADE_PAGE_MAX: usize = 1_000;
 const KEEPALIVE_MS: u64 = 30_000;
 const KEEPALIVE_TEXT: &str = "{\"method\":\"ping\"}";
 const QUOTE_ASSETS: &[&str] = &["USDT", "USDC", "USD", "EUR", "GBP", "JPY", "BTC", "ETH"];
@@ -88,6 +91,10 @@ fn build_descriptor() -> Result<VenueDescriptor, AdapterError> {
         .interval(Timeframe::W1, "10080", IntervalMode::Native)
         .history_note(
             "GET /0/public/OHLC returns up to 720 committed candles plus the current candle per interval and has no paging or end-time parameters. Every timeframe is capped at 720 closed bars (M1 = 12 h, H1 = 30 d, D1 about 2 y, W1 about 13.8 y). Requests above 720 bars are rejected explicitly instead of truncated. Native 10080-minute weekly candles open Thursday 00:00 UTC and align with OChart epoch weekly buckets.",
+        )
+        .trade_feed(
+            TradeHistorySupport::Recent { max_trades: 1_000 },
+            "GET /0/public/Trades?pair=<pair>&count=<N>: newest up to 1,000 trades per request; there is no end-time cursor, so older tick history cannot be paged. WS v2 trade channel rows carry symbol, side (buy/sell), price, qty, trade_id and RFC3339 timestamp.",
         )
         .rate_limit(rate)
         .terms_class(
@@ -257,7 +264,10 @@ impl KrakenAdapter {
                 ID,
                 "ws timestamp",
             )?;
-            end.checked_sub(timeframe.duration_ms())
+            let duration = timeframe
+                .duration_ms()
+                .ok_or_else(|| err("tick timeframes are not supported by candle streams"))?;
+            end.checked_sub(duration)
                 .ok_or_else(|| err("ws ohlc timestamp overflows"))?
         } else {
             return Err(err("ws ohlc row has neither interval_begin nor timestamp"));
@@ -638,6 +648,220 @@ impl VenueAdapter for KrakenAdapter {
         Some(KEEPALIVE_TEXT)
     }
 
+    fn trade_subscription(&self, series: &SeriesKey) -> Result<LiveSubscription, AdapterError> {
+        let canonical = plan_trade_series(self, series)?;
+        let ws_symbol = Self::ws_symbol(&canonical)?;
+        let url = endpoint_url(self.ws_base.clone(), ID, "trade ws")?;
+        let subscribe = format!(
+            "{{\"method\":\"subscribe\",\"params\":{{\"channel\":\"trade\",\"symbol\":[\"{ws_symbol}\"],\"snapshot\":false}}}}"
+        );
+        Ok(LiveSubscription::new(
+            url,
+            Vec::new(),
+            vec![subscribe],
+            Some(KEEPALIVE_MS),
+        ))
+    }
+
+    fn parse_ws_trades(
+        &self,
+        series: &SeriesKey,
+        message: &str,
+    ) -> Result<Vec<Trade>, AdapterError> {
+        let canonical = plan_trade_series(self, series)?;
+        if message.trim().eq_ignore_ascii_case("pong") {
+            return Ok(Vec::new());
+        }
+        let value = parse_json_text(message, ID, "ws trade")?;
+        let object = as_object(&value, ID, "ws trade")?;
+        if let Some(error) = object.get("error").and_then(Value::as_str)
+            && !error.is_empty()
+        {
+            return Err(err(format!("Kraken rejected the request: {error}")));
+        }
+        if object.get("success").and_then(Value::as_bool) == Some(false) {
+            let detail = object
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("request failed");
+            return Err(err(format!("Kraken rejected the request: {detail}")));
+        }
+        let Some(channel) = object.get("channel").and_then(Value::as_str) else {
+            if object.contains_key("method")
+                || object.contains_key("success")
+                || object.contains_key("error")
+            {
+                return Ok(Vec::new());
+            }
+            return Err(err("ws trade frame is missing a channel or method"));
+        };
+        if channel != "trade" {
+            return Ok(Vec::new());
+        }
+        let message_type = object
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("update");
+        if message_type != "snapshot" && message_type != "update" {
+            return Ok(Vec::new());
+        }
+        let data = as_array(field(object, "data", ID, "ws trade")?, ID, "ws trade data")?;
+        let ws_symbol = Self::ws_symbol(&canonical)?;
+        let alternate = if canonical.base().eq_ignore_ascii_case("XBT") {
+            format!("XBT/{}", canonical.quote())
+        } else {
+            ws_symbol.clone()
+        };
+        let mut trades = Vec::with_capacity(data.len());
+        for row in data {
+            let entry = as_object(row, ID, "ws trade row")?;
+            let symbol = value_str(
+                field(entry, "symbol", ID, "ws trade row")?,
+                ID,
+                "ws trade symbol",
+            )?;
+            if !symbol.eq_ignore_ascii_case(&ws_symbol) && !symbol.eq_ignore_ascii_case(&alternate)
+            {
+                continue;
+            }
+            let side = value_str(
+                field(entry, "side", ID, "ws trade row")?,
+                ID,
+                "ws trade side",
+            )?;
+            let side = match side.to_ascii_lowercase().as_str() {
+                "buy" => TradeSide::Buy,
+                "sell" => TradeSide::Sell,
+                other => {
+                    return Err(err(format!(
+                        "unexpected Kraken trade side '{other}' (expected buy or sell)"
+                    )));
+                }
+            };
+            let price = value_f64(
+                field(entry, "price", ID, "ws trade row")?,
+                ID,
+                "ws trade price",
+            )?;
+            let quantity = value_f64(field(entry, "qty", ID, "ws trade row")?, ID, "ws trade qty")?;
+            let trade_id = value_i64(
+                field(entry, "trade_id", ID, "ws trade row")?,
+                ID,
+                "ws trade trade_id",
+            )?
+            .to_string();
+            let timestamp = value_str(
+                field(entry, "timestamp", ID, "ws trade row")?,
+                ID,
+                "ws trade timestamp",
+            )?;
+            let time = parse_rfc3339_ms(timestamp, ID, "ws trade timestamp")?;
+            trades.push(trade_from_values(
+                ID,
+                time,
+                price,
+                quantity,
+                Some(side),
+                Some(trade_id),
+            )?);
+        }
+        Ok(trades)
+    }
+
+    fn trade_history_request(
+        &self,
+        series: &SeriesKey,
+        limit: usize,
+        end_time: Option<Time>,
+    ) -> Result<HttpRequest, AdapterError> {
+        let canonical = plan_trade_series(self, series)?;
+        if limit == 0 {
+            return Err(err("trade-history limit must be at least 1"));
+        }
+        if limit > TRADE_PAGE_MAX {
+            return Err(err(format!(
+                "requested {limit} trades but Kraken Trades returns at most {TRADE_PAGE_MAX} trades per request"
+            )));
+        }
+        if end_time.is_some() {
+            return Err(err(
+                "Kraken Trades returns only recent trades and cannot page older history",
+            ));
+        }
+        let url = format!(
+            "{}/0/public/Trades?pair={}&count={limit}",
+            self.rest_base,
+            canonical.venue_symbol()
+        );
+        let url: Url = endpoint_url(url, ID, "Trades")?;
+        Ok(history_get(url, ID))
+    }
+
+    fn parse_trade_history(
+        &self,
+        series: &SeriesKey,
+        body: &[u8],
+    ) -> Result<Vec<Trade>, AdapterError> {
+        let _ = plan_trade_series(self, series)?;
+        let value = parse_json_value(body, ID, "Trades")?;
+        let object = as_object(&value, ID, "Trades")?;
+        if let Some(errors) = object.get("error").and_then(Value::as_array)
+            && !errors.is_empty()
+        {
+            let joined = errors
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(err(format!("Kraken returned errors: {joined}")));
+        }
+        let result = as_object(field(object, "result", ID, "Trades")?, ID, "Trades result")?;
+        let rows = result
+            .values()
+            .find_map(Value::as_array)
+            .ok_or_else(|| err("Trades result has no pair rows"))?;
+        let mut trades = Vec::with_capacity(rows.len());
+        for row in rows {
+            let Some(fields) = row.as_array() else {
+                return Err(err("trade row is not an array"));
+            };
+            let [price, volume, time_seconds, side, ..] = fields.as_slice() else {
+                return Err(err("trade row has fewer than 4 fields"));
+            };
+            let price = value_f64(price, ID, "trade price")?;
+            let quantity = value_f64(volume, ID, "trade volume")?;
+            let seconds = value_i64(time_seconds, ID, "trade time")?;
+            let time = seconds_to_ms(seconds, ID, "trade time")?;
+            let side = value_str(side, ID, "trade side")?;
+            let side = match side.to_ascii_lowercase().as_str() {
+                "b" | "buy" => TradeSide::Buy,
+                "s" | "sell" => TradeSide::Sell,
+                other => {
+                    return Err(err(format!(
+                        "unexpected Kraken trade side '{other}' (expected b or s)"
+                    )));
+                }
+            };
+            let id = match fields.get(6) {
+                Some(Value::Number(number)) => number.as_i64().map(|id| id.to_string()),
+                Some(Value::String(text)) if !text.trim().is_empty() => {
+                    Some(text.trim().to_owned())
+                }
+                Some(Value::String(_)) | Some(Value::Null) | None => None,
+                Some(_) => return Err(err("trade id has an unexpected type")),
+            };
+            trades.push(trade_from_values(
+                ID,
+                time,
+                price,
+                quantity,
+                Some(side),
+                id,
+            )?);
+        }
+        Ok(trades)
+    }
+
     fn throttle_history_request(&self, cancel: &CancelToken) -> Result<(), AdapterError> {
         self.throttle.acquire(cancel)
     }
@@ -651,6 +875,17 @@ impl VenueAdapter for KrakenAdapter {
         cancel: &CancelToken,
     ) -> Result<Vec<BarUpdate>, AdapterError> {
         fetch_history_shared(self, client, series, limit, end_time, cancel)
+    }
+
+    fn fetch_trade_history(
+        &self,
+        client: &HttpClient,
+        series: &SeriesKey,
+        limit: usize,
+        end_time: Option<Time>,
+        cancel: &CancelToken,
+    ) -> Result<Vec<Trade>, AdapterError> {
+        fetch_trade_history_shared(self, client, series, limit, end_time, cancel)
     }
 }
 
@@ -970,6 +1205,66 @@ mod tests {
     fn weekly_candles_align_with_epoch_buckets() {
         // 2026-01-01T00:00Z is a Thursday and 2,922 epoch-aligned weeks after 1970-01-01.
         assert_eq!(Timeframe::W1.bucket_start(T0), Some(T0));
-        assert_eq!(T0 % Timeframe::W1.duration_ms(), 0);
+        assert_eq!(T0 % Timeframe::W1.duration_ms().expect("week"), 0);
+    }
+
+    #[test]
+    fn trade_feed_subscription_parsers_and_recent_only_request() {
+        let adapter = KrakenAdapter::with_endpoints("http://127.0.0.1:9", "ws://127.0.0.1:9/v2")
+            .expect("endpoints");
+        let series = key(Timeframe::Ticks(10));
+        adapter.validate_series(&series).expect("tick series");
+        let sub = adapter.trade_subscription(&series).expect("trade sub");
+        assert_eq!(sub.ws_url.to_string(), "ws://127.0.0.1:9/v2");
+        assert_eq!(
+            sub.subscribe_messages,
+            vec![
+                r#"{"method":"subscribe","params":{"channel":"trade","symbol":["BTC/USD"],"snapshot":false}}"#
+            ]
+        );
+        let trades = adapter
+            .parse_ws_trades(&series, ws_trade_fixture())
+            .expect("ws trades");
+        assert_eq!(trades.len(), 1);
+        assert_eq!(trades[0].time(), T0 + 9 * MINUTE + 31_000);
+        assert_eq!(trades[0].price(), 109.5);
+        assert_eq!(trades[0].quantity(), 0.1);
+        assert_eq!(trades[0].side(), Some(TradeSide::Buy));
+        assert_eq!(trades[0].id(), Some("1"));
+        assert!(
+            adapter
+                .parse_ws_trades(&series, r#"{"channel":"heartbeat"}"#)
+                .expect("heartbeat")
+                .is_empty()
+        );
+        let history = adapter
+            .parse_trade_history(
+                &series,
+                include_str!("../../../fixtures/providers/kraken/trade_history.json").as_bytes(),
+            )
+            .expect("trade history");
+        assert_eq!(history.len(), 4);
+        assert_eq!(history[0].id(), Some("4"));
+        assert_eq!(history[0].time(), T0 + 9 * MINUTE + 4_000);
+        assert_eq!(history[0].price(), 109.75);
+        assert_eq!(history[0].quantity(), 0.25);
+        assert_eq!(history[0].side(), Some(TradeSide::Sell));
+        let request = adapter
+            .trade_history_request(&series, 1_000, None)
+            .expect("request");
+        assert_eq!(
+            request.url().to_string(),
+            "http://127.0.0.1:9/0/public/Trades?pair=XBTUSD&count=1000"
+        );
+        assert!(
+            adapter
+                .trade_history_request(&series, 1_000, Some(1))
+                .is_err()
+        );
+        assert!(adapter.trade_history_request(&series, 1_001, None).is_err());
+        assert_eq!(
+            adapter.descriptor().trade_history(),
+            TradeHistorySupport::Recent { max_trades: 1_000 }
+        );
     }
 }

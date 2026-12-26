@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use ochart_core::{BarUpdate, ClosedBar, FormingBar, SeriesKey, Time, Timeframe};
+use ochart_core::{BarUpdate, ClosedBar, FormingBar, SeriesKey, Time, Timeframe, Trade};
 use ochart_net::{
     CancelToken, HttpClient, HttpRequest, RateLimiter, SystemClock, SystemWaiter, Url, UrlScheme,
 };
@@ -134,8 +134,8 @@ pub(crate) fn page_base_count(
     let ratio = if base_tf == target_tf {
         1usize
     } else {
-        let base_ms = base_tf.duration_ms();
-        let target_ms = target_tf.duration_ms();
+        let base_ms = base_tf.duration_ms().unwrap_or(0);
+        let target_ms = target_tf.duration_ms().unwrap_or(0);
         if base_ms <= 0 || target_ms < base_ms {
             return 1;
         }
@@ -168,6 +168,12 @@ pub(crate) fn fetch_history(
     adapter.validate_series(series)?;
     let id = adapter.descriptor().id();
     let timeframe = series.timeframe();
+    let Some(duration) = timeframe.duration_ms() else {
+        return Err(AdapterError::new(format!(
+            "{id}: candle history is not available for tick timeframe {}; use trade history",
+            timeframe.code()
+        )));
+    };
     let cap = adapter.max_history_bars(timeframe);
     if limit > cap {
         return Err(AdapterError::new(format!(
@@ -180,7 +186,6 @@ pub(crate) fn fetch_history(
         return Ok(Vec::new());
     }
     let as_of = end_time.unwrap_or_else(now_ms);
-    let duration = timeframe.duration_ms();
     let mut closed: BTreeMap<Time, ClosedBar> = BTreeMap::new();
     let mut forming: Option<FormingBar> = None;
     let mut cursor = as_of;
@@ -345,4 +350,71 @@ fn ensure_series(
             found, expected
         )))
     }
+}
+
+/// Default fetch_trade_history implementation shared by every venue adapter.
+///
+/// Fetches one page of raw trades for a tick series. Newest-first venue payloads are sorted
+/// ascending and duplicate trades are removed before at most limit trades at or before
+/// end_time are returned. Venues with TradeHistorySupport::Recent reject an end_time cursor;
+/// venues with TimeRange accept it and vendors that ignore the cursor are still bounded by
+/// the local end-time filter.
+pub(crate) fn fetch_trade_history<A: VenueAdapter + ?Sized>(
+    adapter: &A,
+    client: &HttpClient,
+    series: &SeriesKey,
+    limit: usize,
+    end_time: Option<Time>,
+    cancel: &CancelToken,
+) -> Result<Vec<Trade>, AdapterError> {
+    adapter.validate_series(series)?;
+    let id = adapter.descriptor().id();
+    let support = adapter.descriptor().trade_history();
+    let Some(max_trades) = support.max_trades() else {
+        return Err(AdapterError::new(format!(
+            "{id}: trade history is not available: {}",
+            adapter.descriptor().trade_history_note()
+        )));
+    };
+    if limit == 0 {
+        return Err(AdapterError::new(format!(
+            "{id}: trade-history limit must be at least 1"
+        )));
+    }
+    if limit > max_trades as usize {
+        return Err(AdapterError::new(format!(
+            "{id}: requested {limit} trades but this adapter can fetch at most {max_trades} trades per request"
+        )));
+    }
+    if end_time.is_some() && !support.paginates() {
+        return Err(AdapterError::new(format!(
+            "{id}: trade history does not support paging to older trades"
+        )));
+    }
+    let request = adapter.trade_history_request(series, limit, end_time)?;
+    adapter.throttle_history_request(cancel)?;
+    if cancel.is_cancelled() {
+        return Err(AdapterError::new(format!(
+            "{id}: trade-history fetch was cancelled"
+        )));
+    }
+    let response = client.send(&request, cancel).map_err(|error| {
+        AdapterError::new(format!("{id}: trade-history request failed: {error}"))
+    })?;
+    if !(200..=299).contains(&response.status) {
+        return Err(AdapterError::new(format!(
+            "{id}: trade-history request returned HTTP status {}",
+            response.status
+        )));
+    }
+    let trades = adapter.parse_trade_history(series, &response.body)?;
+    let mut ordered: Vec<Trade> = ochart_data::sorted_unique_trades(&trades)
+        .into_iter()
+        .filter(|trade| end_time.is_none_or(|end| trade.time() <= end))
+        .collect();
+    if ordered.len() > limit {
+        let excess = ordered.len() - limit;
+        ordered.drain(..excess);
+    }
+    Ok(ordered)
 }

@@ -5,27 +5,30 @@
 //! API key, account or signature is used. Deribit's native 1D candles open at 08:00 UTC, so
 //! OChart D1 and W1 are derived from native 60-minute candles; H4 is derived from H1 too.
 
-use ochart_core::{BarUpdate, SeriesKey, Time, Timeframe};
+use ochart_core::{BarUpdate, SeriesKey, Time, Timeframe, Trade, TradeSide};
 use ochart_net::{CancelToken, HttpClient, HttpRequest, HttpResponse, Url};
 use ochart_sdk::AdapterError;
 use serde_json::{Value, json};
 
-use crate::adapter::{VenueAdapter, history_cap_for, plan_series};
+use crate::adapter::{VenueAdapter, history_cap_for, plan_series, plan_trade_series};
 use crate::descriptor::{
-    AssetClass, IntervalMode, RateLimitSpec, VenueDescriptor, VenueDescriptorBuilder,
+    AssetClass, IntervalMode, RateLimitSpec, TradeHistorySupport, VenueDescriptor,
+    VenueDescriptorBuilder,
 };
 use crate::discovery::{
     MAX_SERVER_TIME_BODY_BYTES, MAX_SYMBOLS_PAGE_BYTES, finalize_symbols, require_positive,
     require_success, server_time_get, symbols_get,
 };
 use crate::history::{
-    HistoryThrottle, endpoint_url, fetch_history as fetch_history_shared, history_get,
-    page_base_count, validate_rest_base, validate_ws_base,
+    HistoryThrottle, endpoint_url, fetch_history as fetch_history_shared,
+    fetch_trade_history as fetch_trade_history_shared, history_get, page_base_count,
+    validate_rest_base, validate_ws_base,
 };
 use crate::live::{LiveAggregator, RolloverStore, feed_rollover_outcome};
 use crate::parse::{
     BarStatus, RawBar, as_array, as_object, field, now_ms, parse_json_limited, parse_json_text,
-    parse_json_value, raw_bar_from_fields, updates_from_base, value_f64, value_i64, value_str,
+    parse_json_value, raw_bar_from_fields, trade_from_values, updates_from_base, value_f64,
+    value_i64, value_str,
 };
 use crate::subscription::LiveSubscription;
 use crate::symbol::{
@@ -38,6 +41,7 @@ const VENUE: &str = "DERIBIT";
 const REST_BASE: &str = "https://www.deribit.com";
 const WS_BASE: &str = "wss://www.deribit.com/ws/api/v2";
 const PAGE_MAX: usize = 5_000;
+const TRADE_PAGE_MAX: usize = 1_000;
 const BASE_BAR_BUDGET: usize = 20_000;
 const KEEPALIVE_MS: u64 = 30_000;
 const KEEPALIVE_TEXT: &str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"public/ping\"}";
@@ -136,6 +140,10 @@ fn build_descriptor() -> Result<VenueDescriptor, AdapterError> {
         )
         .history_note(
             "GET /api/v2/public/get_tradingview_chart_data returns up to about 5,000 candles per request; OChart pages backwards in windows of at most 5,000 60-minute candles with a 20,000 base-bar budget per fetch. Deribit native 1D candles open at 08:00 UTC and are not UTC-day aligned, so H4, D1 and W1 are aggregated from native 60-minute candles (max 5,000 H4, 833 D1 or 119 W1 bars per fetch).",
+        )
+        .trade_feed(
+            TradeHistorySupport::TimeRange { max_trades: 1_000 },
+            "GET /api/v2/public/get_last_trades_by_instrument: up to 1,000 trades per request, paged backwards with end_timestamp. WS trades.<instrument>.100ms notifications carry trade_id, timestamp (ms), price, amount and direction (buy/sell).",
         )
         .rate_limit(rate)
         .terms_class(
@@ -422,7 +430,10 @@ impl VenueAdapter for DeribitAdapter {
         }
         let count = page_base_count(limit, plan.base_timeframe, plan.target_timeframe, PAGE_MAX);
         let end = end_time.unwrap_or_else(now_ms);
-        let base_duration = plan.base_timeframe.duration_ms();
+        let base_duration = plan
+            .base_timeframe
+            .duration_ms()
+            .ok_or_else(|| err("tick timeframes are not supported by candle history"))?;
         let end_bucket = plan
             .base_timeframe
             .bucket_start(end)
@@ -530,6 +541,218 @@ impl VenueAdapter for DeribitAdapter {
         Some(KEEPALIVE_TEXT)
     }
 
+    fn trade_subscription(&self, series: &SeriesKey) -> Result<LiveSubscription, AdapterError> {
+        let canonical = plan_trade_series(self, series)?;
+        let url = endpoint_url(self.ws_base.clone(), ID, "trade ws")?;
+        let channel = format!("trades.{}.100ms", canonical.venue_symbol());
+        let subscribe = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "public/subscribe",
+            "params": {"channels": [channel]}
+        })
+        .to_string();
+        Ok(LiveSubscription::new(
+            url,
+            Vec::new(),
+            vec![subscribe],
+            Some(KEEPALIVE_MS),
+        ))
+    }
+
+    fn parse_ws_trades(
+        &self,
+        series: &SeriesKey,
+        message: &str,
+    ) -> Result<Vec<Trade>, AdapterError> {
+        let canonical = plan_trade_series(self, series)?;
+        let value = parse_json_text(message, ID, "ws trade")?;
+        let object = as_object(&value, ID, "ws trade")?;
+        Self::check_rpc_error(object)?;
+        if object.get("method").and_then(Value::as_str) != Some("subscription") {
+            if object.contains_key("result")
+                || object.contains_key("method")
+                || object.contains_key("id")
+            {
+                return Ok(Vec::new());
+            }
+            return Err(err("ws trade frame is missing a method, result or id"));
+        }
+        let params = as_object(
+            field(object, "params", ID, "ws trade")?,
+            ID,
+            "ws trade params",
+        )?;
+        let channel = value_str(
+            field(params, "channel", ID, "ws trade params")?,
+            ID,
+            "ws trade channel",
+        )?;
+        let symbol = canonical.venue_symbol();
+        let exact = format!("trades.{symbol}");
+        let interval_prefix = format!("trades.{symbol}.");
+        if channel != exact && !channel.starts_with(&interval_prefix) {
+            return Ok(Vec::new());
+        }
+        let data = as_array(
+            field(params, "data", ID, "ws trade params")?,
+            ID,
+            "ws trade data",
+        )?;
+        let mut trades = Vec::with_capacity(data.len());
+        for item in data {
+            let entry = as_object(item, ID, "ws trade item")?;
+            if let Some(instrument) = entry.get("instrument_name").and_then(Value::as_str)
+                && instrument != symbol
+            {
+                continue;
+            }
+            let price = value_f64(
+                field(entry, "price", ID, "ws trade item")?,
+                ID,
+                "ws trade price",
+            )?;
+            let quantity = value_f64(
+                field(entry, "amount", ID, "ws trade item")?,
+                ID,
+                "ws trade amount",
+            )?;
+            let time = value_i64(
+                field(entry, "timestamp", ID, "ws trade item")?,
+                ID,
+                "ws trade timestamp",
+            )?;
+            let direction = value_str(
+                field(entry, "direction", ID, "ws trade item")?,
+                ID,
+                "ws trade direction",
+            )?;
+            let side = match direction {
+                "buy" => TradeSide::Buy,
+                "sell" => TradeSide::Sell,
+                other => {
+                    return Err(err(format!(
+                        "unexpected Deribit trade direction '{other}' (expected buy or sell)"
+                    )));
+                }
+            };
+            let trade_id = entry.get("trade_id").and_then(|value| match value {
+                Value::String(text) if !text.trim().is_empty() => Some(text.trim().to_owned()),
+                Value::Number(number) => number.as_i64().map(|id| id.to_string()),
+                _ => None,
+            });
+            trades.push(trade_from_values(
+                ID,
+                time,
+                price,
+                quantity,
+                Some(side),
+                trade_id,
+            )?);
+        }
+        Ok(trades)
+    }
+
+    fn trade_history_request(
+        &self,
+        series: &SeriesKey,
+        limit: usize,
+        end_time: Option<Time>,
+    ) -> Result<HttpRequest, AdapterError> {
+        let canonical = plan_trade_series(self, series)?;
+        if limit == 0 {
+            return Err(err("trade-history limit must be at least 1"));
+        }
+        if limit > TRADE_PAGE_MAX {
+            return Err(err(format!(
+                "requested {limit} trades but Deribit get_last_trades_by_instrument returns at most {TRADE_PAGE_MAX} trades per request"
+            )));
+        }
+        let mut url = format!(
+            "{}/api/v2/public/get_last_trades_by_instrument?instrument_name={}&count={limit}",
+            self.rest_base,
+            canonical.venue_symbol()
+        );
+        if let Some(end) = end_time {
+            url.push_str(&format!("&end_timestamp={end}"));
+        }
+        let url: Url = endpoint_url(url, ID, "last trades")?;
+        Ok(history_get(url, ID))
+    }
+
+    fn parse_trade_history(
+        &self,
+        series: &SeriesKey,
+        body: &[u8],
+    ) -> Result<Vec<Trade>, AdapterError> {
+        let canonical = plan_trade_series(self, series)?;
+        let value = parse_json_value(body, ID, "last trades")?;
+        let object = as_object(&value, ID, "last trades")?;
+        Self::check_rpc_error(object)?;
+        let result = as_object(
+            field(object, "result", ID, "last trades")?,
+            ID,
+            "last trades result",
+        )?;
+        let rows = as_array(
+            field(result, "trades", ID, "last trades result")?,
+            ID,
+            "last trades",
+        )?;
+        let mut trades = Vec::with_capacity(rows.len());
+        for row in rows {
+            let entry = as_object(row, ID, "last trade")?;
+            if let Some(instrument) = entry.get("instrument_name").and_then(Value::as_str)
+                && instrument != canonical.venue_symbol()
+            {
+                continue;
+            }
+            let price = value_f64(
+                field(entry, "price", ID, "last trade")?,
+                ID,
+                "last trade price",
+            )?;
+            let quantity = value_f64(
+                field(entry, "amount", ID, "last trade")?,
+                ID,
+                "last trade amount",
+            )?;
+            let time = value_i64(
+                field(entry, "timestamp", ID, "last trade")?,
+                ID,
+                "last trade timestamp",
+            )?;
+            let direction = value_str(
+                field(entry, "direction", ID, "last trade")?,
+                ID,
+                "last trade direction",
+            )?;
+            let side = match direction {
+                "buy" => TradeSide::Buy,
+                "sell" => TradeSide::Sell,
+                other => {
+                    return Err(err(format!(
+                        "unexpected Deribit trade direction '{other}' (expected buy or sell)"
+                    )));
+                }
+            };
+            let trade_id = entry.get("trade_id").and_then(|value| match value {
+                Value::String(text) if !text.trim().is_empty() => Some(text.trim().to_owned()),
+                Value::Number(number) => number.as_i64().map(|id| id.to_string()),
+                _ => None,
+            });
+            trades.push(trade_from_values(
+                ID,
+                time,
+                price,
+                quantity,
+                Some(side),
+                trade_id,
+            )?);
+        }
+        Ok(trades)
+    }
+
     fn throttle_history_request(&self, cancel: &CancelToken) -> Result<(), AdapterError> {
         self.throttle.acquire(cancel)
     }
@@ -543,6 +766,17 @@ impl VenueAdapter for DeribitAdapter {
         cancel: &CancelToken,
     ) -> Result<Vec<BarUpdate>, AdapterError> {
         fetch_history_shared(self, client, series, limit, end_time, cancel)
+    }
+
+    fn fetch_trade_history(
+        &self,
+        client: &HttpClient,
+        series: &SeriesKey,
+        limit: usize,
+        end_time: Option<Time>,
+        cancel: &CancelToken,
+    ) -> Result<Vec<Trade>, AdapterError> {
+        fetch_trade_history_shared(self, client, series, limit, end_time, cancel)
     }
 }
 
@@ -946,6 +1180,71 @@ mod tests {
         assert_eq!(
             custom.keepalive_message(),
             Some(r#"{"jsonrpc":"2.0","id":1,"method":"public/ping"}"#)
+        );
+    }
+
+    #[test]
+    fn trade_feed_subscription_parsers_and_time_range_request() {
+        let adapter =
+            DeribitAdapter::with_endpoints("http://127.0.0.1:9", "ws://127.0.0.1:9/api/v2")
+                .expect("endpoints");
+        let series = key(Timeframe::Ticks(10));
+        adapter.validate_series(&series).expect("tick series");
+        let sub = adapter.trade_subscription(&series).expect("trade sub");
+        assert_eq!(sub.ws_url.to_string(), "ws://127.0.0.1:9/api/v2");
+        assert_eq!(
+            sub.subscribe_messages,
+            vec![
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "public/subscribe",
+                    "params": {"channels": ["trades.BTC-PERPETUAL.100ms"]}
+                })
+                .to_string()
+            ]
+        );
+        let trades = adapter
+            .parse_ws_trades(&series, ws_trade_fixture())
+            .expect("ws trades");
+        assert_eq!(trades.len(), 1);
+        assert_eq!(trades[0].time(), 1_767_226_141_000);
+        assert_eq!(trades[0].price(), 109.0);
+        assert_eq!(trades[0].quantity(), 1.0);
+        assert_eq!(trades[0].side(), Some(TradeSide::Buy));
+        assert_eq!(trades[0].id(), Some("BTC-1"));
+        assert!(
+            adapter
+                .parse_ws_trades(
+                    &series,
+                    r#"{"jsonrpc":"2.0","id":1,"result":["trades.BTC-PERPETUAL.100ms"]}"#
+                )
+                .expect("ack")
+                .is_empty()
+        );
+        let history = adapter
+            .parse_trade_history(
+                &series,
+                include_str!("../../../fixtures/providers/deribit/trade_history.json").as_bytes(),
+            )
+            .expect("trade history");
+        assert_eq!(history.len(), 4);
+        assert_eq!(history[0].id(), Some("BTC-4"));
+        assert_eq!(history[0].time(), 1_767_226_144_000);
+        assert_eq!(history[0].price(), 109.75);
+        assert_eq!(history[0].quantity(), 0.25);
+        assert_eq!(history[0].side(), Some(TradeSide::Sell));
+        let request = adapter
+            .trade_history_request(&series, 1_000, Some(1_767_226_144_000))
+            .expect("request");
+        assert_eq!(
+            request.url().to_string(),
+            "http://127.0.0.1:9/api/v2/public/get_last_trades_by_instrument?instrument_name=BTC-PERPETUAL&count=1000&end_timestamp=1767226144000"
+        );
+        assert!(adapter.trade_history_request(&series, 1_001, None).is_err());
+        assert_eq!(
+            adapter.descriptor().trade_history(),
+            TradeHistorySupport::TimeRange { max_trades: 1_000 }
         );
     }
 }

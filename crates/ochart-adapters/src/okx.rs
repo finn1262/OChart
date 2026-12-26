@@ -5,27 +5,30 @@
 //! is used. Daily and weekly requests use the UTC-aligned variants (1Dutc) because OKX's
 //! default 1D bar opens at 00:00 UTC+8.
 
-use ochart_core::{BarUpdate, SeriesKey, Time, Timeframe};
+use ochart_core::{BarUpdate, SeriesKey, Time, Timeframe, Trade, TradeSide};
 use ochart_net::{CancelToken, HttpClient, HttpRequest, HttpResponse, Url};
 use ochart_sdk::AdapterError;
 use serde_json::{Map, Value};
 
-use crate::adapter::{VenueAdapter, history_cap_for, plan_series};
+use crate::adapter::{VenueAdapter, history_cap_for, plan_series, plan_trade_series};
 use crate::descriptor::{
-    AssetClass, IntervalMode, RateLimitSpec, VenueDescriptor, VenueDescriptorBuilder,
+    AssetClass, IntervalMode, RateLimitSpec, TradeHistorySupport, VenueDescriptor,
+    VenueDescriptorBuilder,
 };
 use crate::discovery::{
     MAX_SERVER_TIME_BODY_BYTES, MAX_SYMBOLS_PAGE_BYTES, finalize_symbols, require_positive,
     require_success, server_time_get, symbols_get,
 };
 use crate::history::{
-    HistoryThrottle, endpoint_url, fetch_history as fetch_history_shared, history_get,
-    page_base_count, validate_rest_base, validate_ws_base,
+    HistoryThrottle, endpoint_url, fetch_history as fetch_history_shared,
+    fetch_trade_history as fetch_trade_history_shared, history_get, page_base_count,
+    validate_rest_base, validate_ws_base,
 };
 use crate::live::{LiveAggregator, dispatch_live};
 use crate::parse::{
     BarStatus, RawBar, as_array, as_object, field, parse_json_limited, parse_json_text,
-    parse_json_value, raw_bar_from_fields, updates_from_base, value_f64, value_i64, value_str,
+    parse_json_value, raw_bar_from_fields, trade_from_values, updates_from_base, value_f64,
+    value_i64, value_str,
 };
 use crate::subscription::LiveSubscription;
 use crate::symbol::{
@@ -38,6 +41,7 @@ const VENUE: &str = "OKX";
 const REST_BASE: &str = "https://www.okx.com";
 const WS_BASE: &str = "wss://ws.okx.com";
 const PAGE_MAX: usize = 300;
+const TRADE_PAGE_MAX: usize = 500;
 const BASE_BAR_BUDGET: usize = 10_000;
 const KEEPALIVE_MS: u64 = 25_000;
 const KEEPALIVE_TEXT: &str = "ping";
@@ -88,6 +92,10 @@ fn build_descriptor() -> Result<VenueDescriptor, AdapterError> {
         )
         .history_note(
             "GET /api/v5/market/history-candles: 300 bars per request (newest first), paginated backwards with after. Default 1D bars open at 00:00 UTC+8 and native 1Wutc opens Monday 00:00 UTC, so D1 uses 1Dutc and W1 is aggregated from 1Dutc (10,000 base bars give at most 1,428 weeks per fetch).",
+        )
+        .trade_feed(
+            TradeHistorySupport::Recent { max_trades: 500 },
+            "GET /api/v5/market/trades?instType=SPOT: latest up to 500 trades per request; there is no end-time cursor, so older tick history cannot be paged. WS channel trades (arg.instId) rows carry tradeId, px, sz, side (buy/sell) and ts (ms).",
         )
         .rate_limit(rate)
         .terms_class(
@@ -439,6 +447,151 @@ impl VenueAdapter for OkxAdapter {
         Some(KEEPALIVE_TEXT)
     }
 
+    fn trade_subscription(&self, series: &SeriesKey) -> Result<LiveSubscription, AdapterError> {
+        let canonical = plan_trade_series(self, series)?;
+        let url = endpoint_url(format!("{}/ws/v5/public", self.ws_base), ID, "trade ws")?;
+        let subscribe = format!(
+            "{{\"op\":\"subscribe\",\"args\":[{{\"channel\":\"trades\",\"instId\":\"{}\"}}]}}",
+            canonical.venue_symbol()
+        );
+        Ok(LiveSubscription::new(
+            url,
+            Vec::new(),
+            vec![subscribe],
+            Some(KEEPALIVE_MS),
+        ))
+    }
+
+    fn parse_ws_trades(
+        &self,
+        series: &SeriesKey,
+        message: &str,
+    ) -> Result<Vec<Trade>, AdapterError> {
+        let canonical = plan_trade_series(self, series)?;
+        if message.trim().eq_ignore_ascii_case("pong") {
+            return Ok(Vec::new());
+        }
+        let value = parse_json_text(message, ID, "ws trade")?;
+        let object = as_object(&value, ID, "ws trade")?;
+        Self::check_error_frame(object)?;
+        if object.contains_key("event") {
+            return Ok(Vec::new());
+        }
+        let Some(arg) = object.get("arg") else {
+            return Err(err("ws trade frame is missing the arg object"));
+        };
+        let arg = as_object(arg, ID, "ws trade arg")?;
+        let channel = arg.get("channel").and_then(Value::as_str).unwrap_or("");
+        let inst_id = arg.get("instId").and_then(Value::as_str).unwrap_or("");
+        if channel != "trades" || inst_id != canonical.venue_symbol() {
+            return Ok(Vec::new());
+        }
+        let data = as_array(field(object, "data", ID, "ws trade")?, ID, "ws trade data")?;
+        let mut trades = Vec::with_capacity(data.len());
+        for row in data {
+            let entry = as_object(row, ID, "ws trade row")?;
+            if let Some(row_inst) = entry.get("instId").and_then(Value::as_str)
+                && row_inst != canonical.venue_symbol()
+            {
+                continue;
+            }
+            let id = value_str(
+                field(entry, "tradeId", ID, "ws trade row")?,
+                ID,
+                "ws trade tradeId",
+            )?;
+            let price = value_f64(field(entry, "px", ID, "ws trade row")?, ID, "ws trade px")?;
+            let quantity = value_f64(field(entry, "sz", ID, "ws trade row")?, ID, "ws trade sz")?;
+            let side = value_str(
+                field(entry, "side", ID, "ws trade row")?,
+                ID,
+                "ws trade side",
+            )?;
+            let side = parse_okx_side(side)?;
+            let time = value_i64(field(entry, "ts", ID, "ws trade row")?, ID, "ws trade ts")?;
+            trades.push(trade_from_values(
+                ID,
+                time,
+                price,
+                quantity,
+                Some(side),
+                Some(id.to_owned()),
+            )?);
+        }
+        Ok(trades)
+    }
+
+    fn trade_history_request(
+        &self,
+        series: &SeriesKey,
+        limit: usize,
+        end_time: Option<Time>,
+    ) -> Result<HttpRequest, AdapterError> {
+        let canonical = plan_trade_series(self, series)?;
+        if limit == 0 {
+            return Err(err("trade-history limit must be at least 1"));
+        }
+        if limit > TRADE_PAGE_MAX {
+            return Err(err(format!(
+                "requested {limit} trades but OKX trades returns at most {TRADE_PAGE_MAX} trades per request"
+            )));
+        }
+        if end_time.is_some() {
+            return Err(err(
+                "OKX market trades returns only the newest trades and cannot page older history",
+            ));
+        }
+        let url = format!(
+            "{}/api/v5/market/trades?instType=SPOT&instId={}&limit={limit}",
+            self.rest_base,
+            canonical.venue_symbol()
+        );
+        let url: Url = endpoint_url(url, ID, "trades")?;
+        Ok(history_get(url, ID))
+    }
+
+    fn parse_trade_history(
+        &self,
+        series: &SeriesKey,
+        body: &[u8],
+    ) -> Result<Vec<Trade>, AdapterError> {
+        let _ = plan_trade_series(self, series)?;
+        let value = parse_json_value(body, ID, "trades")?;
+        let object = as_object(&value, ID, "trades")?;
+        let code = value_str(field(object, "code", ID, "trades")?, ID, "trades code")?;
+        if code != "0" {
+            let message = object
+                .get("msg")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown error");
+            return Err(err(format!("OKX returned code {code}: {message}")));
+        }
+        let data = as_array(field(object, "data", ID, "trades")?, ID, "trades data")?;
+        let mut trades = Vec::with_capacity(data.len());
+        for row in data {
+            let entry = as_object(row, ID, "trades row")?;
+            let id = value_str(
+                field(entry, "tradeId", ID, "trades row")?,
+                ID,
+                "trades tradeId",
+            )?;
+            let price = value_f64(field(entry, "px", ID, "trades row")?, ID, "trades px")?;
+            let quantity = value_f64(field(entry, "sz", ID, "trades row")?, ID, "trades sz")?;
+            let side = value_str(field(entry, "side", ID, "trades row")?, ID, "trades side")?;
+            let side = parse_okx_side(side)?;
+            let time = value_i64(field(entry, "ts", ID, "trades row")?, ID, "trades ts")?;
+            trades.push(trade_from_values(
+                ID,
+                time,
+                price,
+                quantity,
+                Some(side),
+                Some(id.to_owned()),
+            )?);
+        }
+        Ok(trades)
+    }
+
     fn throttle_history_request(&self, cancel: &CancelToken) -> Result<(), AdapterError> {
         self.throttle.acquire(cancel)
     }
@@ -452,6 +605,27 @@ impl VenueAdapter for OkxAdapter {
         cancel: &CancelToken,
     ) -> Result<Vec<BarUpdate>, AdapterError> {
         fetch_history_shared(self, client, series, limit, end_time, cancel)
+    }
+
+    fn fetch_trade_history(
+        &self,
+        client: &HttpClient,
+        series: &SeriesKey,
+        limit: usize,
+        end_time: Option<Time>,
+        cancel: &CancelToken,
+    ) -> Result<Vec<Trade>, AdapterError> {
+        fetch_trade_history_shared(self, client, series, limit, end_time, cancel)
+    }
+}
+
+fn parse_okx_side(text: &str) -> Result<TradeSide, AdapterError> {
+    match text.to_ascii_lowercase().as_str() {
+        "buy" => Ok(TradeSide::Buy),
+        "sell" => Ok(TradeSide::Sell),
+        other => Err(err(format!(
+            "unexpected OKX trade side '{other}' (expected buy or sell)"
+        ))),
     }
 }
 
@@ -724,5 +898,75 @@ mod tests {
             vec![r#"{"op":"subscribe","args":[{"channel":"candle1Dutc","instId":"BTC-USDT"}]}"#]
         );
         assert_eq!(subscription.keepalive_interval_ms, Some(25_000));
+    }
+
+    #[test]
+    fn trade_feed_subscription_parsers_and_recent_only_request() {
+        let adapter = OkxAdapter::with_endpoints("http://127.0.0.1:9", "ws://127.0.0.1:9")
+            .expect("endpoints");
+        let series = key(Timeframe::Ticks(10));
+        adapter.validate_series(&series).expect("tick series");
+        let sub = adapter.trade_subscription(&series).expect("trade sub");
+        assert_eq!(sub.ws_url.to_string(), "ws://127.0.0.1:9/ws/v5/public");
+        assert_eq!(
+            sub.subscribe_messages,
+            vec![r#"{"op":"subscribe","args":[{"channel":"trades","instId":"BTC-USDT"}]}"#]
+        );
+        let trades = adapter
+            .parse_ws_trades(&series, ws_trade_fixture())
+            .expect("ws trades");
+        assert_eq!(trades.len(), 1);
+        assert_eq!(trades[0].time(), 1_767_226_170_000);
+        assert_eq!(trades[0].price(), 109.5);
+        assert_eq!(trades[0].quantity(), 0.1);
+        assert_eq!(trades[0].side(), Some(TradeSide::Buy));
+        assert_eq!(trades[0].id(), Some("1"));
+        assert!(
+            adapter
+                .parse_ws_trades(&series, "pong")
+                .expect("pong")
+                .is_empty()
+        );
+        assert!(
+            adapter
+                .parse_ws_trades(
+                    &series,
+                    r#"{"event":"subscribe","arg":{"channel":"trades"}}"#
+                )
+                .expect("ack")
+                .is_empty()
+        );
+        assert!(
+            adapter
+                .parse_ws_trades(&series, r#"{"event":"error","code":"60012","msg":"bad"}"#)
+                .is_err()
+        );
+        let history = adapter
+            .parse_trade_history(
+                &series,
+                include_str!("../../../fixtures/providers/okx/trade_history.json").as_bytes(),
+            )
+            .expect("trade history");
+        assert_eq!(history.len(), 4);
+        assert_eq!(history[0].id(), Some("4"));
+        assert_eq!(history[0].side(), Some(TradeSide::Sell));
+        assert_eq!(history[3].time(), 1_767_226_141_000);
+        let request = adapter
+            .trade_history_request(&series, 500, None)
+            .expect("request");
+        assert_eq!(
+            request.url().to_string(),
+            "http://127.0.0.1:9/api/v5/market/trades?instType=SPOT&instId=BTC-USDT&limit=500"
+        );
+        assert!(
+            adapter
+                .trade_history_request(&series, 500, Some(1))
+                .is_err()
+        );
+        assert!(adapter.trade_history_request(&series, 501, None).is_err());
+        assert_eq!(
+            adapter.descriptor().trade_history(),
+            TradeHistorySupport::Recent { max_trades: 500 }
+        );
     }
 }

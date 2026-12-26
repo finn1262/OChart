@@ -59,7 +59,7 @@ fn smoke_venue(id: &str) {
         );
         assert_eq!(
             pair[1].time() - pair[0].time(),
-            Timeframe::M1.duration_ms(),
+            Timeframe::M1.duration_ms().expect("minute"),
             "{id}: M1 closed bars are not consecutive"
         );
     }
@@ -219,6 +219,121 @@ fn live_smoke_hyperliquid() {
 #[ignore = "opt-in live network smoke test; set OCHART_LIVE_SMOKE=1 and run with --ignored"]
 fn live_smoke_deribit() {
     smoke_venue("deribit");
+}
+
+/// Opt-in live trade-feed smoke test for all seven venues: validates a 10T tick series, fetches
+/// one trade-history page when the venue has a public trade-history endpoint (the others are
+/// stream-only), subscribes to the trade WebSocket and parses at least one live trade. Prints
+/// counts only - never prices, payloads or files.
+///
+/// Run with:
+///   $env:OCHART_LIVE_SMOKE="1"
+///   cargo test -p ochart-adapters --test live_smoke live_trade_smoke_all_venues -- --ignored --nocapture
+#[test]
+#[ignore = "opt-in live network smoke test; set OCHART_LIVE_SMOKE=1 and run with --ignored"]
+fn live_trade_smoke_all_venues() {
+    if !live_enabled() {
+        println!("SKIP live_trade_smoke_all_venues: set OCHART_LIVE_SMOKE=1");
+        return;
+    }
+    let client = HttpClient::new();
+    let cancel = CancelToken::new();
+    for id in [
+        "binance",
+        "bybit",
+        "okx",
+        "coinbase",
+        "kraken",
+        "hyperliquid",
+        "deribit",
+    ] {
+        let adapter = adapter_for_venue(id).unwrap_or_else(|| panic!("{id}: adapter missing"));
+        let descriptor = adapter.descriptor();
+        assert!(
+            descriptor.supports_trades(),
+            "{id}: descriptor declares no trade feed"
+        );
+        let symbol = adapter
+            .default_symbols()
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| panic!("{id}: no default symbol"));
+        let series = symbol
+            .series_key(Timeframe::Ticks(10))
+            .unwrap_or_else(|error| panic!("{id}: {error}"));
+        adapter
+            .validate_series(&series)
+            .unwrap_or_else(|error| panic!("{id}: tick series invalid: {error}"));
+        let history = if let Some(max_trades) = descriptor.trade_history().max_trades() {
+            let limit = (max_trades as usize).min(50);
+            let trades = adapter
+                .fetch_trade_history(&client, &series, limit, None, &cancel)
+                .unwrap_or_else(|error| panic!("{id}: trade history failed: {error}"));
+            assert!(!trades.is_empty(), "{id}: trade history returned no trades");
+            assert!(
+                trades.len() <= limit,
+                "{id}: trade history exceeded the requested limit"
+            );
+            for pair in trades.windows(2) {
+                assert!(
+                    pair[0].time() <= pair[1].time(),
+                    "{id}: trade history is not chronological"
+                );
+            }
+            trades.len()
+        } else {
+            0
+        };
+        let subscription = adapter
+            .trade_subscription(&series)
+            .unwrap_or_else(|error| panic!("{id}: trade subscription failed: {error}"));
+        let cancel_ws = CancelToken::new();
+        let cancel_thread = cancel_ws.clone();
+        let guard = std::thread::spawn(move || {
+            for _ in 0..200 {
+                if cancel_thread.is_cancelled() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            cancel_thread.cancel();
+        });
+        let mut socket = subscription
+            .open(10_000, &cancel_ws)
+            .unwrap_or_else(|error| panic!("{id}: trade WebSocket connect failed: {error}"));
+        let mut messages = 0usize;
+        let mut live_trades = 0usize;
+        let mut last_issue = String::new();
+        while messages < 200 && live_trades == 0 {
+            match socket.read_message_timeout(Duration::from_millis(500)) {
+                Ok(Some(WsMessage::Text(text))) => {
+                    messages += 1;
+                    match adapter.parse_ws_trades(&series, &text) {
+                        Ok(trades) => live_trades += trades.len(),
+                        Err(error) => last_issue = error.message().to_owned(),
+                    }
+                }
+                Ok(Some(WsMessage::Ping(_)))
+                | Ok(Some(WsMessage::Pong(_)))
+                | Ok(Some(WsMessage::Binary(_))) => {}
+                Ok(Some(WsMessage::Close { .. })) | Ok(None) => break,
+                Err(error) => {
+                    last_issue = error.to_string();
+                    break;
+                }
+            }
+        }
+        cancel_ws.cancel();
+        let _ = socket.close();
+        let _ = guard.join();
+        assert!(
+            live_trades > 0,
+            "{id}: no live trades parsed after {messages} messages (last issue: {last_issue})"
+        );
+        println!(
+            "LIVE TRADE SMOKE OK {id}: history trades={history} | WS messages={messages} live trades={live_trades}"
+        );
+    }
 }
 
 /// Opt-in live instrument-list check for all seven venues: fetches the complete tradable list,

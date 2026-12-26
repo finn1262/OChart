@@ -3,28 +3,30 @@
 //! Endpoints: https://data-api.binance.vision (REST) and wss://data-stream.binance.vision
 //! (WebSocket), the market-data-only hosts. No API key, account or signature is used.
 
-use ochart_core::{BarUpdate, SeriesKey, Time, Timeframe};
+use ochart_core::{BarUpdate, SeriesKey, Time, Timeframe, Trade, TradeSide};
 use ochart_net::{CancelToken, HttpClient, HttpRequest, HttpResponse, Url};
 use ochart_sdk::AdapterError;
 use serde_json::Value;
 
-use crate::adapter::{VenueAdapter, history_cap_for, plan_series};
+use crate::adapter::{VenueAdapter, history_cap_for, plan_series, plan_trade_series};
 use crate::descriptor::{
-    AssetClass, IntervalMode, RateLimitSpec, VenueDescriptor, VenueDescriptorBuilder,
+    AssetClass, IntervalMode, RateLimitSpec, TradeHistorySupport, VenueDescriptor,
+    VenueDescriptorBuilder,
 };
 use crate::discovery::{
     MAX_SERVER_TIME_BODY_BYTES, MAX_SYMBOLS_BODY_BYTES, finalize_symbols, require_positive,
     require_success, server_time_get, symbols_get,
 };
 use crate::history::{
-    HistoryThrottle, endpoint_url, fetch_history as fetch_history_shared, history_get,
-    page_base_count, validate_rest_base, validate_ws_base,
+    HistoryThrottle, endpoint_url, fetch_history as fetch_history_shared,
+    fetch_trade_history as fetch_trade_history_shared, history_get, page_base_count,
+    validate_rest_base, validate_ws_base,
 };
 use crate::live::{LiveAggregator, dispatch_live};
 use crate::parse::{
     BarStatus, RawBar, as_array, as_object, field, parse_json_limited, parse_json_text,
-    parse_json_value, raw_bar_from_fields, updates_from_base, value_bool, value_f64, value_i64,
-    value_str,
+    parse_json_value, raw_bar_from_fields, trade_from_values, updates_from_base, value_bool,
+    value_f64, value_i64, value_str,
 };
 use crate::subscription::LiveSubscription;
 use crate::symbol::{
@@ -88,6 +90,10 @@ fn build_descriptor() -> Result<VenueDescriptor, AdapterError> {
         )
         .history_note(
             "GET /api/v3/klines on data-api.binance.vision: 1,000 bars per request, paged backwards with endTime. Binance native 1w candles open Monday 00:00 UTC and are not aligned with OChart epoch-aligned weekly buckets, so W1 is aggregated from native 1d candles (10,000 base bars give at most 1,428 weeks per fetch).",
+        )
+        .trade_feed(
+            TradeHistorySupport::TimeRange { max_trades: 1_000 },
+            "GET /api/v3/aggTrades (data-api.binance.vision): up to 1,000 aggregate trades per request, paged backwards with endTime. WS <symbol>@trade stream carries t (trade id), p (price), q (quantity), T (trade time ms) and m (buyer is maker: m=true means the aggressor sold).",
         )
         .rate_limit(rate)
         .terms_class(
@@ -407,6 +413,116 @@ impl VenueAdapter for BinanceAdapter {
         )
     }
 
+    fn trade_subscription(&self, series: &SeriesKey) -> Result<LiveSubscription, AdapterError> {
+        let canonical = plan_trade_series(self, series)?;
+        let stream = format!("{}@trade", canonical.venue_symbol().to_ascii_lowercase());
+        let url = endpoint_url(format!("{}/ws/{stream}", self.ws_base), ID, "trade ws")?;
+        Ok(LiveSubscription::new(url, Vec::new(), Vec::new(), None))
+    }
+
+    fn parse_ws_trades(
+        &self,
+        series: &SeriesKey,
+        message: &str,
+    ) -> Result<Vec<Trade>, AdapterError> {
+        let canonical = plan_trade_series(self, series)?;
+        let value = parse_json_text(message, ID, "ws trade")?;
+        let object = as_object(&value, ID, "ws trade")?;
+        let event = value_str(field(object, "e", ID, "ws trade")?, ID, "ws trade event")?;
+        if event == "error" {
+            let detail = object
+                .get("m")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown error");
+            return Err(err(format!("venue error frame: {detail}")));
+        }
+        if event != "trade" {
+            return Ok(Vec::new());
+        }
+        let symbol = value_str(field(object, "s", ID, "ws trade")?, ID, "ws trade symbol")?;
+        if symbol != canonical.venue_symbol() {
+            return Ok(Vec::new());
+        }
+        let id = value_i64(field(object, "t", ID, "ws trade")?, ID, "ws trade id")?.to_string();
+        let price = value_f64(field(object, "p", ID, "ws trade")?, ID, "ws trade price")?;
+        let quantity = value_f64(field(object, "q", ID, "ws trade")?, ID, "ws trade quantity")?;
+        let time = value_i64(field(object, "T", ID, "ws trade")?, ID, "ws trade time")?;
+        let maker = value_bool(field(object, "m", ID, "ws trade")?, ID, "ws trade maker")?;
+        let side = if maker {
+            TradeSide::Sell
+        } else {
+            TradeSide::Buy
+        };
+        Ok(vec![trade_from_values(
+            ID,
+            time,
+            price,
+            quantity,
+            Some(side),
+            Some(id),
+        )?])
+    }
+
+    fn trade_history_request(
+        &self,
+        series: &SeriesKey,
+        limit: usize,
+        end_time: Option<Time>,
+    ) -> Result<HttpRequest, AdapterError> {
+        let canonical = plan_trade_series(self, series)?;
+        if limit == 0 {
+            return Err(err("trade-history limit must be at least 1"));
+        }
+        if limit > PAGE_MAX {
+            return Err(err(format!(
+                "requested {limit} trades but Binance aggTrades returns at most {PAGE_MAX} trades per request"
+            )));
+        }
+        let mut url = format!(
+            "{}/api/v3/aggTrades?symbol={}&limit={limit}",
+            self.rest_base,
+            canonical.venue_symbol()
+        );
+        if let Some(end) = end_time {
+            url.push_str(&format!("&endTime={end}"));
+        }
+        let url: Url = endpoint_url(url, ID, "aggTrades")?;
+        Ok(history_get(url, ID))
+    }
+
+    fn parse_trade_history(
+        &self,
+        series: &SeriesKey,
+        body: &[u8],
+    ) -> Result<Vec<Trade>, AdapterError> {
+        let _ = plan_trade_series(self, series)?;
+        let value = parse_json_value(body, ID, "aggTrades")?;
+        let rows = as_array(&value, ID, "aggTrades")?;
+        let mut trades = Vec::with_capacity(rows.len());
+        for row in rows {
+            let entry = as_object(row, ID, "aggTrade")?;
+            let id = value_i64(field(entry, "a", ID, "aggTrade")?, ID, "aggTrade id")?.to_string();
+            let price = value_f64(field(entry, "p", ID, "aggTrade")?, ID, "aggTrade price")?;
+            let quantity = value_f64(field(entry, "q", ID, "aggTrade")?, ID, "aggTrade quantity")?;
+            let time = value_i64(field(entry, "T", ID, "aggTrade")?, ID, "aggTrade time")?;
+            let maker = value_bool(field(entry, "m", ID, "aggTrade")?, ID, "aggTrade maker")?;
+            let side = if maker {
+                TradeSide::Sell
+            } else {
+                TradeSide::Buy
+            };
+            trades.push(trade_from_values(
+                ID,
+                time,
+                price,
+                quantity,
+                Some(side),
+                Some(id),
+            )?);
+        }
+        Ok(trades)
+    }
+
     fn throttle_history_request(&self, cancel: &CancelToken) -> Result<(), AdapterError> {
         self.throttle.acquire(cancel)
     }
@@ -420,6 +536,17 @@ impl VenueAdapter for BinanceAdapter {
         cancel: &CancelToken,
     ) -> Result<Vec<BarUpdate>, AdapterError> {
         fetch_history_shared(self, client, series, limit, end_time, cancel)
+    }
+
+    fn fetch_trade_history(
+        &self,
+        client: &HttpClient,
+        series: &SeriesKey,
+        limit: usize,
+        end_time: Option<Time>,
+        cancel: &CancelToken,
+    ) -> Result<Vec<Trade>, AdapterError> {
+        fetch_trade_history_shared(self, client, series, limit, end_time, cancel)
     }
 }
 
@@ -766,5 +893,75 @@ mod tests {
         );
         assert!(BinanceAdapter::with_endpoints("ftp://x", "ws://x").is_err());
         assert!(BinanceAdapter::with_endpoints("http://x", "http://x").is_err());
+    }
+
+    #[test]
+    fn trade_feed_subscription_parsers_and_request_are_honest() {
+        let adapter = BinanceAdapter::with_endpoints("http://127.0.0.1:9", "ws://127.0.0.1:9")
+            .expect("endpoints");
+        let series = key(Timeframe::Ticks(10));
+        adapter.validate_series(&series).expect("tick series");
+        let sub = adapter.trade_subscription(&series).expect("trade sub");
+        assert_eq!(sub.ws_url.to_string(), "ws://127.0.0.1:9/ws/btcusdt@trade");
+        assert!(sub.subscribe_messages.is_empty());
+        let trades = adapter
+            .parse_ws_trades(&series, ws_trade_fixture())
+            .expect("ws trades");
+        assert_eq!(trades.len(), 1);
+        assert_eq!(trades[0].time(), 1_767_226_170_000);
+        assert_eq!(trades[0].price(), 109.5);
+        assert_eq!(trades[0].quantity(), 0.1);
+        assert_eq!(trades[0].side(), Some(TradeSide::Sell));
+        assert_eq!(trades[0].id(), Some("1"));
+        let other_symbol = ws_trade_fixture().replace("BTCUSDT", "ETHUSDT");
+        assert!(
+            adapter
+                .parse_ws_trades(&series, &other_symbol)
+                .expect("other symbol")
+                .is_empty()
+        );
+        assert!(adapter.parse_ws_trades(&series, "not json").is_err());
+        let history = adapter
+            .parse_trade_history(
+                &series,
+                include_str!("../../../fixtures/providers/binance/trade_history.json").as_bytes(),
+            )
+            .expect("trade history");
+        assert_eq!(history.len(), 4);
+        assert_eq!(history[0].id(), Some("1"));
+        assert_eq!(history[0].side(), Some(TradeSide::Buy));
+        assert_eq!(history[1].side(), Some(TradeSide::Sell));
+        assert_eq!(history[3].time(), 1_767_226_144_000);
+        let request = adapter
+            .trade_history_request(&series, 1_000, Some(1_767_226_144_000))
+            .expect("request");
+        assert_eq!(
+            request.url().to_string(),
+            "http://127.0.0.1:9/api/v3/aggTrades?symbol=BTCUSDT&limit=1000&endTime=1767226144000"
+        );
+        assert!(adapter.trade_history_request(&series, 1_001, None).is_err());
+        assert!(adapter.trade_history_request(&series, 0, None).is_err());
+        assert_eq!(
+            adapter.descriptor().trade_history(),
+            TradeHistorySupport::TimeRange { max_trades: 1_000 }
+        );
+        assert!(
+            adapter
+                .descriptor()
+                .trade_history_note()
+                .contains("aggTrades")
+        );
+        assert!(
+            adapter
+                .handle_ws_message(&series, ws_trade_fixture())
+                .is_err()
+        );
+        assert!(
+            adapter
+                .validate_series(
+                    &SeriesKey::new("BINANCE", "BTCUSDT", Timeframe::Ticks(0)).expect("key")
+                )
+                .is_err()
+        );
     }
 }

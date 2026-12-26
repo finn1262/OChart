@@ -9,13 +9,25 @@ near 100 with fixed decimal text; they do not correspond to any real market.
 
 | Venue | history.json | ws_kline.json | ws_trade.json |
 | --- | --- | --- | --- |
-| Binance | GET /api/v3/klines array of 10 closed 1m kline arrays | kline event for bar 9 with x=false (forming) | unrelated trade event that handle_ws_message ignores |
-| Bybit | GET /v5/market/kline response, newest first | kline.1.BTCUSDT snapshot with confirm=false (forming) | unrelated publicTrade snapshot ignored |
-| OKX | GET /api/v5/market/history-candles response, newest first; bar 9 has confirm=0 | candle1m frame for bar 9 with confirm=0 | unrelated trades frame ignored |
-| Coinbase | GET Advanced Trade candles response, newest first (10 closed candles) | market_trades update with three trades in the 00:09 bucket (listed newest first to exercise sorting) | second market_trades update adding one trade at 00:09:30Z |
-| Kraken | GET /0/public/OHLC response (XXBTZUSD), 10 rows with the last row being the current candle | ohlc update frame for the 00:09 candle | unrelated trade frame ignored |
-| Hyperliquid | POST /info candleSnapshot array of 10 candles | candle frame for the 00:09 minute | unrelated trades frame ignored |
-| Deribit | GET get_tradingview_chart_data parallel arrays for 10 one-minute ticks | chart.trades.BTC-PERPETUAL.1 update for the 00:09 minute | unrelated ticker frame ignored |
+| Binance | GET /api/v3/klines array of 10 closed 1m kline arrays | kline event for bar 9 with x=false (forming) | `@trade` event for BTCUSDT (trade 1, price 109.5, qty 0.1, m=true -> sell); handle_ws_message ignores it, parse_ws_trades reads it |
+| Bybit | GET /v5/market/kline response, newest first | kline.1.BTCUSDT snapshot with confirm=false (forming) | `publicTrade.BTCUSDT` snapshot with trade-1 (price 109.5, qty 0.1, Buy); candle parser ignores it, trade parser reads it |
+| OKX | GET /api/v5/market/history-candles response, newest first; bar 9 has confirm=0 | candle1m frame for bar 9 with confirm=0 | `trades` channel frame for BTC-USDT (tradeId 1, px 109.5, sz 0.1, buy, ts 1767226170000); candle parser ignores it, trade parser reads it |
+| Coinbase | GET Advanced Trade candles response, newest first (10 closed candles) | market_trades update with three trades in the 00:09 bucket (listed newest first to exercise sorting) | second market_trades update adding trade 103 at 00:09:30Z (used by the 1m trade-built bar tests and the tick trade parser) |
+| Kraken | GET /0/public/OHLC response (XXBTZUSD), 10 rows with the last row being the current candle | ohlc update frame for the 00:09 candle | v2 `trade` update for BTC/USD (trade_id 1, price 109.5, qty 0.1, buy, RFC3339 timestamp); ohlc parser ignores it, trade parser reads it |
+| Hyperliquid | POST /info candleSnapshot array of 10 candles | candle frame for the 00:09 minute | `trades` channel frame for coin BTC (tid 1, side B, px 109.5, sz 0.1); candle parser ignores it, trade parser reads it |
+| Deribit | GET get_tradingview_chart_data parallel arrays for 10 one-minute ticks | chart.trades.BTC-PERPETUAL.1 update for the 00:09 minute | `trades.BTC-PERPETUAL.100ms` subscription notification (trade BTC-1, price 109.0, amount 1.0, buy, timestamp ms); candle parser ignores it, trade parser reads it |
+
+Trade-history fixtures (synthetic, provider-shaped; issue #72; four trades ids 1..=4 at 2026-01-01T00:09:01Z..:04Z, prices 109.0/110.0/108.5/109.75, sizes 1.0/0.5/2.0/0.25, sides Buy/Sell/Buy/Sell, newest first where the venue returns newest first):
+
+| Venue | File | Response shape | Adapter support |
+| --- | --- | --- | --- |
+| Binance | trade_history.json | GET /api/v3/aggTrades array of `{a,p,q,f,l,T,m,M}` ascending | TimeRange (1,000/request, endTime paging) |
+| Bybit | trade_history.json | GET /v5/market/recent-trade `{retCode,retMsg,result:{category,list:[{execId,symbol,price,size,side,time}],nextPageCursor},time}` newest first | Recent (1,000/request, newest only) |
+| OKX | trade_history.json | GET /api/v5/market/trades `{code,msg,data:[{instId,tradeId,px,sz,side,ts}]}` newest first | Recent (500/request, newest only) |
+| Coinbase | trade_history.json | GET /api/v3/brokerage/market/products/{id}/trades `{trades:[{trade_id,product_id,price,size,time,side}]}` newest first | Recent (1,000/request, newest only) |
+| Kraken | trade_history.json | GET /0/public/Trades `{error:[],result:{XXBTZUSD:[[price,vol,timeSec,side,ordertype,misc,trade_id],...],last}}` newest first | Recent (1,000/request, newest only) |
+| Hyperliquid | (none) | No public REST trade-history endpoint exists | StreamOnly (live trades only; missed trades cannot be backfilled) |
+| Deribit | trade_history.json | GET /api/v2/public/get_last_trades_by_instrument `{jsonrpc,id,result:{trades:[{trade_id,instrument_name,timestamp,price,amount,direction}],has_more}}` newest first | TimeRange (1,000/request, end_timestamp paging) |
 
 Instrument-list fixtures (synthetic, provider-shaped; issue #55):
 
