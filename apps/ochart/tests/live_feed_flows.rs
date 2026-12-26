@@ -742,7 +742,9 @@ fn offline_after_reconnect_exhaustion_exposes_retry_and_heals() {
             WsStep::Text(binance_ws_kline(
                 "BTCUSDT", "1m", t3, 151.0, 153.0, 150.5, 152.0, 2.0, false,
             )),
-            WsStep::Sleep(800),
+            // Keep the fresh socket open so the assertion on the connection count cannot race
+            // an unrelated reconnect after the scripted updates.
+            WsStep::Sleep(5_000),
         ],
     );
     let mut options = live_options();
@@ -857,7 +859,9 @@ fn reselecting_same_venue_after_offline_retries_the_feed() {
             WsStep::Text(binance_ws_kline(
                 "BTCUSDT", "1m", t2, 139.0, 142.0, 138.0, 141.0, 3.0, true,
             )),
-            WsStep::Sleep(800),
+            // Keep the fresh socket open so the connection-count assertion cannot race a
+            // scripted disconnect/reconnect under heavy parallel test load.
+            WsStep::Sleep(5_000),
         ],
     );
     let mut options = live_options();
