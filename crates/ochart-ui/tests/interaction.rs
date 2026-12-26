@@ -1484,3 +1484,143 @@ fn alternative_shortcut_fires_and_clear_focus_restores_it() {
     );
     assert_eq!(h.ui.focused(), None);
 }
+
+#[test]
+fn vertical_tabs_and_swatch_click_keyboard_and_semantics() {
+    fn scene(tab: usize, picked: usize, ui: &mut UiFrame<'_>) {
+        ui.panel(id("p"), |ui| {
+            ui.tabs_vertical(
+                id("vtabs"),
+                &["Symbol", "Status line", "Scales and lines", "Canvas"],
+                tab,
+            );
+            for (index, color) in [
+                ochart_render::Color::rgb(0x2F, 0xBF, 0x8F),
+                ochart_render::Color::rgb(0xF0, 0x61, 0x6D),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                ui.swatch(
+                    id(&format!("sw{index}")),
+                    color,
+                    &format!("#{index}"),
+                    picked == index,
+                );
+            }
+        });
+    }
+    let mut h = Harness::new(640.0, 420.0);
+    let mut tab = 0usize;
+    let mut picked = 0usize;
+    let out = h.frame(|ui| scene(tab, picked, ui));
+    let vtabs = out.find(id("vtabs")).expect("vtabs");
+    assert_eq!(vtabs.role, Role::TabList);
+    assert_eq!(vtabs.children.len(), 4);
+    for index in 1..4 {
+        assert!(
+            (vtabs.children[index].bounds.y - vtabs.children[index - 1].bounds.y - 32.0).abs()
+                < 0.01
+        );
+        assert!((vtabs.children[index].bounds.x - vtabs.children[0].bounds.x).abs() < 0.01);
+    }
+    assert!(vtabs.children[0].state.contains(StateFlags::SELECTED));
+    let (tx, ty) = center(vtabs.children[3].bounds);
+    h.click_at(tx, ty);
+    let out = h.frame(|ui| scene(tab, picked, ui));
+    assert_eq!(
+        out.actions,
+        vec![UiAction::TabSelected {
+            id: id("vtabs"),
+            index: 3
+        }]
+    );
+    tab = 3;
+    let _ = h.frame(|ui| scene(tab, picked, ui));
+    // Down wraps to the first tab; Up wraps back to the last.
+    h.key(Key::Down, Modifiers::NONE);
+    let out = h.frame(|ui| scene(tab, picked, ui));
+    assert_eq!(
+        out.actions,
+        vec![UiAction::TabSelected {
+            id: id("vtabs"),
+            index: 0
+        }]
+    );
+    tab = 0;
+    let out = h.frame(|ui| scene(tab, picked, ui));
+    assert!(
+        out.find(id("vtabs")).expect("vtabs").children[0]
+            .state
+            .contains(StateFlags::SELECTED)
+    );
+
+    // Swatch: accessible button with selected state; click, Space and Enter emit Clicked.
+    let sw1 = out.find(id("sw1")).expect("swatch");
+    assert_eq!(sw1.role, Role::Button);
+    assert_eq!(sw1.name, "#1");
+    assert!(!sw1.state.contains(StateFlags::SELECTED));
+    assert!(sw1.state.contains(StateFlags::FOCUSABLE));
+    assert!(sw1.actions.contains(&SemanticsAction::Invoke));
+    let (sx, sy) = center(sw1.bounds);
+    h.click_at(sx, sy);
+    let out = h.frame(|ui| scene(tab, picked, ui));
+    assert_eq!(out.actions, vec![UiAction::Clicked(id("sw1"))]);
+    picked = 1;
+    let out = h.frame(|ui| scene(tab, picked, ui));
+    assert!(
+        out.find(id("sw1"))
+            .expect("swatch")
+            .state
+            .contains(StateFlags::SELECTED)
+    );
+    h.key(Key::Space, Modifiers::NONE);
+    let out = h.frame(|ui| scene(tab, picked, ui));
+    assert_eq!(out.actions, vec![UiAction::Clicked(id("sw1"))]);
+    h.key(Key::Enter, Modifiers::NONE);
+    let out = h.frame(|ui| scene(tab, picked, ui));
+    assert_eq!(out.actions, vec![UiAction::Clicked(id("sw1"))]);
+    let image = h.render_validated(&out);
+    assert_eq!((image.width, image.height), (640, 420));
+}
+
+#[test]
+fn slider_inside_centered_modal_tracks_its_visible_position() {
+    fn scene(value: f32, ui: &mut UiFrame<'_>) {
+        ui.modal(id("m"), "Slider modal", |ui| {
+            ui.slider_with(
+                id("opacity"),
+                value,
+                0.0,
+                100.0,
+                1.0,
+                SliderOptions::new()
+                    .width(200.0)
+                    .label("Opacity")
+                    .show_value(false),
+            );
+        });
+    }
+    let mut h = Harness::new(640.0, 480.0);
+    let out = h.frame(|ui| scene(20.0, ui));
+    assert!(out.actions.is_empty());
+    let slider = out.find(id("opacity")).expect("slider in modal").bounds;
+    // The modal is centered vertically far below the top of the window; clicking the middle of
+    // the visible slider node must map to ~50% (the stored track follows the modal translation).
+    let click_x = slider.x + 84.0 + 8.0 + 100.0;
+    let click_y = slider.y + slider.h * 0.5;
+    h.mouse_move(click_x, click_y);
+    h.mouse_down(click_x, click_y);
+    let out = h.frame(|ui| scene(20.0, ui));
+    assert!(
+        matches!(
+            out.actions.as_slice(),
+            [UiAction::SliderChanged { id: i, value: v }] if *i == id("opacity") && (*v - 50.0).abs() <= 5.0
+        ),
+        "modal slider click actions: {:?} (slider {:?})",
+        out.actions,
+        slider
+    );
+    h.mouse_up(click_x, click_y);
+    let _ = h.frame(|ui| scene(20.0, ui));
+}

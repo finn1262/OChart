@@ -1,18 +1,26 @@
 //! App-side chart settings operations and candle-close countdown computation.
 //!
-//! The chart settings dialog edits `AppSettings::chart`; every edit marks the workspace dirty
-//! (persisted through the preferences sidecar) and the next frame re-resolves every pane's
-//! theme, watermark and countdown in `attach_charts` without resetting views, drawings or
-//! studies. Countdown remaining time follows the pane's data source clock: demo panes use the
-//! deterministic demo clock anchored at `end_time_ms`, live venue panes add the venue clock
-//! offset sampled by the background source-clock worker (0 = local clock fallback), and replay,
-//! dataset, offline/reconnecting and empty panes hide the countdown.
+//! The Chart settings dialog works on a live preview (`AppData::chart_dialog`): opening snapshots
+//! the committed settings and timezone, every edit changes only the preview (which
+//! `attach_charts`, the status strip and `countdown_for_pane` read through
+//! `effective_chart`/`effective_timezone`) and OK commits the preview, marks the workspace dirty
+//! (persisted through the preferences sidecar) and closes the dialog. Cancel, Esc and the close
+//! button drop the preview so the committed settings render again; Reset defaults resets the
+//! preview. The next frame re-resolves every pane's theme, watermark and countdown in
+//! `attach_charts` without resetting views, drawings or studies. Countdown remaining time
+//! follows the pane's data source clock: demo panes use the deterministic demo clock anchored
+//! at `end_time_ms`, live venue panes add the venue clock offset sampled by the background
+//! source-clock worker (0 = local clock fallback), and replay, dataset, offline/reconnecting and
+//! empty panes hide the countdown.
 
 use super::*;
-use crate::chart_settings::{ChartColorField, ChartSettings};
+use crate::chart_settings::{
+    ChartColorField, ChartDialogState, ChartSettings, ChartSettingsTab, ColorPickerState,
+    PRESET_COLORS,
+};
 use crate::source_clock::{SourceClockMessage, countdown_remaining_ms};
 
-/// Boolean chart appearance switches toggled from the chart settings dialog.
+/// Boolean chart appearance switches toggled from the Chart settings dialog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ChartToggle {
     /// Grid lines.
@@ -31,36 +39,115 @@ pub(crate) enum ChartToggle {
     StatusOhlc,
     /// Plot watermark.
     Watermark,
+    /// Bullish candle bodies.
+    BodyUp,
+    /// Bearish candle bodies.
+    BodyDown,
+    /// Bullish candle borders.
+    BorderUp,
+    /// Bearish candle borders.
+    BorderDown,
+    /// Bullish candle wicks.
+    WickUp,
+    /// Bearish candle wicks.
+    WickDown,
 }
 
 impl App {
     // ----- chart settings --------------------------------------------------------------
 
-    /// Current chart appearance settings.
+    /// Current committed chart appearance settings (what OK stores and the sidecar persists).
     pub fn chart_settings(&self) -> &ChartSettings {
         &self.data.settings.chart
     }
 
-    /// Replaces the chart settings (watermark text is sanitized). Marks the workspace dirty so
-    /// the next autosave persists the sidecar.
+    /// Chart settings currently rendered: the open Chart settings dialog's live preview, or the
+    /// committed settings when the dialog is closed.
+    pub fn effective_chart_settings(&self) -> &ChartSettings {
+        self.data.effective_chart()
+    }
+
+    /// Display timezone currently in effect (the dialog's live preview while Chart settings is
+    /// open, otherwise the committed timezone).
+    pub fn effective_timezone(&self) -> &str {
+        self.data.effective_timezone()
+    }
+
+    /// Draft, live preview and revert snapshot of the open Chart settings dialog.
+    pub fn chart_dialog(&self) -> Option<&ChartDialogState> {
+        self.data.chart_dialog.as_ref()
+    }
+
+    /// Active left tab of the open Chart settings dialog.
+    pub fn chart_settings_tab(&self) -> Option<ChartSettingsTab> {
+        self.data.chart_dialog.as_ref().map(|dialog| dialog.tab)
+    }
+
+    /// Open colour picker state, when the picker is showing above the dialog.
+    pub fn chart_picker(&self) -> Option<&ColorPickerState> {
+        self.data
+            .chart_dialog
+            .as_ref()
+            .and_then(|dialog| dialog.picker.as_ref())
+    }
+
+    /// Current hex text draft of the open colour picker.
+    pub fn chart_picker_hex_draft(&self) -> Option<&str> {
+        self.chart_picker().map(ColorPickerState::hex_draft)
+    }
+
+    /// Current hex validation error of the open colour picker.
+    pub fn chart_picker_error(&self) -> Option<&str> {
+        self.chart_picker().and_then(ColorPickerState::error)
+    }
+
+    /// Current opacity percentage (0..=100) of the open colour picker.
+    pub fn chart_picker_opacity(&self) -> Option<f32> {
+        self.chart_picker().map(ColorPickerState::opacity)
+    }
+
+    /// Replaces the committed chart settings (watermark text is sanitized). Marks the workspace
+    /// dirty so the next autosave persists the sidecar. An open Chart settings dialog re-syncs
+    /// its preview and snapshot to the committed value.
     pub fn set_chart_settings(&mut self, chart: ChartSettings) {
         let chart = chart.sanitized();
         if self.data.settings.chart != chart {
-            self.data.settings.chart = chart;
+            self.data.settings.chart = chart.clone();
             self.mark_dirty();
+        }
+        if let Some(dialog) = self.data.chart_dialog.as_mut() {
+            dialog.preview = chart.clone();
+            dialog.baseline_chart = chart.clone();
+            dialog.picker = None;
+            self.data.chart_form.sync_from(&chart);
         }
     }
 
-    /// Edits the chart settings in place; marks dirty only when the sanitized value changed.
+    /// Edits the committed chart settings in place; marks dirty only when the sanitized value
+    /// changed. Programmatic API: the dialog UI edits the preview instead.
     pub fn update_chart_settings(&mut self, change: impl FnOnce(&mut ChartSettings)) {
         let mut next = self.data.settings.chart.clone();
         change(&mut next);
         self.set_chart_settings(next);
     }
 
-    /// Restores the default chart appearance and the UTC display timezone immediately and marks
-    /// the workspace dirty so the reset persists across reloads.
+    /// Resets chart settings to defaults.
+    ///
+    /// Inside the open Chart settings dialog (`Reset defaults`) this resets the live preview to
+    /// `ChartSettings::default()` and UTC without touching the committed settings, so Cancel
+    /// still restores the snapshot and OK commits the defaults. Outside the dialog it restores
+    /// the defaults and UTC immediately and marks the workspace dirty.
     pub fn reset_chart_settings(&mut self) {
+        if self.data.chart_dialog.is_some() {
+            let preview = ChartSettings::default();
+            self.data.chart_form.sync_from(&preview);
+            if let Some(dialog) = self.data.chart_dialog.as_mut() {
+                dialog.preview = preview;
+                dialog.preview_timezone = String::from("UTC");
+                dialog.picker = None;
+            }
+            return;
+        }
         let defaults = ChartSettings::default();
         let mut changed = false;
         if self.data.settings.chart != defaults {
@@ -80,8 +167,73 @@ impl App {
         }
     }
 
+    /// Snapshots the committed chart settings and timezone and starts the dialog preview.
+    pub(crate) fn begin_chart_settings_dialog(&mut self) {
+        if self.data.chart_dialog.is_some() {
+            return;
+        }
+        let chart = self.data.settings.chart.clone().sanitized();
+        let timezone = self.data.settings.timezone.clone();
+        self.data.chart_form.sync_from(&chart);
+        self.data.chart_dialog = Some(ChartDialogState {
+            tab: ChartSettingsTab::Symbol,
+            preview: chart.clone(),
+            preview_timezone: timezone.clone(),
+            baseline_chart: chart,
+            baseline_timezone: timezone,
+            picker: None,
+        });
+    }
+
+    /// OK: commits the dialog preview (chart settings + timezone) to the app settings, marks
+    /// the workspace dirty when anything changed and closes the dialog.
+    pub(crate) fn commit_chart_settings(&mut self) {
+        let Some(dialog) = self.data.chart_dialog.take() else {
+            return;
+        };
+        let chart = dialog.preview.sanitized();
+        let mut changed = false;
+        if self.data.settings.chart != chart {
+            self.data.settings.chart = chart.clone();
+            changed = true;
+        }
+        if self.data.settings.timezone != dialog.preview_timezone
+            && TimeZone::bundled(&dialog.preview_timezone).is_some()
+        {
+            let timezone = dialog.preview_timezone;
+            self.data.settings.timezone = timezone.clone();
+            for pane in &mut self.data.panes {
+                let _ = pane.chart.set_timezone(&timezone);
+            }
+            changed = true;
+        }
+        self.data.chart_form.sync_from(&chart);
+        if changed {
+            self.mark_dirty();
+        }
+        self.close_dialog();
+    }
+
+    /// Switches the active left tab of the open Chart settings dialog.
+    pub(crate) fn set_chart_settings_tab(&mut self, index: usize) {
+        if let Some(dialog) = self.data.chart_dialog.as_mut() {
+            dialog.tab = ChartSettingsTab::from_index(index);
+        }
+    }
+
+    /// Edits the dialog preview when the dialog is open, otherwise the committed settings.
+    pub(crate) fn edit_chart_preview(&mut self, change: impl FnOnce(&mut ChartSettings)) {
+        if let Some(dialog) = self.data.chart_dialog.as_mut() {
+            change(&mut dialog.preview);
+        } else {
+            let mut next = self.data.settings.chart.clone();
+            change(&mut next);
+            self.set_chart_settings(next);
+        }
+    }
+
     pub(crate) fn set_chart_toggle(&mut self, which: ChartToggle, value: bool) {
-        self.update_chart_settings(|chart| match which {
+        self.edit_chart_preview(|chart| match which {
             ChartToggle::Grid => chart.show_grid = value,
             ChartToggle::Crosshair => chart.show_crosshair = value,
             ChartToggle::PriceScale => chart.show_price_scale = value,
@@ -90,17 +242,25 @@ impl App {
             ChartToggle::Countdown => chart.show_countdown = value,
             ChartToggle::StatusOhlc => chart.show_status_ohlc = value,
             ChartToggle::Watermark => chart.show_watermark = value,
+            ChartToggle::BodyUp => chart.show_body_up = value,
+            ChartToggle::BodyDown => chart.show_body_down = value,
+            ChartToggle::BorderUp => chart.show_border_up = value,
+            ChartToggle::BorderDown => chart.show_border_down = value,
+            ChartToggle::WickUp => chart.show_wick_up = value,
+            ChartToggle::WickDown => chart.show_wick_down = value,
         });
     }
 
-    pub(crate) fn apply_chart_color_text(&mut self, field: ChartColorField, text: &str) {
-        let AppData {
-            chart_form,
-            settings,
-            ..
-        } = &mut self.data;
-        if let Ok(true) = chart_form.apply_color_input(field, text, &mut settings.chart) {
-            self.mark_dirty();
+    /// Previews a display timezone in the open Chart settings dialog (falls back to the
+    /// committed `set_timezone` when the dialog is closed).
+    pub(crate) fn preview_chart_timezone(&mut self, name: &str) {
+        if TimeZone::bundled(name).is_none() {
+            return;
+        }
+        if let Some(dialog) = self.data.chart_dialog.as_mut() {
+            dialog.preview_timezone = name.to_owned();
+        } else {
+            self.set_timezone(name);
         }
     }
 
@@ -108,10 +268,83 @@ impl App {
         let AppData {
             chart_form,
             settings,
+            chart_dialog,
             ..
         } = &mut self.data;
-        if chart_form.apply_watermark_text(text, &mut settings.chart) {
+        if let Some(dialog) = chart_dialog.as_mut() {
+            let _ = chart_form.apply_watermark_text(text, &mut dialog.preview);
+        } else if chart_form.apply_watermark_text(text, &mut settings.chart) {
             self.mark_dirty();
+        }
+    }
+
+    // ----- colour picker ---------------------------------------------------------------
+
+    /// Opens the colour picker for `field` from the dialog's current preview colour.
+    pub(crate) fn open_color_picker(&mut self, field: ChartColorField) {
+        let kind = self.data.settings.theme.chart_kind();
+        let base_theme = chart_theme(kind, 1.0, true);
+        let Some(dialog) = self.data.chart_dialog.as_mut() else {
+            return;
+        };
+        dialog.picker = Some(ColorPickerState::open(field, &dialog.preview, &base_theme));
+    }
+
+    /// Closes the colour picker, keeping whatever colour was already previewed.
+    pub(crate) fn close_color_picker(&mut self) {
+        if let Some(dialog) = self.data.chart_dialog.as_mut() {
+            dialog.picker = None;
+        }
+    }
+
+    pub(crate) fn apply_picker_hex(&mut self, text: &str) {
+        let Some(dialog) = self.data.chart_dialog.as_mut() else {
+            return;
+        };
+        let ChartDialogState {
+            picker, preview, ..
+        } = dialog;
+        if let Some(picker) = picker.as_mut() {
+            let _ = picker.apply_hex(text, preview);
+        }
+    }
+
+    pub(crate) fn set_picker_opacity(&mut self, percent: f32) {
+        let Some(dialog) = self.data.chart_dialog.as_mut() else {
+            return;
+        };
+        let ChartDialogState {
+            picker, preview, ..
+        } = dialog;
+        if let Some(picker) = picker.as_mut() {
+            picker.set_opacity(percent, preview);
+        }
+    }
+
+    pub(crate) fn apply_picker_preset(&mut self, index: usize) {
+        let Some(preset) = PRESET_COLORS.get(index).copied() else {
+            return;
+        };
+        let Some(dialog) = self.data.chart_dialog.as_mut() else {
+            return;
+        };
+        let ChartDialogState {
+            picker, preview, ..
+        } = dialog;
+        if let Some(picker) = picker.as_mut() {
+            picker.apply_preset(preset, preview);
+        }
+    }
+
+    pub(crate) fn picker_use_theme_default(&mut self) {
+        let Some(dialog) = self.data.chart_dialog.as_mut() else {
+            return;
+        };
+        let ChartDialogState {
+            picker, preview, ..
+        } = dialog;
+        if let Some(picker) = picker.as_mut() {
+            picker.use_theme_default(preview);
         }
     }
 
@@ -176,7 +409,7 @@ impl App {
     /// not streaming (Connecting / Reconnecting / Offline / Error). Stale and Delayed live
     /// panes keep counting from the source clock.
     pub fn countdown_for_pane(&self, index: usize) -> Option<i64> {
-        let chart_settings = &self.data.settings.chart;
+        let chart_settings = self.data.effective_chart();
         if !chart_settings.show_countdown || !chart_settings.show_price_line {
             return None;
         }
@@ -222,17 +455,7 @@ impl App {
             .map(ochart_engine::format_countdown)
     }
 
-    /// Current text of a chart colour field input draft (for tests and diagnostics).
-    pub fn chart_form_draft(&self, field: ChartColorField) -> &str {
-        self.data.chart_form.draft(field)
-    }
-
-    /// Current validation error of a chart colour field input, when invalid.
-    pub fn chart_form_error(&self, field: ChartColorField) -> Option<&str> {
-        self.data.chart_form.error(field)
-    }
-
-    /// Current raw watermark text draft in the chart settings dialog.
+    /// Current raw watermark text draft in the Chart settings dialog.
     pub fn chart_form_watermark_draft(&self) -> &str {
         self.data.chart_form.watermark_draft()
     }

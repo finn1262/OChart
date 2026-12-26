@@ -46,6 +46,64 @@ impl ThemeKind {
     }
 }
 
+/// Per-part, per-direction candle visibility flags used by the candle renderer.
+///
+/// All six flags default to `true`, which reproduces the full candle. Hidden parts are omitted
+/// from the display list: a hidden body removes the body rectangle (fill and outline), a hidden
+/// border removes only the outline so the body fill alone remains when the body is visible, and
+/// a hidden wick removes the wick line. Doji bars use the neutral colour and follow the combined
+/// up/down switch for each part: the neutral wick is drawn when either wick flag is on and the
+/// 1 px neutral body tick when either body flag is on (border flags do not apply to doji ticks,
+/// which have no outline). `Ohlc` bars are unaffected and keep using the border colours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CandlePartVisibility {
+    /// Bullish (`close > open`) body fill/rectangle.
+    pub body_up: bool,
+    /// Bearish (`close < open`) body fill/rectangle.
+    pub body_down: bool,
+    /// Bullish body outline.
+    pub border_up: bool,
+    /// Bearish body outline.
+    pub border_down: bool,
+    /// Bullish wick line.
+    pub wick_up: bool,
+    /// Bearish wick line.
+    pub wick_down: bool,
+}
+
+impl CandlePartVisibility {
+    /// Every part visible (the default candle look).
+    pub const ALL: Self = Self {
+        body_up: true,
+        body_down: true,
+        border_up: true,
+        border_down: true,
+        wick_up: true,
+        wick_down: true,
+    };
+
+    /// Body visibility for an up (`true`) or down (`false`) candle.
+    pub const fn body(self, up: bool) -> bool {
+        if up { self.body_up } else { self.body_down }
+    }
+
+    /// Border visibility for an up (`true`) or down (`false`) candle.
+    pub const fn border(self, up: bool) -> bool {
+        if up { self.border_up } else { self.border_down }
+    }
+
+    /// Wick visibility for an up (`true`) or down (`false`) candle.
+    pub const fn wick(self, up: bool) -> bool {
+        if up { self.wick_up } else { self.wick_down }
+    }
+}
+
+impl Default for CandlePartVisibility {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
 /// Colors, fonts and fixed metrics used to render a chart.
 ///
 /// Color values mirror `docs/design/tokens.md` (sRGB, straight alpha). The engine never measures
@@ -102,6 +160,8 @@ pub struct ChartTheme {
     pub candle_border_up: Color,
     /// Border color of bearish candle bodies.
     pub candle_border_down: Color,
+    /// Which candle parts (body, border, wick; up and down separately) are drawn.
+    pub candle_parts: CandlePartVisibility,
     /// Up volume column color.
     pub volume_up: Color,
     /// Down volume column color.
@@ -195,6 +255,7 @@ impl ChartTheme {
             candle_body_down: Color::rgb(0xF0, 0x61, 0x6D),
             candle_border_up: Color::rgb(0x2F, 0xBF, 0x8F),
             candle_border_down: Color::rgb(0xF0, 0x61, 0x6D),
+            candle_parts: CandlePartVisibility::ALL,
             volume_up: Color::rgba(0x2F, 0xBF, 0x8F, 0x73),
             volume_down: Color::rgba(0xF0, 0x61, 0x6D, 0x73),
             crosshair: Color::rgb(0x8F, 0xA0, 0xB3),
@@ -264,6 +325,7 @@ impl ChartTheme {
             candle_body_down: Color::rgb(0xC4, 0x2B, 0x3A),
             candle_border_up: Color::rgb(0x0B, 0x7C, 0x57),
             candle_border_down: Color::rgb(0xC4, 0x2B, 0x3A),
+            candle_parts: CandlePartVisibility::ALL,
             volume_up: Color::rgba(0x0B, 0x7C, 0x57, 0x73),
             volume_down: Color::rgba(0xC4, 0x2B, 0x3A, 0x73),
             crosshair: Color::rgb(0x5F, 0x6F, 0x82),
@@ -333,6 +395,7 @@ impl ChartTheme {
             candle_body_down: Color::rgb(0xFF, 0x7A, 0x7A),
             candle_border_up: Color::rgb(0x3D, 0xFF, 0xA8),
             candle_border_down: Color::rgb(0xFF, 0x7A, 0x7A),
+            candle_parts: CandlePartVisibility::ALL,
             volume_up: Color::rgba(0x3D, 0xFF, 0xA8, 0x80),
             volume_down: Color::rgba(0xFF, 0x7A, 0x7A, 0x80),
             crosshair: Color::rgb(0xFF, 0xFF, 0xFF),
@@ -402,6 +465,7 @@ impl ChartTheme {
             candle_body_down: Color::rgb(0xB3, 0x00, 0x1B),
             candle_border_up: Color::rgb(0x00, 0x6B, 0x3C),
             candle_border_down: Color::rgb(0xB3, 0x00, 0x1B),
+            candle_parts: CandlePartVisibility::ALL,
             volume_up: Color::rgba(0x00, 0x6B, 0x3C, 0x80),
             volume_down: Color::rgba(0xB3, 0x00, 0x1B, 0x80),
             crosshair: Color::rgb(0x00, 0x00, 0x00),

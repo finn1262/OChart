@@ -1,7 +1,8 @@
-//! Headless integration tests for issue #58: chart settings dialog (all fields, hex validation,
-//! instant apply, persistence, reset), candle-close countdown on every timeframe with source
-//! clock offset / rollover / fallback states, bottom status strip OHLC + change and the
-//! TradingView-style shell layout (top toolbar, left drawing rail, right watchlist).
+//! Headless integration tests for the Chart settings dialog (left tabs, colour picker, live
+//! preview, OK/Cancel/Reset, persistence) and the chart-experience features from issue #58:
+//! candle-close countdown on every timeframe with source clock offset / rollover / fallback
+//! states, bottom status strip OHLC + change and the TradingView-style shell layout (top
+//! toolbar, left drawing rail, right watchlist).
 
 mod common;
 
@@ -15,7 +16,10 @@ use common::mocks::{
     binance_ws_kline,
 };
 use common::{START_TIME_MS, TestApp, TestRoot};
-use ochart::chart_settings::{BackgroundMode, ChartColorField, ChartSettings, format_hex_color};
+use ochart::chart_settings::{
+    BackgroundMode, CandlePartToggle, ChartColorField, ChartSettings, ChartSettingsTab,
+    PRESET_COLORS, format_hex_color,
+};
 use ochart::commands::{CMD_CHART_SETTINGS, study_add_command};
 use ochart::ids;
 use ochart::live_feed::{AdapterProvider, LiveFeedOptions};
@@ -28,11 +32,11 @@ use ochart::studies::StudyStatus;
 use ochart_adapters::{BinanceAdapter, VenueAdapter};
 use ochart_core::Timeframe;
 use ochart_core::format::{decimals_for_range, format_price};
-use ochart_engine::{Chart, price_ticks};
+use ochart_engine::{Chart, ChartTheme, price_ticks};
 use ochart_platform::uia::{UiaAction, UiaActionRequest};
 use ochart_platform::{Key, Modifiers};
 use ochart_render::{Color, DisplayItem, Rect};
-use ochart_ui::SemanticsNode;
+use ochart_ui::{Id, SemanticsNode};
 
 const MINUTE: i64 = 60_000;
 
@@ -307,10 +311,72 @@ fn binance_dynamic_server(klines_body: String, offset_ms: i64) -> DynamicHttpSer
     })
 }
 
-// ----- tests: dialog, instant apply, persistence, reset ---------------------------------
+// ----- tests: left-tab dialog, colour picker, live preview, OK/Cancel/Reset, persistence -
+
+fn select_chart_tab(t: &mut TestApp, tab: ChartSettingsTab) {
+    let tab_id = ids::chart_settings_tabs().child(&format!("tab#{}", tab.index()));
+    t.click_id(tab_id);
+    t.frame();
+    assert_eq!(t.app.chart_settings_tab(), Some(tab));
+}
+
+fn open_color_picker(t: &mut TestApp, field: ChartColorField) {
+    select_chart_tab(t, field.tab());
+    t.click_id(ids::chart_color_button(field.key()));
+    t.frame();
+    assert_eq!(
+        t.app.chart_picker().map(|picker| picker.field()),
+        Some(field),
+        "colour picker opens for {field:?}"
+    );
+}
+
+fn picker_set_hex(t: &mut TestApp, hex: &str) {
+    t.set_text_input(ids::chart_picker_hex_input(), hex);
+    t.frame();
+}
+
+fn close_color_picker(t: &mut TestApp) {
+    t.click_id(ids::chart_picker_done());
+    t.frame();
+    assert!(t.app.chart_picker().is_none(), "picker closed");
+    assert_eq!(t.app.dialog(), Some(Dialog::ChartSettings));
+}
+
+fn set_color_via_picker(t: &mut TestApp, field: ChartColorField, hex: &str) {
+    open_color_picker(t, field);
+    picker_set_hex(t, hex);
+    assert!(
+        t.app.chart_picker_error().is_none(),
+        "{field:?} hex {hex} accepted"
+    );
+    assert_eq!(
+        t.app.effective_chart_settings().color(field),
+        Some(ochart::chart_settings::parse_hex_color(hex).expect("valid hex")),
+        "{field:?} preview from {hex}"
+    );
+    close_color_picker(t);
+}
+
+fn set_numeric_input(t: &mut TestApp, widget: Id, text: &str) {
+    let node = t.ensure_node(widget);
+    t.click_at(node.bounds.x + 20.0, node.bounds.y + node.bounds.h * 0.5);
+    t.frame();
+    t.key_mods(Key::Char('a'), ctrl());
+    t.type_text(text);
+    t.key(Key::Enter);
+    t.frame();
+}
+
+fn is_checked(t: &TestApp, widget: Id) -> bool {
+    t.node(widget)
+        .expect("control present")
+        .state
+        .contains(ochart_ui::StateFlags::CHECKED)
+}
 
 #[test]
-fn chart_settings_dialog_covers_every_field_and_entries() {
+fn chart_settings_dialog_covers_tabs_controls_and_entries() {
     let root = TestRoot::new();
     let mut t = TestApp::launch(&root, 300);
 
@@ -320,91 +386,242 @@ fn chart_settings_dialog_covers_every_field_and_entries() {
     t.click_id(ids::top_chart_settings());
     assert_eq!(t.app.dialog(), Some(Dialog::ChartSettings));
     t.frame();
-    // Post-layout initial focus is the Show grid toggle (a non-input control), so the first
+    // Post-layout initial focus is the vertical tab list (a non-input control), so the first
     // Escape closes the dialog instead of reverting a text field.
     assert_eq!(
         t.app.focused_widget(),
-        Some(ids::chart_settings_grid()),
-        "Chart settings must open with focus on the Show grid toggle after layout"
+        Some(ids::chart_settings_tabs()),
+        "Chart settings must open with focus on the left tab list after layout"
     );
-    let focused = t.ensure_node(ids::chart_settings_grid());
-    assert_eq!(focused.role, ochart_ui::Role::CheckBox);
+    assert_eq!(t.app.chart_settings_tab(), Some(ChartSettingsTab::Symbol));
 
+    // The left tab list exposes a TabList with four Tab children in display order; the first
+    // (Symbol) is selected initially.
+    let tabs = t.ensure_node(ids::chart_settings_tabs());
+    assert_eq!(tabs.role, ochart_ui::Role::TabList);
+    assert_eq!(
+        tabs.children
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Symbol", "Status line", "Scales and lines", "Canvas"]
+    );
+    for child in &tabs.children {
+        assert_eq!(child.role, ochart_ui::Role::Tab);
+        assert!(child.state.contains(ochart_ui::StateFlags::FOCUSABLE));
+    }
+    assert!(
+        tabs.children[0]
+            .state
+            .contains(ochart_ui::StateFlags::SELECTED)
+    );
+    assert!(
+        !tabs.children[1]
+            .state
+            .contains(ochart_ui::StateFlags::SELECTED)
+    );
+    let tab_x = tabs.children[0].bounds.x;
+    for pair in tabs.children.windows(2) {
+        assert!(
+            pair[1].bounds.y > pair[0].bounds.y + 20.0,
+            "tabs stack vertically: {:?} / {:?}",
+            pair[0].bounds,
+            pair[1].bounds
+        );
+        assert!((pair[1].bounds.x - tab_x).abs() < 0.5);
+    }
+
+    // Symbol tab: six candle colour buttons (opened through the colour picker) and six
+    // visibility checkboxes.
     let text = t.semantics_text();
     for needle in [
-        "Candles",
-        "Background",
-        "Grid and crosshair",
-        "Scales and price line",
-        "Timezone and status line",
-        "Watermark",
+        "Chart settings",
         "Reset defaults",
-        "Done",
-        "Changes apply immediately to every pane chart",
+        "Cancel",
+        "OK",
+        "Candles",
     ] {
         assert!(
             text.contains(needle),
             "missing {needle:?} in dialog semantics"
         );
     }
-    for field in ChartColorField::ALL {
-        assert!(text.contains(field.label()), "missing label for {field:?}");
-        let input = t
-            .node(ids::chart_color_input(field.key()))
-            .unwrap_or_else(|| panic!("missing hex input for {field:?}"));
-        assert_eq!(input.role, ochart_ui::Role::TextInput);
-        assert_eq!(input.name, field.label());
-        let value = input.value.clone().unwrap_or_default();
+    for toggle in CandlePartToggle::ALL {
+        let widget = match toggle {
+            CandlePartToggle::BodyUp => ids::chart_settings_body_up(),
+            CandlePartToggle::BodyDown => ids::chart_settings_body_down(),
+            CandlePartToggle::BorderUp => ids::chart_settings_border_up(),
+            CandlePartToggle::BorderDown => ids::chart_settings_border_down(),
+            CandlePartToggle::WickUp => ids::chart_settings_wick_up(),
+            CandlePartToggle::WickDown => ids::chart_settings_wick_down(),
+        };
+        let node = t.ensure_node(widget);
+        assert_eq!(node.role, ochart_ui::Role::CheckBox);
+        assert_eq!(node.name, toggle.label());
         assert!(
-            value.is_empty(),
-            "default draft for {field:?} is empty: {value:?}"
+            node.state.contains(ochart_ui::StateFlags::CHECKED),
+            "{toggle:?} defaults on"
+        );
+        let field = toggle.field();
+        let colour = t.ensure_node(ids::chart_color_button(field.key()));
+        assert_eq!(colour.role, ochart_ui::Role::Button);
+        assert_eq!(
+            colour.name,
+            format_hex_color(ChartSettings::default().resolved_color(field, &ChartTheme::dark())),
+            "colour button shows the resolved theme default hex"
+        );
+        assert!(
+            text.contains(toggle.field().label()),
+            "missing Symbol tab label for {toggle:?}"
         );
     }
+
+    // Status line tab: only the status OHLC switch and the display timezone.
+    select_chart_tab(&mut t, ChartSettingsTab::StatusLine);
+    let status_toggle = t.ensure_node(ids::chart_settings_status_ohlc());
+    assert_eq!(status_toggle.role, ochart_ui::Role::CheckBox);
+    assert!(status_toggle.state.contains(ochart_ui::StateFlags::CHECKED));
+    let timezone = t.ensure_node(ids::chart_settings_timezone());
+    assert_eq!(timezone.role, ochart_ui::Role::ComboBox);
+    assert_eq!(timezone.value.as_deref(), Some("UTC"));
+    let text = t.semantics_text();
+    for needle in [
+        "Status line",
+        "Display timezone",
+        "Show status line OHLC and change",
+    ] {
+        assert!(
+            text.contains(needle),
+            "missing {needle:?} on Status line tab: {text}"
+        );
+    }
+    assert!(t.node(ids::chart_settings_grid()).is_none());
+    assert!(t.node(ids::chart_settings_watermark_text()).is_none());
+
+    // Scales and lines tab: scales, axis text, last-price line, countdown and crosshair.
+    select_chart_tab(&mut t, ChartSettingsTab::ScalesAndLines);
     for toggle in [
-        ids::chart_settings_grid(),
-        ids::chart_settings_crosshair(),
         ids::chart_settings_price_scale(),
         ids::chart_settings_time_scale(),
         ids::chart_settings_price_line(),
         ids::chart_settings_countdown(),
-        ids::chart_settings_status_ohlc(),
-        ids::chart_settings_watermark_visible(),
+        ids::chart_settings_crosshair(),
     ] {
         let node = t.ensure_node(toggle);
         assert_eq!(node.role, ochart_ui::Role::CheckBox);
+        assert!(node.state.contains(ochart_ui::StateFlags::CHECKED));
     }
+    for field in [
+        ChartColorField::AxisText,
+        ChartColorField::PriceLine,
+        ChartColorField::Crosshair,
+    ] {
+        let node = t.ensure_node(ids::chart_color_button(field.key()));
+        assert_eq!(node.role, ochart_ui::Role::Button);
+        assert_eq!(field.tab(), ChartSettingsTab::ScalesAndLines);
+    }
+    let text = t.semantics_text();
+    for needle in [
+        "Scales",
+        "Show price scale",
+        "Show time scale",
+        "Show last-price line",
+        "Show countdown",
+        "Show crosshair",
+        "Axis text colour",
+        "Price line colour",
+        "Crosshair colour",
+    ] {
+        assert!(
+            text.contains(needle),
+            "missing {needle:?} on Scales and lines tab"
+        );
+    }
+
+    // Canvas tab: background, grid and watermark.
+    select_chart_tab(&mut t, ChartSettingsTab::Canvas);
     assert_eq!(
         t.ensure_node(ids::chart_settings_bg_mode()).role,
         ochart_ui::Role::ComboBox
     );
     assert_eq!(
-        t.ensure_node(ids::chart_settings_timezone()).role,
-        ochart_ui::Role::ComboBox
+        t.ensure_node(ids::chart_settings_grid()).role,
+        ochart_ui::Role::CheckBox
     );
+    assert_eq!(
+        t.ensure_node(ids::chart_settings_watermark_visible()).role,
+        ochart_ui::Role::CheckBox
+    );
+    assert!(!is_checked(&t, ids::chart_settings_watermark_visible()));
     assert_eq!(
         t.ensure_node(ids::chart_settings_watermark_text()).role,
         ochart_ui::Role::TextInput
     );
-    assert_eq!(*t.app.chart_settings(), ChartSettings::default());
+    for field in [
+        ChartColorField::Background,
+        ChartColorField::GradientTop,
+        ChartColorField::GradientBottom,
+        ChartColorField::Grid,
+        ChartColorField::Watermark,
+    ] {
+        assert_eq!(field.tab(), ChartSettingsTab::Canvas);
+        assert_eq!(
+            t.ensure_node(ids::chart_color_button(field.key())).role,
+            ochart_ui::Role::Button
+        );
+    }
+    let text = t.semantics_text();
+    for needle in [
+        "Background mode",
+        "Background (solid)",
+        "Gradient top",
+        "Gradient bottom",
+        "Grid colour",
+        "Watermark text",
+        "Watermark colour",
+        "Show grid",
+        "Show watermark",
+        "Reset defaults",
+        "Cancel",
+        "OK",
+    ] {
+        assert!(text.contains(needle), "missing {needle:?} on Canvas tab");
+    }
+    let selected = t.ensure_node(ids::chart_settings_tabs());
+    assert!(
+        selected.children[3]
+            .state
+            .contains(ochart_ui::StateFlags::SELECTED)
+    );
 
-    // The whole dialog including the footer is reachable without scrolling at 1440x900.
-    let done = t.ensure_node(ids::chart_settings_done());
-    assert!(done.bounds.w > 0.0 && done.bounds.h > 0.0);
+    // Dialog and footer fit 1440x900 without scrolling.
+    for footer in [
+        ids::chart_settings_reset(),
+        ids::chart_settings_cancel(),
+        ids::chart_settings_ok(),
+    ] {
+        let node = t.ensure_node(footer);
+        assert_eq!(node.role, ochart_ui::Role::Button);
+        assert!(node.bounds.w > 0.0 && node.bounds.h > 0.0);
+    }
     let modal = t.ensure_node(ids::dlg_chart_settings());
     assert!(modal.bounds.x >= 0.0 && modal.bounds.right() <= 1440.0);
     assert!(modal.bounds.y >= 0.0 && modal.bounds.bottom() <= 900.0);
-    t.click_id(ids::chart_settings_done());
+    assert_eq!(*t.app.chart_settings(), ChartSettings::default());
+    t.click_id(ids::chart_settings_cancel());
     assert_eq!(t.app.dialog(), None);
+    assert!(t.app.chart_dialog().is_none());
 
-    // Settings dialog has a Chart settings entry button.
+    // Settings dialog entry button opens the same tabbed dialog; Esc cancels/closes.
     t.click_id(ids::top_settings());
     assert_eq!(t.app.dialog(), Some(Dialog::Settings));
     t.click_id(ids::settings_chart_settings());
     assert_eq!(t.app.dialog(), Some(Dialog::ChartSettings));
     t.frame();
-    assert_eq!(t.app.focused_widget(), Some(ids::chart_settings_grid()));
+    assert_eq!(t.app.focused_widget(), Some(ids::chart_settings_tabs()));
     t.key(Key::Escape);
     assert_eq!(t.app.dialog(), None);
+    assert!(t.app.chart_dialog().is_none());
 
     // Command palette entry "chart settings".
     t.key_mods(Key::Char('k'), ctrl());
@@ -413,52 +630,54 @@ fn chart_settings_dialog_covers_every_field_and_entries() {
     t.key(Key::Enter);
     assert_eq!(t.app.dialog(), Some(Dialog::ChartSettings));
     t.frame();
-    assert_eq!(t.app.focused_widget(), Some(ids::chart_settings_grid()));
+    assert_eq!(t.app.focused_widget(), Some(ids::chart_settings_tabs()));
     t.key(Key::Escape);
     assert_eq!(t.app.dialog(), None);
     assert!(t.app.run_command(CMD_CHART_SETTINGS));
     assert_eq!(t.app.dialog(), Some(Dialog::ChartSettings));
     t.frame();
-    assert_eq!(t.app.focused_widget(), Some(ids::chart_settings_grid()));
-    // Close before the compact-layout checks below; the next open is tested from the command.
-    t.key(Key::Escape);
-    assert_eq!(t.app.dialog(), None);
-    assert!(t.app.run_command(CMD_CHART_SETTINGS));
-    assert_eq!(t.app.dialog(), Some(Dialog::ChartSettings));
-    t.frame();
+    assert_eq!(t.app.focused_widget(), Some(ids::chart_settings_tabs()));
 
-    // At 1024x640 the modal fits horizontally inside the window and scrolls vertically.
+    // At 1024x640 every tab fits inside the window with the footer (Reset/Cancel/OK) visible
+    // without scrolling, and the modal never exceeds the window horizontally or vertically.
     t.app.set_viewport(1024, 640, 1.0);
     t.frame();
-    let modal = t.ensure_node(ids::dlg_chart_settings());
-    assert!(modal.bounds.x >= 0.0, "modal x {}", modal.bounds.x);
-    assert!(
-        modal.bounds.right() <= 1024.5,
-        "modal right {} wider than 1024",
-        modal.bounds.right()
-    );
-    assert!(modal.bounds.y >= 0.0);
-    assert!(modal.bounds.bottom() <= 640.5);
-    // On the short window the body scrolls with the wheel; the footer Done button stays
-    // reachable by scrolling to the bottom.
-    let cx = modal.bounds.x + modal.bounds.w * 0.5;
-    let cy = modal.bounds.y + modal.bounds.h * 0.5;
-    t.wheel_event(cx, cy, -2000.0);
-    t.frame();
-    t.frame();
-    let done = t.ensure_node(ids::chart_settings_done());
-    assert!(
-        done.bounds.w > 0.0 && done.bounds.h > 0.0,
-        "Done reachable after scrolling at 1024x640: {:?}",
-        done.bounds
-    );
-    assert!(done.bounds.y >= modal.bounds.y && done.bounds.bottom() <= modal.bounds.bottom() + 0.5);
-    t.click_id(ids::chart_settings_done());
+    for tab in ChartSettingsTab::ALL {
+        select_chart_tab(&mut t, tab);
+        let modal = t.ensure_node(ids::dlg_chart_settings());
+        assert!(modal.bounds.x >= 0.0, "{tab:?}: modal x {}", modal.bounds.x);
+        assert!(
+            modal.bounds.right() <= 1024.5,
+            "{tab:?}: modal right {} wider than 1024",
+            modal.bounds.right()
+        );
+        assert!(modal.bounds.y >= 0.0, "{tab:?}: modal y {}", modal.bounds.y);
+        assert!(
+            modal.bounds.bottom() <= 640.5,
+            "{tab:?}: modal bottom {} below 640",
+            modal.bounds.bottom()
+        );
+        for button_id in [
+            ids::chart_settings_reset(),
+            ids::chart_settings_cancel(),
+            ids::chart_settings_ok(),
+        ] {
+            let button = t.ensure_node(button_id);
+            assert!(
+                button.bounds.y >= modal.bounds.y
+                    && button.bounds.bottom() <= modal.bounds.bottom() + 0.5,
+                "{tab:?}: footer button {button_id} {:?} outside modal {:?}",
+                button.bounds,
+                modal.bounds
+            );
+        }
+    }
+    t.click_id(ids::chart_settings_cancel());
     assert_eq!(t.app.dialog(), None);
 }
 
 #[test]
-fn chart_settings_apply_instantly_without_resetting_chart_state() {
+fn chart_settings_every_control_previews_live_and_ok_commits_without_resetting_state() {
     let root = TestRoot::new();
     let mut t = TestApp::launch(&root, 400);
     assert!(t.app.run_command(&study_add_command("sma")));
@@ -494,7 +713,7 @@ fn chart_settings_apply_instantly_without_resetting_chart_state() {
     assert_eq!(t.app.dialog(), Some(Dialog::ChartSettings));
     t.frame();
 
-    // Set every colour field through the dialog hex inputs.
+    // ---- Symbol tab: six colours through the colour picker and six part switches ----------
     let mut colors = Vec::new();
     for (index, field) in ChartColorField::ALL.iter().copied().enumerate() {
         let color = Color::rgb(
@@ -504,57 +723,197 @@ fn chart_settings_apply_instantly_without_resetting_chart_state() {
         );
         colors.push((field, color));
         let hex = format_hex_color(color);
-        t.set_text_input(ids::chart_color_input(field.key()), &hex);
+        set_color_via_picker(&mut t, field, &hex);
+        assert_eq!(
+            t.app.effective_chart_settings().color(field),
+            Some(color),
+            "{field:?} previewed from {hex}"
+        );
         assert_eq!(
             t.app.chart_settings().color(field),
-            Some(color),
-            "{field:?} applied from {hex}"
+            None,
+            "{field:?} is only a preview before OK"
         );
-        assert_eq!(t.app.chart_form_draft(field), hex);
-        assert!(t.app.chart_form_error(field).is_none());
-        let node = t.ensure_node(ids::chart_color_input(field.key()));
-        assert_eq!(node.value.as_deref(), Some(hex.as_str()));
     }
     let color_of = |field: ChartColorField| colors.iter().find(|(f, _)| *f == field).unwrap().1;
-
-    // Updates are visible on the chart immediately (no view/drawing/study reset).
-    assert!(t.app.pane_chart(0).unwrap().theme.candle_body_up == color_of(ChartColorField::BodyUp));
-    let pane_chart = t.app.pane_chart(0).unwrap();
+    assert_eq!(*t.app.chart_settings(), ChartSettings::default());
     assert_eq!(
-        pane_chart.panes[0].time_scale, before_scale,
-        "zoom/pan preserved"
-    );
-    assert_eq!(pane_chart.snapshot_drawings(), before_drawings);
-    assert_eq!(pane_chart.selection, before_selection);
-    assert_eq!(pane_chart.panes[0].price_scale, before_price_scale);
-    let tf = pane_chart.transform(0).unwrap();
-    assert_eq!((tf.index_to_x(0.0), tf.price_to_y(100.0)), before_revision);
-    assert_eq!(t.app.pane_studies(0).len(), 1);
-    assert_eq!(t.app.pane_studies(0)[0].status, StudyStatus::Ready);
-
-    // Individual display-list effects.
-    assert!(chart_has_fill(
-        t.app.pane_chart(0).unwrap(),
+        t.app.pane_chart(0).unwrap().theme.candle_body_up,
         color_of(ChartColorField::BodyUp)
-    ));
+    );
+    assert_eq!(
+        t.app.pane_chart(0).unwrap().theme.candle_body_down,
+        color_of(ChartColorField::BodyDown)
+    );
+    assert_eq!(
+        t.app.pane_chart(0).unwrap().theme.candle_border_up,
+        color_of(ChartColorField::BorderUp)
+    );
+    assert_eq!(
+        t.app.pane_chart(0).unwrap().theme.candle_border_down,
+        color_of(ChartColorField::BorderDown)
+    );
+    assert_eq!(
+        t.app.pane_chart(0).unwrap().theme.wick_up,
+        color_of(ChartColorField::WickUp)
+    );
+    assert_eq!(
+        t.app.pane_chart(0).unwrap().theme.wick_down,
+        color_of(ChartColorField::WickDown)
+    );
     let solid_bg = color_of(ChartColorField::Background);
     assert_eq!(t.app.pane_chart(0).unwrap().theme.pane_background, solid_bg);
     assert_eq!(t.app.pane_chart(0).unwrap().theme.background, solid_bg);
-
-    // Background mode dropdown -> Gradient: top/bottom overrides become gradient bands.
-    t.choose_dropdown(ids::chart_settings_bg_mode(), 1);
+    assert!(chart_has_fill(t.app.pane_chart(0).unwrap(), solid_bg));
     assert_eq!(
-        t.app.chart_settings().background_mode,
-        BackgroundMode::Gradient
+        t.app.pane_chart(0).unwrap().theme.grid_color,
+        Some(color_of(ChartColorField::Grid))
     );
+    assert_eq!(
+        t.app.pane_chart(0).unwrap().theme.crosshair,
+        color_of(ChartColorField::Crosshair)
+    );
+    assert_eq!(
+        t.app.pane_chart(0).unwrap().theme.axis_text_color(),
+        color_of(ChartColorField::AxisText)
+    );
+    assert_eq!(
+        t.app.pane_chart(0).unwrap().theme.price_line_color,
+        Some(color_of(ChartColorField::PriceLine))
+    );
+
+    // Candle part visibility: every one of the six switches previews through the engine theme
+    // and the display list (body hides the rectangle, border hides the outline, wick hides the
+    // line) without touching the committed settings.
+    let body_up = color_of(ChartColorField::BodyUp);
+    let body_down = color_of(ChartColorField::BodyDown);
+    let border_up = color_of(ChartColorField::BorderUp);
+    let border_down = color_of(ChartColorField::BorderDown);
+    let wick_up = color_of(ChartColorField::WickUp);
+    let wick_down = color_of(ChartColorField::WickDown);
+    let has_body = |t: &TestApp, fill: Color, border: Color| {
+        t.app
+            .pane_chart(0)
+            .unwrap()
+            .build_display_list()
+            .items
+            .iter()
+            .any(|item| matches!(item, DisplayItem::Rect { fill: Some(f), border: Some(b), .. } if *f == fill && b.color == border))
+    };
+    let has_outline = |t: &TestApp, border: Color| {
+        t.app
+            .pane_chart(0)
+            .unwrap()
+            .build_display_list()
+            .items
+            .iter()
+            .any(|item| matches!(item, DisplayItem::Rect { fill: None, border: Some(b), .. } if b.color == border))
+    };
+    let has_borderless_fill = |t: &TestApp, fill: Color| {
+        t.app
+            .pane_chart(0)
+            .unwrap()
+            .build_display_list()
+            .items
+            .iter()
+            .any(|item| matches!(item, DisplayItem::Rect { fill: Some(f), border: None, .. } if *f == fill))
+    };
+    assert!(has_body(&t, body_up, border_up));
+    assert!(has_body(&t, body_down, border_down));
+    let parts = t.app.pane_chart(0).unwrap().theme.candle_parts;
+    assert!(
+        parts.body_up
+            && parts.body_down
+            && parts.border_up
+            && parts.border_down
+            && parts.wick_up
+            && parts.wick_down
+    );
+
+    // The last picker edit left the Canvas tab active; return to Symbol for the part switches.
+    select_chart_tab(&mut t, ChartSettingsTab::Symbol);
+    // Hide bullish body: outline-only rect remains, wick stays, bearish body untouched.
+    t.click_id(ids::chart_settings_body_up());
+    assert!(!t.app.effective_chart_settings().show_body_up);
+    assert!(t.app.chart_settings().show_body_up, "committed unchanged");
+    t.frame();
+    assert!(!t.app.pane_chart(0).unwrap().theme.candle_parts.body_up);
+    assert!(!has_body(&t, body_up, border_up));
+    assert!(has_outline(&t, border_up));
+    assert!(has_body(&t, body_down, border_down));
+    assert!(chart_has_line(t.app.pane_chart(0).unwrap(), wick_up));
+    t.click_id(ids::chart_settings_body_up());
+    assert!(t.app.effective_chart_settings().show_body_up);
+    t.frame();
+    assert!(has_body(&t, body_up, border_up));
+
+    // Hide bearish body.
+    t.click_id(ids::chart_settings_body_down());
+    assert!(!t.app.effective_chart_settings().show_body_down);
+    t.frame();
+    assert!(!has_body(&t, body_down, border_down));
+    assert!(has_outline(&t, border_down));
+    assert!(has_body(&t, body_up, border_up));
+    assert!(chart_has_line(t.app.pane_chart(0).unwrap(), wick_down));
+    t.click_id(ids::chart_settings_body_down());
+    t.frame();
+    assert!(has_body(&t, body_down, border_down));
+
+    // Hide bullish border: filled rect without outline remains, wick stays.
+    t.click_id(ids::chart_settings_border_up());
+    assert!(!t.app.effective_chart_settings().show_border_up);
+    t.frame();
+    assert!(!t.app.pane_chart(0).unwrap().theme.candle_parts.border_up);
+    assert!(has_borderless_fill(&t, body_up));
+    assert!(!has_body(&t, body_up, border_up));
+    assert!(chart_has_line(t.app.pane_chart(0).unwrap(), wick_up));
+    t.click_id(ids::chart_settings_border_up());
+    t.frame();
+
+    // Hide bearish border.
+    t.click_id(ids::chart_settings_border_down());
+    t.frame();
+    assert!(has_borderless_fill(&t, body_down));
+    assert!(!has_body(&t, body_down, border_down));
+    t.click_id(ids::chart_settings_border_down());
+    t.frame();
+
+    // Hide each wick.
+    t.click_id(ids::chart_settings_wick_up());
+    t.frame();
+    assert!(!t.app.effective_chart_settings().show_wick_up);
+    assert!(!t.app.pane_chart(0).unwrap().theme.candle_parts.wick_up);
+    assert!(!chart_has_line(t.app.pane_chart(0).unwrap(), wick_up));
+    assert!(chart_has_line(t.app.pane_chart(0).unwrap(), wick_down));
+    assert!(has_body(&t, body_up, border_up));
+    t.click_id(ids::chart_settings_wick_up());
+    t.frame();
+    t.click_id(ids::chart_settings_wick_down());
+    t.frame();
+    assert!(!chart_has_line(t.app.pane_chart(0).unwrap(), wick_down));
+    assert!(chart_has_line(t.app.pane_chart(0).unwrap(), wick_up));
+    t.click_id(ids::chart_settings_wick_down());
+    t.frame();
+    assert!(chart_has_line(t.app.pane_chart(0).unwrap(), wick_down));
+
+    // ---- Canvas tab: background, grid, watermark ------------------------------------------
+    select_chart_tab(&mut t, ChartSettingsTab::Canvas);
     let top = color_of(ChartColorField::GradientTop);
     let bottom = color_of(ChartColorField::GradientBottom);
+    t.choose_dropdown(ids::chart_settings_bg_mode(), 1);
     assert_eq!(
-        t.app.pane_chart(0).unwrap().theme.pane_gradient,
-        Some((top, bottom))
+        t.app.effective_chart_settings().background_mode,
+        BackgroundMode::Gradient
     );
-    let plot = t.app.pane_chart(0).unwrap().layout().plots[0].main_plot;
-    let items = t.app.pane_chart(0).unwrap().build_display_list().items;
+    assert_eq!(
+        t.app.chart_settings().background_mode,
+        BackgroundMode::Solid
+    );
+    t.frame();
+    let chart = t.app.pane_chart(0).unwrap();
+    assert_eq!(chart.theme.pane_gradient, Some((top, bottom)));
+    let plot = chart.layout().plots[0].main_plot;
+    let items = chart.build_display_list().items;
     let band_fills: Vec<Color> = items
         .iter()
         .filter_map(|item| match item {
@@ -584,87 +943,42 @@ fn chart_settings_apply_instantly_without_resetting_chart_state() {
     assert_eq!(band_fills.last(), Some(&bottom));
     let last_index = (band_fills.len() - 1) as f32;
     for (index, fill) in band_fills.iter().enumerate() {
-        let expected = top.lerp(bottom, index as f32 / last_index);
-        assert_eq!(*fill, expected, "band {index} color");
+        assert_eq!(
+            *fill,
+            top.lerp(bottom, index as f32 / last_index),
+            "band {index}"
+        );
     }
-    // Switching back to solid restores the solid override.
     t.choose_dropdown(ids::chart_settings_bg_mode(), 0);
     assert_eq!(
-        t.app.chart_settings().background_mode,
+        t.app.effective_chart_settings().background_mode,
         BackgroundMode::Solid
     );
+    t.frame();
     assert_eq!(t.app.pane_chart(0).unwrap().theme.pane_gradient, None);
+    assert_eq!(t.app.pane_chart(0).unwrap().theme.pane_background, solid_bg);
     t.choose_dropdown(ids::chart_settings_bg_mode(), 1);
+    t.frame();
     assert!(t.app.pane_chart(0).unwrap().theme.pane_gradient.is_some());
 
-    // Grid toggle + colour.
+    // Grid toggle previews immediately; committed stays true until OK.
     let grid_color = color_of(ChartColorField::Grid);
     assert!(chart_has_line(t.app.pane_chart(0).unwrap(), grid_color));
     t.click_id(ids::chart_settings_grid());
-    assert!(!t.app.chart_settings().show_grid);
-    t.frame();
-    assert!(!chart_has_line(t.app.pane_chart(0).unwrap(), grid_color));
-    t.click_id(ids::chart_settings_grid());
+    assert!(!t.app.effective_chart_settings().show_grid);
     assert!(t.app.chart_settings().show_grid);
     t.frame();
+    assert!(!t.app.pane_chart(0).unwrap().theme.show_grid);
+    assert!(!chart_has_line(t.app.pane_chart(0).unwrap(), grid_color));
+    t.click_id(ids::chart_settings_grid());
+    t.frame();
     assert!(chart_has_line(t.app.pane_chart(0).unwrap(), grid_color));
-
-    // Crosshair colour + toggle.
-    let crosshair_color = color_of(ChartColorField::Crosshair);
-    assert_eq!(
-        t.app.pane_chart(0).unwrap().theme.crosshair,
-        crosshair_color
-    );
-    t.click_id(ids::chart_settings_crosshair());
-    assert!(!t.app.chart_settings().show_crosshair);
-    t.click_id(ids::chart_settings_crosshair());
-    assert!(t.app.chart_settings().show_crosshair);
-    t.frame();
-
-    // Axis text colour renders tick labels in the override colour.
-    let axis_color = color_of(ChartColorField::AxisText);
-    assert_eq!(
-        t.app.pane_chart(0).unwrap().theme.axis_text_color(),
-        axis_color
-    );
-    let tinted = t
-        .app
-        .pane_chart(0)
-        .unwrap()
-        .build_display_list()
-        .items
-        .iter()
-        .any(|item| matches!(item, DisplayItem::Text { color, .. } if *color == axis_color));
-    assert!(tinted, "axis tick labels use the override colour");
-
-    // Price line colour + toggle hides tag and countdown together.
-    let price_color = color_of(ChartColorField::PriceLine);
-    let tags = tag_rects(t.app.pane_chart(0).unwrap());
-    assert!(tags.iter().any(|(_, fill)| *fill == Some(price_color)));
-    assert!(t.app.pane_countdown_ms(0).is_some());
-    t.click_id(ids::chart_settings_price_line());
-    assert!(!t.app.chart_settings().show_price_line);
-    t.frame();
-    assert_eq!(t.app.pane_countdown_ms(0), None);
-    assert!(tag_rects(t.app.pane_chart(0).unwrap()).is_empty());
-    t.click_id(ids::chart_settings_price_line());
-    t.frame();
-    assert!(t.app.pane_countdown_ms(0).is_some());
-    assert!(!tag_rects(t.app.pane_chart(0).unwrap()).is_empty());
-
-    // Countdown toggle (default on).
-    t.click_id(ids::chart_settings_countdown());
-    assert!(!t.app.chart_settings().show_countdown);
-    t.frame();
-    assert_eq!(t.app.pane_countdown_ms(0), None);
-    t.click_id(ids::chart_settings_countdown());
-    t.frame();
-    assert!(t.app.pane_countdown_ms(0).is_some());
 
     // Watermark toggle, text and colour.
     assert!(t.app.pane_chart(0).unwrap().watermark.is_none());
     t.click_id(ids::chart_settings_watermark_visible());
-    assert!(t.app.chart_settings().show_watermark);
+    assert!(t.app.effective_chart_settings().show_watermark);
+    assert!(!t.app.chart_settings().show_watermark);
     t.frame();
     assert_eq!(
         t.app
@@ -677,7 +991,8 @@ fn chart_settings_apply_instantly_without_resetting_chart_state() {
     );
     assert!(chart_has_text(t.app.pane_chart(0).unwrap(), "OCHART"));
     t.set_text_input(ids::chart_settings_watermark_text(), "  My   Chart  ");
-    assert_eq!(t.app.chart_settings().watermark_text, "My Chart");
+    assert_eq!(t.app.effective_chart_settings().watermark_text, "My Chart");
+    assert_eq!(t.app.chart_settings().watermark_text, "OCHART");
     assert_eq!(t.app.chart_form_watermark_draft(), "  My   Chart  ");
     t.frame();
     assert!(chart_has_text(t.app.pane_chart(0).unwrap(), "My Chart"));
@@ -692,61 +1007,111 @@ fn chart_settings_apply_instantly_without_resetting_chart_state() {
         Some(mark_color)
     );
 
-    // Status line OHLC toggle (checked after closing the modal: base-layer semantics are
-    // replaced by the modal tree while a dialog is open).
+    // ---- Scales and lines tab ------------------------------------------------------------
+    select_chart_tab(&mut t, ChartSettingsTab::ScalesAndLines);
+    let axis_color = color_of(ChartColorField::AxisText);
+    let tinted = t
+        .app
+        .pane_chart(0)
+        .unwrap()
+        .build_display_list()
+        .items
+        .iter()
+        .any(|item| matches!(item, DisplayItem::Text { color, .. } if *color == axis_color));
+    assert!(tinted, "axis tick labels use the previewed override colour");
+
+    t.click_id(ids::chart_settings_crosshair());
+    assert!(!t.app.effective_chart_settings().show_crosshair);
+    assert!(t.app.chart_settings().show_crosshair);
+    t.frame();
+    assert!(!t.app.pane_chart(0).unwrap().theme.show_crosshair);
+    t.click_id(ids::chart_settings_crosshair());
+    t.frame();
+    assert!(t.app.pane_chart(0).unwrap().theme.show_crosshair);
+
+    let price_color = color_of(ChartColorField::PriceLine);
+    let tags = tag_rects(t.app.pane_chart(0).unwrap());
+    assert!(tags.iter().any(|(_, fill)| *fill == Some(price_color)));
+    assert!(t.app.pane_countdown_ms(0).is_some());
+    t.click_id(ids::chart_settings_price_line());
+    assert!(!t.app.effective_chart_settings().show_price_line);
+    t.frame();
+    assert_eq!(t.app.pane_countdown_ms(0), None);
+    assert!(tag_rects(t.app.pane_chart(0).unwrap()).is_empty());
+    t.click_id(ids::chart_settings_price_line());
+    t.frame();
+    assert!(t.app.pane_countdown_ms(0).is_some());
+    assert!(!tag_rects(t.app.pane_chart(0).unwrap()).is_empty());
+
+    t.click_id(ids::chart_settings_countdown());
+    assert!(!t.app.effective_chart_settings().show_countdown);
+    t.frame();
+    assert_eq!(t.app.pane_countdown_ms(0), None);
+    t.click_id(ids::chart_settings_countdown());
+    t.frame();
+    assert!(t.app.pane_countdown_ms(0).is_some());
+
+    t.click_id(ids::chart_settings_price_scale());
+    assert!(!t.app.effective_chart_settings().show_price_scale);
+    t.frame();
+    assert!(!t.app.pane_chart(0).unwrap().theme.show_price_axis);
+    t.click_id(ids::chart_settings_price_scale());
+    t.frame();
+    assert!(t.app.pane_chart(0).unwrap().theme.show_price_axis);
+    t.click_id(ids::chart_settings_time_scale());
+    assert!(!t.app.effective_chart_settings().show_time_scale);
+    t.frame();
+    assert!(!t.app.pane_chart(0).unwrap().theme.show_time_axis);
+    t.click_id(ids::chart_settings_time_scale());
+    t.frame();
+    assert!(t.app.pane_chart(0).unwrap().theme.show_time_axis);
+
+    // ---- Status line tab: OHLC toggle and display timezone preview -----------------------
+    select_chart_tab(&mut t, ChartSettingsTab::StatusLine);
+    let zones = ochart_core::civil::TimeZone::available();
+    let ny = zones
+        .iter()
+        .position(|zone| *zone == "America/New_York")
+        .expect("New York zone");
+    t.choose_dropdown(ids::chart_settings_timezone(), ny);
+    t.frame();
+    assert_eq!(t.app.effective_timezone(), "America/New_York");
+    assert_eq!(t.app.settings().timezone, "UTC", "timezone is preview only");
+    assert_eq!(t.app.pane_chart(0).unwrap().timezone, "America/New_York");
+    // Status OHLC: off previews (status line behind the modal) and stays off for OK.
     t.click_id(ids::chart_settings_status_ohlc());
-    assert!(!t.app.chart_settings().show_status_ohlc);
-
-    // Invalid colour input: visible validation error, draft kept, setting unchanged.
-    let grid_before = t.app.chart_settings().grid_color;
-    let crosshair_before = t.app.chart_settings().crosshair_color;
-    for bad in ["#12", "not-a-colour", "#GGGGGG", "#1234567", ""] {
-        if bad.is_empty() {
-            continue;
-        }
-        t.set_text_input(ids::chart_color_input("grid"), bad);
-        assert_eq!(
-            t.app.chart_settings().grid_color,
-            grid_before,
-            "{bad} must not apply"
-        );
-        assert_eq!(t.app.chart_form_draft(ChartColorField::Grid), bad);
-        assert!(t.app.chart_form_error(ChartColorField::Grid).is_some());
-        let text = t.semantics_text();
-        assert!(
-            text.contains("Invalid colour"),
-            "validation message for {bad}: {text}"
-        );
-        let node = t.ensure_node(ids::chart_color_input("grid"));
-        assert_eq!(node.value.as_deref(), Some(bad));
-    }
-    // Another valid field still applies while Grid shows its error.
-    t.set_text_input(ids::chart_color_input("crosshair"), "#123456");
-    assert_eq!(
-        t.app.chart_settings().crosshair_color,
-        Some(Color::rgb(0x12, 0x34, 0x56))
-    );
-    assert_ne!(t.app.chart_settings().crosshair_color, crosshair_before);
-    // Empty input clears the override back to the theme default (select all + Backspace).
-    t.click_id(ids::chart_color_input("grid"));
-    t.key_mods(Key::Char('a'), ctrl());
-    t.key(Key::Backspace);
+    assert!(!t.app.effective_chart_settings().show_status_ohlc);
+    assert!(t.app.chart_settings().show_status_ohlc);
     t.frame();
-    assert_eq!(t.app.chart_settings().grid_color, None);
-    assert!(t.app.chart_form_error(ChartColorField::Grid).is_none());
-    t.frame();
-    assert!(!t.semantics_text().contains("Invalid colour"));
-    // Valid input applies and clears the error.
-    t.set_text_input(ids::chart_color_input("grid"), "#0A0B0C");
-    assert_eq!(
-        t.app.chart_settings().grid_color,
-        Some(Color::rgb(0x0A, 0x0B, 0x0C))
-    );
-    assert!(!t.semantics_text().contains("Invalid colour"));
 
-    // Closing keeps the chart state (drawings, studies, view) and all edits.
-    t.click_id(ids::chart_settings_done());
+    // View, drawings, studies, selection and scales were never reset by any preview edit.
+    let pane_chart = t.app.pane_chart(0).unwrap();
+    assert_eq!(
+        pane_chart.panes[0].time_scale, before_scale,
+        "zoom/pan preserved"
+    );
+    assert_eq!(pane_chart.snapshot_drawings(), before_drawings);
+    assert_eq!(pane_chart.selection, before_selection);
+    assert_eq!(pane_chart.panes[0].price_scale, before_price_scale);
+    let tf = pane_chart.transform(0).unwrap();
+    assert_eq!((tf.index_to_x(0.0), tf.price_to_y(100.0)), before_revision);
+    assert_eq!(t.app.pane_studies(0).len(), 1);
+    assert_eq!(t.app.pane_studies(0)[0].status, StudyStatus::Ready);
+
+    // OK commits the preview: the committed settings and timezone now equal the preview and the
+    // dialog closes.
+    let expected = t.app.effective_chart_settings().clone();
+    assert_eq!(*t.app.chart_settings(), ChartSettings::default());
+    assert!(t.app.chart_dialog().unwrap().is_modified());
+    t.click_id(ids::chart_settings_ok());
+    t.frame();
     assert_eq!(t.app.dialog(), None);
+    assert!(t.app.chart_dialog().is_none());
+    assert_eq!(*t.app.chart_settings(), expected);
+    assert_eq!(t.app.settings().timezone, "America/New_York");
+    assert_eq!(t.app.effective_timezone(), "America/New_York");
+
+    // After OK the chart keeps the custom style and state; status OHLC is hidden.
     t.mouse_move(4.0, 4.0);
     t.frame();
     let chart = t.app.pane_chart(0).unwrap();
@@ -755,90 +1120,659 @@ fn chart_settings_apply_instantly_without_resetting_chart_state() {
     assert_eq!(chart.panes[0].time_scale, before_scale);
     assert_eq!(chart.panes[0].price_scale, before_price_scale);
     assert_eq!(t.app.pane_studies(0)[0].status, StudyStatus::Ready);
-    assert!(t.app.chart_settings().show_watermark);
+    assert!(chart.theme.show_grid && chart.theme.show_crosshair);
+    assert_eq!(chart.theme.candle_body_up, body_up);
+    assert_eq!(chart.theme.pane_gradient, Some((top, bottom)));
+    assert_eq!(
+        chart.watermark.as_ref().map(|w| w.text.as_str()),
+        Some("My Chart")
+    );
     let ohlc = pane_decimals_series(chart);
     let last = chart.panes[0].series.last_sample().unwrap();
-    let expected = expected_ohlc(last.open, last.high, last.low, last.close, ohlc);
+    let expected_ohlc_text = expected_ohlc(last.open, last.high, last.low, last.close, ohlc);
+    let status = status_strip_text(&mut t);
     assert!(
-        !status_strip_text(&mut t).contains(&expected),
-        "status OHLC hidden by toggle"
+        !status.contains(&expected_ohlc_text) && !status.contains(" H "),
+        "status OHLC hidden after OK: {status}"
     );
-    assert!(!status_strip_text(&mut t).contains(" H "));
-    // Reopen the dialog and turn the status OHLC readout back on.
+
+    // Reopen: controls reflect the committed settings (status OHLC unchecked, NY selected);
+    // turning status OHLC on and confirming shows it again.
     t.click_id(ids::top_chart_settings());
     t.frame();
+    select_chart_tab(&mut t, ChartSettingsTab::StatusLine);
+    assert!(!is_checked(&t, ids::chart_settings_status_ohlc()));
+    assert_eq!(
+        t.ensure_node(ids::chart_settings_timezone())
+            .value
+            .as_deref(),
+        Some("America/New_York")
+    );
     t.click_id(ids::chart_settings_status_ohlc());
-    assert!(t.app.chart_settings().show_status_ohlc);
-    t.click_id(ids::chart_settings_done());
+    t.click_id(ids::chart_settings_ok());
     t.mouse_move(4.0, 4.0);
     t.frame();
     let status = status_strip_text(&mut t);
-    assert!(status.contains(&expected), "status OHLC restored: {status}");
+    assert!(
+        status.contains(&expected_ohlc_text),
+        "status OHLC restored after OK: {status}"
+    );
 }
 
 #[test]
-fn chart_settings_persist_reload_ignore_corrupt_lines_and_reset_defaults() {
+fn chart_settings_colour_picker_presets_hex_opacity_theme_default_and_keyboard() {
     let root = TestRoot::new();
     let mut t = TestApp::launch(&root, 200);
     t.click_id(ids::top_chart_settings());
-    let set = |t: &mut TestApp, key: &str, value: &str| {
-        t.set_text_input(ids::chart_color_input(key), value);
+    t.frame();
+    open_color_picker(&mut t, ChartColorField::Grid);
+
+    // The picker is a nested modal on top of the dialog and opens focused on the first preset.
+    let picker_modal = t.ensure_node(ids::dlg_chart_color_picker());
+    assert!(picker_modal.bounds.right() <= 1440.0 && picker_modal.bounds.bottom() <= 900.0);
+    assert_eq!(
+        t.app.focused_widget(),
+        Some(ids::chart_picker_preset(0)),
+        "picker opens with focus on the first preset swatch"
+    );
+    let text = t.semantics_text();
+    for needle in [
+        "Colour: Grid colour",
+        "Presets",
+        "Current",
+        "Hex",
+        "Opacity",
+        "Use theme default",
+        "Done",
+    ] {
+        assert!(
+            text.contains(needle),
+            "missing {needle:?} in picker semantics: {text}"
+        );
+    }
+    for (index, preset) in PRESET_COLORS.iter().copied().enumerate() {
+        let node = t.ensure_node(ids::chart_picker_preset(index));
+        assert_eq!(node.role, ochart_ui::Role::Button);
+        assert_eq!(node.name, format_hex_color(preset));
+    }
+    // Default state: no override, hex shows the dark grid_major, preset 2 (its colour) selected.
+    assert_eq!(t.app.chart_picker_hex_draft(), Some("#2C3B4C"));
+    assert_eq!(t.app.chart_picker_opacity(), Some(100.0));
+    assert_eq!(
+        t.ensure_node(ids::chart_picker_hex_input())
+            .value
+            .as_deref(),
+        Some("#2C3B4C")
+    );
+    assert_eq!(
+        t.ensure_node(ids::chart_picker_opacity_input())
+            .value
+            .as_deref(),
+        Some("100")
+    );
+    let slider = t.ensure_node(ids::chart_picker_opacity_slider());
+    assert_eq!(slider.role, ochart_ui::Role::Slider);
+    assert_eq!(slider.name, "Opacity");
+    assert!(
+        t.semantics_text().contains("#2C3B4C (theme default)"),
+        "picker shows the theme default marker"
+    );
+    assert!(
+        t.ensure_node(ids::chart_picker_preset(2))
+            .state
+            .contains(ochart_ui::StateFlags::SELECTED),
+        "theme default colour highlights its preset"
+    );
+    assert!(
+        !t.ensure_node(ids::chart_picker_preset(12))
+            .state
+            .contains(ochart_ui::StateFlags::SELECTED)
+    );
+
+    // Clicking a preset previews it immediately (not committed) and syncs hex/selection.
+    t.click_id(ids::chart_picker_preset(12));
+    t.frame();
+    let preset12 = Color::rgb(0x2F, 0xBF, 0x8F);
+    assert_eq!(PRESET_COLORS[12], preset12);
+    assert_eq!(t.app.effective_chart_settings().grid_color, Some(preset12));
+    assert_eq!(t.app.chart_settings().grid_color, None, "preview only");
+    assert_eq!(
+        t.app.pane_chart(0).unwrap().theme.grid_color,
+        Some(preset12)
+    );
+    assert_eq!(
+        t.ensure_node(ids::chart_picker_hex_input())
+            .value
+            .as_deref(),
+        Some("#2FBF8F")
+    );
+    assert!(t.semantics_text().contains("#2FBF8F"));
+    assert!(!t.semantics_text().contains("#2FBF8F (theme default)"));
+    assert!(
+        t.ensure_node(ids::chart_picker_preset(12))
+            .state
+            .contains(ochart_ui::StateFlags::SELECTED)
+    );
+    assert!(
+        !t.ensure_node(ids::chart_picker_preset(2))
+            .state
+            .contains(ochart_ui::StateFlags::SELECTED)
+    );
+
+    // Valid hex with alpha applies immediately and syncs the opacity percentage.
+    picker_set_hex(&mut t, "#11223380");
+    assert_eq!(
+        t.app.effective_chart_settings().grid_color,
+        Some(Color::rgba(0x11, 0x22, 0x33, 0x80))
+    );
+    assert_eq!(t.app.chart_picker_error(), None);
+    assert_eq!(t.app.chart_picker_opacity(), Some(50.0));
+    assert_eq!(t.app.chart_picker_hex_draft(), Some("#11223380"));
+    assert_eq!(
+        t.ensure_node(ids::chart_picker_opacity_input())
+            .value
+            .as_deref(),
+        Some("50")
+    );
+    assert_eq!(
+        t.app.pane_chart(0).unwrap().theme.grid_color,
+        Some(Color::rgba(0x11, 0x22, 0x33, 0x80))
+    );
+
+    // Invalid hex shows a visible error, keeps the draft and never changes the preview.
+    for bad in ["#12", "not-a-colour", "#GGGGGG", "#1234567"] {
+        picker_set_hex(&mut t, bad);
+        assert_eq!(
+            t.app.effective_chart_settings().grid_color,
+            Some(Color::rgba(0x11, 0x22, 0x33, 0x80)),
+            "{bad} must not apply"
+        );
+        assert_eq!(t.app.chart_picker_hex_draft(), Some(bad));
+        let error = t.app.chart_picker_error().expect("hex error").to_owned();
+        assert!(error.starts_with("Invalid colour"), "{bad}: {error}");
+        assert!(
+            t.semantics_text().contains("Invalid colour"),
+            "validation message shown for {bad}"
+        );
+        assert_eq!(
+            t.ensure_node(ids::chart_picker_hex_input())
+                .value
+                .as_deref(),
+            Some(bad)
+        );
+    }
+    // A valid value clears the error and applies.
+    picker_set_hex(&mut t, "#445566");
+    assert_eq!(t.app.chart_picker_error(), None);
+    assert!(!t.semantics_text().contains("Invalid colour"));
+    assert_eq!(
+        t.app.effective_chart_settings().grid_color,
+        Some(Color::rgb(0x44, 0x55, 0x66))
+    );
+    assert_eq!(t.app.chart_picker_opacity(), Some(100.0));
+
+    // Opacity numeric input: 50% -> alpha 0x80, hex resynced, preview updated.
+    set_numeric_input(&mut t, ids::chart_picker_opacity_input(), "50");
+    assert_eq!(t.app.chart_picker_opacity(), Some(50.0));
+    assert_eq!(
+        t.app.effective_chart_settings().grid_color,
+        Some(Color::rgba(0x44, 0x55, 0x66, 0x80))
+    );
+    assert_eq!(t.app.chart_picker_hex_draft(), Some("#44556680"));
+    assert_eq!(
+        t.ensure_node(ids::chart_picker_hex_input())
+            .value
+            .as_deref(),
+        Some("#44556680")
+    );
+
+    // Presets keep the current opacity.
+    t.click_id(ids::chart_picker_preset(13));
+    t.frame();
+    assert_eq!(
+        t.app.effective_chart_settings().grid_color,
+        Some(Color::rgba(0x0B, 0x7C, 0x57, 0x80))
+    );
+    assert_eq!(t.app.chart_picker_hex_draft(), Some("#0B7C5780"));
+
+    // Opacity slider: mouse to the far right, then keyboard Home/End/Left (1% steps).
+    let slider = t.ensure_node(ids::chart_picker_opacity_slider());
+    t.click_at(
+        slider.bounds.right() - 6.0,
+        slider.bounds.y + slider.bounds.h * 0.5,
+    );
+    t.frame();
+    let opacity = t.app.chart_picker_opacity().expect("opacity");
+    assert!(
+        (90.0..=100.0).contains(&opacity),
+        "mouse near the right end sets a high opacity: {opacity}"
+    );
+    assert_eq!(opacity, opacity.round(), "opacity is a whole percentage");
+    let alpha = ((opacity * 255.0) / 100.0).round() as u8;
+    assert_eq!(
+        t.app.effective_chart_settings().grid_color,
+        Some(Color::rgba(0x0B, 0x7C, 0x57, alpha))
+    );
+    assert_eq!(
+        t.app.focused_widget(),
+        Some(ids::chart_picker_opacity_slider())
+    );
+    t.key(Key::Home);
+    t.frame();
+    assert_eq!(t.app.chart_picker_opacity(), Some(0.0));
+    assert_eq!(
+        t.app.effective_chart_settings().grid_color,
+        Some(Color::rgba(0x0B, 0x7C, 0x57, 0x00))
+    );
+    assert_eq!(t.app.chart_picker_hex_draft(), Some("#0B7C5700"));
+    t.key(Key::End);
+    t.frame();
+    assert_eq!(t.app.chart_picker_opacity(), Some(100.0));
+    assert_eq!(
+        t.app.effective_chart_settings().grid_color,
+        Some(Color::rgb(0x0B, 0x7C, 0x57))
+    );
+    t.key(Key::Left);
+    t.frame();
+    assert_eq!(t.app.chart_picker_opacity(), Some(99.0));
+    assert_eq!(t.app.chart_picker_hex_draft(), Some("#0B7C57FC"));
+    assert_eq!(
+        t.app.effective_chart_settings().grid_color,
+        Some(Color::rgba(0x0B, 0x7C, 0x57, 0xFC))
+    );
+
+    // Use theme default clears the override and shows the theme colour/opacity again.
+    t.click_id(ids::chart_picker_default());
+    t.frame();
+    assert_eq!(t.app.effective_chart_settings().grid_color, None);
+    assert!(t.app.chart_picker().unwrap().using_default());
+    assert_eq!(t.app.chart_picker_hex_draft(), Some("#2C3B4C"));
+    assert_eq!(t.app.chart_picker_opacity(), Some(100.0));
+    assert_eq!(t.app.pane_chart(0).unwrap().theme.grid_color, None);
+    assert!(t.semantics_text().contains("#2C3B4C (theme default)"));
+
+    // Keyboard: Tab moves to preset 1 and Space activates it; Done returns to the dialog
+    // keeping the previewed colour; the dialog itself is still open.
+    t.click_id(ids::chart_picker_preset(0));
+    t.frame();
+    t.key(Key::Tab);
+    assert_eq!(t.app.focused_widget(), Some(ids::chart_picker_preset(1)));
+    t.key(Key::Space);
+    t.frame();
+    let preset1 = PRESET_COLORS[1];
+    assert_eq!(t.app.effective_chart_settings().grid_color, Some(preset1));
+    close_color_picker(&mut t);
+    assert_eq!(t.app.effective_chart_settings().grid_color, Some(preset1));
+    // The colour row button shows the previewed colour.
+    assert_eq!(
+        t.ensure_node(ids::chart_color_button("grid")).name,
+        format_hex_color(preset1)
+    );
+
+    // Reopen and press Esc: only the picker closes (Done/Esc keep the previewed colour) and
+    // the Chart settings dialog stays open.
+    open_color_picker(&mut t, ChartColorField::Grid);
+    assert_eq!(
+        t.app.chart_picker_hex_draft(),
+        Some(format_hex_color(preset1).as_str())
+    );
+    t.key(Key::Escape);
+    t.frame();
+    assert!(t.app.chart_picker().is_none(), "Esc closes only the picker");
+    assert_eq!(t.app.dialog(), Some(Dialog::ChartSettings));
+    assert_eq!(t.app.effective_chart_settings().grid_color, Some(preset1));
+
+    // Cancel on the dialog still discards everything previewed through the picker.
+    t.click_id(ids::chart_settings_cancel());
+    t.frame();
+    assert_eq!(t.app.dialog(), None);
+    assert_eq!(*t.app.chart_settings(), ChartSettings::default());
+    assert_eq!(t.app.pane_chart(0).unwrap().theme.grid_color, None);
+}
+
+#[test]
+fn chart_settings_cancel_esc_revert_and_reset_defaults_preview_then_commit() {
+    let root = TestRoot::new();
+    let mut t = TestApp::launch(&root, 200);
+
+    let edit_everything = |t: &mut TestApp| {
+        t.click_id(ids::top_chart_settings());
+        t.frame();
+        set_color_via_picker(t, ChartColorField::Grid, "#123456");
+        set_color_via_picker(t, ChartColorField::BodyUp, "#654321");
+        t.click_id(ids::chart_settings_body_up());
+        select_chart_tab(t, ChartSettingsTab::Canvas);
+        t.click_id(ids::chart_settings_grid());
+        t.click_id(ids::chart_settings_watermark_visible());
+        t.choose_dropdown(ids::chart_settings_bg_mode(), 1);
+        select_chart_tab(t, ChartSettingsTab::StatusLine);
+        t.click_id(ids::chart_settings_status_ohlc());
+        let zones = ochart_core::civil::TimeZone::available();
+        let ny = zones
+            .iter()
+            .position(|zone| *zone == "America/New_York")
+            .expect("New York zone");
+        t.choose_dropdown(ids::chart_settings_timezone(), ny);
+        t.frame();
+        assert!(t.app.chart_dialog().unwrap().is_modified());
+        assert_eq!(*t.app.chart_settings(), ChartSettings::default());
+        assert!(!t.app.effective_chart_settings().show_grid);
+        assert!(!t.app.effective_chart_settings().show_body_up);
+        assert!(t.app.effective_chart_settings().show_watermark);
+        assert_eq!(
+            t.app.effective_chart_settings().grid_color,
+            Some(Color::rgb(0x12, 0x34, 0x56))
+        );
+        assert_eq!(t.app.effective_timezone(), "America/New_York");
+        assert!(!t.app.pane_chart(0).unwrap().theme.candle_parts.body_up);
+        assert!(t.app.pane_chart(0).unwrap().theme.pane_gradient.is_some());
+        assert!(t.app.pane_chart(0).unwrap().watermark.is_some());
     };
-    set(&mut t, "body_up", "#102030");
+    let assert_default_look = |t: &mut TestApp| {
+        t.frame();
+        assert_eq!(*t.app.chart_settings(), ChartSettings::default());
+        assert_eq!(t.app.effective_chart_settings(), &ChartSettings::default());
+        assert_eq!(t.app.effective_timezone(), "UTC");
+        let chart = t.app.pane_chart(0).unwrap();
+        assert_eq!(chart.theme.candle_body_up, Color::TRANSPARENT);
+        assert_eq!(chart.theme.grid_color, None);
+        assert_eq!(chart.theme.pane_gradient, None);
+        assert!(chart.theme.show_grid && chart.theme.show_crosshair);
+        assert!(chart.theme.show_price_axis && chart.theme.show_time_axis);
+        assert!(chart.theme.show_price_line && chart.theme.candle_parts.body_up);
+        assert!(chart.watermark.is_none());
+        assert!(t.app.pane_countdown_ms(0).is_some());
+        assert!(chart_has_text(t.app.pane_chart(0).unwrap(), "01:00"));
+        assert_eq!(chart.timezone, "UTC");
+        assert_eq!(t.app.settings().timezone, "UTC");
+    };
+
+    // ---- Cancel button reverts charts, settings and timezone -----------------------------
+    edit_everything(&mut t);
+    t.click_id(ids::chart_settings_cancel());
+    t.frame();
+    assert_eq!(t.app.dialog(), None);
+    assert!(t.app.chart_dialog().is_none());
+    assert_default_look(&mut t);
+    assert!(t.app.pane_chart(0).unwrap().watermark.is_none());
+
+    // Reopening shows the committed defaults again.
+    t.click_id(ids::top_chart_settings());
+    t.frame();
+    assert_eq!(t.app.chart_settings_tab(), Some(ChartSettingsTab::Symbol));
+    assert_eq!(
+        t.ensure_node(ids::chart_color_button("body_up")).name,
+        "#0D1117"
+    );
+    assert!(is_checked(&t, ids::chart_settings_body_up()));
+    select_chart_tab(&mut t, ChartSettingsTab::Canvas);
+    assert_eq!(
+        t.ensure_node(ids::chart_color_button("grid")).name,
+        "#2C3B4C"
+    );
+    t.click_id(ids::chart_settings_cancel());
+    t.frame();
+
+    // ---- Esc reverts too -------------------------------------------------------------
+    edit_everything(&mut t);
+    t.key(Key::Escape);
+    t.frame();
+    assert_eq!(t.app.dialog(), None);
+    assert!(t.app.chart_dialog().is_none());
+    assert_default_look(&mut t);
+
+    // ---- Commit a non-default baseline: Reset defaults resets the preview, Cancel restores
+    // the snapshot, OK commits the reset defaults --------------------------------------------
+    edit_everything(&mut t);
+    let baseline = t.app.effective_chart_settings().clone();
+    t.click_id(ids::chart_settings_ok());
+    t.frame();
+    assert_eq!(t.app.dialog(), None);
+    assert_eq!(*t.app.chart_settings(), baseline);
+    assert_eq!(t.app.settings().timezone, "America/New_York");
+    t.app.save_snapshot().expect("snapshot baseline");
+    t.wait_saved();
+
+    // Open again, change more, then Reset defaults: preview returns to defaults immediately,
+    // the dialog stays open and the committed baseline is untouched until OK.
+    t.click_id(ids::top_chart_settings());
+    t.frame();
+    set_color_via_picker(&mut t, ChartColorField::Crosshair, "#ABCDEF");
+    select_chart_tab(&mut t, ChartSettingsTab::Canvas);
+    t.set_text_input(ids::chart_settings_watermark_text(), "CHANGED");
+    t.frame();
+    assert_ne!(t.app.effective_chart_settings(), &baseline);
+    t.click_id(ids::chart_settings_reset());
+    t.frame();
+    assert_eq!(
+        t.app.dialog(),
+        Some(Dialog::ChartSettings),
+        "dialog stays open"
+    );
+    assert_eq!(
+        *t.app.effective_chart_settings(),
+        ChartSettings::default(),
+        "Reset defaults previews defaults immediately"
+    );
+    assert_eq!(t.app.effective_timezone(), "UTC");
+    assert_eq!(
+        *t.app.chart_settings(),
+        baseline,
+        "committed baseline untouched"
+    );
+    assert_eq!(t.app.settings().timezone, "America/New_York");
+    t.frame();
+    let chart = t.app.pane_chart(0).unwrap();
+    assert_eq!(chart.theme.candle_body_up, Color::TRANSPARENT);
+    assert_eq!(chart.theme.pane_gradient, None);
+    assert_eq!(chart.theme.grid_color, None);
+    assert_eq!(chart.theme.crosshair, ChartTheme::dark().crosshair);
+    assert!(
+        chart.theme.show_grid && chart.theme.show_price_axis && chart.theme.candle_parts.body_up
+    );
+    assert!(chart.watermark.is_none());
+    assert!(t.app.pane_countdown_ms(0).is_some());
+    assert_eq!(chart.timezone, "UTC");
+    assert_eq!(t.app.chart_form_watermark_draft(), "OCHART");
+    assert_eq!(
+        t.ensure_node(ids::chart_settings_watermark_text())
+            .value
+            .as_deref(),
+        Some("OCHART")
+    );
+    assert_eq!(
+        t.ensure_node(ids::chart_color_button("grid")).name,
+        "#2C3B4C"
+    );
+    // Cancel after Reset restores the baseline snapshot.
+    t.click_id(ids::chart_settings_cancel());
+    t.frame();
+    assert_eq!(*t.app.chart_settings(), baseline);
+    assert_eq!(t.app.settings().timezone, "America/New_York");
+    t.frame();
+    let chart = t.app.pane_chart(0).unwrap();
+    assert_eq!(
+        chart.theme.pane_gradient,
+        Some((Color::rgb(0x0D, 0x11, 0x17), Color::rgb(0x13, 0x19, 0x20)))
+    );
+    assert!(chart.watermark.is_some());
+    assert!(!chart.theme.show_grid);
+    assert_eq!(chart.timezone, "America/New_York");
+
+    // Reset defaults then OK commits the defaults (and UTC), persists them and survives reload.
+    t.click_id(ids::top_chart_settings());
+    t.frame();
+    set_color_via_picker(&mut t, ChartColorField::Grid, "#0A0B0C");
+    t.click_id(ids::chart_settings_reset());
+    t.frame();
+    t.click_id(ids::chart_settings_ok());
+    t.frame();
+    assert_eq!(t.app.dialog(), None);
+    assert_eq!(*t.app.chart_settings(), ChartSettings::default());
+    assert_eq!(t.app.settings().timezone, "UTC");
+    assert_eq!(t.app.effective_chart_settings(), &ChartSettings::default());
+    t.app.save_snapshot().expect("snapshot reset");
+    t.wait_saved();
+    let prefs = fs::read_to_string(root.workspace_dir().join("app-prefs.conf")).expect("prefs");
+    for line in [
+        "chart.background_mode=solid",
+        "chart.show_body_up=1",
+        "chart.show_border_down=1",
+        "chart.show_wick_up=1",
+        "chart.show_grid=1",
+        "chart.show_crosshair=1",
+        "chart.show_countdown=1",
+        "chart.show_status_ohlc=1",
+        "chart.show_watermark=0",
+        "chart.watermark_text=OCHART",
+        "chart.grid=\n",
+        "chart.background=\n",
+        "chart.watermark=\n",
+    ] {
+        assert!(
+            prefs.contains(line),
+            "reset sidecar missing {line:?}:\n{prefs}"
+        );
+    }
+    drop(t);
+    let t2 = TestApp::launch(&root, 200);
+    assert_eq!(*t2.app.chart_settings(), ChartSettings::default());
+    assert_eq!(t2.app.settings().timezone, "UTC");
+
+    // Reset defaults with nothing changed is a no-op: OK leaves committed defaults intact.
+    let mut r = TestApp::launch(&TestRoot::new(), 200);
+    r.click_id(ids::top_chart_settings());
+    r.frame();
+    r.click_id(ids::chart_settings_reset());
+    r.click_id(ids::chart_settings_ok());
+    r.frame();
+    assert_eq!(*r.app.chart_settings(), ChartSettings::default());
+    assert_eq!(r.app.settings().timezone, "UTC");
+}
+
+#[test]
+fn chart_settings_persist_reload_ignore_corrupt_lines_and_new_visibility_keys() {
+    let root = TestRoot::new();
+    let mut t = TestApp::launch(&root, 200);
+    t.click_id(ids::top_chart_settings());
+    t.frame();
+
+    // Every colour field through the picker, every candle part switch, every toggle and the
+    // timezone, all as preview edits until OK.
+    let mut colors = Vec::new();
+    for (index, field) in ChartColorField::ALL.iter().copied().enumerate() {
+        let color = Color::rgb(
+            0x10 + (index as u8) * 11,
+            0x20 + (index as u8) * 7,
+            0x30 + (index as u8) * 5,
+        );
+        colors.push((field, color));
+        set_color_via_picker(&mut t, field, &format_hex_color(color));
+    }
+    select_chart_tab(&mut t, ChartSettingsTab::Symbol);
+    for toggle in CandlePartToggle::ALL {
+        let widget = match toggle {
+            CandlePartToggle::BodyUp => ids::chart_settings_body_up(),
+            CandlePartToggle::BodyDown => ids::chart_settings_body_down(),
+            CandlePartToggle::BorderUp => ids::chart_settings_border_up(),
+            CandlePartToggle::BorderDown => ids::chart_settings_border_down(),
+            CandlePartToggle::WickUp => ids::chart_settings_wick_up(),
+            CandlePartToggle::WickDown => ids::chart_settings_wick_down(),
+        };
+        assert!(is_checked(&t, widget));
+        t.click_id(widget);
+        t.frame();
+        assert!(!is_checked(&t, widget), "{toggle:?} unchecked");
+        assert!(!toggle.get(t.app.effective_chart_settings()));
+    }
+    // Re-enable body down and wick up so both 0 and 1 values round-trip.
+    t.click_id(ids::chart_settings_body_down());
+    t.click_id(ids::chart_settings_wick_up());
+    t.frame();
+
+    select_chart_tab(&mut t, ChartSettingsTab::Canvas);
     t.choose_dropdown(ids::chart_settings_bg_mode(), 1);
-    set(&mut t, "gradient_top", "#111111");
-    set(&mut t, "gradient_bottom", "#222222");
     t.click_id(ids::chart_settings_grid());
-    set(&mut t, "grid", "#333333");
-    t.click_id(ids::chart_settings_crosshair());
-    set(&mut t, "crosshair", "#444444");
-    t.click_id(ids::chart_settings_price_scale());
-    t.click_id(ids::chart_settings_time_scale());
-    set(&mut t, "axis_text", "#555555");
-    set(&mut t, "price_line", "#666666");
-    t.click_id(ids::chart_settings_countdown());
-    t.click_id(ids::chart_settings_status_ohlc());
     t.click_id(ids::chart_settings_watermark_visible());
     t.set_text_input(ids::chart_settings_watermark_text(), "OCHART PRO");
-    set(&mut t, "watermark", "#777777");
+    select_chart_tab(&mut t, ChartSettingsTab::ScalesAndLines);
+    t.click_id(ids::chart_settings_crosshair());
+    t.click_id(ids::chart_settings_price_scale());
+    t.click_id(ids::chart_settings_time_scale());
+    t.click_id(ids::chart_settings_price_line());
+    t.click_id(ids::chart_settings_countdown());
+    select_chart_tab(&mut t, ChartSettingsTab::StatusLine);
+    t.click_id(ids::chart_settings_status_ohlc());
     let zones = ochart_core::civil::TimeZone::available();
     let ny = zones
         .iter()
         .position(|zone| *zone == "America/New_York")
         .expect("New York zone");
     t.choose_dropdown(ids::chart_settings_timezone(), ny);
-    assert_eq!(t.app.settings().timezone, "America/New_York");
-    let expected = t.app.chart_settings().clone();
+    t.frame();
+    assert_eq!(t.app.settings().timezone, "UTC");
+    assert_eq!(t.app.settings().chart, ChartSettings::default());
+    let expected = t.app.effective_chart_settings().clone();
     assert_eq!(expected.background_mode, BackgroundMode::Gradient);
+    assert!(!expected.show_body_up && expected.show_body_down);
+    assert!(!expected.show_border_up && !expected.show_border_down);
+    assert!(expected.show_wick_up && !expected.show_wick_down);
     assert!(!expected.show_grid && !expected.show_crosshair);
     assert!(!expected.show_price_scale && !expected.show_time_scale);
-    assert!(!expected.show_countdown && !expected.show_status_ohlc);
-    assert!(expected.show_watermark);
-    t.click_id(ids::chart_settings_done());
+    assert!(!expected.show_price_line && !expected.show_countdown);
+    assert!(!expected.show_status_ohlc && expected.show_watermark);
+    assert_eq!(expected.watermark_text, "OCHART PRO");
+    t.click_id(ids::chart_settings_ok());
+    t.frame();
+    assert_eq!(*t.app.chart_settings(), expected);
+    assert_eq!(t.app.settings().timezone, "America/New_York");
 
     t.app.save_snapshot().expect("snapshot");
     t.wait_saved();
     let prefs_path = root.workspace_dir().join("app-prefs.conf");
     let prefs_text = fs::read_to_string(&prefs_path).expect("prefs sidecar");
+    let hex = |field: ChartColorField| format_hex_color(expected.color(field).unwrap());
     for line in [
-        "chart.body_up=#102030",
+        format!("chart.body_up={}", hex(ChartColorField::BodyUp)),
+        format!("chart.body_down={}", hex(ChartColorField::BodyDown)),
+        format!("chart.border_up={}", hex(ChartColorField::BorderUp)),
+        format!("chart.border_down={}", hex(ChartColorField::BorderDown)),
+        format!("chart.wick_up={}", hex(ChartColorField::WickUp)),
+        format!("chart.wick_down={}", hex(ChartColorField::WickDown)),
+        format!("chart.background={}", hex(ChartColorField::Background)),
+        format!("chart.gradient_top={}", hex(ChartColorField::GradientTop)),
+        format!(
+            "chart.gradient_bottom={}",
+            hex(ChartColorField::GradientBottom)
+        ),
+        format!("chart.grid={}", hex(ChartColorField::Grid)),
+        format!("chart.crosshair={}", hex(ChartColorField::Crosshair)),
+        format!("chart.axis_text={}", hex(ChartColorField::AxisText)),
+        format!("chart.price_line={}", hex(ChartColorField::PriceLine)),
+        format!("chart.watermark={}", hex(ChartColorField::Watermark)),
+    ] {
+        assert!(
+            prefs_text.contains(&line),
+            "missing {line:?} in sidecar:\n{prefs_text}"
+        );
+    }
+    for line in [
         "chart.background_mode=gradient",
-        "chart.gradient_top=#111111",
-        "chart.gradient_bottom=#222222",
+        "chart.show_body_up=0",
+        "chart.show_body_down=1",
+        "chart.show_border_up=0",
+        "chart.show_border_down=0",
+        "chart.show_wick_up=1",
+        "chart.show_wick_down=0",
         "chart.show_grid=0",
-        "chart.grid=#333333",
         "chart.show_crosshair=0",
-        "chart.crosshair=#444444",
         "chart.show_price_scale=0",
         "chart.show_time_scale=0",
-        "chart.axis_text=#555555",
-        "chart.price_line=#666666",
-        "chart.show_price_line=1",
+        "chart.show_price_line=0",
         "chart.show_countdown=0",
         "chart.show_status_ohlc=0",
         "chart.show_watermark=1",
         "chart.watermark_text=OCHART PRO",
-        "chart.watermark=#777777",
     ] {
         assert!(
             prefs_text.contains(line),
@@ -847,28 +1781,37 @@ fn chart_settings_persist_reload_ignore_corrupt_lines_and_reset_defaults() {
     }
     drop(t);
 
-    // Reload: every chart setting and the timezone are restored and applied.
+    // Reload: every chart setting, visibility switch and the timezone are restored and applied.
     let mut t2 = TestApp::launch(&root, 200);
     assert_eq!(*t2.app.chart_settings(), expected);
     assert_eq!(t2.app.settings().timezone, "America/New_York");
     t2.frame();
     let chart = t2.app.pane_chart(0).unwrap();
-    assert_eq!(chart.theme.candle_body_up, Color::rgb(0x10, 0x20, 0x30));
+    assert_eq!(chart.theme.candle_body_up, expected.candle_body_up.unwrap());
+    let parts = chart.theme.candle_parts;
+    assert!(!parts.body_up && parts.body_down);
+    assert!(!parts.border_up && !parts.border_down);
+    assert!(parts.wick_up && !parts.wick_down);
     assert_eq!(
         chart.theme.pane_gradient,
-        Some((Color::rgb(0x11, 0x11, 0x11), Color::rgb(0x22, 0x22, 0x22)))
+        Some((
+            expected.gradient_top.unwrap(),
+            expected.gradient_bottom.unwrap()
+        ))
     );
     assert!(!chart.theme.show_grid && !chart.theme.show_crosshair);
     assert!(!chart.theme.show_price_axis && !chart.theme.show_time_axis);
-    assert_eq!(chart.theme.crosshair, Color::rgb(0x44, 0x44, 0x44));
-    assert_eq!(chart.theme.axis_text_color(), Color::rgb(0x55, 0x55, 0x55));
+    assert_eq!(chart.theme.crosshair, expected.crosshair_color.unwrap());
     assert_eq!(
-        chart.theme.price_line_color,
-        Some(Color::rgb(0x66, 0x66, 0x66))
+        chart.theme.axis_text_color(),
+        expected.axis_text_color.unwrap()
     );
+    assert_eq!(chart.theme.price_line_color, expected.price_line_color);
+    assert!(!chart.theme.show_price_line);
     let mark = chart.watermark.as_ref().expect("watermark restored");
     assert_eq!(mark.text, "OCHART PRO");
-    assert_eq!(mark.color, Color::rgb(0x77, 0x77, 0x77));
+    assert_eq!(mark.color, expected.watermark_color.unwrap());
+    assert_eq!(chart.timezone, "America/New_York");
     assert_eq!(t2.app.pane_countdown_ms(0), None);
     let status_t2 = status_strip_text(&mut t2);
     assert!(
@@ -879,19 +1822,23 @@ fn chart_settings_persist_reload_ignore_corrupt_lines_and_reset_defaults() {
 
     // Corrupt / unknown sidecar lines are ignored without losing the valid ones.
     let corrupted = prefs_text
-        .replace("chart.grid=#333333", "chart.grid=bogus")
-        .replace("chart.show_crosshair=0", "chart.show_crosshair=perhaps")
+        .replace(
+            &format!("chart.grid={}", hex(ChartColorField::Grid)),
+            "chart.grid=bogus",
+        )
+        .replace("chart.show_body_up=0", "chart.show_body_up=maybe")
+        .replace("chart.show_wick_down=0", "chart.show_wick_down=2")
         .replace(
             "chart.background_mode=gradient",
             "chart.background_mode=plasma",
         )
         + "chart.unknown_key=1\nchart.body_down=#12345\nchart.show_grid=notabool\n";
     fs::write(&prefs_path, corrupted).expect("write corrupt prefs");
-    let t3 = TestApp::launch(&root, 200);
-    let chart = t3.app.pane_chart(0).unwrap();
+    let mut t3 = TestApp::launch(&root, 200);
+    t3.frame();
     assert_eq!(
         t3.app.chart_settings().candle_body_up,
-        Some(Color::rgb(0x10, 0x20, 0x30))
+        expected.candle_body_up
     );
     assert_eq!(
         t3.app.chart_settings().grid_color,
@@ -899,20 +1846,35 @@ fn chart_settings_persist_reload_ignore_corrupt_lines_and_reset_defaults() {
         "bogus grid ignored"
     );
     assert!(
-        t3.app.chart_settings().show_crosshair,
-        "invalid bool ignored"
+        t3.app.chart_settings().show_body_up,
+        "invalid show_body_up falls back to the default (true)"
+    );
+    assert!(
+        t3.app.chart_settings().show_wick_down,
+        "invalid show_wick_down falls back to the default (true)"
+    );
+    assert!(
+        !t3.app.chart_settings().show_border_up,
+        "valid switch lines still load"
     );
     assert_eq!(
         t3.app.chart_settings().background_mode,
         BackgroundMode::Solid,
         "unknown mode ignored"
     );
-    assert_eq!(t3.app.chart_settings().candle_body_down, None);
+    assert_eq!(
+        t3.app.chart_settings().candle_body_down,
+        expected.candle_body_down,
+        "appended invalid hex line for an already-valid key is ignored"
+    );
     assert_eq!(t3.app.chart_settings().watermark_text, "OCHART PRO");
     assert_eq!(t3.app.settings().timezone, "America/New_York");
-    // Workspace preferences still mirror the valid show_grid=0.
+    // Workspace preferences still mirror the valid show_grid=0 from the sidecar.
     assert!(!t3.app.chart_settings().show_grid);
-    assert_eq!(chart.theme.pane_gradient, None);
+    let chart3 = t3.app.pane_chart(0).unwrap();
+    assert_eq!(chart3.theme.pane_gradient, None);
+    assert!(chart3.theme.candle_parts.body_up);
+    assert!(!chart3.theme.candle_parts.border_up);
     drop(t3);
 
     // Without the sidecar, workspace preferences show_grid/show_crosshair still restore.
@@ -921,6 +1883,7 @@ fn chart_settings_persist_reload_ignore_corrupt_lines_and_reset_defaults() {
     assert!(!t4.app.chart_settings().show_grid);
     assert!(!t4.app.chart_settings().show_crosshair);
     assert_eq!(t4.app.chart_settings().candle_body_up, None);
+    assert!(t4.app.chart_settings().show_body_up && t4.app.chart_settings().show_wick_down);
     assert_eq!(
         t4.app.chart_settings().background_mode,
         BackgroundMode::Solid
@@ -928,81 +1891,6 @@ fn chart_settings_persist_reload_ignore_corrupt_lines_and_reset_defaults() {
     // Timezone is a workspace preference, so it still restores without the sidecar.
     assert_eq!(t4.app.settings().timezone, "America/New_York");
     drop(t4);
-
-    // Reset defaults restores appearance and UTC immediately and persists on save.
-    let root2 = TestRoot::new();
-    let mut r = TestApp::launch(&root2, 200);
-    r.click_id(ids::top_chart_settings());
-    r.set_text_input(ids::chart_color_input("body_up"), "#123456");
-    r.choose_dropdown(ids::chart_settings_bg_mode(), 1);
-    r.set_text_input(ids::chart_color_input("gradient_top"), "#654321");
-    r.click_id(ids::chart_settings_countdown());
-    r.click_id(ids::chart_settings_status_ohlc());
-    r.click_id(ids::chart_settings_watermark_visible());
-    r.set_text_input(ids::chart_settings_watermark_text(), "CUSTOM");
-    r.choose_dropdown(ids::chart_settings_timezone(), ny);
-    r.frame();
-    assert!(!r.app.chart_settings().show_countdown);
-    assert!(r.app.pane_chart(0).unwrap().watermark.is_some());
-    assert!(!r.semantics_text().contains("Invalid colour"));
-    r.click_id(ids::chart_settings_reset());
-    assert_eq!(
-        r.app.dialog(),
-        Some(Dialog::ChartSettings),
-        "dialog stays open"
-    );
-    assert_eq!(*r.app.chart_settings(), ChartSettings::default());
-    assert_eq!(r.app.settings().timezone, "UTC");
-    r.frame();
-    let chart = r.app.pane_chart(0).unwrap();
-    assert_eq!(chart.theme.candle_body_up, Color::TRANSPARENT);
-    assert_eq!(chart.theme.pane_gradient, None);
-    assert!(chart.theme.show_grid && chart.theme.show_crosshair);
-    assert!(chart.theme.show_price_axis && chart.theme.show_time_axis);
-    assert!(chart.watermark.is_none());
-    assert!(r.app.pane_countdown_ms(0).is_some());
-    for field in ChartColorField::ALL {
-        assert_eq!(r.app.chart_form_draft(field), "", "{field:?} draft cleared");
-        let input = r.ensure_node(ids::chart_color_input(field.key()));
-        assert!(input.value.clone().unwrap_or_default().is_empty());
-    }
-    assert_eq!(
-        r.ensure_node(ids::chart_settings_watermark_text())
-            .value
-            .as_deref(),
-        Some("OCHART")
-    );
-    r.click_id(ids::chart_settings_done());
-    r.mouse_move(4.0, 4.0);
-    r.frame();
-    let status_r = status_strip_text(&mut r);
-    assert!(
-        status_r.contains(" H "),
-        "status OHLC restored after reset: {status_r}"
-    );
-    r.app.save_snapshot().expect("snapshot after reset");
-    r.wait_saved();
-    let reset_prefs = fs::read_to_string(root2.workspace_dir().join("app-prefs.conf")).unwrap();
-    for line in [
-        "chart.background_mode=solid",
-        "chart.show_grid=1",
-        "chart.show_crosshair=1",
-        "chart.show_countdown=1",
-        "chart.show_status_ohlc=1",
-        "chart.show_watermark=0",
-        "chart.watermark_text=OCHART",
-        "chart.body_up=\n",
-        "chart.gradient_top=\n",
-    ] {
-        assert!(
-            reset_prefs.contains(line),
-            "reset sidecar missing {line:?}:\n{reset_prefs}"
-        );
-    }
-    drop(r);
-    let r2 = TestApp::launch(&root2, 200);
-    assert_eq!(*r2.app.chart_settings(), ChartSettings::default());
-    assert_eq!(r2.app.settings().timezone, "UTC");
 }
 
 // ----- tests: countdown, source clock, status line, layout ------------------------------
@@ -1065,17 +1953,21 @@ fn countdown_demo_all_timeframes_and_toggles() {
         assert!(placed, "{tf}: countdown sits inside the price axis column");
     }
 
-    // Toggles: countdown off hides it; price line off hides the tag and the countdown follows.
+    // Toggles (Scales and lines tab): countdown off hides it; price line off hides the tag
+    // and the countdown follows. Everything previews live and OK commits.
     t.click_id(ids::top_chart_settings());
+    t.frame();
+    select_chart_tab(&mut t, ChartSettingsTab::ScalesAndLines);
     t.click_id(ids::chart_settings_countdown());
-    assert!(!t.app.chart_settings().show_countdown);
+    assert!(!t.app.effective_chart_settings().show_countdown);
+    assert!(t.app.chart_settings().show_countdown);
     t.frame();
     assert_eq!(t.app.pane_countdown_ms(0), None);
     t.click_id(ids::chart_settings_countdown());
     t.frame();
     assert_eq!(t.app.pane_countdown_text(0).as_deref(), Some("7d 00:00"));
     t.click_id(ids::chart_settings_price_line());
-    assert!(!t.app.chart_settings().show_price_line);
+    assert!(!t.app.effective_chart_settings().show_price_line);
     t.frame();
     assert_eq!(t.app.pane_countdown_ms(0), None);
     assert!(tag_rects(t.app.pane_chart(0).unwrap()).is_empty());
@@ -1083,8 +1975,10 @@ fn countdown_demo_all_timeframes_and_toggles() {
     t.click_id(ids::chart_settings_price_line());
     t.frame();
     assert_eq!(t.app.pane_countdown_text(0).as_deref(), Some("7d 00:00"));
-    t.click_id(ids::chart_settings_done());
+    t.click_id(ids::chart_settings_ok());
+    t.frame();
     assert_eq!(t.app.dialog(), None);
+    assert!(t.app.chart_settings().show_countdown && t.app.chart_settings().show_price_line);
 }
 
 #[test]
@@ -1117,8 +2011,10 @@ fn countdown_demo_clock_rolls_over_and_hides_in_replay_and_dataset() {
     t.frame();
     assert_eq!(t.app.pane_countdown_text(0).as_deref(), Some("00:59"));
 
-    // Dialog toggles.
+    // Dialog toggles (Scales and lines tab): previews live, OK commits.
     t.click_id(ids::top_chart_settings());
+    t.frame();
+    select_chart_tab(&mut t, ChartSettingsTab::ScalesAndLines);
     t.click_id(ids::chart_settings_countdown());
     t.frame();
     assert_eq!(t.app.pane_countdown_ms(0), None);
@@ -1133,8 +2029,9 @@ fn countdown_demo_clock_rolls_over_and_hides_in_replay_and_dataset() {
     );
     assert!(tag_rects(t.app.pane_chart(0).unwrap()).is_empty());
     t.click_id(ids::chart_settings_price_line());
-    t.click_id(ids::chart_settings_done());
+    t.click_id(ids::chart_settings_ok());
     t.frame();
+    assert_eq!(t.app.dialog(), None);
     assert_eq!(t.app.pane_countdown_text(0).as_deref(), Some("00:59"));
 
     // Replay hides the countdown on the replayed pane and restores it on exit.
@@ -1545,10 +2442,17 @@ fn status_line_shows_ohlc_change_hover_toggle_and_replay_cursor() {
     t.frame();
     assert!(status_strip_text(&mut t).contains(&expected_last));
 
-    // Toggle off / on through the chart settings dialog.
+    // Toggle off / on through the Chart settings dialog (Status line tab): the preview hides
+    // the readout behind the modal, OK commits it, and a second OK-confirmed toggle restores it.
     t.click_id(ids::top_chart_settings());
+    t.frame();
+    select_chart_tab(&mut t, ChartSettingsTab::StatusLine);
     t.click_id(ids::chart_settings_status_ohlc());
-    t.click_id(ids::chart_settings_done());
+    assert!(!t.app.effective_chart_settings().show_status_ohlc);
+    assert!(t.app.chart_settings().show_status_ohlc);
+    t.click_id(ids::chart_settings_ok());
+    t.frame();
+    assert!(!t.app.chart_settings().show_status_ohlc);
     t.mouse_move(4.0, 4.0);
     t.frame();
     let status = status_strip_text(&mut t);
@@ -1557,10 +2461,14 @@ fn status_line_shows_ohlc_change_hover_toggle_and_replay_cursor() {
         "{status}"
     );
     t.click_id(ids::top_chart_settings());
+    t.frame();
+    select_chart_tab(&mut t, ChartSettingsTab::StatusLine);
     t.click_id(ids::chart_settings_status_ohlc());
-    t.click_id(ids::chart_settings_done());
+    t.click_id(ids::chart_settings_ok());
+    t.frame();
     t.mouse_move(4.0, 4.0);
     t.frame();
+    assert!(t.app.chart_settings().show_status_ohlc);
     assert!(status_strip_text(&mut t).contains(&expected_last));
 
     // Replay: the status line reads the cursor bar and steps with replay.
@@ -1788,7 +2696,7 @@ fn layout_left_rail_center_chart_right_watchlist_scales_and_toolbar_fit() {
             modal.bounds.x >= 0.0 && modal.bounds.right() <= phys_w + 0.5,
             "{label}"
         );
-        t.click_id(ids::chart_settings_done());
+        t.click_id(ids::chart_settings_cancel());
         t.frame();
         t.click_id(ids::rail_tool(5));
         assert_eq!(
@@ -2032,8 +2940,12 @@ fn chart_settings_esc_closes_once_after_uia_focus_then_invoke() {
     t.frame();
     assert_eq!(
         t.app.focused_widget(),
-        Some(ids::chart_settings_grid()),
-        "post-layout focus must stay on the non-input Show grid toggle"
+        Some(ids::chart_settings_tabs()),
+        "post-layout focus must stay on the non-input left tab list"
+    );
+    assert!(
+        t.app.chart_dialog().is_some(),
+        "dialog opened its preview state"
     );
     t.key(Key::Escape);
     assert_eq!(
@@ -2041,4 +2953,5 @@ fn chart_settings_esc_closes_once_after_uia_focus_then_invoke() {
         None,
         "the first Escape must close Chart settings after opening via UIA"
     );
+    assert!(t.app.chart_dialog().is_none());
 }

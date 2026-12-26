@@ -1173,7 +1173,7 @@ impl Route<'_, '_> {
             kind_tag(&self.frame.nodes[idx].kind),
         );
         match kind {
-            KindTag::Button | KindTag::IconButton => {
+            KindTag::Button | KindTag::IconButton | KindTag::Swatch => {
                 self.actions.push(UiAction::Clicked(id));
             }
             KindTag::Checkbox => {
@@ -1190,19 +1190,33 @@ impl Route<'_, '_> {
             }
             KindTag::Tabs => {
                 let tabs = match &self.frame.nodes[idx].kind {
-                    NodeKind::Tabs { tabs, selected } => (tabs.clone(), *selected),
+                    NodeKind::Tabs {
+                        tabs,
+                        selected,
+                        vertical,
+                    } => (tabs.clone(), *selected, *vertical),
                     _ => return,
                 };
-                let widths = self.tab_widths(&tabs.0);
                 let rect = self.frame.nodes[idx].rect;
-                let mut cursor = rect.x;
                 let mut clicked = tabs.1;
-                for (i, w) in widths.iter().enumerate() {
-                    if x >= cursor && x < cursor + w {
-                        clicked = i;
-                        break;
+                if tabs.2 {
+                    let row_h = self.theme.sizes.tab_height.max(1.0);
+                    if y >= rect.y && y < rect.bottom() {
+                        clicked = (((y - rect.y) / row_h).floor().max(0.0) as usize)
+                            .min(tabs.0.len().saturating_sub(1));
+                    } else {
+                        return;
                     }
-                    cursor += w;
+                } else {
+                    let widths = self.tab_widths(&tabs.0);
+                    let mut cursor = rect.x;
+                    for (i, w) in widths.iter().enumerate() {
+                        if x >= cursor && x < cursor + w {
+                            clicked = i;
+                            break;
+                        }
+                        cursor += w;
+                    }
                 }
                 if clicked != tabs.1 {
                     self.actions
@@ -1714,7 +1728,7 @@ impl Route<'_, '_> {
         let tag = kind_tag(&self.frame.nodes[idx].kind);
         match tag {
             KindTag::TextInput | KindTag::NumericInput => true,
-            KindTag::Button | KindTag::IconButton => {
+            KindTag::Button | KindTag::IconButton | KindTag::Swatch => {
                 if matches!(key, Key::Enter | Key::Space) {
                     if !repeat {
                         self.actions.push(UiAction::Clicked(id));
@@ -1750,7 +1764,7 @@ impl Route<'_, '_> {
             }
             KindTag::Tabs => {
                 let (tabs, selected) = match &self.frame.nodes[idx].kind {
-                    NodeKind::Tabs { tabs, selected } => (tabs.clone(), *selected),
+                    NodeKind::Tabs { tabs, selected, .. } => (tabs.clone(), *selected),
                     _ => return false,
                 };
                 if tabs.is_empty() {
@@ -2518,6 +2532,7 @@ enum KindTag {
     Toggle,
     RadioGroup,
     Tabs,
+    Swatch,
     TextInput,
     NumericInput,
     Dropdown,
@@ -2537,6 +2552,7 @@ fn kind_tag(kind: &NodeKind) -> KindTag {
         NodeKind::Toggle { .. } => KindTag::Toggle,
         NodeKind::RadioGroup { .. } => KindTag::RadioGroup,
         NodeKind::Tabs { .. } => KindTag::Tabs,
+        NodeKind::Swatch { .. } => KindTag::Swatch,
         NodeKind::TextInput { .. } => KindTag::TextInput,
         NodeKind::NumericInput { .. } => KindTag::NumericInput,
         NodeKind::Dropdown { .. } => KindTag::Dropdown,

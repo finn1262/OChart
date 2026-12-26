@@ -163,7 +163,7 @@ fn replay_bar(ui: &mut UiFrame<'_>, data: &AppData, replay: &ReplayController) {
             "Bar {} / {} | {} | alerts preview only",
             cursor.revealed,
             cursor.total,
-            crate::replay_ui::format_cursor_time(time, &data.settings.timezone)
+            crate::replay_ui::format_cursor_time(time, data.effective_timezone())
         ),
         None => format!(
             "Bar {} / {} | alerts preview only",

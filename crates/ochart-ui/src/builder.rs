@@ -1854,18 +1854,51 @@ impl<'a> UiFrame<'a> {
     /// Horizontal tab strip (32 DIP high, 80 DIP minimum tab width); click or Left/Right/Home/End
     /// selects a tab and emits [`UiAction::TabSelected`](crate::UiAction::TabSelected).
     pub fn tabs<S: AsRef<str>>(&mut self, id: impl Into<Id>, tabs: &[S], selected: usize) -> Id {
-        let id = self.scoped(id.into());
-        let height = self.theme.sizes.tab_height;
+        self.tabs_impl(id.into(), tabs, selected, false)
+    }
+
+    /// Vertical tab list (32 DIP rows stacked down the left, at least 80 DIP wide); click or
+    /// Up/Down/Left/Right/Home/End selects a tab and emits
+    /// [`UiAction::TabSelected`](crate::UiAction::TabSelected). Semantics expose the same
+    /// `TabList` / `Tab` roles with `selected` state as the horizontal strip.
+    pub fn tabs_vertical<S: AsRef<str>>(
+        &mut self,
+        id: impl Into<Id>,
+        tabs: &[S],
+        selected: usize,
+    ) -> Id {
+        self.tabs_impl(id.into(), tabs, selected, true)
+    }
+
+    fn tabs_impl<S: AsRef<str>>(
+        &mut self,
+        id: Id,
+        tabs: &[S],
+        selected: usize,
+        vertical: bool,
+    ) -> Id {
+        let id = self.scoped(id);
+        let row_h = self.theme.sizes.tab_height;
         let pad_x = self.theme.spacing.md;
         let mut natural_w = 0.0_f32;
         for tab in tabs {
             let (w, _) = self.measure(tab.as_ref(), TypeToken::BodyStrong);
-            natural_w += (w + 2.0 * pad_x).max(self.theme.sizes.tab_min_width);
+            let tab_w = (w + 2.0 * pad_x).max(self.theme.sizes.tab_min_width);
+            if vertical {
+                natural_w = natural_w.max(tab_w);
+            } else {
+                natural_w += tab_w;
+            }
         }
         let selected = if tabs.is_empty() {
             0
         } else {
             selected.min(tabs.len() - 1)
+        };
+        let height = if vertical {
+            (tabs.len().max(1) as f32) * row_h
+        } else {
+            row_h
         };
         let rect = self.alloc_leaf(SizeReq::Auto, SizeReq::Auto, natural_w, |_| height);
         let mut node = Node::new(
@@ -1873,9 +1906,33 @@ impl<'a> UiFrame<'a> {
             NodeKind::Tabs {
                 tabs: tabs.iter().map(|t| t.as_ref().to_owned()).collect(),
                 selected,
+                vertical,
             },
             rect,
         );
+        node.disabled = self.is_disabled();
+        self.attach_leaf(node);
+        id
+    }
+
+    /// Clickable colour swatch button (28 x 28 DIP): paints a rounded colour chip with a border
+    /// and a selection ring when `selected`. Click, Space or Enter emits
+    /// [`UiAction::Clicked`](crate::UiAction::Clicked); `name` is the accessible name (for
+    /// example the hex value of a colour preset).
+    pub fn swatch(&mut self, id: impl Into<Id>, color: Color, name: &str, selected: bool) -> Id {
+        let id = self.scoped(id.into());
+        let size = self.theme.sizes.control_md;
+        let rect = self.alloc_leaf(SizeReq::Auto, SizeReq::Auto, size, |_| size);
+        let node = Node::new(
+            id,
+            NodeKind::Swatch {
+                color,
+                name: name.to_owned(),
+                selected,
+            },
+            rect,
+        );
+        let mut node = node;
         node.disabled = self.is_disabled();
         self.attach_leaf(node);
         id

@@ -342,6 +342,355 @@ fn split_candle_body_border_and_wick_colors_are_independent() {
 }
 
 #[test]
+fn candle_part_visibility_hides_body_border_and_wick_per_direction() {
+    use ochart_engine::CandlePartVisibility;
+
+    // Every built-in theme defaults to all candle parts visible.
+    for kind in ochart_engine::ThemeKind::ALL {
+        assert_eq!(
+            kind.theme().candle_parts,
+            CandlePartVisibility::ALL,
+            "{kind:?}"
+        );
+    }
+    assert_eq!(CandlePartVisibility::default(), CandlePartVisibility::ALL);
+    assert!(CandlePartVisibility::ALL.body(true) && CandlePartVisibility::ALL.body(false));
+    assert!(CandlePartVisibility::ALL.border(true) && CandlePartVisibility::ALL.border(false));
+    assert!(CandlePartVisibility::ALL.wick(true) && CandlePartVisibility::ALL.wick(false));
+
+    let dark = ChartTheme::dark();
+    // Explicit body fills keep body rects distinct from the plot background fill.
+    let up_fill = Color::rgb(0x12, 0x34, 0x56);
+    let down_fill = Color::rgb(0x65, 0x43, 0x21);
+    let items_for = |parts: CandlePartVisibility| {
+        let mut theme = ChartTheme::dark();
+        theme.candle_parts = parts;
+        theme.candle_body_up = up_fill;
+        theme.candle_body_down = down_fill;
+        // The last-price line/tag reuse the bullish/bearish palette colours; disable them so
+        // the counts below isolate candle parts only.
+        theme.show_price_line = false;
+        golden_candle_chart(theme, 6.0, false)
+            .build_display_list()
+            .items
+    };
+    let items_with_border = |items: &[DisplayItem], color: Color| {
+        items
+            .iter()
+            .filter(|item| {
+                matches!(item, DisplayItem::Rect { border: Some(b), .. } if b.color == color)
+            })
+            .count()
+    };
+    let rects = |items: &[DisplayItem], fill: Option<Color>, border: Option<Color>| {
+        items
+            .iter()
+            .filter(|item| match item {
+                DisplayItem::Rect {
+                    fill: f, border: b, ..
+                } => *f == fill && b.as_ref().map(|b| b.color) == border,
+                _ => false,
+            })
+            .count()
+    };
+    let lines = |items: &[DisplayItem], color: Color| {
+        items
+            .iter()
+            .filter(|item| matches!(item, DisplayItem::Line { color: c, .. } if *c == color))
+            .count()
+    };
+
+    let base = items_for(CandlePartVisibility::ALL);
+    let up_body = items_with_border(&base, dark.candle_border_up);
+    let down_body = items_with_border(&base, dark.candle_border_down);
+    let up_wick = lines(&base, dark.wick_up);
+    let down_wick = lines(&base, dark.wick_down);
+    assert!(
+        up_body > 0 && down_body > 0,
+        "fixture has up and down candles"
+    );
+    assert!(
+        up_wick > 0 && down_wick > 0,
+        "fixture draws up and down wicks"
+    );
+    // The fixture has no doji/flat bars, so every bordered rect is a candle body.
+    assert_eq!(
+        up_body + down_body,
+        rects(&base, Some(up_fill), Some(dark.candle_border_up))
+            + rects(&base, Some(down_fill), Some(dark.candle_border_down))
+    );
+
+    // Hide the bullish body: outline-only rects remain, wick and bearish candles are untouched.
+    let hidden = items_for(CandlePartVisibility {
+        body_up: false,
+        ..CandlePartVisibility::ALL
+    });
+    assert_eq!(
+        rects(&hidden, Some(up_fill), Some(dark.candle_border_up)),
+        0
+    );
+    assert_eq!(rects(&hidden, None, Some(dark.candle_border_up)), up_body);
+    assert_eq!(
+        items_with_border(&hidden, dark.candle_border_down),
+        down_body
+    );
+    assert_eq!(lines(&hidden, dark.wick_up), up_wick);
+    assert_eq!(lines(&hidden, dark.wick_down), down_wick);
+
+    // Hide the bearish body: outline-only bearish rects remain, wick and bullish candles stay.
+    let hidden = items_for(CandlePartVisibility {
+        body_down: false,
+        ..CandlePartVisibility::ALL
+    });
+    assert_eq!(rects(&hidden, Some(down_fill), None), 0);
+    assert_eq!(
+        rects(&hidden, None, Some(dark.candle_border_down)),
+        down_body
+    );
+    assert_eq!(items_with_border(&hidden, dark.candle_border_up), up_body);
+    assert_eq!(lines(&hidden, dark.wick_down), down_wick);
+    assert_eq!(lines(&hidden, dark.wick_up), up_wick);
+
+    // Hide the bullish border: filled body rects without outline remain; wick stays.
+    let hidden = items_for(CandlePartVisibility {
+        border_up: false,
+        ..CandlePartVisibility::ALL
+    });
+    assert_eq!(items_with_border(&hidden, dark.candle_border_up), 0);
+    assert_eq!(rects(&hidden, Some(up_fill), None), up_body);
+    assert_eq!(
+        items_with_border(&hidden, dark.candle_border_down),
+        down_body
+    );
+    assert_eq!(lines(&hidden, dark.wick_up), up_wick);
+
+    // Hide the bearish border: body fill without outline remains; wick stays.
+    let hidden = items_for(CandlePartVisibility {
+        border_down: false,
+        ..CandlePartVisibility::ALL
+    });
+    assert_eq!(items_with_border(&hidden, dark.candle_border_down), 0);
+    assert_eq!(rects(&hidden, Some(down_fill), None), down_body);
+    assert_eq!(items_with_border(&hidden, dark.candle_border_up), up_body);
+    assert_eq!(lines(&hidden, dark.wick_down), down_wick);
+
+    // Hide each wick separately: only that direction's wick line disappears.
+    let hidden = items_for(CandlePartVisibility {
+        wick_up: false,
+        ..CandlePartVisibility::ALL
+    });
+    assert_eq!(lines(&hidden, dark.wick_up), 0);
+    assert_eq!(lines(&hidden, dark.wick_down), down_wick);
+    assert_eq!(items_with_border(&hidden, dark.candle_border_up), up_body);
+    let hidden = items_for(CandlePartVisibility {
+        wick_down: false,
+        ..CandlePartVisibility::ALL
+    });
+    assert_eq!(lines(&hidden, dark.wick_down), 0);
+    assert_eq!(lines(&hidden, dark.wick_up), up_wick);
+    assert_eq!(
+        items_with_border(&hidden, dark.candle_border_down),
+        down_body
+    );
+
+    // Hide all three bullish parts: bullish candles vanish entirely; bearish candles stay.
+    let hidden = items_for(CandlePartVisibility {
+        body_up: false,
+        border_up: false,
+        wick_up: false,
+        ..CandlePartVisibility::ALL
+    });
+    assert_eq!(items_with_border(&hidden, dark.candle_border_up), 0);
+    assert_eq!(lines(&hidden, dark.wick_up), 0);
+    assert_eq!(rects(&hidden, Some(up_fill), None), 0);
+    assert_eq!(
+        items_with_border(&hidden, dark.candle_border_down),
+        down_body
+    );
+    assert_eq!(
+        rects(&hidden, Some(down_fill), Some(dark.candle_border_down)),
+        down_body
+    );
+    assert_eq!(lines(&hidden, dark.wick_down), down_wick);
+}
+
+#[test]
+fn doji_bars_follow_combined_part_switches_and_filled_bodies_keep_custom_colours() {
+    use ochart_engine::{CandlePartVisibility, SeriesData, SeriesKind};
+
+    let bars = vec![
+        ochart_core::ClosedBar::new(0, 100.0, 102.0, 99.0, 101.0, 10.0).expect("up bar"),
+        ochart_core::ClosedBar::new(60_000, 101.0, 103.0, 100.0, 101.0, 10.0).expect("doji bar"),
+        ochart_core::ClosedBar::new(120_000, 101.0, 102.0, 98.0, 99.0, 10.0).expect("down bar"),
+    ];
+    let chart_for =
+        |parts: CandlePartVisibility, body_up: Option<Color>, body_down: Option<Color>| {
+            let mut theme = ChartTheme::dark();
+            theme.candle_parts = parts;
+            theme.show_price_line = false;
+            if let Some(color) = body_up {
+                theme.candle_body_up = color;
+            }
+            if let Some(color) = body_down {
+                theme.candle_body_down = color;
+            }
+            let mut chart = Chart::new(
+                Rect::new(0.0, 0.0, 420.0, 320.0),
+                SeriesData::new("TEST:PART", SeriesKind::Candles, bars.clone()),
+            )
+            .with_theme(theme);
+            chart.panes[0].time_scale = ochart_engine::TimeScale::with_bar_width(12.0);
+            chart.refresh_scales();
+            chart
+        };
+    let neutral = ChartTheme::dark().neutral;
+    let neutral_lines = |chart: &Chart| {
+        chart
+            .build_display_list()
+            .items
+            .into_iter()
+            .filter(|item| matches!(item, DisplayItem::Line { color, .. } if *color == neutral))
+            .count()
+    };
+    let neutral_ticks = |chart: &Chart| {
+        chart
+            .build_display_list()
+            .items
+            .into_iter()
+            .filter(|item| {
+                matches!(
+                    item,
+                    DisplayItem::Rect {
+                        rect,
+                        radius,
+                        fill: Some(fill),
+                        border: None,
+                    } if *radius == 0.0 && *fill == neutral && (rect.h - 1.0).abs() < 0.01
+                )
+            })
+            .count()
+    };
+
+    // Default: the doji draws its neutral wick line and its 1 px neutral body tick.
+    let chart = chart_for(CandlePartVisibility::ALL, None, None);
+    assert_eq!(neutral_lines(&chart), 1);
+    assert_eq!(neutral_ticks(&chart), 1);
+    // Hiding both wicks hides the doji wick; hiding both bodies hides the doji tick. Border
+    // flags never affect doji ticks (they have no outline).
+    let chart = chart_for(
+        CandlePartVisibility {
+            wick_up: false,
+            wick_down: false,
+            ..CandlePartVisibility::ALL
+        },
+        None,
+        None,
+    );
+    assert_eq!(neutral_lines(&chart), 0);
+    assert_eq!(neutral_ticks(&chart), 1);
+    let chart = chart_for(
+        CandlePartVisibility {
+            body_up: false,
+            body_down: false,
+            ..CandlePartVisibility::ALL
+        },
+        None,
+        None,
+    );
+    assert_eq!(neutral_lines(&chart), 1);
+    assert_eq!(neutral_ticks(&chart), 0);
+    let chart = chart_for(
+        CandlePartVisibility {
+            wick_up: false,
+            wick_down: true,
+            body_up: false,
+            body_down: false,
+            border_up: false,
+            border_down: false,
+        },
+        None,
+        None,
+    );
+    // Either wick flag keeps the neutral wick; either body flag keeps the tick.
+    assert_eq!(neutral_lines(&chart), 1);
+    assert_eq!(neutral_ticks(&chart), 0);
+    let chart = chart_for(
+        CandlePartVisibility {
+            border_up: false,
+            border_down: false,
+            ..CandlePartVisibility::ALL
+        },
+        None,
+        None,
+    );
+    assert_eq!(neutral_lines(&chart), 1);
+    assert_eq!(neutral_ticks(&chart), 1);
+
+    // A fully hidden body with a visible border draws an unfilled outline at the body rect, so
+    // hiding the border afterwards removes the outline too.
+    let body_up = Color::rgb(0x11, 0x22, 0x33);
+    let body_down = Color::rgb(0x44, 0x55, 0x66);
+    let chart = chart_for(CandlePartVisibility::ALL, Some(body_up), Some(body_down));
+    let items = chart.build_display_list().items;
+    let filled = |fill: Color, border: Option<Color>| {
+        items
+            .iter()
+            .filter(|item| {
+                matches!(item, DisplayItem::Rect { fill: Some(f), border: b, .. }
+                    if *f == fill && b.as_ref().map(|b| b.color) == border)
+            })
+            .count()
+    };
+    let dark = ChartTheme::dark();
+    assert_eq!(filled(body_up, Some(dark.candle_border_up)), 1);
+    assert_eq!(filled(body_down, Some(dark.candle_border_down)), 1);
+    let chart = chart_for(
+        CandlePartVisibility {
+            body_up: false,
+            body_down: false,
+            ..CandlePartVisibility::ALL
+        },
+        Some(body_up),
+        Some(body_down),
+    );
+    let items = chart.build_display_list().items;
+    let outline_only = |border: Color| {
+        items
+            .iter()
+            .filter(|item| {
+                matches!(item, DisplayItem::Rect { fill: None, border: Some(b), .. } if b.color == border)
+            })
+            .count()
+    };
+    assert_eq!(outline_only(dark.candle_border_up), 1);
+    assert_eq!(outline_only(dark.candle_border_down), 1);
+    // Hidden border keeps the filled body rect without an outline.
+    let chart = chart_for(
+        CandlePartVisibility {
+            border_up: false,
+            border_down: false,
+            ..CandlePartVisibility::ALL
+        },
+        Some(body_up),
+        Some(body_down),
+    );
+    let items = chart.build_display_list().items;
+    assert!(items.iter().any(|item| matches!(
+        item,
+        DisplayItem::Rect { fill: Some(f), border: None, .. } if *f == body_up
+    )));
+    assert!(items.iter().any(|item| matches!(
+        item,
+        DisplayItem::Rect { fill: Some(f), border: None, .. } if *f == body_down
+    )));
+    assert!(!items.iter().any(|item| matches!(
+        item,
+        DisplayItem::Rect { border: Some(b), .. }
+            if b.color == dark.candle_border_up || b.color == dark.candle_border_down
+    )));
+}
+
+#[test]
 fn gradient_background_bands_and_watermark_render_behind_grid() {
     let top = Color::rgb(0x16, 0x22, 0x33);
     let bottom = Color::rgb(0x08, 0x0C, 0x12);
