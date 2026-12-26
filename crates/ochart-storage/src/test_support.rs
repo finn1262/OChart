@@ -165,6 +165,8 @@ pub(crate) fn sample_document() -> WorkspaceDocument {
                 tool: "trend_line".into(),
                 layout_id: Some("main".into()),
                 pane_id: Some("price".into()),
+                venue: Some("DEMO".into()),
+                symbol: Some("BTCUSD".into()),
                 anchors: vec![
                     DrawingAnchor {
                         time_ms: 1_700_000_000_000,
@@ -181,6 +183,9 @@ pub(crate) fn sample_document() -> WorkspaceDocument {
                     line_width: 2.0,
                     line_style: LineStyle::Dashed,
                     show_labels: true,
+                    stroke_alpha: 180,
+                    fill_alpha: 40,
+                    font_size_px: 14.0,
                 },
                 text: Some("Ascending trend\nline".into()),
                 visible: true,
@@ -192,6 +197,8 @@ pub(crate) fn sample_document() -> WorkspaceDocument {
                 tool: "horizontal_line".into(),
                 layout_id: None,
                 pane_id: None,
+                venue: None,
+                symbol: None,
                 anchors: vec![DrawingAnchor {
                     time_ms: 1_700_000_000_000,
                     price: 70_000.0,
