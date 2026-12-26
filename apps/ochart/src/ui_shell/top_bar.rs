@@ -1,0 +1,174 @@
+//! Top toolbar: brand, symbol search, venue/symbol/timeframe pickers, menus and action buttons.
+
+use super::*;
+
+/// Tooltip text summarizing venue attribution, terms and rate limits for the picker.
+fn venue_tooltip(catalog: &[VenueInfo], venue: &str) -> String {
+    if venue.eq_ignore_ascii_case(DEMO_VENUE) {
+        return String::from("DEMO: deterministic synthetic bars, no network access");
+    }
+    match crate::live_feed::venue_for(catalog, venue) {
+        Some(info) => format!(
+            "{}: {} | terms {} (snapshot {}) | rate limit {} | {}",
+            info.display_name,
+            info.attribution,
+            info.terms_class,
+            info.terms_snapshot,
+            info.rate_limit,
+            info.docs_url
+        ),
+        None => format!("{venue}: no metadata"),
+    }
+}
+
+pub(super) fn top_bar(
+    ui: &mut UiFrame<'_>,
+    data: &AppData,
+    alerts: &AlertEngine,
+    replay: &ReplayController,
+) {
+    let theme = ui.theme().clone();
+    let active = &data.panes[data.active_index()].config;
+    // While the active pane is replaying its source pickers are disabled; the replayed pane's
+    // series must stay intact until replay exits (App methods refuse those resets as well).
+    let source_locked = replay.is_active() && replay.pane() == data.active_index();
+    let venue_codes = crate::live_feed::venue_codes(&data.venue_catalog);
+    let venue_selected = venue_codes
+        .iter()
+        .position(|code| code.eq_ignore_ascii_case(&active.venue))
+        .unwrap_or(0);
+    let venue_tip = venue_tooltip(&data.venue_catalog, &active.venue);
+    let unread = data
+        .notifications
+        .iter()
+        .filter(|entry| !entry.read)
+        .count();
+    let rule_count = alerts.rules().len();
+    ui.toolbar(id("topbar"), |ui| {
+        ui.styled_text(APP_NAME, TypeToken::TitleSm, theme.accent.text);
+        ui.tooltip(
+            "Filter symbols of the active venue by typing part of a symbol",
+            |ui| {
+                ui.text_input_with(
+                    ids::top_search(),
+                    TextInputOptions::new("Search symbol")
+                        .label("Search symbols")
+                        .width(158.0),
+                );
+            },
+        );
+        let venue_tip = if source_locked {
+            format!("{venue_tip} | exit replay to change the venue")
+        } else {
+            venue_tip
+        };
+        ui.with_enabled(!source_locked, |ui| {
+            ui.tooltip(&venue_tip, |ui| {
+                ui.dropdown_with(
+                    ids::top_venue(),
+                    &venue_codes,
+                    venue_selected,
+                    DropdownOptions::new().width(104.0).label("Venue"),
+                );
+            });
+        });
+        let matches = filtered_symbols_for(data, &data.search_text);
+        let options: Vec<&str> = if matches.is_empty() {
+            vec!["No matches"]
+        } else {
+            matches.iter().map(String::as_str).collect()
+        };
+        let selected = matches
+            .iter()
+            .position(|symbol| symbol == &active.symbol)
+            .unwrap_or(0);
+        ui.with_enabled(!source_locked, |ui| {
+            ui.tooltip("Open a matching symbol on the active pane's venue", |ui| {
+                ui.dropdown_with(
+                    ids::top_symbol(),
+                    &options,
+                    selected,
+                    DropdownOptions::new().width(112.0).label("Symbol"),
+                );
+            });
+        });
+        let tf_labels: Vec<&str> = Timeframe::ALL.iter().map(|tf| tf.code()).collect();
+        let tf_selected = Timeframe::ALL
+            .iter()
+            .position(|tf| *tf == active.timeframe)
+            .unwrap_or(0);
+        ui.with_enabled(!source_locked, |ui| {
+            ui.tooltip("Timeframe of the active pane", |ui| {
+                ui.dropdown_with(
+                    ids::top_timeframe(),
+                    &tf_labels,
+                    tf_selected,
+                    DropdownOptions::new().width(62.0).label("Timeframe"),
+                );
+            });
+        });
+        ui.menu_button(ids::top_indicator(), "Indicator", |ui| {
+            for (key, label, placement) in BUILTIN_STUDIES {
+                ui.menu_item_with(
+                    ids::indicator_item(key),
+                    MenuItemOptions::new(label).shortcut(placement),
+                );
+            }
+        });
+        ui.menu_button(ids::top_layout(), "Layout", |ui| {
+            for (mode, item_id, shortcut) in [
+                (LayoutMode::Single, ids::layout_single(), "Ctrl+Shift+1"),
+                (
+                    LayoutMode::TwoVertical,
+                    ids::layout_vertical(),
+                    "Ctrl+Shift+2",
+                ),
+                (
+                    LayoutMode::TwoHorizontal,
+                    ids::layout_horizontal(),
+                    "Ctrl+Shift+3",
+                ),
+                (LayoutMode::FourGrid, ids::layout_grid(), "Ctrl+Shift+4"),
+            ] {
+                ui.menu_item_with(
+                    item_id,
+                    MenuItemOptions::new(mode.menu_label())
+                        .shortcut(shortcut)
+                        .checked(data.layout_mode == mode),
+                );
+            }
+        });
+        ui.tooltip("Replay: start at a date or bar, or play/pause", |ui| {
+            ui.icon_button(ids::top_replay(), BuiltinIcon::Play, "Replay");
+        });
+        let alerts_tip = format!("Alerts ({rule_count} rules)");
+        ui.tooltip(&alerts_tip, |ui| {
+            ui.icon_button(ids::top_alerts(), BuiltinIcon::Bell, "Alerts");
+        });
+        let notify_tip = if unread > 0 {
+            format!("Notification center ({unread} unread)")
+        } else {
+            String::from("Notification center")
+        };
+        ui.tooltip(&notify_tip, |ui| {
+            ui.icon_button(
+                ids::top_notifications(),
+                BuiltinIcon::Info,
+                "Notification center",
+            );
+        });
+        ui.tooltip("Studies panel (active pane)", |ui| {
+            ui.icon_button(ids::top_studies(), BuiltinIcon::List, "Studies");
+        });
+        ui.tooltip("Export and import", |ui| {
+            ui.icon_button(ids::top_export(), BuiltinIcon::Folder, "Export and import");
+        });
+        ui.spacer();
+        ui.tooltip("Command palette (Ctrl+K)", |ui| {
+            ui.icon_button(ids::top_palette(), BuiltinIcon::Search, "Command palette");
+        });
+        ui.tooltip("Settings (Ctrl+,)", |ui| {
+            ui.icon_button(ids::top_settings(), BuiltinIcon::Gear, "Settings");
+        });
+    });
+}
