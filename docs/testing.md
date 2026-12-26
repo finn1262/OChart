@@ -225,7 +225,7 @@ Caveat: in a non-interactive runner whose PowerShell has no console (stdout is a
 
 ### 3.6 QA fresh-clone verification of `c93aed7` (merged upgrade run, issues #54-#58)
 
-QA ran with fresh context on a fresh clone of `https://github.com/finn1262/OChart.git` at `c93aed7` (30 commits, 510 tracked files, clean tree) with an isolated cold `CARGO_TARGET_DIR` (`E:\cargo-targets\qa`); all scripts/logs/screenshots stayed under `E:\temp-opencode\qa`. These results are for **`c93aed7` only**; the follow-up fixes from issue #64 (micro-price precision, Chart settings first-Esc/focus, `CARGO_TARGET_DIR` packaging, docs truth pass) ship in a separate follow-up PR and are not part of these recorded numbers.
+QA ran with fresh context on a fresh clone of `https://github.com/finn1262/OChart.git` at `c93aed7` (30 commits, 510 tracked files, clean tree) with an isolated cold `CARGO_TARGET_DIR` outside the repository (`<cargo-target-dir>`); all scripts, logs and screenshots stayed in a separate temp directory outside the repository (`<qa-temp>`). These results are for **`c93aed7` only**; the follow-up fixes from issue #64 (micro-price precision, Chart settings first-Esc/focus, `CARGO_TARGET_DIR` packaging, docs truth pass) ship in a separate follow-up PR and are not part of these recorded numbers.
 
 | Check | Result |
 |---|---|
