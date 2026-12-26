@@ -130,10 +130,17 @@ impl App {
     pub(crate) fn open_drawing_properties(&mut self) {
         self.data.context_menu = None;
         let pane = self.data.active_index();
-        let target = self
-            .selected_ids()
-            .into_iter()
-            .find(|id| self.data.panes[pane].chart.drawing(*id).is_some());
+        // Prefer the primary selection (chart.selection) when several drawings are selected;
+        // fall back to the first valid id in the multi-selection snapshot.
+        let primary = self.data.panes[pane]
+            .chart
+            .selection
+            .filter(|id| self.data.panes[pane].chart.drawing(*id).is_some());
+        let target = primary.or_else(|| {
+            self.selected_ids()
+                .into_iter()
+                .find(|id| self.data.panes[pane].chart.drawing(*id).is_some())
+        });
         let Some(id) = target else {
             self.push_toast(
                 StatusKind::Info,

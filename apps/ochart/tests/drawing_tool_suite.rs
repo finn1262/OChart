@@ -8,10 +8,15 @@ use common::{TestApp, TestRoot};
 use ochart::commands::*;
 use ochart::drawings_ui;
 use ochart::ids;
-use ochart::state::{DEFAULT_FAVOURITE_TOOLS, DRAWING_COLOR_PRESETS, Dialog};
+use ochart::state::{
+    AutosaveState, DEFAULT_FAVOURITE_TOOLS, DRAWING_COLOR_PRESETS, Dialog, DrawingPropertiesForm,
+    LayoutMode,
+};
 use ochart_core::Timeframe;
-use ochart_engine::{DrawingStyle, DrawingTool, LineStyle, position_levels};
-use ochart_platform::{Key, Modifiers};
+use ochart_engine::{
+    DataAnchor, Drawing, DrawingId, DrawingStyle, DrawingTool, LineStyle, position_levels,
+};
+use ochart_platform::{InputEvent, Key, Modifiers};
 use ochart_render::{Color, DisplayItem, Rect};
 use ochart_storage::{
     Drawing as StoredDrawing, DrawingAnchor, DrawingStyle as StoredStyle,
@@ -200,7 +205,43 @@ fn new_tools_path_brush_positions_creation_selection_move_resize_and_undo() {
     );
     assert_eq!(t.app.selected_drawings(), &[path_id]);
     // Path is selectable, movable and reshapeable like every other drawing.
+    let before_resize = path.anchors.clone();
     t.drag((p2.0, p2.1), (p2.0 - 14.0, p2.1 + 12.0), Modifiers::NONE);
+    let resized_path = t
+        .app
+        .pane_chart(0)
+        .unwrap()
+        .drawing(path_id)
+        .unwrap()
+        .clone();
+    assert!(resized_path.is_valid());
+    assert_ne!(
+        resized_path.anchors, before_resize,
+        "dragging vertex 1 resizes the Path"
+    );
+    assert_eq!(
+        resized_path.anchors[0], before_resize[0],
+        "vertex 0 stays put when vertex 1 is resized"
+    );
+    assert_eq!(
+        resized_path.anchors[2], before_resize[2],
+        "vertex 2 stays put when vertex 1 is resized"
+    );
+    assert_ne!(
+        resized_path.anchors[1], before_resize[1],
+        "the dragged Path vertex moves"
+    );
+    assert!(matches!(t.app.selected_drawings(), [id] if *id == path_id));
+    // Dragging a segment midpoint away from every vertex handle moves the whole Path.
+    let tf = t.app.pane_chart(0).unwrap().transform(0).unwrap();
+    let h0 = tf.anchor_to_point(&resized_path.anchors[0]);
+    let h1 = tf.anchor_to_point(&resized_path.anchors[1]);
+    let body_mid = ((h0.x + h1.x) * 0.5, (h0.y + h1.y) * 0.5);
+    t.drag(
+        body_mid,
+        (body_mid.0 + 24.0, body_mid.1 + 16.0),
+        Modifiers::NONE,
+    );
     let moved_path = t
         .app
         .pane_chart(0)
@@ -209,6 +250,20 @@ fn new_tools_path_brush_positions_creation_selection_move_resize_and_undo() {
         .unwrap()
         .clone();
     assert!(moved_path.is_valid());
+    assert_ne!(
+        moved_path.anchors, resized_path.anchors,
+        "body drag moves the Path"
+    );
+    for (before, after) in resized_path.anchors.iter().zip(moved_path.anchors.iter()) {
+        assert!(
+            after.time > before.time,
+            "body drag shifts time right: {before:?} -> {after:?}"
+        );
+        assert!(
+            after.price < before.price,
+            "body drag shifts price with the pixel delta: {before:?} -> {after:?}"
+        );
+    }
     assert!(matches!(t.app.selected_drawings(), [id] if *id == path_id));
     // Double-click adds a vertex then finishes near the last vertex.
     t.click_id(ids::rail_tool(10));
@@ -1258,4 +1313,594 @@ fn favourites_toolbar_click_drag_clamp_add_remove_and_persist() {
     assert!((bounds.x - (c_rect2.x + restored_offset.0)).abs() < 2.0);
     assert!((bounds.y - (c_rect2.y + restored_offset.1)).abs() < 2.0);
     assert!(t2.node(ids::drawing_toolbar_tool(7)).is_some());
+
+    // Losing focus while dragging the grip cancels the toolbar drag (no stuck drag).
+    let handle = t2.ensure_node(ids::drawing_toolbar_handle()).bounds;
+    let hx = handle.x + handle.w * 0.5;
+    let hy = handle.y + handle.h * 0.5;
+    t2.mouse_move(hx, hy);
+    t2.mouse_down(hx, hy);
+    t2.frame();
+    t2.events.push(InputEvent::Focused(false));
+    t2.frame();
+    t2.mouse_move_frame(hx + 90.0, hy + 60.0);
+    t2.mouse_up(hx + 90.0, hy + 60.0);
+    t2.frame();
+    t2.frame();
+    assert_eq!(t2.app.settings().drawing_toolbar_offset, restored_offset);
+}
+
+#[test]
+fn releasing_chart_drag_over_favourites_toolbar_still_delivers_pointer_up() {
+    let root = TestRoot::new();
+    let mut t = TestApp::launch(&root, BARS);
+    let plot = plot_rect(&t);
+    let id = draw_trendline(&mut t, plot);
+    t.frame();
+    let bar = t.ensure_node(ids::drawing_toolbar()).bounds;
+    let release = (bar.x + bar.w * 0.5, bar.y + bar.h * 0.5);
+    let original = t.app.pane_chart(0).unwrap().drawing(id).unwrap().clone();
+    let tf = t.app.pane_chart(0).unwrap().transform(0).unwrap();
+    let h0 = tf.anchor_to_point(&original.anchors[0]);
+    let h1 = tf.anchor_to_point(&original.anchors[1]);
+    let body = ((h0.x + h1.x) * 0.5, (h0.y + h1.y) * 0.5);
+
+    // Body move: press on the drawing, drag and release over the floating toolbar.
+    t.drag(body, release, Modifiers::NONE);
+    let moved = t.app.pane_chart(0).unwrap().drawing(id).unwrap().clone();
+    assert_ne!(
+        moved.anchors, original.anchors,
+        "drawing moved before release over toolbar"
+    );
+    // A later button-less move must not keep dragging (engine drag state and app drag cleared).
+    t.mouse_move_frame(release.0 + 50.0, release.1 + 35.0);
+    let after_idle_move = t.app.pane_chart(0).unwrap().drawing(id).unwrap().clone();
+    assert_eq!(
+        after_idle_move.anchors, moved.anchors,
+        "drag ended on release over the toolbar"
+    );
+    // The edit was recorded at release and undo restores the original geometry.
+    assert!(t.app.undo(), "release over toolbar recorded the move edit");
+    let after_undo = t.app.pane_chart(0).unwrap().drawing(id).unwrap().clone();
+    assert!(anchors_close(&after_undo.anchors, &original.anchors));
+
+    // Handle resize: drag vertex 0 and release over the toolbar.
+    t.click_at(body.0, body.1);
+    assert_eq!(t.app.selected_drawings(), &[id]);
+    t.drag((h0.x, h0.y), release, Modifiers::NONE);
+    let resized = t.app.pane_chart(0).unwrap().drawing(id).unwrap().clone();
+    assert_ne!(
+        resized.anchors[0], original.anchors[0],
+        "handle resize reached release"
+    );
+    assert_eq!(resized.anchors[1], original.anchors[1]);
+    t.mouse_move_frame(release.0 + 40.0, release.1 + 20.0);
+    assert_eq!(
+        t.app.pane_chart(0).unwrap().drawing(id).unwrap().anchors,
+        resized.anchors,
+        "resize ended on release over the toolbar"
+    );
+    assert!(
+        t.app.undo(),
+        "release over toolbar recorded the resize edit"
+    );
+    assert!(anchors_close(
+        &t.app.pane_chart(0).unwrap().drawing(id).unwrap().anchors,
+        &original.anchors
+    ));
+
+    // Ctrl+drag on the body released over the toolbar also finishes cleanly and records one edit.
+    t.click_at(body.0, body.1);
+    t.drag(body, release, Modifiers::NONE.with_ctrl());
+    let ctrl_moved = t.app.pane_chart(0).unwrap().drawing(id).unwrap().clone();
+    assert_ne!(
+        ctrl_moved.anchors, original.anchors,
+        "Ctrl+drag moved the drawing"
+    );
+    t.mouse_move_frame(release.0 + 45.0, release.1 + 25.0);
+    assert_eq!(
+        t.app.pane_chart(0).unwrap().drawing(id).unwrap().anchors,
+        ctrl_moved.anchors,
+        "Ctrl+drag ended on release over the toolbar"
+    );
+    assert!(
+        t.app.undo(),
+        "release over toolbar recorded the Ctrl+drag edit"
+    );
+    assert!(anchors_close(
+        &t.app.pane_chart(0).unwrap().drawing(id).unwrap().anchors,
+        &original.anchors
+    ));
+}
+
+#[test]
+fn undo_layout_switch_after_symbol_switch_restores_drawings_and_saves_valid() {
+    let root = TestRoot::new();
+    let mut t = TestApp::launch(&root, BARS);
+    let plot = plot_rect(&t);
+    let trend_id = draw_trendline(&mut t, plot);
+    let trend_anchors = t
+        .app
+        .pane_chart(0)
+        .unwrap()
+        .drawing(trend_id)
+        .unwrap()
+        .anchors
+        .clone();
+    // Switch symbol so the BTCUSD drawing is stashed inactive, then draw on ETHUSD.
+    assert!(t.app.set_active_pane_symbol("ETHUSD"));
+    t.wait_ready();
+    assert_eq!(drawing_count(&t), 0);
+    t.click_id(ids::rail_tool(5));
+    let r1 = pt(plot, 0.30, 0.28);
+    let r2 = pt(plot, 0.44, 0.40);
+    t.click_at(r1.0, r1.1);
+    t.click_at(r2.0, r2.1);
+    assert_eq!(drawing_count(&t), 1);
+    let rect_anchors = t.app.pane_chart(0).unwrap().drawings[0].anchors.clone();
+
+    // Switch to a 4-pane layout (relabels inactive BTCUSD drawings), then undo and redo it.
+    t.app.set_layout_mode(LayoutMode::FourGrid);
+    assert_eq!(t.app.layout_mode(), LayoutMode::FourGrid);
+    t.wait_ready();
+    assert!(t.app.undo(), "undo layout switch");
+    t.wait_ready();
+    assert_eq!(t.app.layout_mode(), LayoutMode::Single);
+    assert!(t.app.redo(), "redo layout switch");
+    t.wait_ready();
+    assert_eq!(t.app.layout_mode(), LayoutMode::FourGrid);
+    assert!(t.app.undo(), "undo layout switch again");
+    t.wait_ready();
+    assert_eq!(t.app.layout_mode(), LayoutMode::Single);
+
+    // Switching to BTCUSD now finds the stashed drawings (layout id was relabelled by undo).
+    assert!(t.app.set_active_pane_symbol("BTCUSD"));
+    t.wait_ready();
+    assert_eq!(
+        drawing_count(&t),
+        1,
+        "BTCUSD drawings restored after layout undo"
+    );
+    let restored = t.app.pane_chart(0).unwrap().drawings[0].clone();
+    assert_eq!(restored.tool, DrawingTool::Trendline);
+    assert!(anchors_close(&restored.anchors, &trend_anchors));
+
+    // Autosave/snapshot validates the document: no record references an unknown layout.
+    t.app.save_snapshot().expect("snapshot");
+    t.wait_saved();
+    assert_eq!(t.app.autosave_state(), &AutosaveState::Saved);
+    {
+        let (store, report) =
+            ochart_storage::WorkspaceStore::open(root.workspace_dir()).expect("reopen store");
+        assert!(report.is_clean(), "clean reopen: {:?}", report.warnings);
+        let doc = store.document().clone();
+        assert!(
+            doc.validate().is_ok(),
+            "saved document validates: {:?}",
+            doc.validate()
+        );
+        let layout_ids: Vec<&str> = doc
+            .layouts
+            .iter()
+            .map(|layout| layout.id.as_str())
+            .collect();
+        assert_eq!(layout_ids, vec!["main.single"]);
+        assert!(
+            doc.drawings
+                .iter()
+                .any(|d| d.symbol.as_deref() == Some("BTCUSD"))
+        );
+        for drawing in &doc.drawings {
+            if let Some(layout_id) = drawing.layout_id.as_deref() {
+                assert!(
+                    layout_ids.contains(&layout_id),
+                    "drawing {} references unknown layout {layout_id}",
+                    drawing.id
+                );
+            }
+        }
+    }
+
+    // The ETHUSD drawing is still stored under the relabelled layout and restores on switch.
+    assert!(t.app.set_active_pane_symbol("ETHUSD"));
+    t.wait_ready();
+    assert_eq!(drawing_count(&t), 1);
+    let restored_eth = t.app.pane_chart(0).unwrap().drawings[0].clone();
+    assert_eq!(restored_eth.tool, DrawingTool::Rectangle);
+    assert!(anchors_close(&restored_eth.anchors, &rect_anchors));
+}
+
+#[test]
+fn hydrate_multi_layout_document_rebinds_inactive_drawings_and_saves_valid() {
+    let root = TestRoot::new();
+    let trend_anchors;
+    let rect_anchors;
+    {
+        let mut t = TestApp::launch(&root, BARS);
+        let plot = plot_rect(&t);
+        let trend_id = draw_trendline(&mut t, plot);
+        trend_anchors = t
+            .app
+            .pane_chart(0)
+            .unwrap()
+            .drawing(trend_id)
+            .unwrap()
+            .anchors
+            .clone();
+        assert!(t.app.set_active_pane_symbol("ETHUSD"));
+        t.wait_ready();
+        t.click_id(ids::rail_tool(5));
+        let r1 = pt(plot, 0.30, 0.28);
+        let r2 = pt(plot, 0.44, 0.40);
+        t.click_at(r1.0, r1.1);
+        t.click_at(r2.0, r2.1);
+        rect_anchors = t.app.pane_chart(0).unwrap().drawings[0].anchors.clone();
+        t.app.save_snapshot().expect("snapshot");
+        t.wait_saved();
+    }
+    // Rewrite the stored workspace as a valid multi-layout document whose BTCUSD drawing is
+    // bound to a second layout id (allowed by the schema; the app saves only the active layout).
+    {
+        let (mut store, report) =
+            ochart_storage::WorkspaceStore::open(root.workspace_dir()).expect("open store");
+        assert!(report.is_clean(), "clean store: {:?}", report.warnings);
+        let mut doc = store.document().clone();
+        let mut extra = doc.layouts[0].clone();
+        extra.id = String::from("extra.layout");
+        doc.layouts.push(extra);
+        let btc = doc
+            .drawings
+            .iter_mut()
+            .find(|drawing| drawing.symbol.as_deref() == Some("BTCUSD"))
+            .expect("BTCUSD stored drawing");
+        btc.layout_id = Some(String::from("extra.layout"));
+        doc.validate().expect("multi-layout document is valid");
+        store
+            .save_document(&doc)
+            .expect("save multi-layout document");
+    }
+
+    let mut t2 = TestApp::launch(&root, BARS);
+    t2.frame();
+    assert!(t2.app.recovery_notice().is_none(), "clean reopen");
+    assert_eq!(t2.app.pane_symbol(0), Some("ETHUSD"));
+    assert_eq!(drawing_count(&t2), 1);
+    assert!(anchors_close(
+        &t2.app.pane_chart(0).unwrap().drawings[0].anchors,
+        &rect_anchors
+    ));
+    // The other-layout BTCUSD drawing survived hydrate rebound to the active layout.
+    assert!(t2.app.set_active_pane_symbol("BTCUSD"));
+    t2.wait_ready();
+    assert_eq!(drawing_count(&t2), 1, "other-layout drawing restored");
+    let restored = t2.app.pane_chart(0).unwrap().drawings[0].clone();
+    assert_eq!(restored.tool, DrawingTool::Trendline);
+    assert!(anchors_close(&restored.anchors, &trend_anchors));
+
+    // Saving succeeds and emits only records bound to layouts present in the document.
+    t2.app.save_snapshot().expect("snapshot");
+    t2.wait_saved();
+    assert_eq!(t2.app.autosave_state(), &AutosaveState::Saved);
+    let (store, report) =
+        ochart_storage::WorkspaceStore::open(root.workspace_dir()).expect("reopen store");
+    assert!(report.is_clean(), "clean reopen: {:?}", report.warnings);
+    let doc = store.document().clone();
+    assert!(
+        doc.validate().is_ok(),
+        "saved document validates: {:?}",
+        doc.validate()
+    );
+    let layout_ids: Vec<&str> = doc
+        .layouts
+        .iter()
+        .map(|layout| layout.id.as_str())
+        .collect();
+    assert_eq!(layout_ids, vec!["main.single"]);
+    for drawing in &doc.drawings {
+        if let Some(layout_id) = drawing.layout_id.as_deref() {
+            assert!(
+                layout_ids.contains(&layout_id),
+                "drawing {} references unknown layout {layout_id}",
+                drawing.id
+            );
+        }
+    }
+    // Both the active BTCUSD drawing and the inactive ETHUSD drawing are persisted.
+    assert!(
+        doc.drawings
+            .iter()
+            .any(|d| d.symbol.as_deref() == Some("BTCUSD"))
+    );
+    assert!(
+        doc.drawings
+            .iter()
+            .any(|d| d.symbol.as_deref() == Some("ETHUSD"))
+    );
+}
+
+#[test]
+fn ctrl_multi_drag_moves_path_and_brush_members_with_primary() {
+    let root = TestRoot::new();
+    let mut t = TestApp::launch(&root, BARS);
+    let plot = plot_rect(&t);
+    // Path with three vertices.
+    t.click_id(ids::rail_tool(10));
+    for (fx, fy) in [(0.28, 0.48), (0.40, 0.56), (0.52, 0.46)] {
+        let point = pt(plot, fx, fy);
+        t.click_at(point.0, point.1);
+    }
+    t.key(Key::Enter);
+    let path_id = last_id(&t);
+    let path_before = t
+        .app
+        .pane_chart(0)
+        .unwrap()
+        .drawing(path_id)
+        .unwrap()
+        .clone();
+    // Brush stroke with several samples.
+    t.click_id(ids::rail_tool(11));
+    t.drag(pt(plot, 0.30, 0.72), pt(plot, 0.48, 0.80), Modifiers::NONE);
+    let brush_id = last_id(&t);
+    let brush_before = t
+        .app
+        .pane_chart(0)
+        .unwrap()
+        .drawing(brush_id)
+        .unwrap()
+        .clone();
+    assert!(brush_before.anchors.len() >= 3);
+    // Trendline primary.
+    t.click_id(ids::rail_tool(1));
+    let ta = pt(plot, 0.62, 0.42);
+    let tb = pt(plot, 0.82, 0.56);
+    t.click_at(ta.0, ta.1);
+    t.click_at(tb.0, tb.1);
+    let trend_id = last_id(&t);
+    let trend_before = t
+        .app
+        .pane_chart(0)
+        .unwrap()
+        .drawing(trend_id)
+        .unwrap()
+        .clone();
+
+    let tf = t.app.pane_chart(0).unwrap().transform(0).unwrap();
+    let trend_a = tf.anchor_to_point(&trend_before.anchors[0]);
+    let trend_b = tf.anchor_to_point(&trend_before.anchors[1]);
+    let trend_body = ((trend_a.x + trend_b.x) * 0.5, (trend_a.y + trend_b.y) * 0.5);
+    let path_a = tf.anchor_to_point(&path_before.anchors[0]);
+    let path_b = tf.anchor_to_point(&path_before.anchors[1]);
+    let path_body = ((path_a.x + path_b.x) * 0.5, (path_a.y + path_b.y) * 0.5);
+    let brush_mid = brush_before.anchors.len() / 2;
+    let brush_a = tf.anchor_to_point(&brush_before.anchors[brush_mid]);
+    let brush_b = tf.anchor_to_point(&brush_before.anchors[brush_mid + 1]);
+    let brush_body = ((brush_a.x + brush_b.x) * 0.5, (brush_a.y + brush_b.y) * 0.5);
+
+    // Select brush, Ctrl+click Path, Ctrl+click Trendline last so the Trendline is primary.
+    let empty = pt(plot, 0.92, 0.90);
+    t.click_at(empty.0, empty.1);
+    assert!(t.app.selected_drawings().is_empty());
+    t.click_at(brush_body.0, brush_body.1);
+    assert_eq!(t.app.selected_drawings(), &[brush_id]);
+    t.ctrl_click_at(path_body.0, path_body.1);
+    assert_eq!(t.app.selected_drawings(), &[brush_id, path_id]);
+    t.ctrl_click_at(trend_body.0, trend_body.1);
+    assert_eq!(t.app.selected_drawings(), &[brush_id, path_id, trend_id]);
+    assert_eq!(t.app.pane_chart(0).unwrap().selection, Some(trend_id));
+
+    // Ctrl+drag the primary Trendline: start with Ctrl (snapped), release Ctrl mid-drag so the
+    // multi-selection re-evaluates to free translation, then release over the chart.
+    let ctrl = Modifiers::NONE.with_ctrl();
+    let mid = (trend_body.0 + 18.0, trend_body.1 + 12.0);
+    let end = (trend_body.0 + 36.0, trend_body.1 + 24.0);
+    t.mouse_move(trend_body.0, trend_body.1);
+    t.frame();
+    t.mouse_down_mods(trend_body.0, trend_body.1, ctrl);
+    t.frame();
+    t.mouse_move_frame(mid.0, mid.1);
+    let snapped_path = t
+        .app
+        .pane_chart(0)
+        .unwrap()
+        .drawing(path_id)
+        .unwrap()
+        .clone();
+    let snapped_brush = t
+        .app
+        .pane_chart(0)
+        .unwrap()
+        .drawing(brush_id)
+        .unwrap()
+        .clone();
+    let snapped_trend = t
+        .app
+        .pane_chart(0)
+        .unwrap()
+        .drawing(trend_id)
+        .unwrap()
+        .clone();
+    assert_ne!(
+        snapped_trend.anchors, trend_before.anchors,
+        "primary moved while Ctrl held"
+    );
+    assert_ne!(
+        snapped_path.anchors, path_before.anchors,
+        "Path follows snapped primary"
+    );
+    assert_ne!(
+        snapped_brush.anchors, brush_before.anchors,
+        "Brush follows snapped primary"
+    );
+    // Releasing Ctrl mid-drag re-applies free translation to every selected member.
+    t.modifiers_changed(Modifiers::NONE);
+    let freed_path = t
+        .app
+        .pane_chart(0)
+        .unwrap()
+        .drawing(path_id)
+        .unwrap()
+        .clone();
+    let freed_brush = t
+        .app
+        .pane_chart(0)
+        .unwrap()
+        .drawing(brush_id)
+        .unwrap()
+        .clone();
+    let freed_trend = t
+        .app
+        .pane_chart(0)
+        .unwrap()
+        .drawing(trend_id)
+        .unwrap()
+        .clone();
+    assert_ne!(freed_path.anchors, snapped_path.anchors);
+    assert_ne!(freed_brush.anchors, snapped_brush.anchors);
+    assert_ne!(freed_trend.anchors, snapped_trend.anchors);
+    let path_mid_delta = freed_path.anchors[0].time - path_before.anchors[0].time;
+    let trend_mid_delta = freed_trend.anchors[0].time - trend_before.anchors[0].time;
+    assert!(path_mid_delta > 0);
+    assert_eq!(path_mid_delta, trend_mid_delta);
+    // Finish the drag at the free end position.
+    t.mouse_move_frame(end.0, end.1);
+    t.mouse_up_mods(end.0, end.1, Modifiers::NONE);
+    t.frame();
+    t.frame();
+    let path_after = t
+        .app
+        .pane_chart(0)
+        .unwrap()
+        .drawing(path_id)
+        .unwrap()
+        .clone();
+    let brush_after = t
+        .app
+        .pane_chart(0)
+        .unwrap()
+        .drawing(brush_id)
+        .unwrap()
+        .clone();
+    let trend_after = t
+        .app
+        .pane_chart(0)
+        .unwrap()
+        .drawing(trend_id)
+        .unwrap()
+        .clone();
+    assert!(path_after.is_valid() && brush_after.is_valid() && trend_after.is_valid());
+    let trend_time_delta = trend_after.anchors[0].time - trend_before.anchors[0].time;
+    let trend_price_delta = trend_after.anchors[0].price - trend_before.anchors[0].price;
+    assert!(trend_time_delta > 0);
+    assert!(trend_price_delta < 0.0);
+    for (before, after) in path_before.anchors.iter().zip(path_after.anchors.iter()) {
+        assert!(
+            ((after.time - before.time) - trend_time_delta).abs() <= 1,
+            "Path anchor time delta: {} vs {}",
+            after.time - before.time,
+            trend_time_delta
+        );
+        assert!(
+            ((after.price - before.price) - trend_price_delta).abs() < 1e-2,
+            "Path anchor price delta: {} vs {}",
+            after.price - before.price,
+            trend_price_delta
+        );
+    }
+    for (before, after) in brush_before.anchors.iter().zip(brush_after.anchors.iter()) {
+        assert!(
+            ((after.time - before.time) - trend_time_delta).abs() <= 1,
+            "Brush anchor time delta: {} vs {}",
+            after.time - before.time,
+            trend_time_delta
+        );
+        assert!(
+            ((after.price - before.price) - trend_price_delta).abs() < 1e-2,
+            "Brush anchor price delta: {} vs {}",
+            after.price - before.price,
+            trend_price_delta
+        );
+    }
+    // One undoable edit restores all three drawings.
+    assert!(t.app.undo());
+    let chart = t.app.pane_chart(0).unwrap();
+    assert_eq!(chart.drawing(path_id).unwrap().anchors, path_before.anchors);
+    assert_eq!(
+        chart.drawing(brush_id).unwrap().anchors,
+        brush_before.anchors
+    );
+    assert_eq!(
+        chart.drawing(trend_id).unwrap().anchors,
+        trend_before.anchors
+    );
+}
+
+#[test]
+fn opacity_percent_round_trips_every_alpha_and_f3_targets_primary() {
+    // Unchanged Apply must reproduce every stroke_alpha byte exactly.
+    for alpha in 0..=255u8 {
+        let drawing = Drawing::new(
+            DrawingId::new(1),
+            DrawingTool::Trendline,
+            vec![DataAnchor::new(0, 100.0), DataAnchor::new(60_000, 101.0)],
+        )
+        .with_style(DrawingStyle::new().with_stroke_alpha(alpha));
+        let form = DrawingPropertiesForm::from_drawing(0, &drawing);
+        let (_, parsed_alpha, _, _) = form
+            .parse_style()
+            .unwrap_or_else(|error| panic!("alpha {alpha} (opacity {:?}): {error}", form.opacity));
+        assert_eq!(parsed_alpha, alpha, "opacity {:?}", form.opacity);
+    }
+
+    // F3 opens the properties of the primary selection (last selected), not the first id.
+    let root = TestRoot::new();
+    let mut t = TestApp::launch(&root, BARS);
+    let plot = plot_rect(&t);
+    // Rectangle first.
+    t.click_id(ids::rail_tool(5));
+    let r1 = pt(plot, 0.26, 0.30);
+    let r2 = pt(plot, 0.38, 0.42);
+    t.click_at(r1.0, r1.1);
+    t.click_at(r2.0, r2.1);
+    let rect_id = last_id(&t);
+    // Trendline second.
+    let a = pt(plot, 0.56, 0.34);
+    let b = pt(plot, 0.74, 0.46);
+    t.click_id(ids::rail_tool(1));
+    t.click_at(a.0, a.1);
+    t.click_at(b.0, b.1);
+    let trend_id = last_id(&t);
+    let trend = t
+        .app
+        .pane_chart(0)
+        .unwrap()
+        .drawing(trend_id)
+        .unwrap()
+        .clone();
+    let tf = t.app.pane_chart(0).unwrap().transform(0).unwrap();
+    let t0 = tf.anchor_to_point(&trend.anchors[0]);
+    let t1 = tf.anchor_to_point(&trend.anchors[1]);
+    let trend_body = ((t0.x + t1.x) * 0.5, (t0.y + t1.y) * 0.5);
+    let rect_centre = ((r1.0 + r2.0) * 0.5, (r1.1 + r2.1) * 0.5);
+    // Select rectangle, then Ctrl+click trendline so it becomes the primary (second) selection.
+    t.click_at(rect_centre.0, rect_centre.1);
+    assert_eq!(t.app.selected_drawings(), &[rect_id]);
+    t.ctrl_click_at(trend_body.0, trend_body.1);
+    assert_eq!(t.app.selected_drawings(), &[rect_id, trend_id]);
+    assert_eq!(t.app.pane_chart(0).unwrap().selection, Some(trend_id));
+    t.key(Key::F3);
+    assert_eq!(t.app.dialog(), Some(Dialog::DrawingProperties));
+    t.set_text_input(ids::drawing_prop_color(), "#FF0000");
+    t.click_id(ids::drawing_prop_apply());
+    let chart = t.app.pane_chart(0).unwrap();
+    assert_eq!(
+        chart.drawing(trend_id).unwrap().style.color,
+        Some(Color::rgba(255, 0, 0, 255)),
+        "F3 edited the primary selection"
+    );
+    assert_eq!(
+        chart.drawing(rect_id).unwrap().style.color,
+        None,
+        "the other selected drawing is untouched"
+    );
 }

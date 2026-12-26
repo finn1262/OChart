@@ -226,6 +226,15 @@ impl App {
         }
     }
 
+    /// Rebinds every layout-bound inactive drawing to the currently active layout id so
+    /// switching layouts (including undo/redo of a layout change) never strands stashed
+    /// per-symbol drawings or leaves a record referencing a layout missing from the saved
+    /// document.
+    pub(crate) fn relabel_inactive_drawings_layout(&mut self) {
+        let layout_id = self.data.layout_mode.layout_id().to_owned();
+        drawings_ui::rebind_stored_drawings_layout(&mut self.data.inactive_drawings, &layout_id);
+    }
+
     fn apply_view_snapshot(&mut self, view: ViewSnapshot) -> Vec<usize> {
         // A snapshot can replace any pane's source; end replay cleanly before touching panes.
         let _ = self.end_replay_for_reset("Restoring the view");
@@ -233,6 +242,7 @@ impl App {
         let old_watchlist = self.data.watchlist.clone();
         self.data.watchlist = view.watchlist;
         self.data.layout_mode = view.layout_mode;
+        self.relabel_inactive_drawings_layout();
         self.data.active_pane = view
             .active_pane
             .min(view.layout_mode.pane_count().max(1) - 1);
@@ -523,6 +533,10 @@ pub(super) fn hydrate_document(
         }
     }
     data.inactive_drawings = inactive;
+    // The app saves a single active layout; multi-layout documents may carry drawings bound to
+    // other layouts. Keep those records (for their series/pane) but rebind them to the active
+    // layout so they stay restorable and the saved document references only known layouts.
+    drawings_ui::rebind_stored_drawings_layout(&mut data.inactive_drawings, &target_layout);
 }
 
 pub(super) fn build_recovery_notice(

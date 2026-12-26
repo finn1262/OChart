@@ -1087,12 +1087,7 @@ impl App {
         }
         // Inactive per-symbol drawings follow the active layout so switching layouts never
         // strands or duplicates another symbol's drawings.
-        let layout_id = self.data.layout_mode.layout_id().to_owned();
-        for record in &mut self.data.inactive_drawings {
-            if record.layout_id.is_some() {
-                record.layout_id = Some(layout_id.clone());
-            }
-        }
+        self.relabel_inactive_drawings_layout();
         self.sync_visible_loads();
         self.record_edit("Change layout", before);
     }

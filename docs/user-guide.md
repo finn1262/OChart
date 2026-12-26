@@ -278,7 +278,8 @@ watchlist).
   arms that tool for the chart; the active tool button is highlighted with the accent tint and
   tooltips name the tool, hint and "(active)". Drag the grip to move the strip anywhere inside
   the active chart area - it is clamped to the chart bounds and never lets clicks, drags,
-  right-clicks or the wheel outside its own rectangle be swallowed; chart input inside its
+  right-clicks or the wheel outside its own rectangle be swallowed (a chart drag started
+  outside always finishes normally even if released over the strip); chart input inside its
   bounds is consumed. Its position and favourite list persist in `app-prefs.conf`
   (`drawing_favourites`, `drawing_toolbar_x`, `drawing_toolbar_y`). Press `F4` (or palette
   **Drawing: toggle favourite tool**, command `drawing.toggle_favourite`) with a drawing tool
@@ -613,8 +614,10 @@ draggable floating favourites strip described in section 3.
   current drawings into the workspace's inactive store (bound to the old series) and restores
   the drawings bound to the new series (or none). Switching back restores them with their
   styles, lock/hide flags and text; other symbols' drawings survive saving and restart. Timeframe
-  changes keep the same symbol's drawings unchanged. Layout switches keep inactive drawings
-  attached to the new layout; legacy unbound records load into the active series.
+  changes keep the same symbol's drawings unchanged. Layout switches and layout undo/redo
+  rebind inactive drawings to the active layout, and multi-layout documents opened from disk
+  rebind their other-layout drawings to the active layout so nothing is stranded and saves stay
+  valid; legacy unbound records load into the active series.
 - **Deletion persistence:** deleting a drawing, cutting, or removing all drawings is written by
   the normal autosave/snapshot path; after closing (or `Ctrl+S`) and reopening the app the
   deleted drawings stay gone. Undo/redo history is session-only: a fresh launch starts with an

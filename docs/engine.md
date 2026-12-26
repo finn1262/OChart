@@ -644,7 +644,8 @@ Shared drawing behaviour:
   front-to-back body testing so overlapping drawings remain editable.
 - Editing helpers: `resize_drawing_handle(drawing, tf, handle, pixel, constrain_angle)`,
   `resize_drawing_handle_to_anchor(drawing, tf, handle, anchor, constrain_angle)` (exact snapped
-  target used while snapping is active), `handle_positions`, `constrain_angle(origin, target,
+  target used while snapping is active), `handle_positions` (pixel positions for
+  `handle_anchor_indices`, so a Brush reports only its first/last handles), `constrain_angle(origin, target,
   45.0)`. Snapping uses the single shared `snap_pixel(series, tf, pixel, enabled) -> SnapResult`
   helper (nearest bar time + nearest OHLC when enabled; free conversion otherwise; `bar_index`
   always reported); `snap_anchor(series, tf, pixel, magnet)` is a thin wrapper returning only the

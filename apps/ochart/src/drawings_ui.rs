@@ -198,6 +198,21 @@ pub(crate) fn rail_lock_active(data: &AppData) -> bool {
     })
 }
 
+/// Rebinds stored drawings that carry a layout id to `layout_id`, leaving legacy unbound
+/// (`layout_id: None`) records untouched.
+///
+/// The workspace document only keeps the active layout, and per-symbol inactive drawings move
+/// with the active layout, so every stored record with a layout binding must reference the
+/// current layout id (on layout switches, pane-view undo/redo and after hydrating a multi-layout
+/// document). Keeps saved documents valid without stranding stashed drawings under old ids.
+pub(crate) fn rebind_stored_drawings_layout(records: &mut [StoredDrawing], layout_id: &str) {
+    for record in records {
+        if record.layout_id.is_some() {
+            record.layout_id = Some(layout_id.to_owned());
+        }
+    }
+}
+
 /// Strips control characters except tab/newline and truncates to [`MAX_DRAWING_TEXT_BYTES`] on
 /// a char boundary.
 pub fn sanitize_drawing_text(text: &str) -> String {

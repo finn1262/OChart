@@ -210,6 +210,7 @@ impl App {
                     }
                     self.interaction_pane = None;
                     self.drawing_drag = None;
+                    self.drawing_toolbar_drag = None;
                 }
                 InputEvent::MouseLeave => {
                     // The pointer left the window client area: clear every pane's crosshair so
@@ -250,14 +251,20 @@ impl App {
                         let (lx, ly) = (*x / dpi_scale, *y / dpi_scale);
                         if layout.contains(lx, ly) {
                             if layout.handle_contains(lx, ly) {
+                                // Start from the clamped on-screen position so the first drag
+                                // never jumps when the persisted offset is outside the chart.
                                 self.drawing_toolbar_drag = Some(DrawingToolbarDrag {
                                     press_logical: (lx, ly),
-                                    start_offset: self.data.settings.drawing_toolbar_offset,
+                                    start_offset: (
+                                        layout.x - layout.chart_x,
+                                        layout.y - layout.chart_y,
+                                    ),
                                 });
                             }
                             continue;
                         }
                     }
+                    self.drawing_toolbar_drag = None;
                     let Some(index) = self.pane_at_point(*x, *y, dpi, true) else {
                         continue;
                     };
@@ -449,13 +456,18 @@ impl App {
                     if context_menu_consumed {
                         continue;
                     }
-                    if self.drawing_toolbar_drag.take().is_some() {
-                        continue;
-                    }
-                    if let Some(layout) = toolbar_layout
-                        && layout.contains(*x / dpi_scale, *y / dpi_scale)
-                    {
-                        continue;
+                    // Only a mouse-up that belongs to the toolbar itself is consumed; a chart
+                    // interaction (move/resize/pan/Ctrl-drag) started outside the toolbar always
+                    // receives pointer_up even when the button is released over the toolbar.
+                    if self.interaction_pane.is_none() {
+                        if self.drawing_toolbar_drag.take().is_some() {
+                            continue;
+                        }
+                        if let Some(layout) = toolbar_layout
+                            && layout.contains(*x / dpi_scale, *y / dpi_scale)
+                        {
+                            continue;
+                        }
                     }
                     if let Some(index) = self.interaction_pane.take() {
                         let point = Point::new(*x, *y);

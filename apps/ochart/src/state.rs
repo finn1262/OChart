@@ -1136,12 +1136,20 @@ impl DrawingPropertiesForm {
     /// Builds a draft form from the current properties of `drawing`.
     pub fn from_drawing(pane: usize, drawing: &Drawing) -> Self {
         let color = drawing.style.color.unwrap_or(Color::rgb(59, 130, 246));
-        let opacity = ((u16::from(drawing.style.stroke_alpha) * 100 + 127) / 255) as u32;
+        // Keep one decimal of percent so parsing back reproduces every alpha byte exactly
+        // (integer percent would drift by 1/255 on unchanged Apply for many values).
+        let percent = f64::from(drawing.style.stroke_alpha) * 100.0 / 255.0;
+        let rounded = (percent * 10.0).round() / 10.0;
+        let opacity = if (rounded - rounded.round()).abs() < 1e-9 {
+            format!("{}", rounded.round() as u32)
+        } else {
+            format!("{rounded:.1}")
+        };
         Self {
             pane,
             id: drawing.id,
             color: crate::chart_settings::format_hex_color(color),
-            opacity: opacity.to_string(),
+            opacity,
             width: format!("{:.2}", drawing.style.stroke_width()),
             line_style: LineStyle::ALL
                 .iter()
