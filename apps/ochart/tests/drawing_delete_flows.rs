@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{TestApp, TestRoot};
+use common::{TestApp, TestRoot, no_live_venues};
 use ochart::commands::{
     CMD_ALERT_NEW, CMD_DRAW_DELETE_ALL, CMD_DRAW_HIDE, CMD_DRAW_LOCK, CMD_IMPORT,
     CMD_LAYOUT_VERTICAL, CMD_SETTINGS,
@@ -723,7 +723,7 @@ fn deleted_and_removed_all_drawings_stay_deleted_after_reload() {
 #[test]
 fn context_menu_opens_at_logical_pointer_position_on_scaled_display() {
     let root = TestRoot::new();
-    let options = AppOptions::headless(root.path()).with_demo_bars(BARS);
+    let options = no_live_venues(AppOptions::headless(root.path()).with_demo_bars(BARS));
     let app = ochart::app::App::open(options).expect("open headless app");
     let mut t = TestApp::from_app(app, 1600, 1000, 1.25);
     t.wait_ready();

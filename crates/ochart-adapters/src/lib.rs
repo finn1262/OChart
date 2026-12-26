@@ -61,4 +61,4 @@ pub use okx::OkxAdapter;
 pub use parse::{MAX_HISTORY_BODY_BYTES, MAX_LIVE_MESSAGE_BYTES};
 pub use placeholder::{PLACEHOLDER_DEFAULT_END_TIME, PLACEHOLDER_MAX_BARS, PlaceholderAdapter};
 pub use subscription::LiveSubscription;
-pub use symbol::CanonicalSymbol;
+pub use symbol::{CanonicalSymbol, MarketType};

@@ -29,7 +29,7 @@ use crate::parse::{
 };
 use crate::subscription::LiveSubscription;
 use crate::symbol::{
-    CanonicalSymbol, default_symbols_from_table, find_default_symbol,
+    CanonicalSymbol, MarketType, default_symbols_from_table, find_default_symbol,
     has_valid_identifier_characters,
 };
 
@@ -264,18 +264,42 @@ impl DeribitAdapter {
     }
 }
 
+/// Derives description and market type from a Deribit instrument name: `*-PERPETUAL`
+/// instruments are perpetuals; every other name (for example `BTC-27MAR26`) is a dated
+/// future. `from_defaults` keeps the shorter base asset of the offline fallback table.
+fn instrument_metadata(symbol: CanonicalSymbol, from_defaults: bool) -> CanonicalSymbol {
+    let name = symbol.symbol().to_owned();
+    let base = symbol.base().to_owned();
+    if name.ends_with("-PERPETUAL") {
+        return symbol.with_metadata(format!("{base} Perpetual"), MarketType::Perpetual);
+    }
+    if from_defaults {
+        return symbol.with_metadata(format!("{base} Perpetual"), MarketType::Perpetual);
+    }
+    match name.split_once('-') {
+        Some((_, expiry)) if !expiry.is_empty() => {
+            symbol.with_metadata(format!("{base} {expiry} Future"), MarketType::Future)
+        }
+        _ => symbol.with_metadata(format!("{base} Future"), MarketType::Future),
+    }
+}
+
 impl VenueAdapter for DeribitAdapter {
     fn descriptor(&self) -> &VenueDescriptor {
         &self.descriptor
     }
 
     fn default_symbols(&self) -> Vec<CanonicalSymbol> {
+        // The offline fallback table lists only perpetual contracts.
         default_symbols_from_table(VENUE, DEFAULT_SYMBOLS)
+            .into_iter()
+            .map(|symbol| instrument_metadata(symbol, true))
+            .collect()
     }
 
     fn canonical_symbol(&self, input: &str) -> Option<CanonicalSymbol> {
         if let Some(found) = find_default_symbol(VENUE, DEFAULT_SYMBOLS, input) {
-            return Some(found);
+            return Some(instrument_metadata(found, true));
         }
         let symbol = input.trim().to_ascii_uppercase();
         if symbol.len() < 3
@@ -289,9 +313,8 @@ impl VenueAdapter for DeribitAdapter {
         if base.is_empty() || !has_valid_identifier_characters(base, &['_']) {
             return None;
         }
-        Some(CanonicalSymbol::builtin(
-            VENUE, &symbol, &symbol, &symbol, base, "",
-        ))
+        let canonical = CanonicalSymbol::builtin(VENUE, &symbol, &symbol, &symbol, base, "");
+        Some(instrument_metadata(canonical, false))
     }
 
     fn symbols_request(&self) -> Option<HttpRequest> {

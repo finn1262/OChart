@@ -2472,6 +2472,26 @@ impl Route<'_, '_> {
         }
         match self.top_layer() {
             Top::Modal(modal) => {
+                // A virtual list or scroll area inside the dialog scrolls under the pointer
+                // before the dialog body itself takes the wheel.
+                if let Some(hit) = hit_test_subtree(self.frame, modal, Layer::Overlay, x, y) {
+                    let mut cursor = Some(hit);
+                    while let Some(idx) = cursor {
+                        if matches!(
+                            self.frame.nodes[idx].kind,
+                            NodeKind::ScrollArea(_) | NodeKind::VirtualList(_)
+                        ) {
+                            let id = self.frame.nodes[idx].id;
+                            let offset = self.state.node_ref(id).map_or(0.0, |s| s.scroll);
+                            self.scroll_to(idx, offset - delta_y, true);
+                            return;
+                        }
+                        if idx == modal {
+                            break;
+                        }
+                        cursor = self.frame.nodes[idx].parent;
+                    }
+                }
                 let (id, max_scroll) = match &self.frame.nodes[modal].kind {
                     NodeKind::Modal(data) => (self.frame.nodes[modal].id, data.max_scroll),
                     _ => return,

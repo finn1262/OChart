@@ -8,7 +8,7 @@ mod common;
 use std::time::Duration;
 
 use common::mocks::{RecordingNotifier, WebhookServer};
-use common::{TestApp, TestRoot};
+use common::{TestApp, TestRoot, no_live_venues};
 use ochart::commands::{CMD_REPLAY, CMD_REPLAY_EXIT, study_add_command};
 use ochart::ids;
 use ochart::replay_ui::{ReplayController, ReplaySession, ReplayStartMode, resolve_revealed};
@@ -28,7 +28,8 @@ fn options_with(root: &TestRoot, bars: usize, base_interval_ms: u64) -> AppOptio
 }
 
 fn launch(root: &TestRoot, bars: usize, base_interval_ms: u64) -> TestApp {
-    let app = ochart::app::App::open(options_with(root, bars, base_interval_ms)).expect("open app");
+    let app = ochart::app::App::open(no_live_venues(options_with(root, bars, base_interval_ms)))
+        .expect("open app");
     let mut t = TestApp::from_app(app, 1440, 900, 1.0);
     t.wait_ready();
     t
@@ -647,7 +648,7 @@ fn replay_alerts_evaluate_buffered_closed_bars_on_exit_and_never_forming_during(
             max_attempts: 2,
             timeout_ms: 5_000,
         });
-    let app = ochart::app::App::open(options).expect("open app");
+    let app = ochart::app::App::open(no_live_venues(options)).expect("open app");
     let mut t = TestApp::from_app(app, 1440, 900, 1.0);
     t.wait_ready();
     t.app.set_local_webhook_opt_in(true);
@@ -1085,7 +1086,7 @@ fn replay_alert_preview_is_sandboxed_and_live_evaluation_still_delivers_after_ex
             max_attempts: 2,
             timeout_ms: 5_000,
         });
-    let app = ochart::app::App::open(options).expect("open app");
+    let app = ochart::app::App::open(no_live_venues(options)).expect("open app");
     let mut t = TestApp::from_app(app, 1440, 900, 1.0);
     t.wait_ready();
     t.app.set_local_webhook_opt_in(true);

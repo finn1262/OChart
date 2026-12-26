@@ -15,7 +15,7 @@ use common::mocks::{
     MockHistoryServer, MockWsServer, RangeHistoryServer, RecordingNotifier, WsStep,
     binance_ws_kline, query_number,
 };
-use common::{START_TIME_MS, TestApp, TestRoot};
+use common::{START_TIME_MS, TestApp, TestRoot, no_live_venues};
 use ochart::app::App;
 use ochart::commands::{CMD_ABOUT, study_add_command};
 use ochart::ids;
@@ -681,11 +681,11 @@ fn watchlist_with_1000_rows_virtualizes_realized_items_within_budget() {
         store.save_document(&doc).expect("seed watchlist");
     }
     let notifier = RecordingNotifier::new();
-    let app = App::open(
+    let app = App::open(no_live_venues(
         AppOptions::headless(root.path())
             .with_demo_bars(8)
             .with_notifier(Box::new(notifier)),
-    )
+    ))
     .expect("open app");
     let mut t = TestApp::from_app(app, 1440, 900, 1.0);
     t.wait_ready();

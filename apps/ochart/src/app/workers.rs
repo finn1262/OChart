@@ -44,6 +44,7 @@ impl App {
             }
         }
         self.ensure_visible_symbol_catalogs();
+        self.prewarm_symbol_catalogs();
     }
 
     pub(super) fn pump_alerts(&mut self) {

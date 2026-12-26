@@ -11,14 +11,17 @@ use std::time::Duration;
 use std::sync::Arc;
 
 use common::mocks::{RecordingNotifier, WebhookServer};
-use common::{TestApp, TestRoot};
+use common::{TestApp, TestRoot, no_live_venues};
 use ochart::chart_settings::BackgroundMode;
 use ochart::commands::{CMD_ALERTS, CMD_EXPORT, CMD_STUDIES_PANEL, study_add_command};
 use ochart::ids;
 use ochart::live_feed::AdapterProvider;
 use ochart::state::{AppOptions, AppThemeKind, Dialog, LayoutMode};
 use ochart::studies::StudyStatus;
-use ochart_adapters::VenueAdapter;
+use ochart_adapters::{
+    BinanceAdapter, BybitAdapter, CoinbaseAdapter, DeribitAdapter, HyperliquidAdapter,
+    KrakenAdapter, OkxAdapter, VenueAdapter,
+};
 use ochart_alerts::AlertLogKind;
 use ochart_core::ClosedBar;
 use ochart_platform::{ImageCodec, ImageData, InputEvent, Key, Modifiers, MouseButton};
@@ -340,7 +343,7 @@ fn golden_export_dialog() {
 }
 
 fn launch_with_options(options: AppOptions) -> TestApp {
-    let app = ochart::app::App::open(options).expect("open headless app");
+    let app = ochart::app::App::open(no_live_venues(options)).expect("open headless app");
     let mut harness = TestApp::from_app(app, 1440, 900, 1.0);
     harness.wait_ready();
     harness
@@ -688,6 +691,137 @@ fn golden_layout_1024x640() {
     let image = t.render();
     assert_eq!((image.width, image.height), (1024, 640));
     assert_golden("layout_1024x640", &image);
+}
+
+struct GoldenSearchProvider {
+    rest: String,
+}
+
+impl AdapterProvider for GoldenSearchProvider {
+    fn adapter(&self, venue: &str) -> Option<Arc<dyn VenueAdapter>> {
+        let rest = self.rest.as_str();
+        let ws = "ws://127.0.0.1:1";
+        match venue.trim().to_ascii_uppercase().as_str() {
+            "BINANCE" => BinanceAdapter::with_endpoints(rest, ws)
+                .ok()
+                .map(|adapter| Arc::new(adapter) as Arc<dyn VenueAdapter>),
+            "BYBIT" => BybitAdapter::with_endpoints(rest, ws)
+                .ok()
+                .map(|adapter| Arc::new(adapter) as Arc<dyn VenueAdapter>),
+            "OKX" => OkxAdapter::with_endpoints(rest, ws)
+                .ok()
+                .map(|adapter| Arc::new(adapter) as Arc<dyn VenueAdapter>),
+            "COINBASE" => CoinbaseAdapter::with_endpoints(rest, ws)
+                .ok()
+                .map(|adapter| Arc::new(adapter) as Arc<dyn VenueAdapter>),
+            "KRAKEN" => KrakenAdapter::with_endpoints(rest, ws)
+                .ok()
+                .map(|adapter| Arc::new(adapter) as Arc<dyn VenueAdapter>),
+            "HYPERLIQUID" => HyperliquidAdapter::with_endpoints(rest, ws)
+                .ok()
+                .map(|adapter| Arc::new(adapter) as Arc<dyn VenueAdapter>),
+            "DERIBIT" => DeribitAdapter::with_endpoints(rest, ws)
+                .ok()
+                .map(|adapter| Arc::new(adapter) as Arc<dyn VenueAdapter>),
+            _ => None,
+        }
+    }
+}
+
+#[test]
+fn golden_symbol_search_popup() {
+    // Seven minimal synthetic provider-shaped instrument lists (one page each) so the popup
+    // golden shows every source badge, market badge and the same ticker across venues.
+    const BINANCE: &str = r#"{"symbols":[
+        {"symbol":"BTCUSDT","status":"TRADING","baseAsset":"BTC","quoteAsset":"USDT","isSpotTradingAllowed":true},
+        {"symbol":"ETHUSDT","status":"TRADING","baseAsset":"ETH","quoteAsset":"USDT","isSpotTradingAllowed":true},
+        {"symbol":"XAAAUSDT","status":"TRADING","baseAsset":"XAAA","quoteAsset":"USDT","isSpotTradingAllowed":true},
+        {"symbol":"XBBBUSDT","status":"TRADING","baseAsset":"XBBB","quoteAsset":"USDT","isSpotTradingAllowed":true},
+        {"symbol":"XDDDBTC","status":"TRADING","baseAsset":"XDDD","quoteAsset":"BTC","isSpotTradingAllowed":true}
+    ]}"#;
+    const BYBIT: &str = r#"{"retCode":0,"retMsg":"OK","result":{"category":"spot","list":[
+        {"symbol":"BTCUSDT","baseCoin":"BTC","quoteCoin":"USDT","status":"Trading"},
+        {"symbol":"ETHUSDT","baseCoin":"ETH","quoteCoin":"USDT","status":"Trading"},
+        {"symbol":"XAAAUSDT","baseCoin":"XAAA","quoteCoin":"USDT","status":"Trading"},
+        {"symbol":"PEPEUSDT","baseCoin":"PEPE","quoteCoin":"USDT","status":"Trading"}
+    ]}}"#;
+    const OKX: &str = r#"{"code":"0","msg":"","data":[
+        {"instId":"BTC-USDT","baseCcy":"BTC","quoteCcy":"USDT","state":"live"},
+        {"instId":"ETH-USDT","baseCcy":"ETH","quoteCcy":"USDT","state":"live"},
+        {"instId":"XAAA-USDT","baseCcy":"XAAA","quoteCcy":"USDT","state":"live"}
+    ]}"#;
+    const COINBASE: &str = r#"{"products":[
+        {"product_id":"BTC-USD","base_currency_id":"BTC","quote_currency_id":"USD","status":"online","trading_disabled":false},
+        {"product_id":"ETH-USD","base_currency_id":"ETH","quote_currency_id":"USD","status":"online","trading_disabled":false},
+        {"product_id":"XAAA-USDC","base_currency_id":"XAAA","quote_currency_id":"USDC","status":"online","trading_disabled":false}
+    ],"pagination":{}}"#;
+    const KRAKEN: &str = r#"{"error":[],"result":{
+        "XXBTZUSD":{"altname":"XBTUSD","wsname":"XBT/USD","status":"online"},
+        "XETHZUSD":{"altname":"ETHUSD","wsname":"ETH/USD","status":"online"}
+    }}"#;
+    const HYPERLIQUID: &str = r#"{"universe":[{"name":"BTC"},{"name":"ETH"},{"name":"XAAA"}]}"#;
+    const DERIBIT: &str = r#"{"jsonrpc":"2.0","result":[
+        {"instrument_name":"BTC-PERPETUAL","kind":"future","state":"open","is_active":true},
+        {"instrument_name":"ETH-PERPETUAL","kind":"future","state":"open","is_active":true},
+        {"instrument_name":"BTC-27MAR26","kind":"future","state":"open","is_active":true},
+        {"instrument_name":"XAAA_USDC-PERPETUAL","kind":"future","state":"open","is_active":true}
+    ]}"#;
+    let server = common::mocks::DynamicHttpServer::start(|path| {
+        let body = if path.starts_with("/api/v3/exchangeInfo") {
+            BINANCE
+        } else if path.starts_with("/v5/market/instruments-info") {
+            BYBIT
+        } else if path.starts_with("/api/v5/public/instruments") {
+            OKX
+        } else if path.starts_with("/api/v3/brokerage/market/products") {
+            COINBASE
+        } else if path.starts_with("/0/public/AssetPairs") {
+            KRAKEN
+        } else if path == "/info" {
+            HYPERLIQUID
+        } else if path.starts_with("/api/v2/public/get_instruments") {
+            DERIBIT
+        } else {
+            return (404, Vec::new(), String::from("{}"));
+        };
+        (200, Vec::new(), body.to_owned())
+    });
+    let root = TestRoot::new();
+    let notifier = RecordingNotifier::new();
+    let options =
+        golden_options(&root, &notifier).with_adapter_provider(Arc::new(GoldenSearchProvider {
+            rest: server.base_url.clone(),
+        }));
+    let mut t = launch_with_options(options);
+    t.wait_until(Duration::from_secs(12), |t| {
+        t.app.venue_catalog().iter().all(|info| {
+            t.app.symbol_catalog(&info.code).is_some_and(|catalog| {
+                *catalog.status() == ochart::symbol_catalog::CatalogStatus::Ready
+                    && catalog.source() == ochart::symbol_catalog::CatalogSource::Live
+            })
+        })
+    });
+    t.frame();
+    t.click_id(ids::pane_symbol(0));
+    t.frame();
+    t.set_text_input(ids::symbol_search_input(), "btc");
+    t.frame();
+    t.frame();
+    assert_eq!(t.app.symbol_search_rows().len(), 9);
+    let text = t.semantics_text();
+    for needle in [
+        "Binance",
+        "Bybit",
+        "OKX",
+        "Coinbase",
+        "Kraken",
+        "Hyperliquid",
+        "Deribit",
+    ] {
+        assert!(text.contains(needle), "missing source {needle}: {text}");
+    }
+    assert!(text.contains("Spot") && text.contains("Perp") && text.contains("Future"));
+    assert_golden("symbol_search_popup", &t.render());
 }
 
 #[test]

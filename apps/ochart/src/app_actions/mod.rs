@@ -29,6 +29,7 @@ mod alerts_replay;
 mod drawings;
 mod live_venue;
 mod studies_ops;
+mod symbol_search;
 mod workspace;
 
 impl App {
@@ -51,6 +52,7 @@ impl App {
         }
         match command {
             CMD_PALETTE => self.ui.open_command_palette(),
+            CMD_SEARCH_SYMBOL => self.open_symbol_search(None),
             CMD_IMPORT => self.open_dialog(Dialog::Import),
             CMD_SETTINGS => self.open_dialog(Dialog::Settings),
             CMD_CHART_SETTINGS => self.open_dialog(Dialog::ChartSettings),
@@ -170,7 +172,15 @@ impl App {
                     self.handle_text_changed(*widget, text);
                 }
                 UiAction::TextCancelled { id: widget, text } => {
-                    self.handle_text_changed(*widget, text);
+                    if *widget == ids::symbol_search_input() {
+                        // Escape in the search field closes the popup on the first press
+                        // (the toolkit reverts the buffer and emits TextCancelled).
+                        if self.data.symbol_search.open {
+                            self.close_symbol_search();
+                        }
+                    } else {
+                        self.handle_text_changed(*widget, text);
+                    }
                 }
                 UiAction::TextSubmitted { id: widget, text } => {
                     self.handle_text_submitted(*widget, text, now_ms);
@@ -183,6 +193,18 @@ impl App {
                 }
                 UiAction::SliderChanged { id: widget, value } => {
                     self.handle_slider(*widget, *value);
+                }
+                UiAction::ListSelected { id: widget, index }
+                    if *widget == ids::symbol_search_list() =>
+                {
+                    if self.data.symbol_search.open && *index < self.data.symbol_search.rows.len() {
+                        self.data.symbol_search.selected = *index;
+                    }
+                }
+                UiAction::ListItemActivated { id: widget, index }
+                    if *widget == ids::symbol_search_list() =>
+                {
+                    self.symbol_search_activate(*index);
                 }
                 UiAction::ListSelected { id: widget, index }
                 | UiAction::ListItemActivated { id: widget, index }
@@ -198,6 +220,8 @@ impl App {
                         // Done/Esc/X on the picker keeps the already-previewed colour and
                         // returns to the Chart settings dialog underneath.
                         self.close_color_picker();
+                    } else if *modal == ids::symbol_search_modal() {
+                        self.close_symbol_search();
                     } else if self.data.dialog.map(Dialog::modal_id) == Some(*modal) {
                         // Esc, the close button and scrim clicks on Chart settings cancel the
                         // preview (the snapshot taken on open is restored).
@@ -238,6 +262,15 @@ impl App {
     }
 
     fn handle_click(&mut self, widget: Id, now_ms: i64) {
+        for index in 0..self.data.visible_panes() {
+            if widget == ids::pane_symbol(index) {
+                if self.data.active_index() != index {
+                    self.set_active_pane(index);
+                }
+                self.open_symbol_search(None);
+                return;
+            }
+        }
         if widget == ids::top_palette() {
             self.ui.open_command_palette();
         } else if widget == ids::top_settings() {
@@ -635,7 +668,11 @@ impl App {
     }
 
     fn handle_text_changed(&mut self, widget: Id, text: &str) {
-        if widget == ids::top_search() {
+        if widget == ids::symbol_search_input() {
+            if self.data.symbol_search.open {
+                self.symbol_search_set_query(text.to_owned());
+            }
+        } else if widget == ids::top_search() {
             self.data.search_text = text.to_owned();
             let venue = self.data.panes[self.data.active_index()]
                 .config
@@ -717,7 +754,10 @@ impl App {
     }
 
     fn handle_text_submitted(&mut self, widget: Id, _text: &str, now_ms: i64) {
-        if widget == ids::top_search() {
+        if widget == ids::symbol_search_input() {
+            let selected = self.data.symbol_search.selected;
+            self.symbol_search_activate(selected);
+        } else if widget == ids::top_search() {
             // An empty/whitespace search has nothing to select: keep the active symbol
             // instead of jumping to the first ranked catalog entry.
             if self.data.search_text.trim().is_empty() {
@@ -766,6 +806,23 @@ impl App {
                 let venue = self.data.panes[pane_index].config.venue.clone();
                 let _ = self.refresh_symbol_catalog(&venue);
             }
+        } else if widget == ids::symbol_search_source() {
+            let source = if index == 0 {
+                None
+            } else {
+                self.data
+                    .venue_catalog
+                    .get(index - 1)
+                    .map(|info| info.code.clone())
+            };
+            self.set_symbol_search_source(source);
+        } else if widget == ids::symbol_search_market() {
+            let market = if index == 0 {
+                None
+            } else {
+                self.data.symbol_search.market_types.get(index - 1).copied()
+            };
+            self.set_symbol_search_market(market);
         } else if widget == ids::alert_editor_series() {
             if let Some(editor) = self.data.alert_ui.editor.as_mut()
                 && index < editor.series_choices.len()

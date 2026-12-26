@@ -15,6 +15,8 @@ pub const DEFAULT_UNDO_CAPACITY: usize = 200;
 
 /// Command id: open the command palette.
 pub const CMD_PALETTE: &str = "app.palette";
+/// Command id: open the centred multi-source symbol search popup.
+pub const CMD_SEARCH_SYMBOL: &str = "app.search_symbol";
 /// Command id: open the Import dialog.
 pub const CMD_IMPORT: &str = "app.import";
 /// Command id: open the Settings dialog.
@@ -329,6 +331,7 @@ fn spec_with_extras(id: &str, label: &str, shortcut: Option<&str>, extras: &[&st
 pub fn command_specs() -> Vec<CommandSpec> {
     let mut specs = vec![
         spec(CMD_PALETTE, "Command palette", None),
+        spec(CMD_SEARCH_SYMBOL, "Search symbol...", Some("Ctrl+Shift+S")),
         spec(CMD_IMPORT, "Import data...", Some("Ctrl+O")),
         spec(CMD_EXPORT, "Export and import...", Some("Ctrl+Shift+E")),
         spec(CMD_SETTINGS, "Open Settings", Some("Ctrl+,")),

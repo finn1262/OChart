@@ -6,12 +6,59 @@ use ochart_core::{SeriesKey, Timeframe};
 use ochart_sdk::AdapterError;
 
 const MAX_SYMBOL_LEN: usize = 64;
+const MAX_DESCRIPTION_LEN: usize = 96;
+
+/// Market type of a listed instrument.
+///
+/// Wave-1 scope: six venues list only spot pairs; Hyperliquid lists perpetuals; Deribit
+/// lists inverse/linear perpetuals and dated futures (derived from the instrument name).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum MarketType {
+    /// Spot pair.
+    Spot,
+    /// Perpetual contract (no expiry).
+    Perpetual,
+    /// Dated futures contract.
+    Future,
+}
+
+impl MarketType {
+    /// Short label used by market-type badges and filters ("Spot", "Perp", "Future").
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Spot => "Spot",
+            Self::Perpetual => "Perp",
+            Self::Future => "Future",
+        }
+    }
+
+    /// Stable lowercase identifier stored in symbol cache v2 files.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Spot => "spot",
+            Self::Perpetual => "perp",
+            Self::Future => "future",
+        }
+    }
+
+    /// Parses a stable lowercase cache identifier.
+    pub fn from_id(text: &str) -> Option<Self> {
+        match text {
+            "spot" => Some(Self::Spot),
+            "perp" => Some(Self::Perpetual),
+            "future" => Some(Self::Future),
+            _ => None,
+        }
+    }
+}
 
 /// A symbol recognised by a venue adapter.
 ///
 /// The canonical symbol is the OChart SeriesKey symbol. Venue identifiers that differ
 /// (for example Kraken REST pairs versus WebSocket symbols) stay inside the adapter; this
-/// type exposes the venue-native identifier for logging and request construction.
+/// type exposes the venue-native identifier for logging and request construction. Each
+/// symbol also carries a human-readable description (for example `BTC / USDT`,
+/// `BTC Perpetual`) and its [MarketType] for the multi-source symbol search.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CanonicalSymbol {
     venue: String,
@@ -20,15 +67,31 @@ pub struct CanonicalSymbol {
     display_name: String,
     base: String,
     quote: String,
+    description: String,
+    market_type: MarketType,
+}
+
+/// Builds the readable pair description for a display label: `BTC/USDT` becomes
+/// `BTC / USDT`; labels without a single pair separator are kept as given.
+pub(crate) fn spaced_pair_description(display_name: &str) -> String {
+    if let Some((base, quote)) = display_name.split_once('/')
+        && !base.is_empty()
+        && !quote.is_empty()
+        && !quote.contains('/')
+    {
+        return format!("{base} / {quote}");
+    }
+    display_name.to_owned()
 }
 
 impl CanonicalSymbol {
-    /// Creates a validated canonical symbol.
+    /// Creates a validated canonical spot symbol with a description derived from its display
+    /// label (`BTC/USDT` becomes `BTC / USDT`).
     ///
     /// # Errors
     ///
     /// Returns an adapter error when a required identifier is empty, too long or contains
-    /// whitespace or control characters.
+    /// whitespace or control characters, or when the description is empty or too long.
     pub fn new(
         venue: impl Into<String>,
         symbol: impl Into<String>,
@@ -37,6 +100,39 @@ impl CanonicalSymbol {
         base: impl Into<String>,
         quote: impl Into<String>,
     ) -> Result<Self, AdapterError> {
+        let display_name = display_name.into();
+        let description = spaced_pair_description(&display_name);
+        Self::new_with_metadata(
+            venue,
+            symbol,
+            venue_symbol,
+            display_name,
+            base,
+            quote,
+            description,
+            MarketType::Spot,
+        )
+    }
+
+    /// Creates a validated canonical symbol with explicit description and market type.
+    ///
+    /// # Errors
+    ///
+    /// Returns an adapter error under the same rules as [CanonicalSymbol::new]: identifiers
+    /// are non-empty, bounded and free of whitespace/control characters, and the description
+    /// is non-empty, bounded to 96 bytes and free of control characters (tabs/newlines would
+    /// corrupt the plain-text cache file).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_metadata(
+        venue: impl Into<String>,
+        symbol: impl Into<String>,
+        venue_symbol: impl Into<String>,
+        display_name: impl Into<String>,
+        base: impl Into<String>,
+        quote: impl Into<String>,
+        description: impl Into<String>,
+        market_type: MarketType,
+    ) -> Result<Self, AdapterError> {
         let candidate = Self {
             venue: venue.into(),
             symbol: symbol.into(),
@@ -44,6 +140,8 @@ impl CanonicalSymbol {
             display_name: display_name.into(),
             base: base.into(),
             quote: quote.into(),
+            description: description.into(),
+            market_type,
         };
         candidate.validate()?;
         Ok(candidate)
@@ -57,6 +155,29 @@ impl CanonicalSymbol {
         base: &str,
         quote: &str,
     ) -> Self {
+        Self::builtin_with(
+            venue,
+            symbol,
+            venue_symbol,
+            display_name,
+            base,
+            quote,
+            &spaced_pair_description(display_name),
+            MarketType::Spot,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn builtin_with(
+        venue: &str,
+        symbol: &str,
+        venue_symbol: &str,
+        display_name: &str,
+        base: &str,
+        quote: &str,
+        description: &str,
+        market_type: MarketType,
+    ) -> Self {
         let candidate = Self {
             venue: venue.to_owned(),
             symbol: symbol.to_owned(),
@@ -64,9 +185,23 @@ impl CanonicalSymbol {
             display_name: display_name.to_owned(),
             base: base.to_owned(),
             quote: quote.to_owned(),
+            description: description.to_owned(),
+            market_type,
         };
         debug_assert!(candidate.validate().is_ok());
         candidate
+    }
+
+    /// Replaces the description and market type of a built-in symbol.
+    pub(crate) fn with_metadata(
+        mut self,
+        description: impl Into<String>,
+        market_type: MarketType,
+    ) -> Self {
+        self.description = description.into();
+        self.market_type = market_type;
+        debug_assert!(self.validate().is_ok());
+        self
     }
 
     fn validate(&self) -> Result<(), AdapterError> {
@@ -75,6 +210,7 @@ impl CanonicalSymbol {
             ("symbol", self.symbol.as_str()),
             ("venue symbol", self.venue_symbol.as_str()),
             ("display name", self.display_name.as_str()),
+            ("description", self.description.as_str()),
         ] {
             if value.trim().is_empty() {
                 return Err(AdapterError::new(format!(
@@ -86,6 +222,22 @@ impl CanonicalSymbol {
             return Err(AdapterError::new(
                 "symbol identifiers must be at most 64 bytes",
             ));
+        }
+        if self.description.len() > MAX_DESCRIPTION_LEN {
+            return Err(AdapterError::new(
+                "symbol description must be at most 96 bytes",
+            ));
+        }
+        for (field, value) in [
+            ("venue", self.venue.as_str()),
+            ("display name", self.display_name.as_str()),
+            ("description", self.description.as_str()),
+        ] {
+            if value.chars().any(char::is_control) {
+                return Err(AdapterError::new(format!(
+                    "symbol {field} contains control characters"
+                )));
+            }
         }
         for (field, value) in [
             ("symbol", self.symbol.as_str()),
@@ -133,6 +285,17 @@ impl CanonicalSymbol {
     /// Quote asset code when known (empty for some generic venue instruments).
     pub fn quote(&self) -> &str {
         &self.quote
+    }
+
+    /// Human-readable description shown in symbol search rows (for example `BTC / USDT`
+    /// or `BTC Perpetual`).
+    pub fn description(&self) -> &str {
+        &self.description
+    }
+
+    /// Market type of the listed instrument (spot, perpetual or dated future).
+    pub fn market_type(&self) -> MarketType {
+        self.market_type
     }
 
     /// VENUE:SYMBOL label shown in the UI.
@@ -253,6 +416,73 @@ mod tests {
         assert!(CanonicalSymbol::new("V", "BTC", "BTC\n", "BTC", "", "").is_err());
         assert!(CanonicalSymbol::new("V", "A".repeat(65), "BTC", "BTC", "", "").is_err());
         assert!(CanonicalSymbol::new("V", "BTC", "BTC", " ", "", "").is_err());
+
+        // Default constructor derives the spaced pair description and spot market type.
+        assert_eq!(symbol.description(), "BTC / USDT");
+        assert_eq!(symbol.market_type(), MarketType::Spot);
+
+        // Explicit metadata validates description bounds and control characters.
+        let perp = CanonicalSymbol::new_with_metadata(
+            "DERIBIT",
+            "BTC-PERPETUAL",
+            "BTC-PERPETUAL",
+            "BTC-PERPETUAL",
+            "BTC",
+            "USD",
+            "BTC Perpetual",
+            MarketType::Perpetual,
+        )
+        .expect("perpetual");
+        assert_eq!(perp.description(), "BTC Perpetual");
+        assert_eq!(perp.market_type(), MarketType::Perpetual);
+        assert_eq!(MarketType::Perpetual.label(), "Perp");
+        assert_eq!(MarketType::from_id("future"), Some(MarketType::Future));
+        assert_eq!(MarketType::from_id("perp"), Some(MarketType::Perpetual));
+        assert_eq!(MarketType::from_id("spot"), Some(MarketType::Spot));
+        assert_eq!(MarketType::from_id("option"), None);
+        assert!(
+            CanonicalSymbol::new_with_metadata(
+                "V",
+                "BTC",
+                "BTC",
+                "BTC",
+                "BTC",
+                "USD",
+                "",
+                MarketType::Spot
+            )
+            .is_err()
+        );
+        assert!(
+            CanonicalSymbol::new_with_metadata(
+                "V",
+                "BTC",
+                "BTC",
+                "BTC",
+                "BTC",
+                "USD",
+                "BTC\tperpetual",
+                MarketType::Spot
+            )
+            .is_err()
+        );
+        assert!(
+            CanonicalSymbol::new_with_metadata(
+                "V",
+                "BTC",
+                "BTC",
+                "BTC",
+                "BTC",
+                "USD",
+                "X".repeat(97),
+                MarketType::Spot
+            )
+            .is_err()
+        );
+        assert!(CanonicalSymbol::new("V", "BTC", "BTC", "BTC\nUSD", "BTC", "USD").is_err());
+        // Labels without a single pair separator are kept verbatim.
+        assert_eq!(spaced_pair_description("BTC"), "BTC");
+        assert_eq!(spaced_pair_description("BTC/USD/USDC"), "BTC/USD/USDC");
     }
 
     #[test]

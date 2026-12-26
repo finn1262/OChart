@@ -63,6 +63,7 @@ use crate::ui_shell;
 mod actions;
 #[path = "../app_input.rs"]
 mod input;
+pub(crate) use input::has_popup_semantics;
 
 mod alerts;
 mod chart_build;
@@ -476,6 +477,41 @@ impl App {
         &self.data.search_text
     }
 
+    /// Whether the centred multi-source symbol search popup is open.
+    pub fn symbol_search_open(&self) -> bool {
+        self.data.symbol_search.open
+    }
+
+    /// Current query of the symbol search popup.
+    pub fn symbol_search_query(&self) -> &str {
+        &self.data.symbol_search.query
+    }
+
+    /// Current ranked rows of the symbol search popup (all sources combined).
+    pub fn symbol_search_rows(&self) -> &[crate::symbol_catalog::CatalogRow] {
+        &self.data.symbol_search.rows
+    }
+
+    /// Selected row index of the symbol search popup.
+    pub fn symbol_search_selected(&self) -> usize {
+        self.data.symbol_search.selected
+    }
+
+    /// Active source filter of the symbol search popup (canonical venue code).
+    pub fn symbol_search_source(&self) -> Option<&str> {
+        self.data.symbol_search.source.as_deref()
+    }
+
+    /// Active market-type filter of the symbol search popup.
+    pub fn symbol_search_market(&self) -> Option<ochart_adapters::MarketType> {
+        self.data.symbol_search.market
+    }
+
+    /// Footer summary text of the symbol search popup (counts and refresh state).
+    pub fn symbol_search_summary(&self) -> &str {
+        &self.data.symbol_search.summary
+    }
+
     /// Watchlist symbols in display order.
     pub fn watchlist(&self) -> &[String] {
         &self.data.watchlist
@@ -629,6 +665,7 @@ impl App {
             .saturating_add(now_ms.saturating_sub(started).max(0));
         self.live_feed.set_clock_ms(now_ms);
         self.pump_workers();
+        self.sync_symbol_search();
         self.maybe_autosave(now_ms);
     }
 
@@ -686,8 +723,12 @@ impl App {
             )
         };
         let actions = out.actions.clone();
+        // Snapshot before actions run: a toolkit-initiated close of the symbol search popup
+        // (X, scrim, or Esc with focus on a dropdown/list) clears the open state inside
+        // handle_actions, but the closing raw event must never reach the chart below.
+        let symbol_search_was_open = self.data.symbol_search.open;
         self.handle_actions(&actions, now_ms);
-        self.handle_chart_input(events, &out, dpi);
+        self.handle_chart_input(events, &out, dpi, symbol_search_was_open);
         self.attach_charts(&mut out, dpi);
         self.maybe_request_older_history();
         self.data.now_ms = now_ms;
@@ -781,6 +822,10 @@ impl App {
 
     fn ensure_text_buffers(&mut self) {
         self.ui.set_text(ids::top_search(), &self.data.search_text);
+        if self.data.symbol_search.open {
+            self.ui
+                .set_text(ids::symbol_search_input(), &self.data.symbol_search.query);
+        }
         if self.data.dialog == Some(Dialog::Import) {
             self.ui.set_text(ids::import_path(), &self.data.import.path);
             self.ui

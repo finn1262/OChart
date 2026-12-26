@@ -36,6 +36,7 @@ mod misc;
 mod replay;
 mod settings;
 mod studies;
+mod symbol_search;
 
 use about::about_dialog;
 use alerts::{alert_editor_dialog, alerts_dialog};
@@ -70,5 +71,10 @@ pub(crate) fn build(
         Some(Dialog::DrawingText) => drawing_text_dialog(ui, data),
         Some(Dialog::WorkspaceImportConfirm) => workspace_import_confirm_dialog(ui, data),
         None => {}
+    }
+    // The symbol search popup is a modal overlay owned by its own state (not the settings /
+    // alert dialog slot); it is only open while `data.dialog` is none.
+    if data.symbol_search.open && data.dialog.is_none() {
+        symbol_search::symbol_search_dialog(ui, data);
     }
 }

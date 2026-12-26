@@ -13,6 +13,7 @@ mod misc;
 mod replay;
 mod shell;
 mod studies;
+mod symbol_search;
 mod watchlist;
 
 pub use alerts::*;
@@ -24,6 +25,7 @@ pub use misc::*;
 pub use replay::*;
 pub use shell::*;
 pub use studies::*;
+pub use symbol_search::*;
 pub use watchlist::*;
 
 /// Returns the id with suffix name derived from base.

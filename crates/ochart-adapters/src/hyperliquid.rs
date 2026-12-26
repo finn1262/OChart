@@ -28,7 +28,7 @@ use crate::parse::{
 };
 use crate::subscription::LiveSubscription;
 use crate::symbol::{
-    CanonicalSymbol, default_symbols_from_table, find_default_symbol,
+    CanonicalSymbol, MarketType, default_symbols_from_table, find_default_symbol,
     has_valid_identifier_characters,
 };
 
@@ -165,26 +165,36 @@ impl HyperliquidAdapter {
     }
 }
 
+/// Marks a Hyperliquid universe symbol as a perpetual with a `<NAME> Perpetual` description.
+fn perpetual_metadata(symbol: CanonicalSymbol) -> CanonicalSymbol {
+    let description = format!("{} Perpetual", symbol.base());
+    symbol.with_metadata(description, MarketType::Perpetual)
+}
+
 impl VenueAdapter for HyperliquidAdapter {
     fn descriptor(&self) -> &VenueDescriptor {
         &self.descriptor
     }
 
     fn default_symbols(&self) -> Vec<CanonicalSymbol> {
+        // Every Hyperliquid universe entry is a perpetual contract.
         default_symbols_from_table(VENUE, DEFAULT_SYMBOLS)
+            .into_iter()
+            .map(perpetual_metadata)
+            .collect()
     }
 
     fn canonical_symbol(&self, input: &str) -> Option<CanonicalSymbol> {
         if let Some(found) = find_default_symbol(VENUE, DEFAULT_SYMBOLS, input) {
-            return Some(found);
+            return Some(perpetual_metadata(found));
         }
         let trimmed = input.trim();
         if !has_valid_identifier_characters(trimmed, &['@', '-']) || trimmed.len() > 20 {
             return None;
         }
-        Some(CanonicalSymbol::builtin(
+        Some(perpetual_metadata(CanonicalSymbol::builtin(
             VENUE, trimmed, trimmed, trimmed, trimmed, "USD",
-        ))
+        )))
     }
 
     fn symbols_request(&self) -> Option<HttpRequest> {

@@ -747,14 +747,17 @@ fn venue_switch_keeps_valid_catalog_symbol_and_falls_back_to_default() {
             && t.app.pane_bar_count(0) == 3
     });
 
-    // Bybit's catalog is not loaded yet when switching BINANCE -> BYBIT, so the pane picks
-    // the destination's first canonical default instead of assuming XAAAUSDT is listed.
+    // Startup prewarms every configured venue in the background. Wait for Bybit's prewarm
+    // to finish before switching so the shared ticker XAAAUSDT is deterministically kept.
+    t.wait_until(Duration::from_secs(8), |t| {
+        catalog_is(t, "BYBIT", CatalogSource::Live, 8)
+    });
     t.choose_dropdown(ids::top_venue(), 2);
     t.wait_until(Duration::from_secs(8), |t| {
         catalog_is(t, "BYBIT", CatalogSource::Live, 8)
     });
     assert_eq!(t.app.pane_venue(0), Some("BYBIT"));
-    assert_eq!(t.app.pane_symbol(0), Some("BTCUSDT"));
+    assert_eq!(t.app.pane_symbol(0), Some("XAAAUSDT"));
     let bybit_pages = server.requests_matching("/v5/market/instruments-info");
     assert_eq!(
         bybit_pages.len(),
@@ -980,19 +983,36 @@ fn corrupt_cache_is_quarantined_with_warning_and_defaults_used() {
         warnings.contains("Symbol catalog cache for BINANCE was corrupt"),
         "corrupt cache warning is visible: {warnings}"
     );
-    assert!(!cache_path.exists(), "corrupt cache was quarantined");
-    assert!(
-        root.workspace_dir()
-            .join("symbols-binance.cache.corrupt")
-            .exists()
+    // The corrupt file is quarantined (its bytes move to .corrupt); startup prewarm may
+    // already have fetched a fresh v2 catalog and rewritten symbols-binance.cache, so only
+    // the quarantined copy and the catalog content are deterministic here.
+    let quarantined = root.workspace_dir().join("symbols-binance.cache.corrupt");
+    assert_eq!(
+        std::fs::read_to_string(&quarantined).expect("quarantined corrupt cache"),
+        "not a cache file\n"
     );
     let catalog = t.app.symbol_catalog("BINANCE").expect("catalog");
-    assert_eq!(catalog.source(), CatalogSource::Default);
+    assert!(
+        matches!(
+            catalog.source(),
+            CatalogSource::Default | CatalogSource::Live
+        ),
+        "source {:?}",
+        catalog.source()
+    );
     assert_eq!(catalog.symbol_count(), 8);
-    // A fresh discovery after the corrupt cache replaces it cleanly.
+    if catalog.source() == CatalogSource::Live {
+        assert!(cache_path.exists(), "prewarmed fresh cache written");
+        let text = std::fs::read_to_string(&cache_path).expect("fresh cache");
+        assert!(text.starts_with("ochart-symbol-cache\tv2\tBINANCE\t"));
+    }
+    // Selecting the venue ensures a fresh discovery replaced the corrupt cache cleanly.
     t.choose_dropdown(ids::top_venue(), 1);
     t.wait_until(Duration::from_secs(8), |t| {
         catalog_is(t, "BINANCE", CatalogSource::Live, 8)
     });
     assert!(cache_path.exists());
+    let text = std::fs::read_to_string(&cache_path).expect("fresh cache");
+    let (cached, _) = parse_cache("BINANCE", &text).expect("fresh v2 cache parses");
+    assert_eq!(cached.len(), 8);
 }

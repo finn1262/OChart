@@ -83,9 +83,23 @@ impl App {
         None
     }
 
-    pub(crate) fn handle_chart_input(&mut self, events: &[InputEvent], out: &UiOutput, dpi: f32) {
-        let overlay_open =
-            out.active_modal.is_some() || out.palette_open || has_popup_semantics(out);
+    pub(crate) fn handle_chart_input(
+        &mut self,
+        events: &[InputEvent],
+        out: &UiOutput,
+        dpi: f32,
+        symbol_search_was_open: bool,
+    ) {
+        // Symbol search was open when this frame started (sampled before handle_actions, so
+        // both toolkit-initiated closes - X/scrim/Esc on a dropdown or list via ModalClosed -
+        // and closes from our own raw handler below keep the chart away from the closing
+        // events).
+        self.handle_symbol_search_input(events, out, dpi);
+        let overlay_open = out.active_modal.is_some()
+            || out.palette_open
+            || out.popup_open
+            || has_popup_semantics(out)
+            || symbol_search_was_open;
         // A chart context-menu item click, click-away close or Escape close was handled by the
         // toolkit popup layer this frame; the same pointer/key events must not reach the chart.
         let context_menu_consumed = out.actions.iter().any(|action| match action {
@@ -572,7 +586,7 @@ fn drawing_tool_busy(pane: &PaneRuntime) -> bool {
     pane.chart.drawing_tool != DrawingTool::Select
 }
 
-fn has_popup_semantics(out: &UiOutput) -> bool {
+pub(crate) fn has_popup_semantics(out: &UiOutput) -> bool {
     let mut found = false;
     if let Some(root) = out.semantics_root() {
         root.visit(&mut |node| {

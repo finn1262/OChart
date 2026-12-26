@@ -6,7 +6,7 @@ use std::fs;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{START_TIME_MS, TestApp, TestRoot};
+use common::{START_TIME_MS, TestApp, TestRoot, no_live_venues};
 use ochart::ids;
 use ochart::probe::BlockingProbe;
 use ochart::state::{
@@ -92,8 +92,10 @@ fn startup_loads_demo_chart_and_shell() {
 #[test]
 fn tick_pumps_background_results_without_rendering() {
     let root = TestRoot::new();
-    let app = ochart::app::App::open(AppOptions::headless(root.path()).with_demo_bars(80))
-        .expect("open app");
+    let app = ochart::app::App::open(no_live_venues(
+        AppOptions::headless(root.path()).with_demo_bars(80),
+    ))
+    .expect("open app");
     let mut t = TestApp::from_app(app, 1024, 640, 1.0);
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -182,9 +184,10 @@ fn layouts_pane_activation_and_grid() {
     assert_eq!(t.app.active_pane_index(), 2);
     assert_eq!(t.app.pane_symbol(2), Some("SOLUSD"));
 
-    // Click pane 3 header -> active pane 3 without drawing/pan side effects.
+    // Click pane 3 header (right of the clickable symbol button) -> active pane 3 without
+    // drawing/pan side effects.
     let pane3 = rects[3];
-    t.click_at(pane3.x + 40.0, pane3.y - 12.0);
+    t.click_at(pane3.x + pane3.w * 0.45, pane3.y - 12.0);
     assert_eq!(t.app.active_pane_index(), 3);
 
     // Layout menu selects 2 vertical.
