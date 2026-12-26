@@ -1896,7 +1896,22 @@ fn micro_priced_pane_shows_nonzero_header_status_and_axis_ticks() {
                 .pane_forming(0)
                 .is_some_and(|bar| (bar.close() - 0.00000391).abs() < 1e-12)
     });
-    t.frame();
+    // The 4-bar mock history sits at the left edge, so the app may kick off one
+    // automatic older-history page fetch; wait for that to finish (or stay idle) so the
+    // header shows the OHLC readout instead of the transient "Loading older..." caption.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let header = loop {
+        t.frame();
+        let text = node_text(&mut t, ids::pane_header(0));
+        if text.contains("O ") && !text.contains("Loading older") {
+            break text;
+        }
+        assert!(
+            std::time::Instant::now() <= deadline,
+            "pane header never settled to OHLC readout: {text}"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    };
     t.frame();
 
     let open = 0.00000386;
@@ -1907,7 +1922,6 @@ fn micro_priced_pane_shows_nonzero_header_status_and_axis_ticks() {
     assert_eq!(decimals, 8, "micro-priced pane should keep 8 decimals");
 
     // Pane header OHLC readout: non-zero, correctly rounded, no clamped 0.0000.
-    let header = node_text(&mut t, ids::pane_header(0));
     let expected_header = format!(
         "O {} H {} L {} C {}",
         format_price(open, decimals),
