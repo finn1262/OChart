@@ -4,7 +4,7 @@
 //! (WebSocket), the market-data-only hosts. No API key, account or signature is used.
 
 use ochart_core::{BarUpdate, SeriesKey, Time, Timeframe};
-use ochart_net::{CancelToken, HttpClient, HttpRequest, Url};
+use ochart_net::{CancelToken, HttpClient, HttpRequest, HttpResponse, Url};
 use ochart_sdk::AdapterError;
 use serde_json::Value;
 
@@ -12,14 +12,19 @@ use crate::adapter::{VenueAdapter, history_cap_for, plan_series};
 use crate::descriptor::{
     AssetClass, IntervalMode, RateLimitSpec, VenueDescriptor, VenueDescriptorBuilder,
 };
+use crate::discovery::{
+    MAX_SERVER_TIME_BODY_BYTES, MAX_SYMBOLS_BODY_BYTES, finalize_symbols, require_positive,
+    require_success, server_time_get, symbols_get,
+};
 use crate::history::{
     HistoryThrottle, endpoint_url, fetch_history as fetch_history_shared, history_get,
     page_base_count, validate_rest_base, validate_ws_base,
 };
 use crate::live::{LiveAggregator, dispatch_live};
 use crate::parse::{
-    BarStatus, RawBar, as_array, as_object, field, parse_json_text, parse_json_value,
-    raw_bar_from_fields, updates_from_base, value_bool, value_f64, value_i64, value_str,
+    BarStatus, RawBar, as_array, as_object, field, parse_json_limited, parse_json_text,
+    parse_json_value, raw_bar_from_fields, updates_from_base, value_bool, value_f64, value_i64,
+    value_str,
 };
 use crate::subscription::LiveSubscription;
 use crate::symbol::{
@@ -204,6 +209,88 @@ impl VenueAdapter for BinanceAdapter {
         Some(CanonicalSymbol::builtin(
             VENUE, &compact, &compact, &display, &base, &quote,
         ))
+    }
+
+    fn symbols_request(&self) -> Option<HttpRequest> {
+        let url = endpoint_url(
+            format!("{}/api/v3/exchangeInfo", self.rest_base),
+            ID,
+            "exchangeInfo",
+        )
+        .ok()?;
+        Some(symbols_get(url, MAX_SYMBOLS_BODY_BYTES))
+    }
+
+    fn parse_symbols(&self, body: &[u8]) -> Result<Vec<CanonicalSymbol>, AdapterError> {
+        let value = parse_json_limited(body, ID, "exchangeInfo", MAX_SYMBOLS_BODY_BYTES)?;
+        let object = as_object(&value, ID, "exchangeInfo")?;
+        let rows = as_array(
+            field(object, "symbols", ID, "exchangeInfo")?,
+            ID,
+            "exchangeInfo symbols",
+        )?;
+        let mut candidates = Vec::new();
+        for row in rows {
+            let entry = as_object(row, ID, "exchangeInfo symbol")?;
+            let status = value_str(
+                field(entry, "status", ID, "exchangeInfo symbol")?,
+                ID,
+                "status",
+            )?;
+            let spot_allowed = entry
+                .get("isSpotTradingAllowed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if status != "TRADING" || !spot_allowed {
+                continue;
+            }
+            let quote = value_str(
+                field(entry, "quoteAsset", ID, "exchangeInfo symbol")?,
+                ID,
+                "quoteAsset",
+            )?;
+            if !QUOTE_ASSETS.contains(&quote) {
+                continue;
+            }
+            let base = value_str(
+                field(entry, "baseAsset", ID, "exchangeInfo symbol")?,
+                ID,
+                "baseAsset",
+            )?;
+            let symbol = value_str(
+                field(entry, "symbol", ID, "exchangeInfo symbol")?,
+                ID,
+                "symbol",
+            )?;
+            let display = format!("{base}/{quote}");
+            if let Ok(candidate) = CanonicalSymbol::new(VENUE, symbol, symbol, display, base, quote)
+            {
+                candidates.push(candidate);
+            }
+        }
+        Ok(finalize_symbols(self, candidates))
+    }
+
+    fn server_time_request(&self) -> Option<HttpRequest> {
+        let url = endpoint_url(format!("{}/api/v3/time", self.rest_base), ID, "time").ok()?;
+        Some(server_time_get(url))
+    }
+
+    fn parse_server_time_response(&self, response: &HttpResponse) -> Result<i64, AdapterError> {
+        require_success(ID, response, "server time")?;
+        let value = parse_json_limited(
+            &response.body,
+            ID,
+            "server time",
+            MAX_SERVER_TIME_BODY_BYTES,
+        )?;
+        let object = as_object(&value, ID, "server time")?;
+        let server_time = value_i64(
+            field(object, "serverTime", ID, "server time")?,
+            ID,
+            "serverTime",
+        )?;
+        require_positive(ID, server_time, "server time")
     }
 
     fn max_history_bars(&self, timeframe: Timeframe) -> usize {

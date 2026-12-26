@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use ochart_core::{BarUpdate, ClosedBar, SeriesKey, Time, Timeframe};
-use ochart_net::{CancelToken, HttpClient, HttpRequest, Url};
+use ochart_net::{CancelToken, HttpClient, HttpRequest, HttpResponse, Url};
 use ochart_sdk::AdapterError;
 use serde_json::Value;
 
@@ -17,15 +17,19 @@ use crate::adapter::{VenueAdapter, plan_series};
 use crate::descriptor::{
     AssetClass, IntervalMode, RateLimitSpec, VenueDescriptor, VenueDescriptorBuilder,
 };
+use crate::discovery::{
+    MAX_SERVER_TIME_BODY_BYTES, MAX_SYMBOLS_PAGE_BYTES, finalize_symbols, require_positive,
+    require_success, server_time_get, symbols_get,
+};
 use crate::history::{
     HistoryThrottle, endpoint_url, fetch_history as fetch_history_shared, history_get,
     validate_rest_base, validate_ws_base,
 };
 use crate::live::{Rollover, RolloverOutcome};
 use crate::parse::{
-    BarStatus, RawBar, as_array, as_object, field, parse_json_text, parse_json_value,
-    parse_rfc3339_ms, raw_bar_from_fields, seconds_to_ms, updates_from_base, value_f64, value_i64,
-    value_str,
+    BarStatus, RawBar, as_array, as_object, field, parse_json_limited, parse_json_text,
+    parse_json_value, parse_rfc3339_ms, raw_bar_from_fields, seconds_to_ms, updates_from_base,
+    value_f64, value_i64, value_str,
 };
 use crate::subscription::LiveSubscription;
 use crate::symbol::{
@@ -48,7 +52,9 @@ const DEFAULT_SYMBOLS: &[(&str, &str, &str, &str, &str)] = &[
     ("SOLUSD", "SOLUSD", "SOL/USD", "SOL", "USD"),
     ("XRPUSD", "XRPUSD", "XRP/USD", "XRP", "USD"),
     ("ADAUSD", "ADAUSD", "ADA/USD", "ADA", "USD"),
-    ("DOGEUSD", "DOGEUSD", "DOGE/USD", "DOGE", "USD"),
+    // Kraken's legacy Dogecoin code is XDG (asset pairs list altname/wsname XDGUSD / XDG/USD;
+    // REST also accepts DOGEUSD as an alias but the discovered list uses the pair altname).
+    ("XDGUSD", "XDGUSD", "DOGE/USD", "XDG", "USD"),
     ("LINKUSD", "LINKUSD", "LINK/USD", "LINK", "USD"),
     ("AVAXUSD", "AVAXUSD", "AVAX/USD", "AVAX", "USD"),
 ];
@@ -181,8 +187,12 @@ impl KrakenAdapter {
                 canonical.symbol()
             )));
         }
+        // Kraken WebSocket v2 uses the current asset codes (BTC, DOGE) while REST asset
+        // pairs carry the legacy codes (XBT, XDG); verified live for BTC/* and DOGE/USD.
         let base = if canonical.base().eq_ignore_ascii_case("XBT") {
             "BTC"
+        } else if canonical.base().eq_ignore_ascii_case("XDG") {
+            "DOGE"
         } else {
             canonical.base()
         };
@@ -327,11 +337,117 @@ impl VenueAdapter for KrakenAdapter {
             return None;
         }
         let (base, quote) = split_quote_suffix(&compact, QUOTE_ASSETS)?;
-        let display_base = if base == "XBT" { "BTC" } else { base.as_str() };
+        let display_base = match base.as_str() {
+            "XBT" => "BTC",
+            "XDG" => "DOGE",
+            other => other,
+        };
         let display = format!("{display_base}/{quote}");
         Some(CanonicalSymbol::builtin(
             VENUE, &compact, &compact, &display, &base, &quote,
         ))
+    }
+
+    fn symbols_request(&self) -> Option<HttpRequest> {
+        let url = endpoint_url(
+            format!("{}/0/public/AssetPairs", self.rest_base),
+            ID,
+            "AssetPairs",
+        )
+        .ok()?;
+        Some(symbols_get(url, MAX_SYMBOLS_PAGE_BYTES))
+    }
+
+    fn parse_symbols(&self, body: &[u8]) -> Result<Vec<CanonicalSymbol>, AdapterError> {
+        let value = parse_json_limited(body, ID, "AssetPairs", MAX_SYMBOLS_PAGE_BYTES)?;
+        let object = as_object(&value, ID, "AssetPairs")?;
+        if let Some(errors) = object.get("error").and_then(Value::as_array)
+            && !errors.is_empty()
+        {
+            let joined = errors
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(err(format!("Kraken returned errors: {joined}")));
+        }
+        let result = as_object(
+            field(object, "result", ID, "AssetPairs")?,
+            ID,
+            "AssetPairs result",
+        )?;
+        let mut candidates = Vec::new();
+        for pair in result.values() {
+            let entry = as_object(pair, ID, "AssetPairs pair")?;
+            if entry.get("status").and_then(Value::as_str) != Some("online") {
+                continue;
+            }
+            let Some(altname) = entry.get("altname").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(wsname) = entry.get("wsname").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(candidate) = self.canonical_symbol(altname) else {
+                continue;
+            };
+            if candidate.symbol() != altname || candidate.venue_symbol() != altname {
+                continue;
+            }
+            let Ok(expected_ws) = Self::ws_symbol(&candidate) else {
+                continue;
+            };
+            // AssetPairs wsname uses the legacy asset code for XBT/XDG pairs; the adapter
+            // subscription maps those to the current codes (BTC, DOGE). Accept either form
+            // and reject pairs whose wsname base/quote disagrees with the canonical split
+            // (for example a USD-suffixed stablecoin quote such as PYUSD mis-split as USD).
+            let legacy_ws = format!("{}/{}", candidate.base(), candidate.quote());
+            let ws_matches = wsname.eq_ignore_ascii_case(&expected_ws)
+                || wsname.eq_ignore_ascii_case(&legacy_ws);
+            if !ws_matches {
+                continue;
+            }
+            candidates.push(candidate);
+        }
+        Ok(finalize_symbols(self, candidates))
+    }
+
+    fn server_time_request(&self) -> Option<HttpRequest> {
+        let url = endpoint_url(format!("{}/0/public/Time", self.rest_base), ID, "Time").ok()?;
+        Some(server_time_get(url))
+    }
+
+    fn parse_server_time_response(&self, response: &HttpResponse) -> Result<i64, AdapterError> {
+        require_success(ID, response, "server time")?;
+        let value = parse_json_limited(
+            &response.body,
+            ID,
+            "server time",
+            MAX_SERVER_TIME_BODY_BYTES,
+        )?;
+        let object = as_object(&value, ID, "server time")?;
+        if let Some(errors) = object.get("error").and_then(Value::as_array)
+            && !errors.is_empty()
+        {
+            let joined = errors
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(err(format!("Kraken returned errors: {joined}")));
+        }
+        let result = as_object(
+            field(object, "result", ID, "server time")?,
+            ID,
+            "server time result",
+        )?;
+        let seconds = value_i64(
+            field(result, "unixtime", ID, "server time")?,
+            ID,
+            "server time unixtime",
+        )?;
+        let millis = seconds_to_ms(seconds, ID, "server time")?;
+        require_positive(ID, millis, "server time")
     }
 
     fn max_history_bars(&self, _timeframe: Timeframe) -> usize {

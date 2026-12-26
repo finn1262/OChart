@@ -160,10 +160,12 @@ A clean open shows no recovery notice. Everything in the demo path works offline
 ### Top bar
 
 - **OChart** brand, **Symbol search** field, **Venue** dropdown (`DEMO` or one of the seven
-  wave-1 keyless venues), **Symbol** dropdown (filtered demo symbols for `DEMO`, or the venue's
-  canonical default symbols for a live venue) and **Timeframe** dropdown (`1m`, `5m`, `15m`,
-  `30m`, `1h`, `4h`, `1d`, `1w`) for the active pane. The Venue tooltip shows the current
-  venue's attribution, terms, rate-limit summary and docs URL.
+  wave-1 keyless venues), **Symbol** dropdown (filtered demo symbols for `DEMO`, or the active
+  live venue's discovered symbol catalog for a live venue; with an empty search it shows the
+  active pane symbol) and **Timeframe** dropdown (`1m`, `5m`,
+  `15m`, `30m`, `1h`, `4h`, `1d`, `1w`) for the active pane. The Venue tooltip shows the
+  current venue's attribution, terms, rate-limit summary and docs URL; the Symbol tooltip shows
+  the catalog source, symbol count and loading/error state.
 - **Indicator** menu: lists the nine built-in studies with their placement (Overlay / Own pane);
   choosing one adds it to the active pane immediately.
 - **Layout** menu: single, 2 vertical, 2 horizontal, 4 grid with checkmarks and shortcut hints.
@@ -236,21 +238,42 @@ controls) is projected to Windows UI Automation by the app window loop (see
 ## 4. Symbols, watchlists and timeframes
 
 - **Symbols:** the demo universe is the eight demo symbols above; each live venue offers its
-  canonical default symbols (for example Binance `BTCUSDT`, `ETHUSDT`, `SOLUSDT`, ...; OKX
-  `BTC-USDT`, ...). Picking a symbol opens it in the active pane and loads its history on a
-  background worker (demo generator or live venue history fetch). Switching venue, symbol,
-  timeframe, layout or watchlist membership is undoable (`Ctrl+Z`/`Ctrl+Y`; 200 edits
-  retained) and autosaved. Picking a demo symbol (search, symbol dropdown or watchlist row)
-  while a live venue is selected switches the pane back to `DEMO`.
+  full discovered tradable instrument list (5,481 symbols across the seven venues on 2026-12-26:
+  Binance 1,200, Bybit 467, OKX 1,260, Coinbase 899, Kraken 1,240, Hyperliquid 177, Deribit 238)
+  with the adapter's default symbols (for example Binance `BTCUSDT`, `ETHUSDT`, ...; OKX
+  `BTC-USDT`, ...) as the offline fallback while a list is fetched or when discovery fails.
+  Picking any listed symbol (for example `PEPEUSDT` on Binance or `PEPE-USD` on Coinbase) opens
+  it in the active pane and loads its history on a background worker (demo generator or live
+  venue history fetch). Switching venue, symbol, timeframe, layout or watchlist membership is
+  undoable (`Ctrl+Z`/`Ctrl+Y`; 200 edits retained) and autosaved. Picking a demo symbol
+  (search, symbol dropdown or watchlist row) while a live venue is selected switches the pane
+  back to `DEMO`. The watchlist stays demo-only.
+- **Symbol search, ranking and catalog status:** typing in **Symbol search** filters the active
+  venue's catalog by exact match first, then prefix, then substring (case-insensitive across
+  the symbol, display pair and base asset; `/`, `-` and `_` are ignored, so `btc/usdt`,
+  `btc-usdt` and `btcusdt` behave the same). `Enter` selects the first ranked match for a
+  non-empty query; an empty or whitespace-only query is a no-op that keeps the active symbol,
+  and typing a typo returns no matches and leaves the pane unchanged. With an empty search the
+  Symbol dropdown shows and selects the active pane symbol even when it falls outside the
+  first 30 catalog entries (or is not in the catalog). The Symbol dropdown shows at most 30
+  matches plus one status row at the bottom with the catalog source (`live`, `cached` or
+  `default`), the total symbol/match count (for example `showing 30 of 120 matches`) and the
+  loading or error state; selecting that row retries a failed discovery or forces a refresh.
+  Live venues fetch their instrument list on a background worker (`ochart-symbols-<venue>`),
+  cache it in `workspace\symbols-<venue>.cache` and reuse the cache for 24 hours
+  (stale-while-revalidate: stale symbols stay searchable while a refresh runs in the
+  background). If discovery fails, the cached/default symbols remain usable and the error text
+  appears in the status row and Symbol tooltip; the pane's live feed is unaffected.
 - **Timeframes:** `1m`, `5m`, `15m`, `30m`, `1h`, `4h`, `1d`, `1w` from the top-bar
   dropdown. Stored timestamps are UTC epoch milliseconds. The demo feed serves closed history
   only; live venue panes also render the venue's provisional forming bar until the closed bar
   finalizes it exactly once.
 - **Venues:** the **Venue** dropdown selects `DEMO` (default, no network) or any of the seven
   wave-1 keyless venues: **BINANCE**, **BYBIT**, **OKX**, **COINBASE**, **KRAKEN**,
-  **HYPERLIQUID**, **DERIBIT**. Switching venue picks that venue's first canonical symbol unless
-  the current symbol is already one of its defaults, fetches history on a background worker and
-  opens a live WebSocket stream. A timeframe a venue does not support is refused with a notice.
+  **HYPERLIQUID**, **DERIBIT**. Switching venue keeps the current symbol when it is in the
+  destination venue's discovered/cached catalog (or its canonical defaults); otherwise it picks
+  that venue's first canonical default, fetches history on a background worker and opens a live
+  WebSocket stream. A timeframe a venue does not support is refused with a notice.
   About lists each venue's terms class, terms snapshot date, attribution, rate-limit metadata
   and docs URL; the Venue dropdown tooltip shows the same for the active venue. See section 10,
   [docs/adapters.md](adapters.md) and [docs/data-sources.md](data-sources.md).
@@ -645,6 +668,14 @@ pane from `DEMO` to that venue:
   WebSocket thread (cooperative cancel token checked during connect/read/backoff) and ignores
   any late messages from the previous connection. Choosing `DEMO` cancels all live threads for
   the pane and restores deterministic synthetic data.
+- **Symbol catalog:** selecting a live venue starts a background instrument-list refresh
+  (`ochart-symbols-<venue>`) from the venue's public instrument endpoint (for example Binance
+  `/api/v3/exchangeInfo`, Coinbase products with cursor paging, Kraken asset pairs, Deribit
+  futures) when the venue's list is missing or its cache is older than 24 hours; a fresh
+  (<24 h) cache is reused without contacting the venue on selection. The list is cached in the
+  workspace for 24 hours; a failed refresh never blocks the pane and keeps the previous list
+  (or the default symbols) searchable. See sections 4 and 15 and
+  [docs/adapters.md](adapters.md) for each venue's scope and exclusions.
 - **Terms and attribution:** live data comes directly from the venue's public keyless endpoints
   with no API key and no OChart server. It is for your private local instance only; venue terms,
   attribution and rate limits apply (About shows the attribution, terms class, terms snapshot
@@ -805,6 +836,8 @@ equivalent is described in [docs/accessibility.md](accessibility.md).
 | `workspace\app-prefs.conf` | UI sidecar written atomically (temp file, `sync_all`, rename) by the persistence worker: `theme` (`dark`/`light`/`high_contrast`), reduced motion, alert sound, local webhook opt-in, swarm workers/budget, `study_swarm`, `export_scale_2x`, `export_include_drawings` and watchlist visibility |
 | `workspace\alert-state.json` | Authoritative alert state written atomically by the persistence worker beside the workspace: full rule definitions (including webhook URL and opaque secret id), per-rule baselines, `once_triggered` flags, persisted dedupe keys and the redacted History log (with delivery attempts). Never contains secret values. The workspace document `alerts` array holds a lossy mirror for schema compatibility |
 | `workspace\alert-state.json.corrupt` | Quarantined invalid alert state file; the app starts with no rules and shows a recovery warning |
+| `workspace\symbols-<venue>.cache` | Cached discovered instrument list per live venue (plain text header with fetch time + one symbol per line; written atomically by `ochart-symbols-<venue>` workers, 24 h TTL; not part of the workspace document or export) |
+| `workspace\symbols-<venue>.cache.corrupt` | Quarantined corrupt symbol cache; ignored with a visible recovery warning and the default symbols are used until the next successful refresh |
 | `secrets\<id>.bin` | DPAPI-encrypted (current Windows user) webhook signing secret blobs referenced by `webhook_secret_id`. Remove a blob by deleting the rule that uses it; they are never written to the workspace, logs or exports |
 | `workspace\workspace.corrupt.<n>.json` | Quarantined corrupt files, preserved and never deleted |
 | `workspace\*.tmp` | Temporary files left by a crash; removed with a warning on next start |
@@ -823,8 +856,9 @@ equivalent is described in [docs/accessibility.md](accessibility.md).
   through a channel; the UI thread only enqueues requests and drains acknowledgements. Edits and
   alert state changes are autosaved after a 250 ms debounce and snapshotted every 30 seconds
   while editing, on `Ctrl+S`, and on exit. Alert webhook deliveries run on the separate
-  `ochart-alert-webhook` worker; live history fetches on `ochart-live-hist-<pane>` and live
-  WebSocket streams on `ochart-live-ws-<pane>`. The undo stack retains 200 edits.
+  `ochart-alert-webhook` worker; live history fetches on `ochart-live-hist-<pane>`, live
+  WebSocket streams on `ochart-live-ws-<pane>` and symbol-catalog refreshes on
+  `ochart-symbols-<venue>`. The undo stack retains 200 edits.
 - **Theme mapping:** Dark is stored as `dark` and Light as `light` in both the workspace
   document and the sidecar. High contrast is stored as `theme=high_contrast` in the sidecar and
   as `system` in the workspace document's `preferences.theme` (the remaining schema value,
@@ -893,6 +927,8 @@ equivalent is described in [docs/accessibility.md](accessibility.md).
 | Webhook delivery says `blocked` | The URL failed SSRF validation (for example loopback without the opt-in, a redirect, a non-http scheme) or no secret is stored for the rule. Enable Settings > **Allow local/private webhook endpoints** for local receivers, or edit the rule and re-enter the secret. `HTTP 5xx` and transport errors are retried up to 3 attempts and shown in History. |
 | No alert beep | The beep needs both the rule's **Play sound on trigger** switch and Settings > **Alert sound**. Native notifications, toasts and the notification center do not depend on either switch. |
 | A live pane shows `OFFLINE` / `ERROR` | The history fetch failed, five reconnect attempts were exhausted or the venue adapter is unavailable. For an `OFFLINE` pane after reconnect exhaustion, press the **Retry** button in the pane header (or re-select the same venue/symbol/timeframe) to refetch history and reconnect; for history/adapter errors read the detail under **Couldn't load <symbol>** and press the pane **Retry**, pick another venue/symbol, or switch back to `DEMO` (which works offline). |
+| The Symbol dropdown only shows a few default symbols, or its status row says the refresh failed | Symbol discovery for the active venue failed (network error, venue HTTP error or a missing adapter) or is still loading. The cached/default symbols stay searchable and the pane's live feed is unaffected. Open the Symbol dropdown and select the status row (or re-select the venue / wait for the next refresh after 24 hours) to retry; check the error text in the status row or Symbol tooltip. |
+| A symbol is missing from the dropdown | The adapter lists only each venue's documented tradable scope (for example non-trading/expired instruments, out-of-allowlist quotes, Hyperliquid spot pairs and Deribit options are excluded); see [docs/adapters.md](adapters.md) section 3 for per-venue exclusions and live counts. |
 | A live pane shows `STALE` or `DELAYED` | `STALE`: no valid live data arrived for 30 s (it clears on the next message). `DELAYED`: the latest bar is more than 5 s behind the expected bucket end. Check your connection and the venue's status; cached bars stay visible and are not shown as live. |
 | Replay shows `BUFFERING` | Playback reached the currently available bars while more remain in the series. Resume once more data is available; nothing is skipped. |
 | Replay jump/start says the date is invalid | Use `YYYY-MM-DD` (UTC midnight), Unix epoch milliseconds (10+ digits) or a 1-based bar number. Out-of-range values clamp to the first/last bar; impossible calendar dates such as `2026-02-31` are rejected. |
@@ -927,6 +963,17 @@ equivalent is described in [docs/accessibility.md](accessibility.md).
   local mock HTTP/WebSocket servers in the automated suite (not yet re-run against every real
   venue endpoint with the new keepalive/refetch path); rate-limit budgets follow each adapter's
   descriptor. Real-endpoint smoke runs are opt-in and outside the gate.
+- **Symbol catalog:** discovery lists only each venue's documented tradable scope (Binance 1,200,
+  Bybit 467, OKX 1,260, Coinbase 899, Kraken 1,240, Hyperliquid 177 active perps, Deribit 238
+  futures/perpetuals on 2026-12-26; totals change as venues list/delist instruments);
+  Hyperliquid spot pairs and Deribit options are excluded, Kraken WS v2 `ohlc` rejects some
+  REST-listed pairs at subscribe (REST history still works), and the symbol dropdown caps
+  results at 30 plus the status row while keeping the active pane symbol shown and selected
+  for an empty search. The catalog cache is local to the workspace directory and not
+  exported; hidden cache temp files left by an interrupted write are cleaned on startup and
+  before the next write; the watchlist remains demo-only. The venue server-clock helper
+  (`fetch_server_time`) is provided for the chart countdown and falls back to the HTTP `Date`
+  header (whole-second resolution) on Hyperliquid only for its expected HTTP 422 response.
 - **Studies/drawings follow-ups:** per-drawing colour/width/fill/text style editor UI,
   own-pane title formatting (currently the engine renders the study instance id as the sub-plot
   title), storing the full storage drawing style DTO fields, study visibility toggles in the

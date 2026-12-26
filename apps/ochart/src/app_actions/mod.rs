@@ -578,6 +578,11 @@ impl App {
     fn handle_text_changed(&mut self, widget: Id, text: &str) {
         if widget == ids::top_search() {
             self.data.search_text = text.to_owned();
+            let venue = self.data.panes[self.data.active_index()]
+                .config
+                .venue
+                .clone();
+            self.ensure_symbol_catalog(&venue, false, false);
         } else if widget == ids::import_path() {
             self.data.import.path = text.to_owned();
             self.reset_import_preview();
@@ -650,7 +655,18 @@ impl App {
 
     fn handle_text_submitted(&mut self, widget: Id, _text: &str, now_ms: i64) {
         if widget == ids::top_search() {
-            if let Some(symbol) = ui_shell::filtered_symbols_for(&self.data, &self.data.search_text)
+            // An empty/whitespace search has nothing to select: keep the active symbol
+            // instead of jumping to the first ranked catalog entry.
+            if self.data.search_text.trim().is_empty() {
+                return;
+            }
+            let venue = self.data.panes[self.data.active_index()]
+                .config
+                .venue
+                .clone();
+            self.ensure_symbol_catalog(&venue, false, false);
+            if let Some(symbol) = ui_shell::top_symbol_options(&self.data, &self.data.search_text)
+                .symbols
                 .first()
                 .cloned()
             {
@@ -678,10 +694,14 @@ impl App {
             }
         } else if widget == ids::top_symbol() {
             let pane_index = self.data.active_index();
-            let matches = ui_shell::filtered_symbols_for(&self.data, &self.data.search_text);
-            if let Some(symbol) = matches.get(index).cloned() {
+            let view = ui_shell::top_symbol_options(&self.data, &self.data.search_text);
+            if let Some(symbol) = view.symbols.get(index).cloned() {
                 self.set_pane_symbol_impl(pane_index, &symbol, "Change symbol");
                 self.clear_search();
+            } else if view.status_row == Some(index) {
+                // The status row retries a failed catalog or forces a refresh.
+                let venue = self.data.panes[pane_index].config.venue.clone();
+                let _ = self.refresh_symbol_catalog(&venue);
             }
         } else if widget == ids::alert_editor_series() {
             if let Some(editor) = self.data.alert_ui.editor.as_mut()

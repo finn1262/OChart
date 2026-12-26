@@ -6,11 +6,11 @@
 //! OChart builds live bars directly from public trades; see the descriptor payload notes and
 //! docs/adapters.md for the derived-bar limitations.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 
 use ochart_core::{BarUpdate, ClosedBar, FormingBar, SeriesKey, Time, Timeframe};
-use ochart_net::{CancelToken, HttpClient, HttpRequest, Url};
+use ochart_net::{CancelToken, HttpClient, HttpRequest, HttpResponse, Url};
 use ochart_sdk::AdapterError;
 use serde_json::{Map, Value};
 
@@ -18,14 +18,19 @@ use crate::adapter::{VenueAdapter, history_cap_for, plan_series};
 use crate::descriptor::{
     AssetClass, IntervalMode, RateLimitSpec, VenueDescriptor, VenueDescriptorBuilder,
 };
+use crate::discovery::{
+    MAX_SERVER_TIME_BODY_BYTES, MAX_SYMBOL_PAGES, MAX_SYMBOLS, MAX_SYMBOLS_PAGE_BYTES,
+    encode_query_value, finalize_symbols, optional_i64, require_positive, require_success,
+    send_symbols_request, server_time_get, symbols_get,
+};
 use crate::history::{
     HistoryThrottle, endpoint_url, fetch_history as fetch_history_shared, history_get,
     page_base_count, validate_rest_base, validate_ws_base,
 };
 use crate::parse::{
-    BarStatus, RawBar, as_array, as_object, field, parse_json_text, parse_json_value,
-    parse_rfc3339_ms, raw_bar_from_fields, seconds_to_ms, updates_from_base, value_f64, value_i64,
-    value_str,
+    BarStatus, RawBar, as_array, as_object, field, parse_json_limited, parse_json_text,
+    parse_json_value, parse_rfc3339_ms, raw_bar_from_fields, seconds_to_ms, updates_from_base,
+    value_bool, value_f64, value_i64, value_str,
 };
 use crate::subscription::LiveSubscription;
 use crate::symbol::{
@@ -376,6 +381,63 @@ impl CoinbaseAdapter {
             trade_id,
         }))
     }
+
+    fn parse_symbols_page(
+        &self,
+        body: &[u8],
+    ) -> Result<(Vec<CanonicalSymbol>, Option<String>), AdapterError> {
+        let value = parse_json_limited(body, ID, "products", MAX_SYMBOLS_PAGE_BYTES)?;
+        let object = as_object(&value, ID, "products")?;
+        if let Some(detail) = object.get("error").and_then(Value::as_str)
+            && !detail.is_empty()
+        {
+            return Err(err(format!("Coinbase returned an error: {detail}")));
+        }
+        let products = as_array(field(object, "products", ID, "products")?, ID, "products")?;
+        let mut candidates = Vec::new();
+        for row in products {
+            let entry = as_object(row, ID, "product")?;
+            let status = value_str(field(entry, "status", ID, "product")?, ID, "product status")?;
+            let trading_disabled = entry
+                .get("trading_disabled")
+                .map(|value| value_bool(value, ID, "product trading_disabled"))
+                .transpose()?
+                .unwrap_or(false);
+            if status != "online" || trading_disabled {
+                continue;
+            }
+            let base = value_str(
+                field(entry, "base_currency_id", ID, "product")?,
+                ID,
+                "product base_currency_id",
+            )?;
+            let quote = value_str(
+                field(entry, "quote_currency_id", ID, "product")?,
+                ID,
+                "product quote_currency_id",
+            )?;
+            let product_id = value_str(
+                field(entry, "product_id", ID, "product")?,
+                ID,
+                "product product_id",
+            )?;
+            let display = format!("{base}/{quote}");
+            if let Ok(candidate) =
+                CanonicalSymbol::new(VENUE, product_id, product_id, display, base, quote)
+            {
+                candidates.push(candidate);
+            }
+        }
+        let next = object
+            .get("pagination")
+            .and_then(Value::as_object)
+            .and_then(|pagination| pagination.get("next_cursor"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|cursor| !cursor.is_empty())
+            .map(str::to_owned);
+        Ok((candidates, next))
+    }
 }
 
 struct ParsedTrade {
@@ -422,6 +484,103 @@ impl VenueAdapter for CoinbaseAdapter {
         let display = format!("{base}/{quote}");
         Some(CanonicalSymbol::builtin(
             VENUE, &symbol, &symbol, &display, base, quote,
+        ))
+    }
+
+    fn symbols_request(&self) -> Option<HttpRequest> {
+        let url = endpoint_url(
+            format!(
+                "{}/api/v3/brokerage/market/products?limit=250",
+                self.rest_base
+            ),
+            ID,
+            "products",
+        )
+        .ok()?;
+        Some(symbols_get(url, MAX_SYMBOLS_PAGE_BYTES))
+    }
+
+    fn parse_symbols(&self, body: &[u8]) -> Result<Vec<CanonicalSymbol>, AdapterError> {
+        let (symbols, _) = self.parse_symbols_page(body)?;
+        Ok(finalize_symbols(self, symbols))
+    }
+
+    fn fetch_symbols(
+        &self,
+        client: &HttpClient,
+        cancel: &CancelToken,
+    ) -> Result<Vec<CanonicalSymbol>, AdapterError> {
+        let mut collected = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for _page in 0..MAX_SYMBOL_PAGES {
+            if cancel.is_cancelled() {
+                return Err(err("symbol discovery was cancelled"));
+            }
+            let mut url = format!(
+                "{}/api/v3/brokerage/market/products?limit=250",
+                self.rest_base
+            );
+            if let Some(current) = &cursor {
+                url.push_str("&cursor=");
+                url.push_str(&encode_query_value(current));
+            }
+            let url: Url = endpoint_url(url, ID, "products")?;
+            let request = symbols_get(url, MAX_SYMBOLS_PAGE_BYTES);
+            let response = send_symbols_request(self, client, &request, cancel, "products")?;
+            let (symbols, next) = self.parse_symbols_page(&response.body)?;
+            if collected.len().saturating_add(symbols.len()) > MAX_SYMBOLS * 2 {
+                return Err(err(format!(
+                    "products returned more than {} entries",
+                    MAX_SYMBOLS * 2
+                )));
+            }
+            collected.extend(symbols);
+            match next {
+                Some(next_cursor) => {
+                    if !seen.insert(next_cursor.clone()) {
+                        return Err(err("products pagination cursor repeated"));
+                    }
+                    cursor = Some(next_cursor);
+                }
+                None => return Ok(finalize_symbols(self, collected)),
+            }
+        }
+        Err(err(format!(
+            "products pagination exceeded {MAX_SYMBOL_PAGES} pages"
+        )))
+    }
+
+    fn server_time_request(&self) -> Option<HttpRequest> {
+        let url = endpoint_url(
+            format!("{}/api/v3/brokerage/time", self.rest_base),
+            ID,
+            "time",
+        )
+        .ok()?;
+        Some(server_time_get(url))
+    }
+
+    fn parse_server_time_response(&self, response: &HttpResponse) -> Result<i64, AdapterError> {
+        require_success(ID, response, "server time")?;
+        let value = parse_json_limited(
+            &response.body,
+            ID,
+            "server time",
+            MAX_SERVER_TIME_BODY_BYTES,
+        )?;
+        let object = as_object(&value, ID, "server time")?;
+        if let Some(millis) = optional_i64(object, "epochMillis", ID, "server time")? {
+            return require_positive(ID, millis, "server time");
+        }
+        if let Some(seconds) = optional_i64(object, "epochSeconds", ID, "server time")? {
+            let millis = seconds
+                .checked_mul(1_000)
+                .ok_or_else(|| err("server time overflows milliseconds"))?;
+            return require_positive(ID, millis, "server time");
+        }
+        Err(err(
+            "server time: missing epochMillis and epochSeconds fields",
         ))
     }
 

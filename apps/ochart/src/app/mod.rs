@@ -136,6 +136,7 @@ pub struct App {
     pub(crate) alerts: AlertManager,
     pub(crate) replay: ReplayController,
     pub(crate) live_feed: LiveFeedManager,
+    pub(crate) symbol_catalog: crate::symbol_catalog::SymbolCatalogManager,
     pub(crate) notifier: Box<dyn AlertNotifier>,
     pub(crate) adapter_provider: Arc<dyn AdapterProvider>,
     pub(crate) live_options: LiveFeedOptions,
@@ -195,6 +196,11 @@ impl App {
             Arc::clone(&hook),
             options.live_feed,
         );
+        let symbol_catalog_mgr = crate::symbol_catalog::SymbolCatalogManager::new(
+            Arc::clone(&adapter_provider),
+            Arc::clone(&hook),
+            options.dirs.workspace_dir.clone(),
+        );
         let export_mgr = crate::export::ExportManager::spawn(hook).map_err(AppError::new)?;
         let mut data = AppData::new(
             options.dirs.clone(),
@@ -207,6 +213,20 @@ impl App {
         if let Some(warning) = alert_warning {
             warnings.push(warning);
         }
+        data.symbol_catalog = crate::symbol_catalog::SymbolCatalogStore::from_provider(
+            adapter_provider.as_ref(),
+            &data.venue_catalog,
+        );
+        let cached = crate::symbol_catalog::load_cached_catalogs(
+            &data.dirs.workspace_dir,
+            adapter_provider.as_ref(),
+            &data.venue_catalog,
+        );
+        for entry in cached.entries {
+            data.symbol_catalog
+                .apply_cache(&entry.venue, entry.symbols, entry.fetched_at_ms);
+        }
+        warnings.extend(cached.warnings);
         data.base_document = base_document;
         data.load_warnings = warnings.clone();
         // UI-only sidecar preferences (theme disambiguates high contrast; the workspace
@@ -241,6 +261,7 @@ impl App {
             alerts,
             replay: ReplayController::new(),
             live_feed,
+            symbol_catalog: symbol_catalog_mgr,
             notifier,
             adapter_provider,
             live_options: options.live_feed,
@@ -766,6 +787,7 @@ impl App {
             );
         }
         self.live_feed.shutdown_and_join();
+        self.symbol_catalog.shutdown_and_join();
         self.alerts.shutdown_and_join();
         self.persist.shutdown_and_join();
         self.study_mgr.shutdown_and_join();
@@ -1122,6 +1144,43 @@ impl App {
     /// Venue metadata catalog shown by the picker and About dialog.
     pub fn venue_catalog(&self) -> &[VenueInfo] {
         &self.data.venue_catalog
+    }
+
+    /// Symbol catalog snapshot for a venue code (None for DEMO, datasets or unknown venues).
+    pub fn symbol_catalog(&self, venue: &str) -> Option<&crate::symbol_catalog::VenueCatalog> {
+        self.data.symbol_catalog.get(venue)
+    }
+
+    /// Ranked, capped canonical symbol names for a venue and search query.
+    pub fn symbol_matches(&self, venue: &str, query: &str) -> Vec<String> {
+        if venue.eq_ignore_ascii_case(DEMO_VENUE)
+            || venue.eq_ignore_ascii_case(crate::state::DATASET_VENUE)
+        {
+            return ui_shell::filtered_symbols(query)
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+        }
+        self.data
+            .symbol_catalog
+            .matches(venue, query, crate::symbol_catalog::SYMBOL_RESULT_LIMIT)
+            .symbols
+            .into_iter()
+            .map(|symbol| symbol.symbol().to_owned())
+            .collect()
+    }
+
+    /// Requests a symbol-catalog refresh (or retry after a failure) for a live venue.
+    ///
+    /// Returns true when a refresh worker is in flight for the venue afterwards. Unknown,
+    /// DEMO and dataset venues return false.
+    pub fn refresh_symbol_catalog(&mut self, venue: &str) -> bool {
+        let key = venue.trim().to_ascii_uppercase();
+        if !self.data.symbol_catalog.contains_venue(&key) {
+            return false;
+        }
+        self.ensure_symbol_catalog(&key, true, true);
+        self.symbol_catalog.is_in_flight(&key)
     }
 
     // ----- UI Automation wiring -------------------------------------------------------------

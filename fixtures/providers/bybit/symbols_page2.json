@@ -1,0 +1,35 @@
+{
+  "retCode": 0,
+  "retMsg": "OK",
+  "result": {
+    "category": "spot",
+    "list": [
+      {
+        "symbol": "XHHHUSDT",
+        "baseCoin": "XHHH",
+        "quoteCoin": "USDT",
+        "status": "Trading"
+      },
+      {
+        "symbol": "XIIIBTC",
+        "baseCoin": "XIII",
+        "quoteCoin": "BTC",
+        "status": "Trading"
+      },
+      {
+        "symbol": "XAAAUSDT",
+        "baseCoin": "XAAA",
+        "quoteCoin": "USDT",
+        "status": "Trading"
+      },
+      {
+        "symbol": "ETHUSDT",
+        "baseCoin": "ETH",
+        "quoteCoin": "USDT",
+        "status": "Trading"
+      }
+    ]
+  },
+  "retExtInfo": {},
+  "time": 1767225600000
+}

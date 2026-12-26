@@ -6,7 +6,7 @@
 //! OChart D1 and W1 are derived from native 60-minute candles; H4 is derived from H1 too.
 
 use ochart_core::{BarUpdate, SeriesKey, Time, Timeframe};
-use ochart_net::{CancelToken, HttpClient, HttpRequest, Url};
+use ochart_net::{CancelToken, HttpClient, HttpRequest, HttpResponse, Url};
 use ochart_sdk::AdapterError;
 use serde_json::{Value, json};
 
@@ -14,14 +14,18 @@ use crate::adapter::{VenueAdapter, history_cap_for, plan_series};
 use crate::descriptor::{
     AssetClass, IntervalMode, RateLimitSpec, VenueDescriptor, VenueDescriptorBuilder,
 };
+use crate::discovery::{
+    MAX_SERVER_TIME_BODY_BYTES, MAX_SYMBOLS_PAGE_BYTES, finalize_symbols, require_positive,
+    require_success, server_time_get, symbols_get,
+};
 use crate::history::{
     HistoryThrottle, endpoint_url, fetch_history as fetch_history_shared, history_get,
     page_base_count, validate_rest_base, validate_ws_base,
 };
 use crate::live::{LiveAggregator, RolloverStore, feed_rollover_outcome};
 use crate::parse::{
-    BarStatus, RawBar, as_array, as_object, field, now_ms, parse_json_text, parse_json_value,
-    raw_bar_from_fields, updates_from_base, value_f64, value_i64, value_str,
+    BarStatus, RawBar, as_array, as_object, field, now_ms, parse_json_limited, parse_json_text,
+    parse_json_value, raw_bar_from_fields, updates_from_base, value_f64, value_i64, value_str,
 };
 use crate::subscription::LiveSubscription;
 use crate::symbol::{
@@ -38,6 +42,11 @@ const BASE_BAR_BUDGET: usize = 20_000;
 const KEEPALIVE_MS: u64 = 30_000;
 const KEEPALIVE_TEXT: &str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"public/ping\"}";
 
+// Offline fallback list. Deribit lists only BTC-PERPETUAL and ETH-PERPETUAL as inverse
+// perpetuals; the other majors trade as USDC-margined linear perpetuals (SOL/XRP/DOGE/ADA
+// *_USDC-PERPETUAL). The previous SOL-PERPETUAL, XRP-PERPETUAL, DOGE-PERPETUAL and
+// ADA-PERPETUAL entries do not exist at Deribit; the live instrument list is fetched by
+// fetch_symbols() and this table only covers the offline/cache-miss fallback.
 const DEFAULT_SYMBOLS: &[(&str, &str, &str, &str, &str)] = &[
     (
         "BTC-PERPETUAL",
@@ -54,30 +63,30 @@ const DEFAULT_SYMBOLS: &[(&str, &str, &str, &str, &str)] = &[
         "USD",
     ),
     (
-        "SOL-PERPETUAL",
-        "SOL-PERPETUAL",
-        "SOL-PERPETUAL",
+        "SOL_USDC-PERPETUAL",
+        "SOL_USDC-PERPETUAL",
+        "SOL_USDC-PERPETUAL",
         "SOL",
         "USD",
     ),
     (
-        "XRP-PERPETUAL",
-        "XRP-PERPETUAL",
-        "XRP-PERPETUAL",
+        "XRP_USDC-PERPETUAL",
+        "XRP_USDC-PERPETUAL",
+        "XRP_USDC-PERPETUAL",
         "XRP",
         "USD",
     ),
     (
-        "DOGE-PERPETUAL",
-        "DOGE-PERPETUAL",
-        "DOGE-PERPETUAL",
+        "DOGE_USDC-PERPETUAL",
+        "DOGE_USDC-PERPETUAL",
+        "DOGE_USDC-PERPETUAL",
         "DOGE",
         "USD",
     ),
     (
-        "ADA-PERPETUAL",
-        "ADA-PERPETUAL",
-        "ADA-PERPETUAL",
+        "ADA_USDC-PERPETUAL",
+        "ADA_USDC-PERPETUAL",
+        "ADA_USDC-PERPETUAL",
         "ADA",
         "USD",
     ),
@@ -283,6 +292,84 @@ impl VenueAdapter for DeribitAdapter {
         Some(CanonicalSymbol::builtin(
             VENUE, &symbol, &symbol, &symbol, base, "",
         ))
+    }
+
+    fn symbols_request(&self) -> Option<HttpRequest> {
+        let url = endpoint_url(
+            format!(
+                "{}/api/v2/public/get_instruments?currency=any&kind=future&expired=false",
+                self.rest_base
+            ),
+            ID,
+            "instruments",
+        )
+        .ok()?;
+        Some(symbols_get(url, MAX_SYMBOLS_PAGE_BYTES))
+    }
+
+    fn parse_symbols(&self, body: &[u8]) -> Result<Vec<CanonicalSymbol>, AdapterError> {
+        let value = parse_json_limited(body, ID, "instruments", MAX_SYMBOLS_PAGE_BYTES)?;
+        let object = as_object(&value, ID, "instruments")?;
+        Self::check_rpc_error(object)?;
+        let rows = as_array(
+            field(object, "result", ID, "instruments")?,
+            ID,
+            "instruments result",
+        )?;
+        let mut candidates = Vec::new();
+        for row in rows {
+            let entry = as_object(row, ID, "instrument")?;
+            let name = value_str(
+                field(entry, "instrument_name", ID, "instrument")?,
+                ID,
+                "instrument_name",
+            )?;
+            let kind = value_str(field(entry, "kind", ID, "instrument")?, ID, "kind")?;
+            if kind != "future" {
+                continue;
+            }
+            let state = value_str(field(entry, "state", ID, "instrument")?, ID, "state")?;
+            if state != "open" {
+                continue;
+            }
+            let active = entry
+                .get("is_active")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            if !active {
+                continue;
+            }
+            if let Some(canonical) = self.canonical_symbol(name)
+                && canonical.symbol() == name
+            {
+                candidates.push(canonical);
+            }
+        }
+        Ok(finalize_symbols(self, candidates))
+    }
+
+    fn server_time_request(&self) -> Option<HttpRequest> {
+        let url = endpoint_url(
+            format!("{}/api/v2/public/get_time", self.rest_base),
+            ID,
+            "time",
+        )
+        .ok()?;
+        Some(server_time_get(url))
+    }
+
+    fn parse_server_time_response(&self, response: &HttpResponse) -> Result<i64, AdapterError> {
+        require_success(ID, response, "server time")?;
+        let value = parse_json_limited(
+            &response.body,
+            ID,
+            "server time",
+            MAX_SERVER_TIME_BODY_BYTES,
+        )?;
+        let object = as_object(&value, ID, "server time")?;
+        Self::check_rpc_error(object)?;
+        let millis = value_i64(field(object, "result", ID, "server time")?, ID, "result")?;
+        require_positive(ID, millis, "server time")
     }
 
     fn max_history_bars(&self, timeframe: Timeframe) -> usize {

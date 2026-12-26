@@ -1,0 +1,998 @@
+//! App-level symbol catalog acceptance tests: background discovery against local mock HTTP/WS
+//! servers, ranked search, selecting and loading non-default symbols, cache persistence and
+//! reload, stale-while-revalidate refresh, failure fallback with visible status/retry, cursor
+//! pagination, result cap and venue switching. All payloads are synthetic fixtures.
+
+mod common;
+
+use std::collections::VecDeque;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use common::mocks::{
+    MockWsServer, RecordingNotifier, WsStep, binance_kline_history, find_subslice,
+};
+use common::{START_TIME_MS, TestApp, TestRoot};
+use ochart::app::App;
+use ochart::ids;
+use ochart::live_feed::{AdapterProvider, LiveFeedOptions};
+use ochart::probe::BlockingProbe;
+use ochart::state::AppOptions;
+use ochart::symbol_catalog::{
+    CatalogSource, CatalogStatus, SYMBOL_CATALOG_TTL_MS, SYMBOL_RESULT_LIMIT, cache_file_path,
+    parse_cache,
+};
+use ochart_adapters::{BinanceAdapter, BybitAdapter, CoinbaseAdapter, VenueAdapter};
+use ochart_platform::Key;
+
+const MINUTE: i64 = 60_000;
+
+const BINANCE_SYMBOLS: &str = include_str!("../../../fixtures/providers/binance/symbols.json");
+const BYBIT_SYMBOLS_PAGE1: &str = include_str!("../../../fixtures/providers/bybit/symbols.json");
+const BYBIT_SYMBOLS_PAGE2: &str =
+    include_str!("../../../fixtures/providers/bybit/symbols_page2.json");
+const COINBASE_SYMBOLS_PAGE1: &str =
+    include_str!("../../../fixtures/providers/coinbase/symbols.json");
+const COINBASE_SYMBOLS_PAGE2: &str =
+    include_str!("../../../fixtures/providers/coinbase/symbols_page2.json");
+const BYBIT_HISTORY: &str = include_str!("../../../fixtures/providers/bybit/history.json");
+const COINBASE_HISTORY: &str = include_str!("../../../fixtures/providers/coinbase/history.json");
+
+fn floor_minute(ms: i64) -> i64 {
+    ms - ms.rem_euclid(MINUTE)
+}
+
+type HistoryRow = (i64, f64, f64, f64, f64, f64);
+
+fn history_rows(base: i64, count: usize) -> Vec<HistoryRow> {
+    (0..count)
+        .map(|index| {
+            let close = 100.0 + index as f64;
+            (
+                base + index as i64 * MINUTE,
+                close,
+                close + 1.0,
+                close - 1.0,
+                close,
+                10.0,
+            )
+        })
+        .collect()
+}
+
+#[derive(Clone)]
+struct Scripted {
+    status: u16,
+    body: String,
+    delay_ms: u64,
+}
+
+impl Scripted {
+    fn ok(body: &str) -> Self {
+        Self {
+            status: 200,
+            body: body.to_owned(),
+            delay_ms: 0,
+        }
+    }
+
+    fn status(status: u16, body: &str) -> Self {
+        Self {
+            status,
+            body: body.to_owned(),
+            delay_ms: 0,
+        }
+    }
+
+    fn delayed(body: &str, delay_ms: u64) -> Self {
+        Self {
+            status: 200,
+            body: body.to_owned(),
+            delay_ms,
+        }
+    }
+}
+
+struct CatalogState {
+    binance: VecDeque<Scripted>,
+    binance_last: Scripted,
+    bybit: VecDeque<Scripted>,
+    bybit_last: Scripted,
+    coinbase: VecDeque<Scripted>,
+    coinbase_last: Scripted,
+    rows: Vec<HistoryRow>,
+    requests: Vec<String>,
+}
+
+impl CatalogState {
+    fn next(queue: &mut VecDeque<Scripted>, last: &mut Scripted) -> Scripted {
+        let response = queue.pop_front().unwrap_or_else(|| last.clone());
+        *last = response.clone();
+        response
+    }
+
+    fn requests_matching(&self, needle: &str) -> Vec<String> {
+        self.requests
+            .iter()
+            .filter(|target| target.contains(needle))
+            .cloned()
+            .collect()
+    }
+}
+
+struct CatalogServer {
+    base_url: String,
+    state: Arc<Mutex<CatalogState>>,
+    stop: Arc<AtomicBool>,
+    addr: SocketAddr,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl CatalogServer {
+    fn start(rows: Vec<HistoryRow>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind catalog mock");
+        let addr = listener.local_addr().expect("addr");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let stop = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(Mutex::new(CatalogState {
+            binance: VecDeque::new(),
+            binance_last: Scripted::ok(BINANCE_SYMBOLS),
+            bybit: VecDeque::from([
+                Scripted::ok(BYBIT_SYMBOLS_PAGE1),
+                Scripted::ok(BYBIT_SYMBOLS_PAGE2),
+            ]),
+            bybit_last: Scripted::ok(BYBIT_SYMBOLS_PAGE2),
+            coinbase: VecDeque::from([
+                Scripted::ok(COINBASE_SYMBOLS_PAGE1),
+                Scripted::ok(COINBASE_SYMBOLS_PAGE2),
+            ]),
+            coinbase_last: Scripted::ok(COINBASE_SYMBOLS_PAGE2),
+            rows,
+            requests: Vec::new(),
+        }));
+        let stop_flag = Arc::clone(&stop);
+        let shared = Arc::clone(&state);
+        let handle = thread::Builder::new()
+            .name(String::from("mock-catalog"))
+            .spawn(move || {
+                while !stop_flag.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            serve_catalog_request(&mut stream, &shared);
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(3));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+            .expect("spawn catalog mock");
+        Self {
+            base_url: format!("http://{addr}"),
+            state,
+            stop,
+            addr,
+            handle: Some(handle),
+        }
+    }
+
+    fn set_binance(&self, responses: Vec<Scripted>) {
+        let mut state = self.state.lock().expect("state");
+        let last = responses
+            .last()
+            .cloned()
+            .unwrap_or_else(|| Scripted::ok(BINANCE_SYMBOLS));
+        state.binance = responses.into_iter().collect();
+        state.binance_last = last;
+    }
+
+    fn push_binance(&self, response: Scripted) {
+        self.state
+            .lock()
+            .expect("state")
+            .binance
+            .push_back(response);
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.state.lock().expect("state").requests.clone()
+    }
+
+    fn requests_matching(&self, needle: &str) -> Vec<String> {
+        self.state.lock().expect("state").requests_matching(needle)
+    }
+}
+
+impl Drop for CatalogServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn serve_catalog_request(stream: &mut TcpStream, state: &Arc<Mutex<CatalogState>>) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(1500)));
+    let mut raw = Vec::new();
+    let mut scratch = [0u8; 4096];
+    while raw.len() < 32 * 1024 {
+        match stream.read(&mut scratch) {
+            Ok(0) => break,
+            Ok(read) => {
+                raw.extend_from_slice(&scratch[..read]);
+                if find_subslice(&raw, b"\r\n\r\n").is_some() {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if raw.is_empty() {
+        return;
+    }
+    let head = String::from_utf8_lossy(&raw);
+    let first_line = head.lines().next().unwrap_or_default();
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or_default();
+    let target = parts.next().unwrap_or("/");
+    let path = target.split('?').next().unwrap_or("/");
+    let response = {
+        let mut guard = state.lock().expect("state");
+        guard.requests.push(format!("{method} {target}"));
+        if path == "/api/v3/exchangeInfo" {
+            let mut queue = std::mem::take(&mut guard.binance);
+            let mut last = guard.binance_last.clone();
+            let response = CatalogState::next(&mut queue, &mut last);
+            guard.binance = queue;
+            guard.binance_last = last;
+            response
+        } else if path == "/api/v3/klines" {
+            Scripted::ok(&binance_kline_history(&guard.rows))
+        } else if path == "/v5/market/instruments-info" {
+            let mut queue = std::mem::take(&mut guard.bybit);
+            let mut last = guard.bybit_last.clone();
+            let response = CatalogState::next(&mut queue, &mut last);
+            guard.bybit = queue;
+            guard.bybit_last = last;
+            response
+        } else if path == "/v5/market/kline" {
+            Scripted::ok(BYBIT_HISTORY)
+        } else if path == "/api/v3/brokerage/market/products" {
+            let mut queue = std::mem::take(&mut guard.coinbase);
+            let mut last = guard.coinbase_last.clone();
+            let response = CatalogState::next(&mut queue, &mut last);
+            guard.coinbase = queue;
+            guard.coinbase_last = last;
+            response
+        } else if path.starts_with("/api/v3/brokerage/market/products/") {
+            Scripted::ok(COINBASE_HISTORY)
+        } else {
+            Scripted::status(404, "{}")
+        }
+    };
+    if response.delay_ms > 0 {
+        thread::sleep(Duration::from_millis(response.delay_ms));
+    }
+    let reason = match response.status {
+        200 => "OK",
+        404 => "Not Found",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "Status",
+    };
+    let head = format!(
+        "HTTP/1.1 {} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        response.status,
+        response.body.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(response.body.as_bytes());
+    let _ = stream.flush();
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+}
+
+#[derive(Clone, Default)]
+struct TestProvider {
+    binance: Option<(String, String)>,
+    bybit: Option<(String, String)>,
+    coinbase: Option<(String, String)>,
+}
+
+impl AdapterProvider for TestProvider {
+    fn adapter(&self, venue: &str) -> Option<Arc<dyn VenueAdapter>> {
+        match venue.to_ascii_uppercase().as_str() {
+            "BINANCE" => self.binance.as_ref().and_then(|(rest, ws)| {
+                BinanceAdapter::with_endpoints(rest, ws)
+                    .ok()
+                    .map(|adapter| Arc::new(adapter) as Arc<dyn VenueAdapter>)
+            }),
+            "BYBIT" => self.bybit.as_ref().and_then(|(rest, ws)| {
+                BybitAdapter::with_endpoints(rest, ws)
+                    .ok()
+                    .map(|adapter| Arc::new(adapter) as Arc<dyn VenueAdapter>)
+            }),
+            "COINBASE" => self.coinbase.as_ref().and_then(|(rest, ws)| {
+                CoinbaseAdapter::with_endpoints(rest, ws)
+                    .ok()
+                    .map(|adapter| Arc::new(adapter) as Arc<dyn VenueAdapter>)
+            }),
+            _ => None,
+        }
+    }
+}
+
+fn live_options() -> LiveFeedOptions {
+    LiveFeedOptions {
+        stale_after_ms: 600_000,
+        delayed_after_ms: 1_000_000_000_000,
+        backoff_base_ms: 20,
+        backoff_max_ms: 100,
+        max_attempts: 2,
+        connect_timeout_ms: 2_000,
+        keepalive_override_ms: None,
+    }
+}
+
+fn launch(
+    root: &TestRoot,
+    provider: TestProvider,
+    probe: Option<Arc<BlockingProbe>>,
+) -> (TestApp, RecordingNotifier) {
+    let notifier = RecordingNotifier::new();
+    let mut options = AppOptions::headless(root.path())
+        .with_demo_bars(8)
+        .with_adapter_provider(Arc::new(provider))
+        .with_live_feed_options(live_options())
+        .with_notifier(Box::new(notifier.clone()));
+    if let Some(probe) = probe {
+        options = options.with_work_hook(probe);
+    }
+    let app = App::open(options).expect("open app");
+    let mut t = TestApp::from_app(app, 1440, 900, 1.0);
+    t.wait_ready();
+    (t, notifier)
+}
+
+fn ws_sleep() -> MockWsServer {
+    MockWsServer::start(vec![vec![WsStep::Sleep(8000)]])
+}
+
+fn catalog_is(t: &TestApp, venue: &str, source: CatalogSource, count: usize) -> bool {
+    t.app.symbol_catalog(venue).is_some_and(|catalog| {
+        *catalog.status() == CatalogStatus::Ready
+            && catalog.source() == source
+            && catalog.symbol_count() == count
+    })
+}
+
+fn search_submit(t: &mut TestApp, query: &str) {
+    t.set_text_input(ids::top_search(), query);
+    t.frame();
+    t.key(Key::Enter);
+    t.frame();
+}
+
+fn binance_payload(entries: &[(&str, &str, &str)]) -> String {
+    let symbols: Vec<String> = entries
+        .iter()
+        .map(|(symbol, base, quote)| {
+            format!(
+                r#"{{"symbol":"{symbol}","status":"TRADING","baseAsset":"{base}","quoteAsset":"{quote}","isSpotTradingAllowed":true}}"#
+            )
+        })
+        .collect();
+    format!(
+        r#"{{"timezone":"UTC","serverTime":1767225600000,"symbols":[{}]}}"#,
+        symbols.join(",")
+    )
+}
+
+#[test]
+fn binance_catalog_fetch_ranks_search_selects_non_default_symbol_and_loads_candles() {
+    let root = TestRoot::new();
+    let base = floor_minute(START_TIME_MS) - 3 * MINUTE;
+    let server = CatalogServer::start(history_rows(base, 3));
+    let ws = ws_sleep();
+    let probe = Arc::new(BlockingProbe::new());
+    let provider = TestProvider {
+        binance: Some((server.base_url.clone(), ws.url.clone())),
+        ..TestProvider::default()
+    };
+    let (mut t, notifier) = launch(&root, provider, Some(Arc::clone(&probe)));
+
+    t.choose_dropdown(ids::top_venue(), 1);
+    t.wait_until(Duration::from_secs(8), |t| {
+        catalog_is(t, "BINANCE", CatalogSource::Live, 8)
+    });
+    // Discovery ran on a worker thread, not the UI thread.
+    assert_eq!(probe.violations(), 0);
+    assert!(probe.symbol_catalog_calls() >= 1);
+    assert_eq!(notifier.notifications().len(), 0);
+    // Cache file was written with the discovered list and the parseable header.
+    let cache_path = cache_file_path(&root.workspace_dir(), "BINANCE");
+    let cache_text = std::fs::read_to_string(&cache_path).expect("cache file written");
+    let (cached, fetched_at) = parse_cache("BINANCE", &cache_text).expect("cache parses");
+    assert_eq!(cached.len(), 8);
+    assert_eq!(fetched_at, START_TIME_MS);
+    assert!(cached.iter().any(|symbol| symbol.symbol() == "XAAAUSDT"));
+    assert!(!cached.iter().any(|symbol| symbol.symbol() == "USDTUSD"));
+    assert_eq!(server.requests_matching("/api/v3/exchangeInfo").len(), 1);
+
+    // Ranking and search over the discovered list.
+    assert_eq!(
+        t.app.symbol_matches("BINANCE", "xaaausdt"),
+        vec![String::from("XAAAUSDT")]
+    );
+    assert_eq!(
+        t.app
+            .symbol_matches("BINANCE", "BTC")
+            .first()
+            .map(String::as_str),
+        Some("BTCUSDT")
+    );
+    assert!(t.app.symbol_matches("BINANCE", "NOPE").is_empty());
+    assert_eq!(t.app.symbol_matches("BINANCE", "").len(), 8);
+
+    // Enter in the search box selects the exact ranked match on the live venue and loads
+    // candles for the discovered non-default symbol.
+    search_submit(&mut t, "xaaausdt");
+    assert_eq!(t.app.pane_symbol(0), Some("XAAAUSDT"));
+    assert_eq!(t.app.search_text(), "");
+    t.wait_until(Duration::from_secs(8), |t| {
+        t.app.pane_load_state(0) == Some(&ochart::state::PaneLoadState::Loaded)
+            && t.app.pane_bar_count(0) == 3
+    });
+    let klines = server.requests_matching("/api/v3/klines");
+    assert!(
+        klines
+            .iter()
+            .any(|target| target.contains("symbol=XAAAUSDT")),
+        "non-default symbol history request: {klines:?}"
+    );
+    assert!(ws.connection_count() >= 1);
+
+    // Typing a symbol that is not in the catalog does not switch the pane.
+    search_submit(&mut t, "NOTREALUSDT");
+    assert_eq!(t.app.pane_symbol(0), Some("XAAAUSDT"));
+}
+
+#[test]
+fn cache_persists_and_reloads_on_restart_without_refresh() {
+    let root = TestRoot::new();
+    let base = floor_minute(START_TIME_MS) - 3 * MINUTE;
+    let server1 = CatalogServer::start(history_rows(base, 3));
+    let ws = ws_sleep();
+    {
+        let provider = TestProvider {
+            binance: Some((server1.base_url.clone(), ws.url.clone())),
+            ..TestProvider::default()
+        };
+        let (mut t, _notifier) = launch(&root, provider, None);
+        t.choose_dropdown(ids::top_venue(), 1);
+        t.wait_until(Duration::from_secs(8), |t| {
+            catalog_is(t, "BINANCE", CatalogSource::Live, 8)
+        });
+        search_submit(&mut t, "XAAAUSDT");
+        assert_eq!(t.app.pane_symbol(0), Some("XAAAUSDT"));
+        t.wait_until(Duration::from_secs(8), |t| {
+            t.app.pane_load_state(0) == Some(&ochart::state::PaneLoadState::Loaded)
+                && t.app.pane_bar_count(0) == 3
+        });
+        t.advance_ms(400);
+        t.wait_saved();
+        t.app.shutdown();
+    }
+    // New server on a different port: a restart must not need it for catalog discovery.
+    let server2 = CatalogServer::start(history_rows(base, 3));
+    let provider2 = TestProvider {
+        binance: Some((server2.base_url.clone(), ws.url.clone())),
+        ..TestProvider::default()
+    };
+    let (mut t2, _notifier) = launch(&root, provider2, None);
+    assert_eq!(t2.app.pane_venue(0), Some("BINANCE"));
+    assert_eq!(t2.app.pane_symbol(0), Some("XAAAUSDT"));
+    let catalog = t2.app.symbol_catalog("BINANCE").expect("catalog");
+    assert_eq!(catalog.source(), CatalogSource::Cache);
+    assert_eq!(*catalog.status(), CatalogStatus::Ready);
+    assert_eq!(catalog.symbol_count(), 8);
+    assert!(catalog.contains("XAAAUSDT"));
+    assert_eq!(catalog.fetched_at_ms(), Some(START_TIME_MS));
+    // Fresh cache: no exchangeInfo request on restart, and the cached non-default symbol
+    // still loads candles.
+    t2.wait_until(Duration::from_secs(8), |t| {
+        t.app.pane_load_state(0) == Some(&ochart::state::PaneLoadState::Loaded)
+            && t.app.pane_bar_count(0) == 3
+    });
+    t2.frame_n(4);
+    assert!(
+        server2.requests_matching("/api/v3/exchangeInfo").is_empty(),
+        "fresh cache must not refresh: {:?}",
+        server2.requests()
+    );
+    assert!(
+        server2
+            .requests_matching("/api/v3/klines")
+            .iter()
+            .any(|target| target.contains("symbol=XAAAUSDT"))
+    );
+}
+
+#[test]
+fn stale_catalog_refreshes_in_background_and_keeps_symbols_while_loading() {
+    let root = TestRoot::new();
+    let base = floor_minute(START_TIME_MS) - 3 * MINUTE;
+    let server = CatalogServer::start(history_rows(base, 3));
+    let ws = ws_sleep();
+    let provider = TestProvider {
+        binance: Some((server.base_url.clone(), ws.url.clone())),
+        ..TestProvider::default()
+    };
+    let (mut t, _notifier) = launch(&root, provider, None);
+    t.choose_dropdown(ids::top_venue(), 1);
+    t.wait_until(Duration::from_secs(8), |t| {
+        catalog_is(t, "BINANCE", CatalogSource::Live, 8)
+    });
+
+    let updated = binance_payload(&[
+        ("BTCUSDT", "BTC", "USDT"),
+        ("ETHUSDT", "ETH", "USDT"),
+        ("XAAAUSDT", "XAAA", "USDT"),
+        ("XNEWUSDT", "XNEW", "USDT"),
+    ]);
+    server.set_binance(vec![Scripted::delayed(&updated, 500)]);
+    // Age the catalog past the 24 h TTL; typing in the search box triggers a background
+    // refresh (stale-while-revalidate).
+    t.advance_ms(SYMBOL_CATALOG_TTL_MS + 1_000);
+    t.set_text_input(ids::top_search(), "x");
+    let catalog = t.app.symbol_catalog("BINANCE").expect("catalog");
+    assert_eq!(*catalog.status(), CatalogStatus::Loading);
+    assert_eq!(
+        catalog.symbol_count(),
+        8,
+        "stale symbols stay searchable while loading"
+    );
+    assert_eq!(
+        t.app.symbol_matches("BINANCE", "XAAA"),
+        vec![String::from("XAAAUSDT")]
+    );
+    t.wait_until(Duration::from_secs(8), |t| {
+        catalog_is(t, "BINANCE", CatalogSource::Live, 4)
+    });
+    assert!(
+        t.app
+            .symbol_catalog("BINANCE")
+            .is_some_and(|catalog| catalog.contains("XNEWUSDT"))
+    );
+    let cache_text = std::fs::read_to_string(cache_file_path(&root.workspace_dir(), "BINANCE"))
+        .expect("cache rewritten");
+    let (cached, fetched_at) = parse_cache("BINANCE", &cache_text).expect("cache parses");
+    assert_eq!(cached.len(), 4);
+    assert_eq!(fetched_at, START_TIME_MS + SYMBOL_CATALOG_TTL_MS + 1_000);
+    assert!(cached.iter().any(|symbol| symbol.symbol() == "XNEWUSDT"));
+
+    // A failed stale refresh keeps the held symbols and surfaces the error; the cache file
+    // is not touched.
+    server.push_binance(Scripted::status(503, "{}"));
+    t.advance_ms(SYMBOL_CATALOG_TTL_MS + 1_000);
+    t.set_text_input(ids::top_search(), "xy");
+    t.wait_until(Duration::from_secs(8), |t| {
+        matches!(
+            t.app.symbol_catalog("BINANCE").map(|catalog| catalog.status()),
+            Some(CatalogStatus::Failed(message)) if message.contains("HTTP status 503")
+        )
+    });
+    let catalog = t.app.symbol_catalog("BINANCE").expect("catalog");
+    assert_eq!(catalog.symbol_count(), 4);
+    assert!(catalog.contains("XNEWUSDT"));
+    let status = t
+        .app
+        .symbol_catalog("BINANCE")
+        .map(ochart::symbol_catalog::VenueCatalog::status);
+    assert!(matches!(status, Some(CatalogStatus::Failed(_))));
+    assert_eq!(
+        t.app.symbol_matches("BINANCE", "XNEW"),
+        vec![String::from("XNEWUSDT")]
+    );
+    let cache_text = std::fs::read_to_string(cache_file_path(&root.workspace_dir(), "BINANCE"))
+        .expect("cache intact");
+    let (cached, _) = parse_cache("BINANCE", &cache_text).expect("cache parses");
+    assert_eq!(cached.len(), 4);
+
+    // Explicit retry recovers and replaces the held list.
+    let recovered = binance_payload(&[
+        ("BTCUSDT", "BTC", "USDT"),
+        ("ETHUSDT", "ETH", "USDT"),
+        ("XRETRYUSDT", "XRETRY", "USDT"),
+        ("XAAAUSDT", "XAAA", "USDT"),
+        ("XNEWUSDT", "XNEW", "USDT"),
+    ]);
+    server.push_binance(Scripted::ok(&recovered));
+    assert!(t.app.refresh_symbol_catalog("BINANCE"));
+    t.wait_until(Duration::from_secs(8), |t| {
+        catalog_is(t, "BINANCE", CatalogSource::Live, 5)
+    });
+    assert!(
+        t.app
+            .symbol_catalog("BINANCE")
+            .is_some_and(|catalog| catalog.contains("XRETRYUSDT"))
+    );
+}
+
+#[test]
+fn catalog_failure_keeps_defaults_shows_status_row_and_retry_recovers() {
+    let root = TestRoot::new();
+    let base = floor_minute(START_TIME_MS) - 3 * MINUTE;
+    let server = CatalogServer::start(history_rows(base, 3));
+    server.set_binance(vec![Scripted::status(500, r#"{"msg":"boom"}"#)]);
+    let ws = ws_sleep();
+    let provider = TestProvider {
+        binance: Some((server.base_url.clone(), ws.url.clone())),
+        ..TestProvider::default()
+    };
+    let (mut t, notifier) = launch(&root, provider, None);
+    t.choose_dropdown(ids::top_venue(), 1);
+    t.wait_until(Duration::from_secs(8), |t| {
+        matches!(
+            t.app.symbol_catalog("BINANCE").map(|catalog| catalog.status()),
+            Some(CatalogStatus::Failed(message)) if message.contains("HTTP status 500")
+        )
+    });
+    let catalog = t.app.symbol_catalog("BINANCE").expect("catalog");
+    assert_eq!(catalog.source(), CatalogSource::Default);
+    assert_eq!(catalog.symbol_count(), 8, "default symbols kept on failure");
+    // Live feed still works: the default symbol loads its history despite the catalog error.
+    t.wait_until(Duration::from_secs(8), |t| {
+        t.app.pane_load_state(0) == Some(&ochart::state::PaneLoadState::Loaded)
+            && t.app.pane_bar_count(0) == 3
+    });
+    assert_eq!(t.app.pane_symbol(0), Some("BTCUSDT"));
+    assert_eq!(notifier.notifications().len(), 0);
+    assert!(!cache_file_path(&root.workspace_dir(), "BINANCE").exists());
+
+    // Opening the symbol dropdown shows the defaults plus a visible status/retry row.
+    t.click_id(ids::top_symbol());
+    let text = t.semantics_text();
+    assert!(
+        text.contains("refresh failed:"),
+        "status row must surface the error: {text}"
+    );
+    assert!(text.contains("HTTP status 500"), "{text}");
+    assert!(text.contains("select to retry"), "{text}");
+    assert!(text.contains("BTCUSDT"), "{text}");
+
+    // Selecting the status row (still open from the check above) retries; the second
+    // attempt succeeds.
+    server.push_binance(Scripted::ok(BINANCE_SYMBOLS));
+    let status_index = t.app.symbol_matches("BINANCE", "").len();
+    t.click_id(ids::top_symbol().child(&format!("option#{status_index}")));
+    t.frame();
+    t.wait_until(Duration::from_secs(8), |t| {
+        catalog_is(t, "BINANCE", CatalogSource::Live, 8)
+    });
+    assert!(
+        t.app
+            .symbol_catalog("BINANCE")
+            .is_some_and(|catalog| catalog.contains("XAAAUSDT"))
+    );
+    assert!(cache_file_path(&root.workspace_dir(), "BINANCE").exists());
+}
+
+#[test]
+fn coinbase_cursor_pagination_lists_all_pages_and_loads_page2_symbol() {
+    let root = TestRoot::new();
+    let server = CatalogServer::start(history_rows(floor_minute(START_TIME_MS) - 3 * MINUTE, 3));
+    let ws = ws_sleep();
+    let provider = TestProvider {
+        coinbase: Some((server.base_url.clone(), ws.url.clone())),
+        ..TestProvider::default()
+    };
+    let (mut t, _notifier) = launch(&root, provider, None);
+    // Venue picker: DEMO(0), BINANCE(1), BYBIT(2), OKX(3), COINBASE(4).
+    t.choose_dropdown(ids::top_venue(), 4);
+    t.wait_until(Duration::from_secs(8), |t| {
+        catalog_is(t, "COINBASE", CatalogSource::Live, 7)
+    });
+    let products = server.requests_matching("/api/v3/brokerage/market/products?");
+    assert_eq!(products.len(), 2, "two cursor pages: {products:?}");
+    assert!(products[0].contains("limit=250"), "{}", products[0]);
+    assert!(products[1].contains("cursor="), "{}", products[1]);
+    let catalog = t.app.symbol_catalog("COINBASE").expect("catalog");
+    assert!(catalog.contains("XGGG-INR"));
+    assert!(catalog.contains("BTC-USD"));
+
+    // A symbol that only exists on page 2 is searchable and loads candles.
+    search_submit(&mut t, "xggg-inr");
+    assert_eq!(t.app.pane_symbol(0), Some("XGGG-INR"));
+    t.wait_until(Duration::from_secs(8), |t| {
+        t.app.pane_load_state(0) == Some(&ochart::state::PaneLoadState::Loaded)
+            && t.app.pane_bar_count(0) == 10
+    });
+    let candles = server.requests_matching("/products/XGGG-INR/candles");
+    assert!(
+        !candles.is_empty(),
+        "page-2 symbol candles request: {:?}",
+        server.requests()
+    );
+}
+
+#[test]
+fn venue_switch_keeps_valid_catalog_symbol_and_falls_back_to_default() {
+    let root = TestRoot::new();
+    let server = CatalogServer::start(history_rows(floor_minute(START_TIME_MS) - 3 * MINUTE, 3));
+    let ws = ws_sleep();
+    let rest = server.base_url.clone();
+    let provider = TestProvider {
+        binance: Some((rest.clone(), ws.url.clone())),
+        bybit: Some((rest.clone(), ws.url.clone())),
+        ..TestProvider::default()
+    };
+    let (mut t, _notifier) = launch(&root, provider, None);
+    t.choose_dropdown(ids::top_venue(), 1);
+    t.wait_until(Duration::from_secs(8), |t| {
+        catalog_is(t, "BINANCE", CatalogSource::Live, 8)
+    });
+    search_submit(&mut t, "XAAAUSDT");
+    assert_eq!(t.app.pane_symbol(0), Some("XAAAUSDT"));
+    t.wait_until(Duration::from_secs(8), |t| {
+        t.app.pane_load_state(0) == Some(&ochart::state::PaneLoadState::Loaded)
+            && t.app.pane_bar_count(0) == 3
+    });
+
+    // Bybit's catalog is not loaded yet when switching BINANCE -> BYBIT, so the pane picks
+    // the destination's first canonical default instead of assuming XAAAUSDT is listed.
+    t.choose_dropdown(ids::top_venue(), 2);
+    t.wait_until(Duration::from_secs(8), |t| {
+        catalog_is(t, "BYBIT", CatalogSource::Live, 8)
+    });
+    assert_eq!(t.app.pane_venue(0), Some("BYBIT"));
+    assert_eq!(t.app.pane_symbol(0), Some("BTCUSDT"));
+    let bybit_pages = server.requests_matching("/v5/market/instruments-info");
+    assert_eq!(
+        bybit_pages.len(),
+        2,
+        "Bybit cursor pagination: {bybit_pages:?}"
+    );
+    assert!(
+        bybit_pages[1].contains("nextPageCursor=c3ludGhldGljLXBhZ2UtMg%3D%3D"),
+        "{}",
+        bybit_pages[1]
+    );
+    t.wait_until(Duration::from_secs(8), |t| {
+        t.app.pane_load_state(0) == Some(&ochart::state::PaneLoadState::Loaded)
+            && t.app.pane_bar_count(0) == 10
+    });
+
+    // XAAAUSDT is listed by both venues: selecting it on Bybit and switching back to Binance
+    // keeps it because it is in the discovered Binance catalog.
+    search_submit(&mut t, "XAAAUSDT");
+    assert_eq!(t.app.pane_symbol(0), Some("XAAAUSDT"));
+    t.wait_until(Duration::from_secs(8), |t| {
+        t.app.pane_load_state(0) == Some(&ochart::state::PaneLoadState::Loaded)
+            && server
+                .requests_matching("/v5/market/kline")
+                .iter()
+                .any(|target| target.contains("symbol=XAAAUSDT"))
+    });
+    t.choose_dropdown(ids::top_venue(), 1);
+    assert_eq!(t.app.pane_venue(0), Some("BINANCE"));
+    assert_eq!(t.app.pane_symbol(0), Some("XAAAUSDT"));
+    t.wait_until(Duration::from_secs(8), |t| {
+        t.app.pane_load_state(0) == Some(&ochart::state::PaneLoadState::Loaded)
+            && t.app.pane_bar_count(0) == 3
+    });
+    // The fresh Binance catalog was not re-fetched.
+    assert_eq!(server.requests_matching("/api/v3/exchangeInfo").len(), 1);
+
+    // XHHHUSDT exists only on Bybit (its catalog fixture). Switching back to Binance picks
+    // the first canonical Binance default instead of an invalid symbol.
+    t.choose_dropdown(ids::top_venue(), 2);
+    assert_eq!(t.app.pane_venue(0), Some("BYBIT"));
+    assert_eq!(t.app.pane_symbol(0), Some("XAAAUSDT"));
+    t.wait_until(Duration::from_secs(8), |t| {
+        t.app.pane_load_state(0) == Some(&ochart::state::PaneLoadState::Loaded)
+            && t.app.pane_bar_count(0) == 10
+    });
+    search_submit(&mut t, "XHHHUSDT");
+    assert_eq!(t.app.pane_symbol(0), Some("XHHHUSDT"));
+    t.wait_until(Duration::from_secs(8), |t| {
+        t.app.pane_load_state(0) == Some(&ochart::state::PaneLoadState::Loaded)
+            && server
+                .requests_matching("/v5/market/kline")
+                .iter()
+                .any(|target| target.contains("symbol=XHHHUSDT"))
+    });
+    t.choose_dropdown(ids::top_venue(), 1);
+    assert_eq!(t.app.pane_venue(0), Some("BINANCE"));
+    assert_eq!(t.app.pane_symbol(0), Some("BTCUSDT"));
+    t.wait_until(Duration::from_secs(8), |t| {
+        t.app.pane_load_state(0) == Some(&ochart::state::PaneLoadState::Loaded)
+            && t.app.pane_bar_count(0) == 3
+    });
+    assert_eq!(server.requests_matching("/api/v3/exchangeInfo").len(), 1);
+}
+
+#[test]
+fn dropdown_caps_results_and_shows_total_and_status_in_status_row() {
+    let root = TestRoot::new();
+    let server = CatalogServer::start(history_rows(floor_minute(START_TIME_MS) - 3 * MINUTE, 3));
+    let entries: Vec<(String, String)> = (0..120)
+        .map(|index| (format!("SYM{index:03}USDT"), format!("SYM{index:03}")))
+        .collect();
+    let refs: Vec<(&str, &str, &str)> = entries
+        .iter()
+        .map(|(symbol, base)| (symbol.as_str(), base.as_str(), "USDT"))
+        .collect();
+    server.set_binance(vec![Scripted::ok(&binance_payload(&refs))]);
+    let ws = ws_sleep();
+    let provider = TestProvider {
+        binance: Some((server.base_url.clone(), ws.url.clone())),
+        ..TestProvider::default()
+    };
+    let (mut t, _notifier) = launch(&root, provider, None);
+    t.choose_dropdown(ids::top_venue(), 1);
+    t.wait_until(Duration::from_secs(8), |t| {
+        catalog_is(t, "BINANCE", CatalogSource::Live, 120)
+    });
+    // Active BTCUSDT is not in the discovered catalog at all; with an empty search the closed
+    // dropdown still reports the active pane symbol rather than the first alphabetical match.
+    t.frame();
+    let dropdown = t
+        .output()
+        .find(ids::top_symbol())
+        .expect("symbol dropdown semantics");
+    assert_eq!(
+        dropdown.value.as_deref(),
+        Some("BTCUSDT"),
+        "active symbol missing from the catalog must still display"
+    );
+    t.set_text_input(ids::top_search(), "sym");
+    let matches = t.app.symbol_matches("BINANCE", "sym");
+    assert_eq!(matches.len(), SYMBOL_RESULT_LIMIT);
+    assert_eq!(matches[0], "SYM000USDT");
+    t.click_id(ids::top_symbol());
+    let text = t.semantics_text();
+    assert!(
+        text.contains("showing 30 of 120 matches"),
+        "status row shows the capped total: {text}"
+    );
+    assert!(text.contains("120 live symbols"), "{text}");
+    assert!(text.contains("select to refresh"), "{text}");
+    // Selecting the first ranked option works while capped.
+    t.click_id(ids::top_symbol().child("option#0"));
+    t.frame();
+    assert_eq!(t.app.pane_symbol(0), Some("SYM000USDT"));
+    assert_eq!(t.app.search_text(), "");
+    assert_eq!(
+        t.output()
+            .find(ids::top_symbol())
+            .and_then(|node| node.value.as_deref()),
+        Some("SYM000USDT"),
+        "dropdown value follows the selected symbol"
+    );
+}
+
+#[test]
+fn dropdown_shows_active_symbol_past_cap_and_enter_empty_keeps_symbol() {
+    let root = TestRoot::new();
+    let server = CatalogServer::start(history_rows(floor_minute(START_TIME_MS) - 3 * MINUTE, 3));
+    // Alphabetically the 60 AAA* symbols precede the active default BTCUSDT, pushing it past
+    // the 30-row result cap once discovery stores the list sorted.
+    let mut entries: Vec<(String, String)> = (0..60)
+        .map(|index| (format!("AAA{index:03}USDT"), format!("AAA{index:03}")))
+        .collect();
+    entries.push((String::from("BTCUSDT"), String::from("BTC")));
+    let refs: Vec<(&str, &str, &str)> = entries
+        .iter()
+        .map(|(symbol, base)| (symbol.as_str(), base.as_str(), "USDT"))
+        .collect();
+    server.set_binance(vec![Scripted::ok(&binance_payload(&refs))]);
+    let ws = ws_sleep();
+    let provider = TestProvider {
+        binance: Some((server.base_url.clone(), ws.url.clone())),
+        ..TestProvider::default()
+    };
+    let (mut t, _notifier) = launch(&root, provider, None);
+    t.choose_dropdown(ids::top_venue(), 1);
+    t.wait_until(Duration::from_secs(8), |t| {
+        catalog_is(t, "BINANCE", CatalogSource::Live, 61)
+    });
+    assert_eq!(t.app.pane_symbol(0), Some("BTCUSDT"));
+    assert_eq!(
+        t.app
+            .symbol_matches("BINANCE", "")
+            .first()
+            .map(String::as_str),
+        Some("AAA000USDT"),
+        "empty-search catalog order starts with the AAA* symbols, not BTCUSDT"
+    );
+    t.frame();
+    let dropdown = t
+        .output()
+        .find(ids::top_symbol())
+        .expect("symbol dropdown semantics");
+    assert_eq!(dropdown.name, "Symbol");
+    assert_eq!(
+        dropdown.value.as_deref(),
+        Some("BTCUSDT"),
+        "dropdown value must show the active pane symbol, not the first alphabetical match"
+    );
+    assert!(
+        t.semantics_text().contains("BTCUSDT"),
+        "semantics text exposes the active symbol: {}",
+        t.semantics_text()
+    );
+    let tree = t.app.uia_tree().expect("uia tree").clone();
+    let combo = tree.node(ids::top_symbol().raw()).expect("symbol combo");
+    assert_eq!(combo.name, "Symbol");
+    assert_eq!(combo.value.as_deref(), Some("BTCUSDT"));
+    // Opening the dropdown keeps the active symbol selected and the status row visible with
+    // the capped total.
+    t.click_id(ids::top_symbol());
+    let text = t.semantics_text();
+    assert!(
+        text.contains("showing 30 of 61 matches"),
+        "status row reports the capped match total: {text}"
+    );
+    assert!(text.contains("select to refresh"), "{text}");
+    t.click_id(ids::top_symbol());
+    t.frame();
+    // Enter with an empty search must keep the active symbol instead of switching to the
+    // first ranked catalog entry.
+    t.click_id(ids::top_search());
+    t.frame();
+    t.key(Key::Enter);
+    t.frame();
+    assert_eq!(t.app.pane_symbol(0), Some("BTCUSDT"));
+    assert_eq!(t.app.search_text(), "");
+    // Whitespace-only search behaves the same way.
+    t.set_text_input(ids::top_search(), "   ");
+    t.frame();
+    t.key(Key::Enter);
+    t.frame();
+    assert_eq!(t.app.pane_symbol(0), Some("BTCUSDT"));
+    assert_eq!(t.app.search_text(), "   ");
+}
+
+#[test]
+fn corrupt_cache_is_quarantined_with_warning_and_defaults_used() {
+    let root = TestRoot::new();
+    std::fs::create_dir_all(root.workspace_dir()).expect("workspace dir");
+    let cache_path = cache_file_path(&root.workspace_dir(), "BINANCE");
+    std::fs::write(&cache_path, "not a cache file\n").expect("write corrupt cache");
+    let server = CatalogServer::start(history_rows(floor_minute(START_TIME_MS) - 3 * MINUTE, 3));
+    let ws = ws_sleep();
+    let provider = TestProvider {
+        binance: Some((server.base_url.clone(), ws.url.clone())),
+        ..TestProvider::default()
+    };
+    let (mut t, _notifier) = launch(&root, provider, None);
+    let warnings = t.app.load_warnings().join("\n");
+    assert!(
+        warnings.contains("Symbol catalog cache for BINANCE was corrupt"),
+        "corrupt cache warning is visible: {warnings}"
+    );
+    assert!(!cache_path.exists(), "corrupt cache was quarantined");
+    assert!(
+        root.workspace_dir()
+            .join("symbols-binance.cache.corrupt")
+            .exists()
+    );
+    let catalog = t.app.symbol_catalog("BINANCE").expect("catalog");
+    assert_eq!(catalog.source(), CatalogSource::Default);
+    assert_eq!(catalog.symbol_count(), 8);
+    // A fresh discovery after the corrupt cache replaces it cleanly.
+    t.choose_dropdown(ids::top_venue(), 1);
+    t.wait_until(Duration::from_secs(8), |t| {
+        catalog_is(t, "BINANCE", CatalogSource::Live, 8)
+    });
+    assert!(cache_path.exists());
+}

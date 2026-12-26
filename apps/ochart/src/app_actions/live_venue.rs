@@ -1,8 +1,69 @@
-//! Live venue selection for panes, choosing a canonical symbol when switching venues.
+//! Live venue selection for panes, choosing a canonical symbol when switching venues and
+//! keeping per-venue symbol catalogs fresh in the background (stale-while-revalidate).
 
 use super::*;
+use crate::symbol_catalog::CatalogStatus;
 
 impl App {
+    /// Spawns a background catalog refresh for a live venue when needed.
+    ///
+    /// `allow_retry` lets explicit gestures (venue selection, the picker status row or
+    /// [`App::refresh_symbol_catalog`]) retry a previously failed venue; the per-frame visible
+    /// check and search typing pass false so a failed venue is never hammered. `force`
+    /// refreshes even a fresh catalog. Nothing is spawned for DEMO, dataset or unknown venues,
+    /// and the UI thread never performs the network or cache work itself.
+    pub(crate) fn ensure_symbol_catalog(&mut self, venue: &str, allow_retry: bool, force: bool) {
+        let key = venue.trim().to_ascii_uppercase();
+        if key.is_empty()
+            || key.eq_ignore_ascii_case(DEMO_VENUE)
+            || key.eq_ignore_ascii_case(crate::state::DATASET_VENUE)
+        {
+            return;
+        }
+        let Some(entry) = self.data.symbol_catalog.get(&key) else {
+            return;
+        };
+        if self.symbol_catalog.is_in_flight(&key) {
+            return;
+        }
+        let now = self.data.now_ms;
+        let should_refresh = match entry.status() {
+            CatalogStatus::Idle => true,
+            CatalogStatus::Loading => false,
+            CatalogStatus::Ready => force || entry.needs_refresh(now),
+            CatalogStatus::Failed(_) => allow_retry,
+        };
+        if !should_refresh {
+            return;
+        }
+        self.data.symbol_catalog.begin_refresh(&key);
+        let _ = self.symbol_catalog.request_refresh(&key, now);
+    }
+
+    /// Ensures the symbol catalog of every visible live pane is loaded or fresh.
+    pub(crate) fn ensure_visible_symbol_catalogs(&mut self) {
+        let visible = self.data.visible_panes();
+        let mut venues: Vec<String> = Vec::new();
+        for index in 0..visible {
+            let Some(pane) = self.data.panes.get(index) else {
+                continue;
+            };
+            let venue = pane.config.venue.clone();
+            if pane.config.dataset.is_none()
+                && !venue.eq_ignore_ascii_case(DEMO_VENUE)
+                && !venue.eq_ignore_ascii_case(crate::state::DATASET_VENUE)
+                && !venues
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&venue))
+            {
+                venues.push(venue);
+            }
+        }
+        for venue in venues {
+            self.ensure_symbol_catalog(&venue, false, false);
+        }
+    }
+
     /// Switches pane `index` to `venue` (`DEMO` or a wave-1 venue code), choosing a canonical
     /// default symbol when the current symbol is not valid on the new venue.
     pub(crate) fn set_pane_venue_impl(&mut self, index: usize, venue: &str, label: &str) {
@@ -24,8 +85,10 @@ impl App {
         };
         if pane.config.venue == target && pane.config.dataset.is_none() {
             if !target.eq_ignore_ascii_case(DEMO_VENUE) {
-                // Re-selecting the same live venue on an offline/error pane retries the feed.
+                // Re-selecting the same live venue on an offline/error pane retries the feed
+                // (and a failed symbol catalog).
                 let _ = self.retry_pane_feed(index);
+                self.ensure_symbol_catalog(&target, true, false);
             }
             return;
         }
@@ -38,26 +101,30 @@ impl App {
                 String::from(DEFAULT_WATCHLIST[0])
             }
         } else {
-            // Keep the current symbol only when the destination venue lists it among its
-            // canonical default symbols; otherwise pick that venue's default symbol.
-            let listed_default = self
-                .adapter_provider
-                .adapter(&target)
-                .is_some_and(|adapter| {
-                    adapter
-                        .default_symbols()
+            // Keep the current symbol when the destination venue lists it (discovered or
+            // cached catalog, or its canonical default symbols); otherwise pick a default.
+            let listed_in_catalog = self
+                .data
+                .symbol_catalog
+                .contains_symbol(&target, &current_symbol);
+            let listed_in_defaults =
+                self.adapter_provider
+                    .adapter(&target)
+                    .is_some_and(|adapter| {
+                        adapter
+                            .default_symbols()
+                            .iter()
+                            .any(|symbol| symbol.symbol() == current_symbol)
+                    })
+                    || self
+                        .data
+                        .venue_catalog
                         .iter()
-                        .any(|symbol| symbol.symbol() == current_symbol)
-                })
-                || self
-                    .data
-                    .venue_catalog
-                    .iter()
-                    .find(|info| info.code == target)
-                    .is_some_and(|info| {
-                        info.symbols.iter().any(|symbol| symbol == &current_symbol)
-                    });
-            if listed_default {
+                        .find(|info| info.code == target)
+                        .is_some_and(|info| {
+                            info.symbols.iter().any(|symbol| symbol == &current_symbol)
+                        });
+            if listed_in_catalog || listed_in_defaults {
                 current_symbol
             } else {
                 let from_adapter = self
@@ -67,10 +134,10 @@ impl App {
                     .map(|symbol| symbol.symbol().to_owned());
                 let from_catalog = self
                     .data
-                    .venue_catalog
-                    .iter()
-                    .find(|info| info.code == target)
-                    .and_then(|info| info.symbols.first().cloned());
+                    .symbol_catalog
+                    .get(&target)
+                    .and_then(|catalog| catalog.symbols().first())
+                    .map(|symbol| symbol.symbol().to_owned());
                 match from_adapter.or(from_catalog) {
                     Some(symbol) => symbol,
                     None => return,
@@ -79,11 +146,14 @@ impl App {
         };
         self.live_feed.cancel_pane(index);
         if let Some(pane) = self.data.panes.get_mut(index) {
-            pane.config.venue = target;
+            pane.config.venue = target.clone();
             pane.config.symbol = symbol;
             pane.config.dataset = None;
         }
         self.reset_pane_runtime(index);
+        if target != DEMO_VENUE {
+            self.ensure_symbol_catalog(&target, true, false);
+        }
         if index < self.data.visible_panes() {
             self.request_pane_history(index);
         }

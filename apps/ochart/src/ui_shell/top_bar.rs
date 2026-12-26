@@ -72,18 +72,27 @@ pub(super) fn top_bar(
                 );
             });
         });
-        let matches = filtered_symbols_for(data, &data.search_text);
-        let options: Vec<&str> = if matches.is_empty() {
-            vec!["No matches"]
-        } else {
-            matches.iter().map(String::as_str).collect()
-        };
-        let selected = matches
+        let symbol_pick = top_symbol_options(data, &data.search_text);
+        let options: Vec<&str> = symbol_pick.options.iter().map(String::as_str).collect();
+        let selected = symbol_pick
+            .symbols
             .iter()
             .position(|symbol| symbol == &active.symbol)
             .unwrap_or(0);
+        let symbol_tip = if active.venue.eq_ignore_ascii_case(DEMO_VENUE)
+            || active
+                .venue
+                .eq_ignore_ascii_case(crate::state::DATASET_VENUE)
+        {
+            String::from("Open a matching symbol on the active pane's venue")
+        } else {
+            format!(
+                "Open a matching symbol on the active pane's venue | {}",
+                data.symbol_catalog.status_text(&active.venue)
+            )
+        };
         ui.with_enabled(!source_locked, |ui| {
-            ui.tooltip("Open a matching symbol on the active pane's venue", |ui| {
+            ui.tooltip(&symbol_tip, |ui| {
                 ui.dropdown_with(
                     ids::top_symbol(),
                     &options,

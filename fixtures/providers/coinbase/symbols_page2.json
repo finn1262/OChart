@@ -1,0 +1,46 @@
+{
+  "products": [
+    {
+      "product_id": "XDDD-EUR",
+      "base_currency_id": "XDDD",
+      "quote_currency_id": "EUR",
+      "status": "online",
+      "trading_disabled": false
+    },
+    {
+      "product_id": "XEEE-GBP",
+      "base_currency_id": "XEEE",
+      "quote_currency_id": "GBP",
+      "status": "online",
+      "trading_disabled": false
+    },
+    {
+      "product_id": "XFFF-BTC",
+      "base_currency_id": "XFFF",
+      "quote_currency_id": "BTC",
+      "status": "online",
+      "trading_disabled": false
+    },
+    {
+      "product_id": "XGGG-INR",
+      "base_currency_id": "XGGG",
+      "quote_currency_id": "INR",
+      "status": "online",
+      "trading_disabled": false
+    },
+    {
+      "product_id": "BTC-USD",
+      "base_currency_id": "BTC",
+      "quote_currency_id": "USD",
+      "status": "online",
+      "trading_disabled": false
+    }
+  ],
+  "num_products": 5,
+  "pagination": {
+    "prev_cursor": "",
+    "next_cursor": "",
+    "has_next": false,
+    "has_prev": true
+  }
+}

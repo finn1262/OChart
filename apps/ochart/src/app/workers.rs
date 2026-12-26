@@ -7,6 +7,7 @@ impl App {
     pub(super) fn pump_workers(&mut self) {
         self.pump_feed();
         self.pump_live_feed();
+        self.pump_symbol_catalog();
         self.pump_alerts();
         self.pump_persist();
         self.pump_studies();
@@ -14,6 +15,33 @@ impl App {
         self.update_live_stale();
         self.advance_replay();
         self.data.pending_jobs = self.feed.pending_jobs() + self.live_feed.pending_jobs();
+    }
+
+    /// Applies finished symbol-catalog refresh results and keeps the visible live venues'
+    /// catalogs fresh (stale-while-revalidate; failed venues wait for an explicit retry).
+    pub(super) fn pump_symbol_catalog(&mut self) {
+        let messages = self.symbol_catalog.poll();
+        for message in messages {
+            match message {
+                crate::symbol_catalog::SymbolCatalogMessage::Fetched {
+                    venue,
+                    generation: _,
+                    fetched_at_ms,
+                    result,
+                } => match result {
+                    Ok(outcome) => self.data.symbol_catalog.apply_fetched(
+                        &venue,
+                        outcome.symbols,
+                        fetched_at_ms,
+                        outcome.cache_warning,
+                    ),
+                    Err(message) => {
+                        self.data.symbol_catalog.apply_failed(&venue, message);
+                    }
+                },
+            }
+        }
+        self.ensure_visible_symbol_catalogs();
     }
 
     pub(super) fn pump_alerts(&mut self) {

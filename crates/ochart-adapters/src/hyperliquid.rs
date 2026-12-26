@@ -5,7 +5,7 @@
 //! used. Only the most recent 5,000 candles per interval are available.
 
 use ochart_core::{BarUpdate, SeriesKey, Time, Timeframe};
-use ochart_net::{CancelToken, HttpClient, HttpRequest, Url};
+use ochart_net::{CancelToken, HttpClient, HttpRequest, HttpResponse, Url};
 use ochart_sdk::AdapterError;
 use serde_json::{Value, json};
 
@@ -13,14 +13,18 @@ use crate::adapter::{VenueAdapter, plan_series};
 use crate::descriptor::{
     AssetClass, IntervalMode, RateLimitSpec, VenueDescriptor, VenueDescriptorBuilder,
 };
+use crate::discovery::{
+    MAX_SERVER_TIME_BODY_BYTES, MAX_SYMBOLS_PAGE_BYTES, finalize_symbols, parse_http_date_ms,
+    server_time_post, symbols_post,
+};
 use crate::history::{
     HistoryThrottle, endpoint_url, fetch_history as fetch_history_shared, history_post,
     page_base_count, validate_rest_base, validate_ws_base,
 };
 use crate::live::{RolloverStore, outcome_to_updates};
 use crate::parse::{
-    BarStatus, RawBar, as_array, as_object, field, now_ms, parse_json_text, parse_json_value,
-    raw_bar_from_fields, updates_from_base, value_f64, value_i64, value_str,
+    BarStatus, RawBar, as_array, as_object, field, now_ms, parse_json_limited, parse_json_text,
+    parse_json_value, raw_bar_from_fields, updates_from_base, value_f64, value_i64, value_str,
 };
 use crate::subscription::LiveSubscription;
 use crate::symbol::{
@@ -181,6 +185,92 @@ impl VenueAdapter for HyperliquidAdapter {
         Some(CanonicalSymbol::builtin(
             VENUE, trimmed, trimmed, trimmed, trimmed, "USD",
         ))
+    }
+
+    fn symbols_request(&self) -> Option<HttpRequest> {
+        let url = endpoint_url(format!("{}/info", self.rest_base), ID, "meta").ok()?;
+        let body = serde_json::to_vec(&json!({"type": "meta"})).ok()?;
+        Some(symbols_post(url, body, MAX_SYMBOLS_PAGE_BYTES))
+    }
+
+    fn parse_symbols(&self, body: &[u8]) -> Result<Vec<CanonicalSymbol>, AdapterError> {
+        let value = parse_json_limited(body, ID, "meta", MAX_SYMBOLS_PAGE_BYTES)?;
+        let object = as_object(&value, ID, "meta")?;
+        let universe = as_array(field(object, "universe", ID, "meta")?, ID, "meta universe")?;
+        let mut candidates = Vec::new();
+        for row in universe {
+            let entry = as_object(row, ID, "meta asset")?;
+            let name = value_str(field(entry, "name", ID, "meta asset")?, ID, "meta name")?;
+            let delisted = entry
+                .get("isDelisted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if delisted {
+                continue;
+            }
+            if let Some(canonical) = self.canonical_symbol(name)
+                && canonical.symbol() == name
+            {
+                candidates.push(canonical);
+            }
+        }
+        Ok(finalize_symbols(self, candidates))
+    }
+
+    fn server_time_request(&self) -> Option<HttpRequest> {
+        let url = endpoint_url(format!("{}/info", self.rest_base), ID, "time").ok()?;
+        let body = serde_json::to_vec(&json!({"type": "time"})).ok()?;
+        Some(server_time_post(url, body))
+    }
+
+    fn parse_server_time_response(&self, response: &HttpResponse) -> Result<i64, AdapterError> {
+        // Live POST /info {"type":"time"} answers HTTP 422; only that expected status falls
+        // back to the Date response header (whole-second resolution). A 2xx JSON body carrying
+        // a millisecond timestamp (number, {time}, {serverTime} or {result}) is accepted so
+        // mock servers and any future working time response can give finer resolution. Other
+        // non-2xx statuses and malformed/unusable 2xx bodies are adapter errors.
+        if (200..=299).contains(&response.status) {
+            let value = parse_json_limited(
+                &response.body,
+                ID,
+                "server time",
+                MAX_SERVER_TIME_BODY_BYTES,
+            )?;
+            let candidate = match &value {
+                Value::Number(number) => number.as_i64(),
+                Value::Object(map) => ["time", "serverTime", "result"].iter().find_map(|key| {
+                    map.get(*key)
+                        .and_then(|field| value_i64(field, ID, "server time").ok())
+                }),
+                _ => None,
+            };
+            return match candidate {
+                Some(millis) if millis > 0 => Ok(millis),
+                _ => Err(err(format!(
+                    "server time: response body has no positive millisecond time (HTTP status {})",
+                    response.status
+                ))),
+            };
+        }
+        if response.status != 422 {
+            return Err(err(format!(
+                "server time: HTTP status {} with no usable time",
+                response.status
+            )));
+        }
+        let Some(date) = response.header("date") else {
+            return Err(err(
+                "server time: no usable time (HTTP status 422) and no Date header",
+            ));
+        };
+        if let Some(millis) = parse_http_date_ms(date)
+            && millis > 0
+        {
+            return Ok(millis);
+        }
+        Err(err(format!(
+            "server time: unparseable Date header '{date}'"
+        )))
     }
 
     fn max_history_bars(&self, _timeframe: Timeframe) -> usize {

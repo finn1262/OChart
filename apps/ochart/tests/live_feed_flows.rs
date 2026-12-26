@@ -108,6 +108,22 @@ fn provider(history: &MockHistoryServer, ws: &MockWsServer) -> MockProvider {
     }
 }
 
+/// History-only request targets recorded by the Binance-shaped range server.
+///
+/// Venue selection also triggers a background symbol-catalog request to /api/v3/exchangeInfo
+/// on the same mock base URL; these helpers keep the exact history-pagination assertions
+/// scoped to kline requests.
+fn kline_requests(server: &RangeHistoryServer) -> Vec<String> {
+    server
+        .requests
+        .lock()
+        .expect("requests")
+        .iter()
+        .filter(|target| target.starts_with("/api/v3/klines"))
+        .cloned()
+        .collect()
+}
+
 fn wait_live_condition(
     t: &mut TestApp,
     timeout: Duration,
@@ -1258,7 +1274,7 @@ fn live_initial_history_is_small_and_scroll_left_pages_older_bars_until_exhauste
         "live first batch (mock HTTP+WS, debug test binary): first_paint_ms={:.1}",
         first_paint.as_secs_f64() * 1000.0
     );
-    let initial_requests = server.requests.lock().expect("requests").clone();
+    let initial_requests = kline_requests(&server);
     assert!(
         first_paint < Duration::from_millis(older_delay_ms),
         "first live batch painted in {first_paint:?}, before the slow older-page delay; requests: {initial_requests:?}"
@@ -1374,12 +1390,12 @@ fn live_initial_history_is_small_and_scroll_left_pages_older_bars_until_exhauste
     // One more pan to the left requests past the venue's oldest row: the server has nothing
     // older (only the cutoff bucket, returned as a provisional forming update), so no closed
     // bars are added and pagination is marked exhausted.
-    let requests_before = server.requests.lock().expect("requests").len();
+    let requests_before = kline_requests(&server).len();
     drag_chart_by(&mut t, 4000.0);
     t.frame();
     std::thread::sleep(Duration::from_millis(older_delay_ms + 250));
     t.frame_n(4);
-    let exhausted_requests = server.requests.lock().expect("requests").clone();
+    let exhausted_requests = kline_requests(&server);
     assert_eq!(
         exhausted_requests.len(),
         requests_before + 1,
@@ -1402,7 +1418,7 @@ fn live_initial_history_is_small_and_scroll_left_pages_older_bars_until_exhauste
     std::thread::sleep(Duration::from_millis(older_delay_ms + 150));
     t.frame_n(4);
     assert_eq!(
-        server.requests.lock().expect("requests").len(),
+        kline_requests(&server).len(),
         exhausted_requests.len(),
         "exhausted history stops further older-history requests"
     );
@@ -1520,7 +1536,7 @@ fn older_history_failure_backs_off_exponentially_and_recovers() {
             && app.app.pane_load_state(0) == Some(&PaneLoadState::Loaded)
             && app.app.pane_bar_count(0) == LIVE_INITIAL_HISTORY_BARS
     });
-    let requests = |server: &RangeHistoryServer| server.requests.lock().expect("requests").len();
+    let requests = |server: &RangeHistoryServer| kline_requests(server).len();
     assert_eq!(requests(&server), 1);
     server.fail_older.store(true, Ordering::SeqCst);
 

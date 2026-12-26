@@ -3,8 +3,10 @@
 //! Endpoints: https://api.bybit.com (REST v5) and wss://stream.bybit.com/v5/public/spot
 //! (public WebSocket). No API key, account or signature is used.
 
+use std::collections::BTreeSet;
+
 use ochart_core::{BarUpdate, SeriesKey, Time, Timeframe};
-use ochart_net::{CancelToken, HttpClient, HttpRequest, Url};
+use ochart_net::{CancelToken, HttpClient, HttpRequest, HttpResponse, Url};
 use ochart_sdk::AdapterError;
 use serde_json::Value;
 
@@ -12,14 +14,20 @@ use crate::adapter::{VenueAdapter, history_cap_for, plan_series};
 use crate::descriptor::{
     AssetClass, IntervalMode, RateLimitSpec, VenueDescriptor, VenueDescriptorBuilder,
 };
+use crate::discovery::{
+    MAX_SERVER_TIME_BODY_BYTES, MAX_SYMBOL_PAGES, MAX_SYMBOLS, MAX_SYMBOLS_PAGE_BYTES,
+    encode_query_value, finalize_symbols, optional_i64, require_positive, require_success,
+    send_symbols_request, server_time_get, symbols_get,
+};
 use crate::history::{
     HistoryThrottle, endpoint_url, fetch_history as fetch_history_shared, history_get,
     page_base_count, validate_rest_base, validate_ws_base,
 };
 use crate::live::{LiveAggregator, dispatch_live};
 use crate::parse::{
-    BarStatus, RawBar, as_array, as_object, field, parse_json_text, parse_json_value,
-    raw_bar_from_fields, updates_from_base, value_bool, value_f64, value_i64, value_str,
+    BarStatus, RawBar, as_array, as_object, field, parse_json_limited, parse_json_text,
+    parse_json_value, raw_bar_from_fields, updates_from_base, value_bool, value_f64, value_i64,
+    value_str,
 };
 use crate::subscription::LiveSubscription;
 use crate::symbol::{
@@ -226,6 +234,78 @@ impl BybitAdapter {
             "ws kline",
         )
     }
+
+    fn parse_symbols_page(
+        &self,
+        body: &[u8],
+    ) -> Result<(Vec<CanonicalSymbol>, Option<String>), AdapterError> {
+        let value = parse_json_limited(body, ID, "instruments-info", MAX_SYMBOLS_PAGE_BYTES)?;
+        let object = as_object(&value, ID, "instruments-info")?;
+        let code = value_i64(
+            field(object, "retCode", ID, "instruments-info")?,
+            ID,
+            "instruments-info retCode",
+        )?;
+        if code != 0 {
+            let message = object
+                .get("retMsg")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown error");
+            return Err(err(format!("Bybit returned retCode {code}: {message}")));
+        }
+        let result = as_object(
+            field(object, "result", ID, "instruments-info")?,
+            ID,
+            "instruments-info result",
+        )?;
+        let list = as_array(
+            field(result, "list", ID, "instruments-info result")?,
+            ID,
+            "instruments-info list",
+        )?;
+        let mut candidates = Vec::new();
+        for row in list {
+            let entry = as_object(row, ID, "instruments-info item")?;
+            let status = value_str(
+                field(entry, "status", ID, "instruments-info item")?,
+                ID,
+                "status",
+            )?;
+            if status != "Trading" {
+                continue;
+            }
+            let quote = value_str(
+                field(entry, "quoteCoin", ID, "instruments-info item")?,
+                ID,
+                "quoteCoin",
+            )?;
+            if !QUOTE_ASSETS.contains(&quote) {
+                continue;
+            }
+            let base = value_str(
+                field(entry, "baseCoin", ID, "instruments-info item")?,
+                ID,
+                "baseCoin",
+            )?;
+            let symbol = value_str(
+                field(entry, "symbol", ID, "instruments-info item")?,
+                ID,
+                "symbol",
+            )?;
+            let display = format!("{base}/{quote}");
+            if let Ok(candidate) = CanonicalSymbol::new(VENUE, symbol, symbol, display, base, quote)
+            {
+                candidates.push(candidate);
+            }
+        }
+        let next = result
+            .get("nextPageCursor")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|cursor| !cursor.is_empty())
+            .map(str::to_owned);
+        Ok((candidates, next))
+    }
 }
 
 impl VenueAdapter for BybitAdapter {
@@ -260,6 +340,123 @@ impl VenueAdapter for BybitAdapter {
         Some(CanonicalSymbol::builtin(
             VENUE, &compact, &compact, &display, &base, &quote,
         ))
+    }
+
+    fn symbols_request(&self) -> Option<HttpRequest> {
+        let url = endpoint_url(
+            format!(
+                "{}/v5/market/instruments-info?category=spot&limit={PAGE_MAX}",
+                self.rest_base
+            ),
+            ID,
+            "instruments-info",
+        )
+        .ok()?;
+        Some(symbols_get(url, MAX_SYMBOLS_PAGE_BYTES))
+    }
+
+    fn parse_symbols(&self, body: &[u8]) -> Result<Vec<CanonicalSymbol>, AdapterError> {
+        let (symbols, _) = self.parse_symbols_page(body)?;
+        Ok(finalize_symbols(self, symbols))
+    }
+
+    fn fetch_symbols(
+        &self,
+        client: &HttpClient,
+        cancel: &CancelToken,
+    ) -> Result<Vec<CanonicalSymbol>, AdapterError> {
+        let mut collected = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for _page in 0..MAX_SYMBOL_PAGES {
+            if cancel.is_cancelled() {
+                return Err(err("symbol discovery was cancelled"));
+            }
+            let mut url = format!(
+                "{}/v5/market/instruments-info?category=spot&limit={PAGE_MAX}",
+                self.rest_base
+            );
+            if let Some(current) = &cursor {
+                url.push_str("&nextPageCursor=");
+                url.push_str(&encode_query_value(current));
+            }
+            let url: Url = endpoint_url(url, ID, "instruments-info")?;
+            let request = symbols_get(url, MAX_SYMBOLS_PAGE_BYTES);
+            let response =
+                send_symbols_request(self, client, &request, cancel, "instruments-info")?;
+            let (symbols, next) = self.parse_symbols_page(&response.body)?;
+            if collected.len().saturating_add(symbols.len()) > MAX_SYMBOLS * 2 {
+                return Err(err(format!(
+                    "instruments-info returned more than {} entries",
+                    MAX_SYMBOLS * 2
+                )));
+            }
+            collected.extend(symbols);
+            match next {
+                Some(next_cursor) => {
+                    if !seen.insert(next_cursor.clone()) {
+                        return Err(err("instruments-info pagination cursor repeated"));
+                    }
+                    cursor = Some(next_cursor);
+                }
+                None => return Ok(finalize_symbols(self, collected)),
+            }
+        }
+        Err(err(format!(
+            "instruments-info pagination exceeded {MAX_SYMBOL_PAGES} pages"
+        )))
+    }
+
+    fn server_time_request(&self) -> Option<HttpRequest> {
+        let url = endpoint_url(format!("{}/v5/market/time", self.rest_base), ID, "time").ok()?;
+        Some(server_time_get(url))
+    }
+
+    fn parse_server_time_response(&self, response: &HttpResponse) -> Result<i64, AdapterError> {
+        require_success(ID, response, "server time")?;
+        let value = parse_json_limited(
+            &response.body,
+            ID,
+            "server time",
+            MAX_SERVER_TIME_BODY_BYTES,
+        )?;
+        let object = as_object(&value, ID, "server time")?;
+        let code = value_i64(
+            field(object, "retCode", ID, "server time")?,
+            ID,
+            "server time retCode",
+        )?;
+        if code != 0 {
+            let message = object
+                .get("retMsg")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown error");
+            return Err(err(format!("Bybit returned retCode {code}: {message}")));
+        }
+        if let Some(result) = object.get("result").and_then(Value::as_object) {
+            if let Some(nanos) = optional_i64(result, "timeNano", ID, "server time")?
+                && nanos > 0
+            {
+                return require_positive(ID, nanos / 1_000_000, "server time");
+            }
+            if let Some(micros) = optional_i64(result, "timeMicro", ID, "server time")?
+                && micros > 0
+            {
+                return require_positive(ID, micros / 1_000, "server time");
+            }
+            if let Some(seconds) = optional_i64(result, "timeSecond", ID, "server time")?
+                && seconds > 0
+            {
+                let millis = seconds
+                    .checked_mul(1_000)
+                    .ok_or_else(|| err("server time overflows milliseconds"))?;
+                return require_positive(ID, millis, "server time");
+            }
+        }
+        let millis = optional_i64(object, "time", ID, "server time")?.ok_or_else(|| {
+            err("server time: missing result.timeNano/timeMicro/timeSecond and top-level time")
+        })?;
+        require_positive(ID, millis, "server time")
     }
 
     fn max_history_bars(&self, timeframe: Timeframe) -> usize {
