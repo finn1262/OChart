@@ -33,7 +33,8 @@ ochart-sdk DataAdapter):
   [docs/user-guide.md](user-guide.md) section 10). Live panes request a small first batch
   (`LIVE_INITIAL_HISTORY_BARS` = 500 closed bars) so the first candles paint quickly and page
   older bars in on demand when the chart is panned/zoomed to its left edge (cutoff = oldest
-  loaded bar, 500 bars per page, stops on a short/empty page or the adapter depth cap). The
+  loaded bar, 500 bars per page, stops on a short/empty page or the adapter depth cap; failed
+  pages back off 2 s doubling to 30 s with automatic recovery). The
   socket worker sends `adapter.keepalive_message()` at `subscription.keepalive_interval_ms`
   whenever the socket is idle, using `ochart_net::WebSocket::read_message_timeout`, and on
   every reconnect (plus the first open when a bar should already have closed since the initial

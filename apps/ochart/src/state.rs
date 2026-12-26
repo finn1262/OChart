@@ -436,6 +436,10 @@ pub struct PaneRuntime {
     pub older_requested: usize,
     /// True when the venue returned no more older history (pagination stops).
     pub history_exhausted: bool,
+    /// Consecutive failed older-history page fetches (drives retry backoff).
+    pub older_retries: u32,
+    /// App-clock timestamp (ms) before which a failed older-history page is not retried.
+    pub older_retry_after_ms: i64,
 }
 
 impl PaneRuntime {
@@ -461,6 +465,8 @@ impl PaneRuntime {
             older_loading: false,
             older_requested: 0,
             history_exhausted: false,
+            older_retries: 0,
+            older_retry_after_ms: 0,
         }
     }
 

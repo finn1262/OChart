@@ -24,6 +24,11 @@ pub const LIVE_INITIAL_HISTORY_BARS: usize = 500;
 pub const LIVE_OLDER_HISTORY_BARS: usize = 500;
 /// Extra bars requested on reconnect beyond the count of bars that should have closed.
 pub(crate) const GAP_REFETCH_MARGIN_BARS: usize = 3;
+/// Cooldown after a failed older-history page fetch before the same pane retries, in
+/// milliseconds; doubles per consecutive failure up to [`OLDER_HISTORY_RETRY_MAX_MS`].
+pub const OLDER_HISTORY_RETRY_BASE_MS: i64 = 2_000;
+/// Maximum cooldown between failed older-history page retries, in milliseconds.
+pub const OLDER_HISTORY_RETRY_MAX_MS: i64 = 30_000;
 /// Idle read wait for venues that do not use client keepalive text.
 const IDLE_READ_WAIT: Duration = Duration::from_secs(3600);
 

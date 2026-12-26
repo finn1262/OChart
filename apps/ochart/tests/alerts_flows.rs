@@ -5,7 +5,7 @@
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1159,10 +1159,13 @@ impl WebhookValidator for SlowValidator {
             .lock()
             .expect("calls")
             .push((std::thread::current().id(), url.to_owned()));
+        // Capture the scripted outcome at call start so a test can flip `fail` while this
+        // call is blocked (a later queued save then sees the new outcome).
+        let fail = self.fail.load(Ordering::SeqCst);
         if self.block_first.swap(false, Ordering::SeqCst) {
             self.gate.block();
         }
-        if self.fail.load(Ordering::SeqCst) {
+        if fail {
             Err(String::from(
                 "webhook host 'slow.invalid' could not be resolved",
             ))
@@ -1188,10 +1191,22 @@ impl RecordingSecretStore {
     fn calls(&self) -> Vec<(&'static str, String, ThreadId)> {
         self.calls.lock().expect("calls").clone()
     }
+
+    fn count(&self, op: &'static str, id: &str) -> usize {
+        self.calls()
+            .iter()
+            .filter(|(kind, call_id, _)| *kind == op && call_id == id)
+            .count()
+    }
 }
 
 impl AlertSecretStore for RecordingSecretStore {
     fn contains(&self, id: &str) -> bool {
+        self.calls.lock().expect("calls").push((
+            "contains",
+            id.to_owned(),
+            std::thread::current().id(),
+        ));
         self.blobs.lock().expect("blobs").contains_key(id)
     }
 
@@ -1215,6 +1230,51 @@ impl AlertSecretStore for RecordingSecretStore {
             std::thread::current().id(),
         ));
         self.blobs.lock().expect("blobs").remove(id).is_some()
+    }
+}
+
+fn assert_secret_calls_off_ui_thread(store: &RecordingSecretStore, ui_thread: ThreadId) {
+    for (op, id, thread) in store.calls() {
+        assert_ne!(
+            thread, ui_thread,
+            "secret-store op {op}({id}) must never run on the UI thread"
+        );
+    }
+}
+
+fn wait_secret_op(t: &mut TestApp, store: &RecordingSecretStore, op: &'static str, id: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        t.frame();
+        if store.count(op, id) > 0 {
+            return;
+        }
+        if Instant::now() > deadline {
+            panic!(
+                "secret-store op {op}({id}) did not run on the worker; calls={:?}",
+                store.calls()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(3));
+    }
+}
+
+fn wait_webhook_invalid(t: &mut TestApp, rule_id: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        t.frame();
+        if let Some(WebhookValidationState::Invalid(reason)) = t.app.alert_webhook_state(rule_id) {
+            let reason = reason.clone();
+            t.frame();
+            return reason;
+        }
+        if Instant::now() > deadline {
+            panic!(
+                "webhook for {rule_id} did not become invalid; state={:?}",
+                t.app.alert_webhook_state(rule_id)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(3));
     }
 }
 
@@ -1276,6 +1336,11 @@ fn alert_webhook_save_is_async_and_never_blocks_ui_thread() {
         "pending state is visible in the rule list: {}",
         t.semantics_text()
     );
+    assert!(
+        secret_store.calls().is_empty(),
+        "save does no file/DPAPI/secret-store work on the UI thread or before validation"
+    );
+    assert_eq!(probe.violations(), 0, "no save work ran on the UI thread");
 
     // While validation is blocked the UI keeps ticking and drawing frames, the worker owns the
     // blocking validation call, and nothing ran DNS/DPAPI work on the UI thread.
@@ -1312,38 +1377,48 @@ fn alert_webhook_save_is_async_and_never_blocks_ui_thread() {
         validation_calls[0].1,
         "https://slow.invalid:8443/hook?token=querysecret"
     );
-    assert!(
-        secret_store.calls().is_empty(),
-        "no secret stored before validation succeeds"
-    );
+    assert!(secret_store.calls().is_empty());
     assert!(
         probe.alert_save_calls() >= 1,
         "save work hit the worker hook"
     );
     assert_eq!(probe.violations(), 0, "no save work ran on the UI thread");
 
+    // A crossing while the webhook is Pending still alerts normally and records a blocked
+    // delivery attempt in the alert log (never a webhook request).
+    let t0 = seed_baseline(&mut t, 90.0);
+    assert!(t.app.append_closed_bar(0, bar(t0 + MINUTE, 110.0)));
+    t.frame();
+    t.wait_until(Duration::from_secs(10), |app| {
+        app.app
+            .alert_log()
+            .iter()
+            .any(|entry| entry.kind == AlertLogKind::Triggered && !entry.delivery.is_empty())
+    });
+    let pending_entry = t
+        .app
+        .alert_log()
+        .last()
+        .expect("pending trigger log")
+        .clone();
+    let pending_summary = delivery_summary(&pending_entry);
+    assert!(
+        pending_summary.contains("blocked: webhook validation is pending"),
+        "trigger while Pending is logged as blocked: {pending_summary}"
+    );
+    assert!(!pending_summary.contains("querysecret"));
+    assert!(!pending_summary.contains("async-secret-1"));
+    assert_eq!(
+        t.app.alert_webhook_state("rule-1"),
+        Some(&WebhookValidationState::Pending),
+        "triggering while pending does not change validation state"
+    );
+
     // Release the blocked validator: it fails (DNS failure). The rule stays saved and active
     // for chart alerts, its webhook is disabled, a toast + notification explain why, and the
     // reason never echoes the URL path/query or the secret.
     gate.release();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        t.frame();
-        if matches!(
-            t.app.alert_webhook_state("rule-1"),
-            Some(WebhookValidationState::Invalid(_))
-        ) {
-            break;
-        }
-        if Instant::now() > deadline {
-            panic!("validation result did not arrive");
-        }
-        std::thread::sleep(Duration::from_millis(3));
-    }
-    let reason = match t.app.alert_webhook_state("rule-1") {
-        Some(WebhookValidationState::Invalid(reason)) => reason.clone(),
-        other => panic!("expected invalid state, got {other:?}"),
-    };
+    let reason = wait_webhook_invalid(&mut t, "rule-1");
     assert!(reason.contains("could not be resolved"), "{reason}");
     assert!(
         !reason.contains("querysecret"),
@@ -1368,27 +1443,33 @@ fn alert_webhook_save_is_async_and_never_blocks_ui_thread() {
     );
     assert!(
         secret_store.calls().is_empty(),
-        "failed validation never stores the signing secret"
+        "failed validation never touches the signing secret (no contains/store/remove)"
     );
 
     // Toasts float above the shell only once no modal is open; closing the Alerts dialog shows
-    // the visible warning toast for the disabled webhook. A crossing while the webhook is
-    // disabled still alerts normally and records a blocked delivery attempt in the alert log
-    // instead of sending anything.
+    // the visible warning toast for the disabled webhook. A later crossing while the webhook
+    // is disabled still alerts normally and records a blocked delivery attempt.
     close_alerts(&mut t);
     assert!(
         t.semantics_text().contains("Webhook disabled for rule-1"),
         "visible toast for the disabled webhook: {}",
         t.semantics_text()
     );
-    let t0 = seed_baseline(&mut t, 90.0);
-    assert!(t.app.append_closed_bar(0, bar(t0 + MINUTE, 110.0)));
+    assert!(t.app.append_closed_bar(0, bar(t0 + 2 * MINUTE, 90.0)));
+    assert!(t.app.append_closed_bar(0, bar(t0 + 3 * MINUTE, 110.0)));
     t.frame();
     t.wait_until(Duration::from_secs(10), |app| {
         app.app
             .alert_log()
             .iter()
-            .any(|entry| entry.kind == AlertLogKind::Triggered && !entry.delivery.is_empty())
+            .filter(|entry| entry.kind == AlertLogKind::Triggered)
+            .count()
+            == 2
+            && app
+                .app
+                .alert_log()
+                .last()
+                .is_some_and(|entry| !entry.delivery.is_empty())
     });
     let entry = t.app.alert_log().last().expect("trigger log").clone();
     let summary = delivery_summary(&entry);
@@ -1418,12 +1499,7 @@ fn alert_webhook_save_is_async_and_never_blocks_ui_thread() {
             .any(|(op, id, _)| *op == "store" && id == "rule-1-webhook"),
         "secret stored on the worker: {secret_calls:?}"
     );
-    assert!(
-        secret_calls
-            .iter()
-            .all(|(_, _, thread)| *thread != ui_thread),
-        "DPAPI secret writes never ran on the UI thread: {secret_calls:?}"
-    );
+    assert_secret_calls_off_ui_thread(&secret_store, ui_thread);
     assert!(
         validator
             .calls()
@@ -1441,27 +1517,66 @@ fn alert_webhook_save_is_async_and_never_blocks_ui_thread() {
     );
     assert_eq!(probe.violations(), 0, "no save work ran on the UI thread");
 
+    // Editing again and leaving the secret blank must not check the blob on the UI thread: the
+    // worker validates the URL and then calls `contains` itself.
+    let contains_before = secret_store.count("contains", "rule-1-webhook");
+    open_rule_editor_for_edit(&mut t, "rule-1");
+    let blank_started = Instant::now();
+    t.click_id(ids::alert_editor_save());
+    t.frame();
+    assert!(
+        blank_started.elapsed() < Duration::from_millis(500),
+        "editing an existing webhook rule without re-entering the secret stays immediate"
+    );
+    wait_webhook_valid(&mut t, "rule-1");
+    wait_secret_op(&mut t, &secret_store, "contains", "rule-1-webhook");
+    assert!(
+        secret_store.count("contains", "rule-1-webhook") > contains_before,
+        "worker checked secret existence"
+    );
+    assert_secret_calls_off_ui_thread(&secret_store, ui_thread);
+    assert_eq!(probe.violations(), 0, "no save work ran on the UI thread");
+
+    // If the referenced secret blob is missing, the worker reports a sanitized failure (the UI
+    // cannot know without doing file I/O): the rule stays, the webhook is disabled and nothing
+    // is stored.
+    secret_store
+        .blobs
+        .lock()
+        .expect("blobs")
+        .remove("rule-1-webhook");
+    let store_calls_before = secret_store.count("store", "rule-1-webhook");
+    open_rule_editor_for_edit(&mut t, "rule-1");
+    t.click_id(ids::alert_editor_save());
+    t.frame();
+    let missing_reason = wait_webhook_invalid(&mut t, "rule-1");
+    assert!(
+        missing_reason.contains("signing secret is missing"),
+        "{missing_reason}"
+    );
+    assert!(
+        t.semantics_text()
+            .contains("Webhook disabled: webhook signing secret is missing"),
+        "missing-secret status visible: {}",
+        t.semantics_text()
+    );
+    assert!(t.app.alert_rule("rule-1").is_some_and(|rule| rule.enabled));
+    assert_eq!(
+        secret_store.count("store", "rule-1-webhook"),
+        store_calls_before,
+        "missing-secret check stores nothing"
+    );
+    assert!(secret_store.blobs.lock().expect("blobs").is_empty());
+    assert_secret_calls_off_ui_thread(&secret_store, ui_thread);
+
     // Deleting the rule queues secret removal on the worker (never a UI-thread file delete).
     close_alerts_if_open(&mut t);
     t.click_id(ids::top_alerts());
     t.frame();
     t.click_id(ids::alert_delete("rule-1"));
     t.frame();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        t.frame();
-        if secret_store
-            .calls()
-            .iter()
-            .any(|(op, id, _)| *op == "remove" && id == "rule-1-webhook")
-        {
-            break;
-        }
-        if Instant::now() > deadline {
-            panic!("secret removal did not run on the worker");
-        }
-        std::thread::sleep(Duration::from_millis(3));
-    }
+    wait_secret_op(&mut t, &secret_store, "remove", "rule-1-webhook");
+    assert_eq!(t.app.alert_webhook_state("rule-1"), None);
     assert!(
         secret_store
             .calls()
@@ -1470,8 +1585,239 @@ fn alert_webhook_save_is_async_and_never_blocks_ui_thread() {
             .all(|(_, _, thread)| *thread != ui_thread),
         "secret removal never ran on the UI thread"
     );
+    assert_secret_calls_off_ui_thread(&secret_store, ui_thread);
     assert_eq!(probe.violations(), 0);
     assert!(secret_store.blobs.lock().expect("blobs").is_empty());
+    let ops: BTreeSet<&'static str> = secret_store.calls().iter().map(|(op, _, _)| *op).collect();
+    assert!(ops.contains("contains") && ops.contains("store") && ops.contains("remove"));
+}
+
+#[test]
+fn stale_webhook_save_result_from_earlier_save_is_ignored() {
+    let root = TestRoot::new();
+    let notifier = RecordingNotifier::new();
+    let gate = Arc::new(SlowGate::new());
+    let _gate_release = ReleaseGateOnDrop(Arc::clone(&gate));
+    let validator = Arc::new(SlowValidator::new(Arc::clone(&gate)));
+    let secret_store = Arc::new(RecordingSecretStore::new());
+    let ui_thread = std::thread::current().id();
+    let options = options_with(&root, &notifier)
+        .with_webhook_validator(Arc::clone(&validator) as Arc<dyn WebhookValidator>)
+        .with_alert_secret_store(Arc::clone(&secret_store) as Arc<dyn AlertSecretStore>);
+    let app = App::open(options).expect("open");
+    let mut t = TestApp::from_app(app, 1440, 900, 1.0);
+    t.wait_ready();
+    t.app.set_local_webhook_opt_in(true);
+
+    // Save #1: validator blocks and will fail once released (outcome captured at call start).
+    open_new_rule_editor(&mut t);
+    t.set_text_input(ids::alert_editor_level(), "100");
+    t.set_text_input(
+        ids::alert_editor_webhook_url(),
+        "https://slow.invalid/first",
+    );
+    t.set_text_input(ids::alert_editor_webhook_secret(), "stale-secret-1");
+    t.click_id(ids::alert_editor_save());
+    t.frame();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while validator.calls().is_empty() {
+        t.frame();
+        if Instant::now() > deadline {
+            panic!("first validation call never started");
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        t.app.alert_webhook_state("rule-1"),
+        Some(&WebhookValidationState::Pending)
+    );
+
+    // Save #2 (same rule) happens while save #1 is still blocked in the worker: it gets a new
+    // generation and queues a second job whose validator call will succeed.
+    validator.fail.store(false, Ordering::SeqCst);
+    open_rule_editor_for_edit(&mut t, "rule-1");
+    t.set_text_input(
+        ids::alert_editor_webhook_url(),
+        "https://slow.invalid/second",
+    );
+    t.set_text_input(ids::alert_editor_webhook_secret(), "stale-secret-2");
+    t.click_id(ids::alert_editor_save());
+    t.frame();
+    assert_eq!(
+        t.app.alert_webhook_state("rule-1"),
+        Some(&WebhookValidationState::Pending)
+    );
+
+    // Release save #1: its stale failure arrives first, followed by save #2's success. Only the
+    // latest generation may be applied; the stale failure must not overwrite state or raise a
+    // phantom "Webhook disabled" toast/notification.
+    gate.release();
+    wait_webhook_valid(&mut t, "rule-1");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        t.frame();
+        if secret_store
+            .blobs
+            .lock()
+            .expect("blobs")
+            .get("rule-1-webhook")
+            .is_some_and(|secret| secret == "stale-secret-2")
+        {
+            break;
+        }
+        if Instant::now() > deadline {
+            panic!("second save's secret was not stored");
+        }
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    for _ in 0..5 {
+        t.frame();
+    }
+    assert_eq!(validator.calls().len(), 2);
+    assert_eq!(
+        t.app.alert_webhook_state("rule-1"),
+        Some(&WebhookValidationState::Valid),
+        "stale failure must not overwrite the newer generation's Valid state"
+    );
+    assert!(
+        t.app
+            .notifications()
+            .iter()
+            .all(|entry| !entry.title.contains("Webhook disabled")),
+        "stale failure must not raise a notification: {:?}",
+        t.app.notifications()
+    );
+    close_alerts_if_open(&mut t);
+    t.frame();
+    assert!(
+        !t.semantics_text().contains("Webhook disabled for rule-1"),
+        "stale failure must not raise a toast: {}",
+        t.semantics_text()
+    );
+    assert_secret_calls_off_ui_thread(&secret_store, ui_thread);
+}
+
+#[test]
+fn stale_webhook_save_result_for_deleted_rule_is_ignored() {
+    let root = TestRoot::new();
+    let notifier = RecordingNotifier::new();
+    let gate = Arc::new(SlowGate::new());
+    let _gate_release = ReleaseGateOnDrop(Arc::clone(&gate));
+    let validator = Arc::new(SlowValidator::new(Arc::clone(&gate)));
+    let secret_store = Arc::new(RecordingSecretStore::new());
+    let options = options_with(&root, &notifier)
+        .with_webhook_validator(Arc::clone(&validator) as Arc<dyn WebhookValidator>)
+        .with_alert_secret_store(Arc::clone(&secret_store) as Arc<dyn AlertSecretStore>);
+    let app = App::open(options).expect("open");
+    let mut t = TestApp::from_app(app, 1440, 900, 1.0);
+    t.wait_ready();
+    t.app.set_local_webhook_opt_in(true);
+
+    open_new_rule_editor(&mut t);
+    t.set_text_input(ids::alert_editor_level(), "100");
+    t.set_text_input(
+        ids::alert_editor_webhook_url(),
+        "https://slow.invalid/deleted",
+    );
+    t.set_text_input(ids::alert_editor_webhook_secret(), "deleted-secret");
+    t.click_id(ids::alert_editor_save());
+    t.frame();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while validator.calls().is_empty() {
+        t.frame();
+        if Instant::now() > deadline {
+            panic!("validation call never started");
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        t.app.alert_webhook_state("rule-1"),
+        Some(&WebhookValidationState::Pending)
+    );
+
+    // Delete the rule while its validation is still blocked.
+    t.click_id(ids::alert_delete("rule-1"));
+    t.frame();
+    assert!(t.app.alert_rule("rule-1").is_none());
+    assert_eq!(t.app.alert_webhook_state("rule-1"), None);
+
+    // The stale failure must be dropped silently: no state entry, notification or toast.
+    gate.release();
+    let settle = Instant::now() + Duration::from_millis(400);
+    while Instant::now() < settle {
+        t.frame();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for _ in 0..3 {
+        t.frame();
+    }
+    assert_eq!(t.app.alert_webhook_state("rule-1"), None);
+    assert!(
+        t.app
+            .notifications()
+            .iter()
+            .all(|entry| entry.rule_id != "rule-1"),
+        "deleted rule must not raise a notification: {:?}",
+        t.app.notifications()
+    );
+    close_alerts_if_open(&mut t);
+    t.frame();
+    assert!(
+        !t.semantics_text().contains("Webhook disabled for rule-1"),
+        "deleted rule must not raise a phantom toast: {}",
+        t.semantics_text()
+    );
+    assert!(
+        secret_store.calls().iter().all(|(op, _, _)| *op != "store"),
+        "failed validation never stores the secret: {:?}",
+        secret_store.calls()
+    );
+}
+
+#[test]
+fn alert_save_shutdown_is_bounded_while_validator_blocked() {
+    let root = TestRoot::new();
+    let notifier = RecordingNotifier::new();
+    let gate = Arc::new(SlowGate::new());
+    let _gate_release = ReleaseGateOnDrop(Arc::clone(&gate));
+    let validator = Arc::new(SlowValidator::new(Arc::clone(&gate)));
+    let secret_store = Arc::new(RecordingSecretStore::new());
+    let options = options_with(&root, &notifier)
+        .with_webhook_validator(Arc::clone(&validator) as Arc<dyn WebhookValidator>)
+        .with_alert_secret_store(Arc::clone(&secret_store) as Arc<dyn AlertSecretStore>);
+    let app = App::open(options).expect("open");
+    let mut t = TestApp::from_app(app, 1440, 900, 1.0);
+    t.wait_ready();
+    t.app.set_local_webhook_opt_in(true);
+    open_new_rule_editor(&mut t);
+    t.set_text_input(ids::alert_editor_level(), "100");
+    t.set_text_input(
+        ids::alert_editor_webhook_url(),
+        "https://slow.invalid/shutdown",
+    );
+    t.set_text_input(ids::alert_editor_webhook_secret(), "shutdown-secret");
+    t.click_id(ids::alert_editor_save());
+    t.frame();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while validator.calls().is_empty() {
+        t.frame();
+        if Instant::now() > deadline {
+            panic!("validation call never started");
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    // The save worker is blocked in the validator; app shutdown waits only the bounded grace
+    // period (500 ms) and detaches the worker instead of hanging on the uncancellable call.
+    let started = Instant::now();
+    t.app.shutdown();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "shutdown must be bounded while a validator is blocked, took {elapsed:?}"
+    );
+    gate.release();
+    std::thread::sleep(Duration::from_millis(80));
 }
 
 fn open_rule_editor_for_edit(t: &mut TestApp, rule_id: &str) {

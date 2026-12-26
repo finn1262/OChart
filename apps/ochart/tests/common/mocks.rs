@@ -348,6 +348,9 @@ pub struct RangeHistoryServer {
     pub base_url: String,
     pub rows: Arc<Mutex<Vec<HistoryRow>>>,
     pub requests: Arc<Mutex<Vec<String>>>,
+    /// When true, older-history page requests (endTime at or before the newest row) are
+    /// recorded and answered with HTTP 500 to exercise pagination failure/backoff paths.
+    pub fail_older: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     addr: SocketAddr,
     handle: Option<JoinHandle<()>>,
@@ -378,9 +381,11 @@ impl RangeHistoryServer {
         let stop = Arc::new(AtomicBool::new(false));
         let rows = Arc::new(Mutex::new(rows));
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let fail_older = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
         let shared_rows = Arc::clone(&rows);
         let shared_requests = Arc::clone(&requests);
+        let shared_fail_older = Arc::clone(&fail_older);
         let handle = thread::Builder::new()
             .name(String::from("mock-range-history"))
             .spawn(move || {
@@ -439,14 +444,24 @@ impl RangeHistoryServer {
                                 // Delay outside the rows lock so gap refetches are not blocked.
                                 thread::sleep(Duration::from_millis(older_delay_ms));
                             }
-                            let selected = select_rows();
-                            let payload = binance_kline_history(&selected);
-                            let status = "200 OK";
-                            let response = format!(
-                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                                payload.len(),
-                                payload
-                            );
+                            let response = if is_older_page
+                                && shared_fail_older.load(Ordering::SeqCst)
+                            {
+                                let payload = "{\"code\":-1000,\"msg\":\"mock older-history failure\"}";
+                                format!(
+                                    "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    payload.len(),
+                                    payload
+                                )
+                            } else {
+                                let selected = select_rows();
+                                let payload = binance_kline_history(&selected);
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    payload.len(),
+                                    payload
+                                )
+                            };
                             let _ = stream.write_all(response.as_bytes());
                             let _ = stream.flush();
                             let _ = stream.shutdown(std::net::Shutdown::Both);
@@ -463,6 +478,7 @@ impl RangeHistoryServer {
             base_url: format!("http://{addr}"),
             rows,
             requests,
+            fail_older,
             stop,
             addr,
             handle: Some(handle),
@@ -491,11 +507,15 @@ pub enum WsStep {
     /// connect attempt fails (used to simulate a venue outage that exhausts reconnects).
     RejectHandshake,
     /// Wait up to `timeout_ms` for one client text frame (for example venue keepalive text) and
-    /// append it to the server's `client_texts` log. The script continues when none arrives.
+    /// append it to the server's `client_texts` / `client_text_times` logs. The script
+    /// continues when none arrives.
     ReadClientText {
         /// Maximum wait in milliseconds.
         timeout_ms: u64,
     },
+    /// Records `(label, Instant::now())` in the server's `marks` log (for timing assertions
+    /// such as proving traffic resets the keepalive idle timer).
+    Mark(String),
 }
 
 /// Mock WebSocket server: each accepted connection runs the next script (the last script
@@ -505,6 +525,10 @@ pub struct MockWsServer {
     pub connections: Arc<AtomicUsize>,
     /// Text frames received from clients (recorded by `WsStep::ReadClientText`).
     pub client_texts: Arc<Mutex<Vec<String>>>,
+    /// Receive instants of the text frames in `client_texts` (same order).
+    pub client_text_times: Arc<Mutex<Vec<std::time::Instant>>>,
+    /// Script marks recorded by `WsStep::Mark` (label, instant).
+    pub marks: Arc<Mutex<Vec<(String, std::time::Instant)>>>,
     stop: Arc<AtomicBool>,
     addr: SocketAddr,
     handle: Option<JoinHandle<()>>,
@@ -529,9 +553,13 @@ impl MockWsServer {
         let stop = Arc::new(AtomicBool::new(false));
         let connections = Arc::new(AtomicUsize::new(0));
         let client_texts = Arc::new(Mutex::new(Vec::new()));
+        let client_text_times = Arc::new(Mutex::new(Vec::new()));
+        let marks = Arc::new(Mutex::new(Vec::new()));
         let stop_flag = Arc::clone(&stop);
         let conns = Arc::clone(&connections);
         let shared_texts = Arc::clone(&client_texts);
+        let shared_text_times = Arc::clone(&client_text_times);
+        let shared_marks = Arc::clone(&marks);
         let handle = thread::Builder::new()
             .name(String::from("mock-ws"))
             .spawn(move || {
@@ -552,6 +580,8 @@ impl MockWsServer {
                                 None => fallback.clone().unwrap_or_else(|| last_script.clone()),
                             };
                             let texts_log = Arc::clone(&shared_texts);
+                            let text_times_log = Arc::clone(&shared_text_times);
+                            let marks_log = Arc::clone(&shared_marks);
                             let _ = thread::Builder::new()
                                 .name(String::from("mock-ws-conn"))
                                 .spawn(move || {
@@ -602,6 +632,13 @@ impl MockWsServer {
                                                                     .lock()
                                                                     .expect("lock")
                                                                     .push(text);
+                                                                text_times_log
+                                                                        .lock()
+                                                                        .expect("lock")
+                                                                        .push(
+                                                                            std::time::Instant::now(
+                                                                            ),
+                                                                        );
                                                             }
                                                             break;
                                                         }
@@ -609,6 +646,12 @@ impl MockWsServer {
                                                         Some(_) => continue,
                                                     }
                                                 }
+                                            }
+                                            WsStep::Mark(label) => {
+                                                marks_log
+                                                    .lock()
+                                                    .expect("lock")
+                                                    .push((label, std::time::Instant::now()));
                                             }
                                         }
                                     }
@@ -627,6 +670,8 @@ impl MockWsServer {
             url: format!("ws://{addr}"),
             connections,
             client_texts,
+            client_text_times,
+            marks,
             stop,
             addr,
             handle: Some(handle),

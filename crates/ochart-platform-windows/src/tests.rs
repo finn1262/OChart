@@ -564,11 +564,15 @@ fn console_attach_is_idempotent_and_preserves_valid_std_handles() {
 
     // A test harness captures stdout through a pipe/file handle, which is valid. Attaching the
     // parent console must never replace an already valid (redirected) standard handle.
+    // SAFETY: GetStdHandle takes a constant selector and no pointers; it only queries this
+    // process's standard handle and does not transfer ownership.
     let before = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) }
         .ok()
         .filter(|handle| crate::console::handle_is_valid(*handle));
     let _ = crate::attach_parent_console();
     let _ = crate::attach_parent_console();
+    // SAFETY: GetStdHandle takes a constant selector and no pointers; it only queries this
+    // process's standard handle and does not transfer ownership.
     let after = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) }.ok();
     if let Some(before) = before {
         assert_eq!(

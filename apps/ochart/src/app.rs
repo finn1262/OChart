@@ -1060,6 +1060,26 @@ impl App {
         }
         let saves = self.alerts.poll_webhook_saves();
         for result in saves {
+            // Apply a worker result only when it belongs to the rule's latest save generation,
+            // the rule still exists, and its webhook is still pending. Results from an earlier
+            // save/edit, a re-save without a webhook, or a deleted rule are dropped silently
+            // (no state overwrite, toast, notification or error log).
+            let current_generation = self
+                .data
+                .alert_ui
+                .webhook_generations
+                .get(&result.rule_id)
+                .copied();
+            let pending = matches!(
+                self.data.alert_ui.webhook_validation.get(&result.rule_id),
+                Some(crate::alerts_ui::WebhookValidationState::Pending)
+            );
+            if current_generation != Some(result.generation)
+                || !pending
+                || self.alerts.engine.rule(&result.rule_id).is_none()
+            {
+                continue;
+            }
             match result.outcome {
                 Ok(()) => {
                     self.data.alert_ui.webhook_validation.insert(
@@ -1242,6 +1262,8 @@ impl App {
             pane_rt.forming = None;
             pane_rt.older_loading = false;
             pane_rt.older_requested = 0;
+            pane_rt.older_retries = 0;
+            pane_rt.older_retry_after_ms = 0;
             pane_rt.series_revision = pane_rt.series_revision.saturating_add(1);
             pane_rt.study_job_id = 0;
             for study in &mut pane_rt.studies {
@@ -1297,6 +1319,8 @@ impl App {
         pane.older_loading = false;
         pane.older_requested = 0;
         pane.history_exhausted = false;
+        pane.older_retries = 0;
+        pane.older_retry_after_ms = 0;
         let latest_time = pane
             .forming
             .as_ref()
@@ -1565,9 +1589,10 @@ impl App {
         let updates = match result {
             Ok(updates) => updates,
             Err(error) => {
-                if let Some(pane_rt) = self.data.panes.get_mut(pane) {
-                    pane_rt.feed_error = Some(format!("older history fetch failed: {error}"));
-                }
+                self.note_older_history_failure(
+                    pane,
+                    &format!("older history fetch failed: {error}"),
+                );
                 return;
             }
         };
@@ -1583,21 +1608,26 @@ impl App {
         if older_closed.is_empty() {
             if let Some(pane_rt) = self.data.panes.get_mut(pane) {
                 pane_rt.history_exhausted = true;
+                pane_rt.older_retries = 0;
+                pane_rt.older_retry_after_ms = 0;
             }
             return;
         }
         let heal = match self.live_feed.apply_older_history(pane, older_closed) {
             Ok(heal) => heal,
             Err(error) => {
-                if let Some(pane_rt) = self.data.panes.get_mut(pane) {
-                    pane_rt.feed_error = Some(format!("older history merge failed: {error}"));
-                }
+                self.note_older_history_failure(
+                    pane,
+                    &format!("older history merge failed: {error}"),
+                );
                 return;
             }
         };
         if heal.added == 0 {
             if let Some(pane_rt) = self.data.panes.get_mut(pane) {
                 pane_rt.history_exhausted = true;
+                pane_rt.older_retries = 0;
+                pane_rt.older_retry_after_ms = 0;
             }
             return;
         }
@@ -1639,6 +1669,15 @@ impl App {
         if heal.added < requested {
             pane_rt.history_exhausted = true;
         }
+        pane_rt.older_retries = 0;
+        pane_rt.older_retry_after_ms = 0;
+        if pane_rt
+            .feed_error
+            .as_deref()
+            .is_some_and(|error| error.starts_with("older history fetch failed"))
+        {
+            pane_rt.feed_error = None;
+        }
         if heal.conflicts > 0 {
             pane_rt.feed_error = Some(format!(
                 "older history conflicted with {} existing bar(s); kept existing bars",
@@ -1647,6 +1686,22 @@ impl App {
         }
         self.rebuild_pane_study_plots(pane);
         self.submit_studies(pane);
+    }
+
+    /// Records a failed older-history fetch and starts (or grows) the per-pane retry cooldown so
+    /// a persistent failure does not spawn a new worker request on every frame while the chart
+    /// stays at its left edge.
+    fn note_older_history_failure(&mut self, pane: usize, message: &str) {
+        let now = self.data.now_ms;
+        if let Some(pane_rt) = self.data.panes.get_mut(pane) {
+            pane_rt.older_retries = pane_rt.older_retries.saturating_add(1);
+            let exponent = pane_rt.older_retries.saturating_sub(1).min(4);
+            let delay = crate::live_feed::OLDER_HISTORY_RETRY_BASE_MS
+                .saturating_mul(1i64 << exponent)
+                .min(crate::live_feed::OLDER_HISTORY_RETRY_MAX_MS);
+            pane_rt.older_retry_after_ms = now.saturating_add(delay);
+            pane_rt.feed_error = Some(message.to_owned());
+        }
     }
 
     /// Requests an older-history page when a live pane is panned or zoomed so its leftmost
@@ -1665,6 +1720,10 @@ impl App {
                 || pane_rt.config.is_dataset()
                 || pane_rt.config.venue.eq_ignore_ascii_case(DEMO_VENUE)
             {
+                continue;
+            }
+            // Failed older-history pages back off exponentially instead of retrying every frame.
+            if pane_rt.older_retries > 0 && self.data.now_ms < pane_rt.older_retry_after_ms {
                 continue;
             }
             if !matches!(
@@ -2211,6 +2270,8 @@ impl App {
         pane.older_loading = false;
         pane.older_requested = 0;
         pane.history_exhausted = false;
+        pane.older_retries = 0;
+        pane.older_retry_after_ms = 0;
     }
 
     fn on_history_done(
@@ -2446,6 +2507,8 @@ impl App {
         pane.older_loading = false;
         pane.older_requested = 0;
         pane.history_exhausted = false;
+        pane.older_retries = 0;
+        pane.older_retry_after_ms = 0;
         let mut live_error: Option<String> = None;
         let sent = if let Some(dataset) = dataset.clone() {
             self.feed

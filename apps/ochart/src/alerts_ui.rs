@@ -10,8 +10,10 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use ochart_alerts::{
     AlertClock, AlertDirection, AlertEngine, AlertEvent, AlertLogEntry, AlertLogKind, AlertMode,
@@ -394,18 +396,29 @@ impl WebhookValidationState {
     }
 }
 
+/// Maximum time [`AlertSaveManager::shutdown_and_join`] waits for the save worker to finish an
+/// in-flight job before detaching the thread (a system DNS lookup cannot be interrupted).
+pub const SAVE_WORKER_SHUTDOWN_WAIT_MS: u64 = 500;
+
 /// Result of background webhook validation + secret persistence for one saved rule.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WebhookSaveResult {
     /// Rule whose webhook was validated.
     pub rule_id: String,
-    /// `Ok` when validated and the secret (when new) was stored; sanitized error otherwise.
+    /// Save-generation token echoed from the save that queued the job. The app applies a
+    /// result only when it still matches the rule's latest save generation and the rule is
+    /// still present and pending, so stale results never overwrite newer state or raise
+    /// phantom notifications.
+    pub generation: u64,
+    /// `Ok` when the URL validated and the signing secret exists (or the new secret was
+    /// stored); sanitized error otherwise.
     pub outcome: Result<(), String>,
 }
 
 enum SaveRequest {
     ValidateWebhook {
         rule_id: String,
+        generation: u64,
         url: String,
         secret_id: String,
         new_secret: Option<String>,
@@ -417,11 +430,13 @@ enum SaveRequest {
     Shutdown,
 }
 
-/// Background worker `ochart-alert-save`: full SSRF validation (DNS) and DPAPI/file secret
-/// writes/removals run here so saving an alert rule never blocks the UI thread.
+/// Background worker `ochart-alert-save`: full SSRF validation (DNS), secret existence checks
+/// and DPAPI/file secret writes/removals run here so saving an alert rule never blocks the UI
+/// thread or touches the filesystem/DPAPI on it.
 struct AlertSaveManager {
     sender: Sender<SaveRequest>,
     receiver: Receiver<WebhookSaveResult>,
+    shutdown: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -433,20 +448,34 @@ impl AlertSaveManager {
     ) -> Result<Self, String> {
         let (request_tx, request_rx) = mpsc::channel::<SaveRequest>();
         let (result_tx, result_rx) = mpsc::channel::<WebhookSaveResult>();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let worker_shutdown = Arc::clone(&shutdown);
         let handle = thread::Builder::new()
             .name(String::from("ochart-alert-save"))
-            .spawn(move || save_loop(request_rx, result_tx, hook, validator, secrets))
+            .spawn(move || {
+                save_loop(
+                    request_rx,
+                    result_tx,
+                    hook,
+                    validator,
+                    secrets,
+                    worker_shutdown,
+                )
+            })
             .map_err(|error| format!("failed to spawn alert save worker: {error}"))?;
         Ok(Self {
             sender: request_tx,
             receiver: result_rx,
+            shutdown,
             handle: Some(handle),
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn enqueue_validate(
         &self,
         rule_id: &str,
+        generation: u64,
         url: &str,
         secret_id: &str,
         new_secret: Option<String>,
@@ -455,6 +484,7 @@ impl AlertSaveManager {
         self.sender
             .send(SaveRequest::ValidateWebhook {
                 rule_id: rule_id.to_owned(),
+                generation,
                 url: url.to_owned(),
                 secret_id: secret_id.to_owned(),
                 new_secret,
@@ -475,11 +505,27 @@ impl AlertSaveManager {
         self.receiver.try_iter().collect()
     }
 
+    /// Signals shutdown and waits at most [`SAVE_WORKER_SHUTDOWN_WAIT_MS`] for the worker.
+    ///
+    /// The system DNS resolver (and injected test validators) cannot be interrupted, so if a
+    /// validation call is still blocked when the bounded wait expires the thread is detached:
+    /// it observes the shutdown flag when the call returns and exits without sending a result or
+    /// touching more queued jobs. Application exit therefore never hangs on a slow lookup.
     fn shutdown_and_join(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
         let _ = self.sender.send(SaveRequest::Shutdown);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+        let Some(handle) = self.handle.take() else {
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_millis(SAVE_WORKER_SHUTDOWN_WAIT_MS);
+        while !handle.is_finished() {
+            if Instant::now() >= deadline {
+                // Bounded wait expired: detach the worker; it exits once the blocking call ends.
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
         }
+        let _ = handle.join();
     }
 }
 
@@ -489,11 +535,16 @@ fn save_loop(
     hook: Arc<dyn WorkHook>,
     validator: Arc<dyn WebhookValidator>,
     secrets: Arc<dyn AlertSecretStore>,
+    shutdown: Arc<AtomicBool>,
 ) {
     while let Ok(request) = receiver.recv() {
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
         match request {
             SaveRequest::ValidateWebhook {
                 rule_id,
+                generation,
                 url,
                 secret_id,
                 new_secret,
@@ -502,15 +553,32 @@ fn save_loop(
                 hook.on_work(WorkKind::AlertSave);
                 // Full resolve-then-check validation first; only a validated URL persists a new
                 // secret blob, so an invalid URL never leaves a newly written secret behind.
+                // Without a new secret the worker checks that the referenced blob still exists
+                // (secret existence is file I/O and must not run on the UI thread).
                 let outcome = validator.validate(&url, allow_local).and_then(|()| {
                     if let Some(plaintext) = new_secret {
                         secrets.store(&secret_id, &plaintext).map_err(|error| {
                             format!("could not store webhook signing secret: {error}")
-                        })?;
+                        })
+                    } else if secrets.contains(&secret_id) {
+                        Ok(())
+                    } else {
+                        Err(String::from(
+                            "webhook signing secret is missing; enter the secret again to save this webhook",
+                        ))
                     }
-                    Ok(())
                 });
-                if sender.send(WebhookSaveResult { rule_id, outcome }).is_err() {
+                if shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
+                if sender
+                    .send(WebhookSaveResult {
+                        rule_id,
+                        generation,
+                        outcome,
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -804,18 +872,22 @@ impl AlertManager {
         }
     }
 
-    /// Queues full SSRF validation of a saved rule's webhook URL - and storage of a new
-    /// signing secret, when given - on the `ochart-alert-save` worker.
+    /// Queues full SSRF validation of a saved rule's webhook URL plus the signing-secret work
+    /// on the `ochart-alert-save` worker: when `new_secret` is given the worker stores it
+    /// after validation; otherwise the worker checks that the blob for `secret_id` exists.
+    /// `generation` is echoed back in [`WebhookSaveResult`] so stale results can be ignored.
+    #[allow(clippy::too_many_arguments)]
     pub fn queue_webhook_validation(
         &self,
         rule_id: &str,
+        generation: u64,
         url: &str,
         secret_id: &str,
         new_secret: Option<String>,
         allow_local: bool,
     ) -> bool {
         self.save
-            .enqueue_validate(rule_id, url, secret_id, new_secret, allow_local)
+            .enqueue_validate(rule_id, generation, url, secret_id, new_secret, allow_local)
     }
 
     /// Queues removal of a secret blob on the `ochart-alert-save` worker.
@@ -845,8 +917,9 @@ impl AlertManager {
         changed
     }
 
-    /// Stops the delivery worker (cancelling in-flight deliveries) and the save worker, and
-    /// joins both.
+    /// Stops the delivery worker (cancelling in-flight deliveries) and the save worker. The
+    /// delivery worker is joined; the save worker is waited on for at most
+    /// [`SAVE_WORKER_SHUTDOWN_WAIT_MS`] and detached if a blocking DNS lookup is still running.
     pub fn shutdown_and_join(&mut self) {
         self.delivery.shutdown_and_join();
         self.save.shutdown_and_join();
@@ -946,6 +1019,11 @@ pub struct AlertUiState {
     /// UI-side webhook validation status per rule id (pending/valid/invalid after async save
     /// validation; rules loaded from disk have no entry and keep their saved webhook enabled).
     pub webhook_validation: BTreeMap<String, WebhookValidationState>,
+    /// Latest save generation per rule id; a worker result is applied only when its echoed
+    /// generation matches, so results from earlier saves or deleted rules are ignored.
+    pub webhook_generations: BTreeMap<String, u64>,
+    /// Monotonic counter issuing save generations.
+    pub next_webhook_generation: u64,
 }
 
 impl Default for AlertUiState {
@@ -955,6 +1033,8 @@ impl Default for AlertUiState {
             tab: TAB_RULES,
             next_rule_seq: 1,
             webhook_validation: BTreeMap::new(),
+            webhook_generations: BTreeMap::new(),
+            next_webhook_generation: 1,
         }
     }
 }

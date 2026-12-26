@@ -429,15 +429,18 @@ rule.
     logs, notifications, toasts or error messages. Editing in the masked field (typing,
     backspace, paste, select-all replace, UIA `SetValue`) updates the real draft; the draft is
     cleared when the editor closes. When editing a rule, leave the secret blank to keep the
-    stored one. **Saving is non-blocking:** the rule is saved immediately (shown with
-    `Webhook: validating...` for a moment) and the full SSRF resolve-then-check validation
-    (DNS) plus any DPAPI secret write/removal run on the background `ochart-alert-save` worker -
-    the UI thread never waits on DNS, DPAPI or file sync. Only cheap DNS-free URL syntax checks
-    happen before saving. If validation fails, the rule stays saved and active for chart
-    alerts, its webhook is disabled (`Webhook disabled: <reason>`), and a warning toast plus
+    stored one when the rule already references a secret id; the worker checks that the blob
+    exists and reports a missing secret as a disabled-webhook error. **Saving is non-blocking:**
+    the rule is saved immediately (shown with `Webhook: validating...` for a moment) and the
+    full SSRF resolve-then-check validation (DNS), the secret-existence check and any DPAPI
+    secret write/removal run on the background `ochart-alert-save` worker - the UI thread never
+    touches DNS, DPAPI or files. Only cheap in-memory URL syntax checks happen before saving.
+    If validation or the secret check fails, the rule stays saved and active for chart alerts,
+    its webhook is disabled (`Webhook disabled: <reason>`), and a warning toast plus
     notification-center entry explain why; the reason never includes the URL path/query or the
-    secret. Loopback/private targets are accepted only while Settings > **Allow local/private
-    webhook endpoints** is on (IP literals are checked immediately; host names by the worker).
+    secret. Results from an older save (or for a deleted rule) are ignored. Loopback/private
+    targets are accepted only while Settings > **Allow local/private webhook endpoints** is
+    on (IP literals are checked immediately; host names by the worker).
 - Each rule row has an enable switch, **Edit**, **Delete** and a status line: `Armed - waiting
   for a closed-bar crossing`, `Armed - triggered N time(s)`, `Once triggered - re-arm to use
   again` or `Disabled - baseline stays warm; crossings are logged, not triggered`.
@@ -576,7 +579,9 @@ pane from `DEMO` to that venue:
   keeping your viewport, right edge and the current forming bar. The pane header shows
   `Loading older...` while a page is in flight; paging stops when the venue returns fewer
   bars or nothing, adds no new bars, or reaches its depth cap (for example Kraken's 720 bars or
-  Hyperliquid's 5,000). Changing source cancels pagination.
+  Hyperliquid's 5,000). A failed older-history page shows `older history fetch failed` and backs
+  off exponentially (2 s, doubling to 30 s) instead of retrying every frame; the retry succeeds
+  normally once the venue recovers. Changing source cancels pagination.
 - **Live stream:** once history is loaded a dedicated I/O thread (`ochart-live-ws-<pane>`)
   opens the venue's public WebSocket candle stream, sends any subscribe frames, decodes each
   text message with the adapter and posts validated bar updates to the UI thread. Venue pings

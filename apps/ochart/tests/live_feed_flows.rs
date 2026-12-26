@@ -8,6 +8,7 @@ mod common;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use common::mocks::{
@@ -16,11 +17,12 @@ use common::mocks::{
 };
 use common::{START_TIME_MS, TestApp, TestRoot};
 use ochart::app::App;
-use ochart::commands::CMD_ABOUT;
+use ochart::commands::{CMD_ABOUT, study_add_command};
 use ochart::ids;
 use ochart::live_feed::{AdapterProvider, LIVE_INITIAL_HISTORY_BARS, LiveFeedOptions};
 use ochart::probe::BlockingProbe;
 use ochart::state::{AppOptions, FeedState, LayoutMode, PaneFeedState, PaneLoadState};
+use ochart::studies::StudyStatus;
 use ochart_adapters::{BinanceAdapter, CoinbaseAdapter, LiveSubscription, VenueAdapter};
 use ochart_core::{BarUpdate, SeriesKey, Time, Timeframe};
 use ochart_net::{CancelToken, HttpClient, HttpRequest};
@@ -994,14 +996,20 @@ fn live_socket_sends_venue_keepalive_text_while_idle() {
     let base = floor_minute(START_TIME_MS) - 3 * MINUTE;
     let history = MockHistoryServer::start(&history_rows(base, 3));
     let t3 = base + 3 * MINUTE;
+    let keepalive_ms = 400u64;
     let ws = MockWsServer::start(vec![vec![
-        // The client is idle after subscribing: the mock reads two keepalive text frames.
-        WsStep::ReadClientText { timeout_ms: 2500 },
-        WsStep::ReadClientText { timeout_ms: 2500 },
+        // Keepalive #1 arrives ~interval after subscribing while the socket is idle.
+        WsStep::ReadClientText { timeout_ms: 3000 },
+        // Venue traffic arrives 0.6 x interval after keepalive #1 (off the keepalive phase). If
+        // the traffic resets the idle timer, the next keepalive is due a full interval later.
+        WsStep::Sleep(240),
+        WsStep::Mark(String::from("traffic")),
         WsStep::Text(binance_ws_kline(
             "BTCUSDT", "1m", t3, 130.0, 131.0, 129.0, 130.5, 2.0, false,
         )),
-        WsStep::Sleep(500),
+        WsStep::ReadClientText { timeout_ms: 3000 },
+        WsStep::ReadClientText { timeout_ms: 3000 },
+        WsStep::Sleep(600),
     ]]);
     let provider = KeepaliveProvider {
         rest: history.base_url.clone(),
@@ -1010,7 +1018,7 @@ fn live_socket_sends_venue_keepalive_text_while_idle() {
     };
     let mut options = live_options();
     options.stale_after_ms = 600_000;
-    options.keepalive_override_ms = Some(40);
+    options.keepalive_override_ms = Some(keepalive_ms);
     let mut t = launch_live(&root, 3, provider, options, None);
     t.choose_dropdown(ids::top_venue(), 1);
     wait_live_condition(&mut t, Duration::from_secs(10), |app| {
@@ -1021,7 +1029,7 @@ fn live_socket_sends_venue_keepalive_text_while_idle() {
     loop {
         t.frame();
         let texts = ws.client_texts.lock().expect("lock").clone();
-        if texts.len() >= 2 {
+        if texts.len() >= 3 {
             assert!(
                 texts.iter().all(|text| text == "{\"op\":\"ping\"}"),
                 "only the adapter keepalive text is sent: {texts:?}"
@@ -1033,6 +1041,43 @@ fn live_socket_sends_venue_keepalive_text_while_idle() {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
+    let times = ws.client_text_times.lock().expect("lock").clone();
+    let marks = ws.marks.lock().expect("lock").clone();
+    assert!(
+        times.len() >= 3,
+        "three keepalive frames recorded: {times:?}"
+    );
+    let interval_ms = keepalive_ms as f64;
+    for pair in times.windows(2) {
+        let gap_ms = pair[1].duration_since(pair[0]).as_secs_f64() * 1000.0;
+        assert!(
+            gap_ms >= interval_ms * 0.8 && gap_ms <= interval_ms * 2.5,
+            "keepalive frames are spaced about one interval apart: {gap_ms:.1} ms (interval {interval_ms} ms)"
+        );
+    }
+    // Traffic 0.6 x interval after keepalive #1 must reset the idle timer: the next keepalive
+    // arrives ~one full interval after the traffic, not ~0.4 x interval later on a fixed grid.
+    let traffic_at = marks
+        .iter()
+        .find(|(label, _)| label == "traffic")
+        .expect("traffic mark recorded")
+        .1;
+    let after_traffic_ms = times
+        .iter()
+        .find(|instant| **instant > traffic_at)
+        .expect("keepalive after traffic")
+        .duration_since(traffic_at)
+        .as_secs_f64()
+        * 1000.0;
+    assert!(
+        after_traffic_ms >= interval_ms * 0.85,
+        "traffic resets the idle keepalive timer: next keepalive {after_traffic_ms:.1} ms after traffic (interval {interval_ms} ms; a fixed grid would fire ~{:.0} ms after traffic)",
+        interval_ms * 0.4
+    );
+    assert!(
+        after_traffic_ms <= interval_ms * 2.5,
+        "keepalive after traffic stays near the interval: {after_traffic_ms:.1} ms"
+    );
     // The data frame still arrives and is applied after keepalive traffic.
     wait_live_condition(&mut t, Duration::from_secs(8), |app| {
         app.app.pane_forming(0).map(|bar| bar.close()) == Some(130.5)
@@ -1176,7 +1221,23 @@ fn live_initial_history_is_small_and_scroll_left_pages_older_bars_until_exhauste
     // Slow older pages (endTime requests) prove the first paint never waits for them.
     let older_delay_ms = 700;
     let server = RangeHistoryServer::start(history_rows(start, total_rows), older_delay_ms);
-    let ws = MockWsServer::start(vec![vec![WsStep::Sleep(8000)]]);
+    let last_time = start + (total_rows as i64 - 1) * MINUTE;
+    let forming_time = last_time + MINUTE;
+    // The live socket establishes a forming bar that must survive every history prepend.
+    let ws = MockWsServer::start(vec![vec![
+        WsStep::Text(binance_ws_kline(
+            "BTCUSDT",
+            "1m",
+            forming_time,
+            160.0,
+            161.0,
+            159.5,
+            160.5,
+            4.0,
+            false,
+        )),
+        WsStep::Sleep(8000),
+    ]]);
     let provider = MockProvider {
         rest: server.base_url.clone(),
         ws: ws.url.clone(),
@@ -1185,7 +1246,6 @@ fn live_initial_history_is_small_and_scroll_left_pages_older_bars_until_exhauste
     options.stale_after_ms = 600_000;
     let mut t = launch_live(&root, total_rows, provider, options, None);
 
-    let last_time = start + (total_rows as i64 - 1) * MINUTE;
     let select_started = Instant::now();
     t.choose_dropdown(ids::top_venue(), 1);
     wait_live_condition(&mut t, Duration::from_secs(10), |app| {
@@ -1227,6 +1287,22 @@ fn live_initial_history_is_small_and_scroll_left_pages_older_bars_until_exhauste
         t.app.pane_chart(0).expect("chart").panes[0].series.bars[0].time(),
         first_time
     );
+    // Wait for the live forming bar and attach an SMA overlay study so both can be checked
+    // across every older-history prepend.
+    wait_live_condition(&mut t, Duration::from_secs(10), |app| {
+        app.app
+            .pane_forming(0)
+            .is_some_and(|bar| bar.time() == forming_time && (bar.close() - 160.5).abs() < 1e-9)
+    });
+    assert!(t.app.run_command(&study_add_command("sma")));
+    wait_live_condition(&mut t, Duration::from_secs(25), |app| {
+        let studies = app.app.pane_studies(0);
+        studies.len() == 1
+            && studies[0].status == StudyStatus::Ready
+            && studies[0]
+                .plot_values("sma")
+                .is_some_and(|values| values.len() == LIVE_INITIAL_HISTORY_BARS)
+    });
 
     // Pan to the left edge four times: each triggers one older page of 500 bars.
     let mut expected_total = LIVE_INITIAL_HISTORY_BARS;
@@ -1248,14 +1324,28 @@ fn live_initial_history_is_small_and_scroll_left_pages_older_bars_until_exhauste
                 "loading-older status is visible: {text}"
             );
         }
-        wait_live_condition(&mut t, Duration::from_secs(10), |app| {
-            app.app.pane_bar_count(0) == expected_total + LIVE_INITIAL_HISTORY_BARS
-                && !app.app.pane_chart(0).expect("chart").panes[0]
-                    .series
-                    .bars
-                    .is_empty()
+        let new_total = expected_total + LIVE_INITIAL_HISTORY_BARS;
+        // The page arrives, the pane is recomputed (SMA Ready over the new bar count with the
+        // value for the prepended series), and the forming bar survives unchanged.
+        wait_live_condition(&mut t, Duration::from_secs(25), |app| {
+            let chart = app.app.pane_chart(0).expect("chart");
+            let bars_ok = chart.panes[0].series.bars.len() == new_total;
+            let forming_ok = app.app.pane_forming(0).is_some_and(|bar| {
+                bar.time() == forming_time && (bar.close() - 160.5).abs() < 1e-9
+            }) && chart.panes[0].series.forming.is_some_and(|bar| {
+                bar.time() == forming_time && (bar.close() - 160.5).abs() < 1e-9
+            });
+            let studies = app.app.pane_studies(0);
+            // Closes are 100 + global row index, so the last bar is always row total_rows-1.
+            let expected_sma = 90.5 + (total_rows - 1) as f64;
+            let study_ok = studies.len() == 1
+                && studies[0].status == StudyStatus::Ready
+                && studies[0].plot_values("sma").is_some_and(|values| {
+                    values.len() == new_total && (values[new_total - 1] - expected_sma).abs() < 1e-9
+                });
+            bars_ok && forming_ok && study_ok
         });
-        expected_total += LIVE_INITIAL_HISTORY_BARS;
+        expected_total = new_total;
         let after_merge = t.app.pane_chart(0).expect("chart").panes[0].time_scale;
         assert!(
             (after_merge.bar_width - after_drag.bar_width).abs() < 1e-6,
@@ -1331,6 +1421,26 @@ fn live_initial_history_is_small_and_scroll_left_pages_older_bars_until_exhauste
             assert!(bars[index - 1].time() < bar.time(), "strictly ascending");
         }
     }
+    // The forming bar and the SMA study (recomputed over all 2,500 bars) survived the whole
+    // pagination sequence and the exhausted probe.
+    assert_eq!(t.app.pane_bar_count(0), total_rows);
+    assert_eq!(
+        t.app.pane_forming(0).map(|bar| (bar.time(), bar.close())),
+        Some((forming_time, 160.5))
+    );
+    let chart = t.app.pane_chart(0).expect("chart");
+    assert!(
+        chart.panes[0]
+            .series
+            .forming
+            .is_some_and(|bar| bar.time() == forming_time && (bar.close() - 160.5).abs() < 1e-9)
+    );
+    let studies = t.app.pane_studies(0);
+    assert_eq!(studies.len(), 1);
+    assert_eq!(studies[0].status, StudyStatus::Ready);
+    let sma = studies[0].plot_values("sma").expect("SMA ready values");
+    assert_eq!(sma.len(), total_rows);
+    assert!((sma[total_rows - 1] - (90.5 + (total_rows - 1) as f64)).abs() < 1e-9);
     // Loading + 4 pages + one exhausted probe = 6 history requests in total.
     assert_eq!(exhausted_requests.len(), 1 + 4 + 1);
 }
@@ -1387,4 +1497,114 @@ fn live_first_batch_real_venues_timing() {
             }
         }
     }
+}
+
+#[test]
+fn older_history_failure_backs_off_exponentially_and_recovers() {
+    let root = TestRoot::new();
+    let floor = floor_minute(START_TIME_MS);
+    let total_rows = 2500usize;
+    let start = floor - (total_rows as i64 - 1) * MINUTE;
+    let server = RangeHistoryServer::start(history_rows(start, total_rows), 0);
+    let ws = MockWsServer::start(vec![vec![WsStep::Sleep(8000)]]);
+    let provider = MockProvider {
+        rest: server.base_url.clone(),
+        ws: ws.url.clone(),
+    };
+    let mut options = live_options();
+    options.stale_after_ms = 600_000;
+    let mut t = launch_live(&root, total_rows, provider, options, None);
+    t.choose_dropdown(ids::top_venue(), 1);
+    wait_live_condition(&mut t, Duration::from_secs(10), |app| {
+        app.app.pane_feed_state(0) == Some(&PaneFeedState::Live)
+            && app.app.pane_load_state(0) == Some(&PaneLoadState::Loaded)
+            && app.app.pane_bar_count(0) == LIVE_INITIAL_HISTORY_BARS
+    });
+    let requests = |server: &RangeHistoryServer| server.requests.lock().expect("requests").len();
+    assert_eq!(requests(&server), 1);
+    server.fail_older.store(true, Ordering::SeqCst);
+
+    // Panning to the left edge starts one older-history fetch, which fails (HTTP 500).
+    drag_chart_by(&mut t, 4000.0);
+    t.frame();
+    wait_live_condition(&mut t, Duration::from_secs(10), |app| {
+        app.app
+            .pane_feed_error(0)
+            .is_some_and(|error| error.contains("older history fetch failed"))
+    });
+    t.frame_n(3);
+    assert_eq!(requests(&server), 2, "one failed older-history request");
+    assert_eq!(t.app.pane_bar_count(0), LIVE_INITIAL_HISTORY_BARS);
+    let text = t.semantics_text();
+    assert!(
+        !text.contains("Loading older..."),
+        "failed page clears the loading status: {text}"
+    );
+
+    // While the left edge stays visible and the clock does not advance, no new worker request
+    // is spawned (without the cooldown this used to spawn one per frame, ~60/s).
+    for _ in 0..15 {
+        t.frame();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(requests(&server), 2, "no retry inside the cooldown");
+
+    // First failure backs off 2 s: still inside after 1.5 s, retried once past 2 s.
+    t.advance_ms(1_500);
+    t.frame_n(6);
+    assert_eq!(requests(&server), 2, "still cooling down at 1.5 s");
+    t.advance_ms(700); // 2.2 s after the failure
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        t.frame();
+        if requests(&server) >= 3 {
+            break;
+        }
+        assert!(
+            Instant::now() <= deadline,
+            "first older-history retry did not run after the 2 s cooldown"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // Process the second failure (consecutive retries now back off 4 s).
+    t.frame_n(6);
+    assert_eq!(requests(&server), 3);
+
+    t.advance_ms(3_000);
+    t.frame_n(6);
+    assert_eq!(requests(&server), 3, "3 s is still inside the 4 s backoff");
+    t.advance_ms(1_200); // 4.2 s after the second failure
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        t.frame();
+        if requests(&server) >= 4 {
+            break;
+        }
+        assert!(
+            Instant::now() <= deadline,
+            "second older-history retry did not run after the 4 s backoff"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    t.frame_n(6);
+    assert_eq!(requests(&server), 4);
+
+    // Third failure backs off 8 s. Clear the server failure and prove recovery after it: the
+    // next page loads, the error clears and normal pagination continues.
+    server.fail_older.store(false, Ordering::SeqCst);
+    t.advance_ms(5_000);
+    t.frame_n(6);
+    assert_eq!(requests(&server), 4, "5 s is still inside the 8 s backoff");
+    t.advance_ms(3_200); // 8.2 s after the third failure
+    wait_live_condition(&mut t, Duration::from_secs(10), |app| {
+        app.app.pane_bar_count(0) == 2 * LIVE_INITIAL_HISTORY_BARS
+            && app.app.pane_feed_error(0).is_none()
+    });
+    assert_eq!(requests(&server), 5, "recovered page used one request");
+    // A successful page resets the backoff; the next pan retries immediately.
+    drag_chart_by(&mut t, 4000.0);
+    wait_live_condition(&mut t, Duration::from_secs(10), |app| {
+        app.app.pane_bar_count(0) == 3 * LIVE_INITIAL_HISTORY_BARS
+    });
+    assert_eq!(requests(&server), 6);
 }

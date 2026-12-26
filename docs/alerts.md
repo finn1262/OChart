@@ -402,16 +402,23 @@ for an exhausted 5xx/transport delivery).
 
 ### App-side rule save: async validation and secret writes
 
-Saving an alert rule never blocks the UI thread. The editor's Save handler performs only
-DNS-free, DPAPI-free checks: trigger level parsing, rule construction, URL syntax (`http`/`https`
-only, no userinfo, bounded length, syntactically valid host, and SSRF range classification for
-IP-literal hosts unless local endpoints are opted in) and whether a signing secret is available.
-The rule is then saved immediately as enabled. For a rule with a webhook URL the app marks it
-`Pending` and queues `ValidateWebhook { rule_id, url, secret_id, new_secret, allow_local }` to
-the named `ochart-alert-save` worker. That worker runs the full `validate_webhook_url`
-resolve-then-check first and, only on success, the DPAPI `store` of a new/changed secret; secret
-removals queued by rule deletion or replacement run on the same worker. Results return over a
-channel and are applied on the next app tick:
+Saving an alert rule never blocks the UI thread and performs **zero DNS, file-system or DPAPI
+work on it**. The editor's Save handler performs only in-memory checks: trigger level parsing,
+rule construction, URL syntax (`http`/`https` only, no userinfo, bounded length, syntactically
+valid host, and SSRF range classification for IP-literal hosts unless local endpoints are opted
+in) and whether the draft or existing rule carries a signing-secret id. The rule is then saved
+immediately as enabled. For a rule with a webhook URL the app marks it `Pending` with a fresh
+per-rule save-generation token and queues
+`ValidateWebhook { rule_id, generation, url, secret_id, new_secret, allow_local }` to the named
+`ochart-alert-save` worker. That worker runs the full `validate_webhook_url` resolve-then-check
+first; only on success it either DPAPI-`store`s a new/changed secret or, when no new secret was
+entered, calls `contains(secret_id)` to confirm the referenced blob still exists (a missing blob
+reports the sanitized failure "webhook signing secret is missing; enter the secret again to save
+this webhook" and disables the webhook). Secret removals queued by rule deletion or replacement
+run on the same worker. Results return over a channel with the generation token and are applied
+on the next app tick only when the token still matches the rule's latest save generation, the
+rule still exists, and its webhook is still `Pending`; results from an earlier save/edit or for
+a deleted rule are dropped silently (no state overwrite, toast, notification or error-log entry):
 
 - **Valid:** the webhook is enabled (the rule list shows `Webhook: signed POST`).
 - **Invalid:** the rule stays saved and active for chart alerts, the webhook is disabled (the
@@ -425,10 +432,20 @@ channel and are applied on the next app tick:
   webhook enabled; the delivery worker still re-validates the URL immediately before every
   attempt.
 
+On shutdown the save worker is signalled and waited on for at most
+`SAVE_WORKER_SHUTDOWN_WAIT_MS` = 500 ms; if an uncancellable system DNS lookup (or an injected
+slow validator) is still blocked when that grace period expires, the worker thread is detached
+and exits as soon as the call returns, so application exit never hangs on the lookup. Queued
+jobs behind a shutdown signal are discarded.
+
 Tests inject slow/recording `WebhookValidator` and `AlertSecretStore` implementations
-(`AppOptions::with_webhook_validator` / `with_alert_secret_store`) and prove that saving,
+(`AppOptions::with_webhook_validator` / `with_alert_secret_store`). They prove that saving,
 ticking and drawing frames continue on the UI thread while DNS/DPAPI work is blocked on the
-`ochart-alert-save` worker.
+`ochart-alert-save` worker; that `validate`, `contains`, `store` and `remove` are all recorded
+with thread ids and none runs on the UI thread; that a trigger while the webhook is `Pending`
+records `Blocked("webhook validation is pending")`; that stale results from an earlier save or
+for a deleted rule are ignored without phantom toasts/notifications; and that `App::shutdown`
+returns within a bounded time while a validator is still blocked.
 
 ### Secret handling and redaction
 
