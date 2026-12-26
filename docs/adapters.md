@@ -76,7 +76,7 @@ All public items are re-exported from crates/ochart-adapters/src/lib.rs and carr
 | parse_symbols(body) | Parses one instrument-list payload into sorted, deduplicated CanonicalSymbols in the venue's documented tradable scope; every returned symbol round-trips through canonical_symbol(), validates for every mapped timeframe, and builds a history request and a live subscription. Default returns an unsupported error. |
 | fetch_symbols(client, cancel) | Fetches the complete tradable list. Default sends symbols_request() through the adapter throttle/cancellation, requires HTTP 2xx and calls parse_symbols(); Bybit and Coinbase override it to follow their pagination cursor (`nextPageCursor` / `pagination.next_cursor`) within MAX_SYMBOL_PAGES = 32 pages. |
 | server_time_request() | Builds the bounded venue server-clock request (10 s timeout, 64 KiB cap; None by default, implemented for all seven venues). |
-| parse_server_time_response(response) | Parses a server-clock HTTP response into UTC epoch milliseconds (Hyperliquid falls back to the HTTP Date header). Default returns an unsupported error. |
+| parse_server_time_response(response) | Parses a server-clock HTTP response into UTC epoch milliseconds (Hyperliquid falls back to the HTTP Date header only for its expected HTTP 422; other non-2xx statuses and malformed 2xx bodies are errors). Default returns an unsupported error. |
 | fetch_server_time(client, cancel) | Sends server_time_request() through the caller's HttpClient (cancellation aware, not throttled by the history limiter) and parses the response; returns UTC epoch milliseconds. |
 
 ### Supporting types
@@ -303,8 +303,10 @@ fetch_history.
 
 - Startup loads `symbols-<venue>.cache` per venue from the workspace directory (small plain-text
   files; corrupt files are ignored, renamed to `.corrupt` and reported in the load
-  warnings/recovery banner). A missing cache or one older than 24 h on the app clock triggers a
-  background refresh on the next tick, on venue selection or on a search edit.
+  warnings/recovery banner). Hidden `.symbols-<venue>.cache.tmp.*` leftovers from an
+  interrupted atomic write are removed on startup and before the next save for that venue. A
+  missing cache or one older than 24 h on the app clock triggers a background refresh on the
+  next tick, on venue selection or on a search edit.
 - Visible live panes trigger discovery on background `ochart-symbols-<venue>` worker threads (not
   on the UI thread; verified with the work-hook probe). Results are applied only for the current
   request generation; the worker writes the cache atomically on success. Failures keep the
@@ -315,9 +317,13 @@ fetch_history.
   `SYMBOL_RESULT_LIMIT` = 30 plus one non-selectable status row showing the source
   (live/cached/default), symbol count, match total ("showing 30 of N matches") or
   loading/error/retry state. Selecting the status row retries a failed catalog or forces a
-  refresh. `Enter` in Symbol search selects the first ranked match; a typed non-default symbol
-  works once it is in the discovered/cached catalog. DEMO and imported datasets keep their fixed
-  symbols; the watchlist stays demo-only.
+  refresh. With an empty search the Symbol dropdown keeps the active pane symbol visible and
+  selected even when it falls outside the first 30 ranked catalog entries (or is not in the
+  catalog), trimming one ranked row so the status row stays visible. `Enter` in Symbol search
+  selects the first ranked match for a non-empty query; an empty/whitespace query is a no-op
+  that keeps the active symbol. A typed non-default symbol works once it is in the
+  discovered/cached catalog. DEMO and imported datasets keep their fixed symbols; the
+  watchlist stays demo-only.
 - Venue switching keeps the current symbol when it is in the destination venue's
   discovered/cached catalog or its canonical defaults; otherwise it picks the destination's first
   canonical default.
@@ -334,7 +340,7 @@ the chart UI task):
 | OKX | GET /api/v5/public/time | `data[0].ts` (ms string) |
 | Coinbase | GET /api/v3/brokerage/time | `epochMillis`, else `epochSeconds` × 1000 |
 | Kraken | GET /0/public/Time | `result.unixtime` (s → ms) |
-| Hyperliquid | POST /info {"type":"time"} | HTTP 422 live; falls back to the HTTP `Date` header (whole-second resolution); a 2xx JSON body with `time`/`serverTime`/`result` (ms) is accepted first |
+| Hyperliquid | POST /info {"type":"time"} | HTTP 422 live; only HTTP 422 falls back to the HTTP `Date` header (whole-second resolution); a 2xx JSON body with `time`/`serverTime`/`result` (ms) is accepted; other non-2xx statuses and malformed 2xx bodies return errors |
 | Deribit | GET /api/v2/public/get_time | `result` (ms) |
 
 Usage (run on an I/O thread; requests have a 10 s timeout and 64 KiB response cap and do not
@@ -359,7 +365,9 @@ consume the history throttle):
 
 `fetch_server_time` returns UTC epoch milliseconds; compare it with the local clock to derive a
 countdown offset (Hyperliquid is accurate to one second because of the Date header). Mock tests
-cover all seven venues including the Hyperliquid 422 + Date-header path and error cases.
+cover all seven venues including the Hyperliquid 422 + Date-header path, rejection of other
+failure statuses (for example 503 + Date) and malformed 2xx bodies with a Date header, and
+error cases.
 
 ## 4. Venue payload notes and deviations
 
@@ -467,8 +475,10 @@ cover all seven venues including the Hyperliquid 422 + Date-header path and erro
 
 ### Hyperliquid
 - Discovery: POST /info {"type":"meta"} lists active perps (!isDelisted); spotMeta pairs are
-  excluded. Server clock: POST /info {"type":"time"} (HTTP 422 live) with HTTP `Date` header
-  fallback (whole-second resolution) and 2xx JSON time body support for mocks.
+  excluded. Server clock: POST /info {"type":"time"} (HTTP 422 live); only HTTP 422 falls back
+  to the HTTP `Date` header (whole-second resolution). 2xx responses parse a JSON
+  `time`/`serverTime`/`result` millisecond value; other non-2xx statuses and
+  malformed/unusable 2xx bodies return adapter errors even with a Date header.
 - REST POST /info with {"type":"candleSnapshot","req":{"coin","interval","startTime","endTime"}}
   returns ascending candle objects {t, T, s, i, o, h, l, c, v, n} with string OHLCV values. Only
   the most recent 5,000 candles per interval are available. fetch_history caps all timeframes at
@@ -564,7 +574,7 @@ Deterministic tests (part of cargo xtask check):
   LiveSubscription::open and local mock servers for all seven venues, asserting path, subscribe
   frames, forming/closed updates and rollover for stateful venues, plus a refused-connect error
   path.
-- Symbol discovery and server-clock integration tests (tests/symbols.rs, 7 tests): every venue's
+- Symbol discovery and server-clock integration tests (tests/symbols.rs, 8 tests): every venue's
   instrument-list fixture fetched through the mock server with exact expected symbol lists and
   the full discovery contract asserted for every listed symbol (round-trip canonical mapping,
   all eight timeframes validate, history request and live subscription build); Binance request
@@ -574,7 +584,7 @@ Deterministic tests (part of cargo xtask check):
   default trait methods report unsupported; server time parsed for all seven venues (including
   Hyperliquid HTTP 422 + Date header and a 2xx JSON body); server-time error paths (status,
   malformed JSON, missing field, non-positive value, venue error payloads, missing Date header,
-  pre-cancelled).
+  non-422 status with Date header, malformed 2xx body with Date header, pre-cancelled).
 
 Run them with:
 
@@ -678,14 +688,17 @@ the check requires at least one closed bar.
     the quote/altname/wsname rules, Hyperliquid spot pairs and Deribit options are excluded.
     Kraken's WS v2 ohlc channel rejects some REST-listed pairs at subscribe (section 3); REST
     history still works for them.
-12. **Hyperliquid server clock:** POST /info {"type":"time"} answers HTTP 422 live, so the
-    helper uses the HTTP Date header (whole-second resolution) as its live clock source; the
-    countdown should treat Hyperliquid time as ±1 s.
+12. **Hyperliquid server clock:** POST /info {"type":"time"} answers HTTP 422 live, so only
+    that expected status falls back to the HTTP Date header (whole-second resolution) as its
+    live clock source; other non-2xx statuses and malformed/unusable 2xx bodies return adapter
+    errors even when a Date header is present. The countdown should treat Hyperliquid time as
+    ±1 s.
 13. **Symbol catalog cache:** the app writes `symbols-<venue>.cache` plain-text files into the
     workspace directory (not part of the workspace document or export). Corrupt files are
-    renamed `.corrupt` and reported in the recovery notice. Workers are tracked separately
-    from the pane job counter, and DEMO/dataset panes never fetch a live catalog. The watchlist
-    stays demo-only.
+    renamed `.corrupt` and reported in the recovery notice. Hidden
+    `.symbols-<venue>.cache.tmp.*` leftovers from interrupted writes are cleaned on startup
+    and before the next save for that venue. Workers are tracked separately from the pane job
+    counter, and DEMO/dataset panes never fetch a live catalog. The watchlist stays demo-only.
 14. **Result cap:** the symbol dropdown and search cap results at 30 + 1 status row (31 rows of
     28 DIP fit the 900 DIP reference window so totals/status stay visible; taller or shorter
     windows still scroll the popup).

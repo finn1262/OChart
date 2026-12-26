@@ -161,7 +161,8 @@ A clean open shows no recovery notice. Everything in the demo path works offline
 
 - **OChart** brand, **Symbol search** field, **Venue** dropdown (`DEMO` or one of the seven
   wave-1 keyless venues), **Symbol** dropdown (filtered demo symbols for `DEMO`, or the active
-  live venue's discovered symbol catalog for a live venue) and **Timeframe** dropdown (`1m`, `5m`,
+  live venue's discovered symbol catalog for a live venue; with an empty search it shows the
+  active pane symbol) and **Timeframe** dropdown (`1m`, `5m`,
   `15m`, `30m`, `1h`, `4h`, `1d`, `1w`) for the active pane. The Venue tooltip shows the
   current venue's attribution, terms, rate-limit summary and docs URL; the Symbol tooltip shows
   the catalog source, symbol count and loading/error state.
@@ -250,8 +251,11 @@ controls) is projected to Windows UI Automation by the app window loop (see
 - **Symbol search, ranking and catalog status:** typing in **Symbol search** filters the active
   venue's catalog by exact match first, then prefix, then substring (case-insensitive across
   the symbol, display pair and base asset; `/`, `-` and `_` are ignored, so `btc/usdt`,
-  `btc-usdt` and `btcusdt` behave the same). `Enter` selects the first ranked match; typing a
-  typo returns no matches and leaves the pane unchanged. The Symbol dropdown shows at most 30
+  `btc-usdt` and `btcusdt` behave the same). `Enter` selects the first ranked match for a
+  non-empty query; an empty or whitespace-only query is a no-op that keeps the active symbol,
+  and typing a typo returns no matches and leaves the pane unchanged. With an empty search the
+  Symbol dropdown shows and selects the active pane symbol even when it falls outside the
+  first 30 catalog entries (or is not in the catalog). The Symbol dropdown shows at most 30
   matches plus one status row at the bottom with the catalog source (`live`, `cached` or
   `default`), the total symbol/match count (for example `showing 30 of 120 matches`) and the
   loading or error state; selecting that row retries a failed discovery or forces a refresh.
@@ -664,12 +668,14 @@ pane from `DEMO` to that venue:
   WebSocket thread (cooperative cancel token checked during connect/read/backoff) and ignores
   any late messages from the previous connection. Choosing `DEMO` cancels all live threads for
   the pane and restores deterministic synthetic data.
-- **Symbol catalog:** selecting a live venue also starts a background instrument-list refresh
+- **Symbol catalog:** selecting a live venue starts a background instrument-list refresh
   (`ochart-symbols-<venue>`) from the venue's public instrument endpoint (for example Binance
   `/api/v3/exchangeInfo`, Coinbase products with cursor paging, Kraken asset pairs, Deribit
-  futures). The list is cached in the workspace for 24 hours; a failed refresh never blocks the
-  pane and keeps the previous list (or the default symbols) searchable. See sections 4 and 15
-  and [docs/adapters.md](adapters.md) for each venue's scope and exclusions.
+  futures) when the venue's list is missing or its cache is older than 24 hours; a fresh
+  (<24 h) cache is reused without contacting the venue on selection. The list is cached in the
+  workspace for 24 hours; a failed refresh never blocks the pane and keeps the previous list
+  (or the default symbols) searchable. See sections 4 and 15 and
+  [docs/adapters.md](adapters.md) for each venue's scope and exclusions.
 - **Terms and attribution:** live data comes directly from the venue's public keyless endpoints
   with no API key and no OChart server. It is for your private local instance only; venue terms,
   attribution and rate limits apply (About shows the attribution, terms class, terms snapshot
@@ -962,10 +968,12 @@ equivalent is described in [docs/accessibility.md](accessibility.md).
   futures/perpetuals on 2026-12-26; totals change as venues list/delist instruments);
   Hyperliquid spot pairs and Deribit options are excluded, Kraken WS v2 `ohlc` rejects some
   REST-listed pairs at subscribe (REST history still works), and the symbol dropdown caps
-  results at 30 plus the status row. The catalog cache is local to the workspace directory and
-  not exported; the watchlist remains demo-only. The venue server-clock helper
-  (`fetch_server_time`) is provided for the chart countdown and uses the HTTP `Date` header
-  (whole-second resolution) on Hyperliquid because its time query returns HTTP 422.
+  results at 30 plus the status row while keeping the active pane symbol shown and selected
+  for an empty search. The catalog cache is local to the workspace directory and not
+  exported; hidden cache temp files left by an interrupted write are cleaned on startup and
+  before the next write; the watchlist remains demo-only. The venue server-clock helper
+  (`fetch_server_time`) is provided for the chart countdown and falls back to the HTTP `Date`
+  header (whole-second resolution) on Hyperliquid only for its expected HTTP 422 response.
 - **Studies/drawings follow-ups:** per-drawing colour/width/fill/text style editor UI,
   own-pane title formatting (currently the engine renders the study instance id as the sub-plot
   title), storing the full storage drawing style DTO fields, study visibility toggles in the
