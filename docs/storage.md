@@ -361,7 +361,9 @@ signing.
 - Schema v1 stores alert rule definitions only; webhook secrets, delivery logs and dedupe state
   are owned by `ochart-alerts`.
 - `ochart-core` is used only to validate timeframe codes; the stored representation stays a plain
-  string so the JSON schema does not depend on enum layout.
+  string so the JSON schema does not depend on enum layout. Validated codes are the eight time
+  timeframes plus canonical tick codes `<N>T` (1..=1,000,000 trades per bar, issue #72), so tick
+  panes round-trip through workspace save/load and reject malformed tick codes cleanly.
 - Dependencies and licensing: `ochart-core`, `serde` 1.0.230 (derive) and `serde_json` 1.0.157.
   Enabling `serde/derive` pulls `serde_derive -> proc-macro2/quote/syn -> unicode-ident` at build
   time only (not linked into the product binary). `unicode-ident` is licensed

@@ -397,6 +397,33 @@ to the next candle's duration.
   dropdown. Stored timestamps are UTC epoch milliseconds. The demo feed serves closed history
   only; live venue panes also render the venue's provisional forming bar until the closed bar
   finalizes it exactly once.
+- **Tick timeframes (`1T`, `10T`, `100T`, `1000T`, Custom):** the timeframe dropdown lists
+  four built-in tick presets and **Custom...** below the eight time timeframes. A tick bar
+  closes exactly on its Nth trade (open = first trade price, high/low = extremes, close = Nth
+  trade price, volume = summed trade quantity); the bar open time is the first trade time,
+  nudged forward by 1 ms only when two bars would otherwise share the same millisecond. Tick
+  entries are **disabled (dimmed)** on DEMO and DATASET panes and for any source without a
+  public trade feed, because tick bars need a live venue trade feed. Choosing **Custom...**
+  opens the **Custom tick bar size** dialog for a whole number of trades per bar from 1 to
+  1,000,000 (Enter or Apply confirms, Esc or Cancel closes, invalid input keeps the dialog open
+  with an inline error). Switching from a tick pane to DEMO (or another source without a trade
+  feed) falls back to `1m`.
+  - The pane header shows a compact tick caption such as `Tick 3/10 · 2026-01-01 00:09 UTC`
+    (forming trade count / bar size and the UTC time the loaded history begins); its tooltip
+    carries the honest history note. A dashed vertical boundary with a **History begins** tag
+    marks where loaded tick history starts (at the first loaded trade / oldest loaded tick bar).
+  - A live venue pane loads a recent-trade snapshot first (up to the venue cap: 1,000 trades
+    for Binance/Bybit/Coinbase/Kraken/Deribit, 500 for OKX) and then builds bars live from the
+    venue's trade stream. Binance and Deribit accept an end-time cursor, so panning/zooming to
+    the left edge pages older tick bars in (aligned to complete N-trade bars). Bybit, OKX,
+    Coinbase and Kraken expose only recent trades, so older tick bars are unavailable and the
+    pane stops pagination with a note instead of guessing. Hyperliquid has no public REST trade
+    history: its tick bars start from the first live trade, and trades missed while disconnected
+    cannot be backfilled (the pane says so explicitly after a reconnect).
+  - Tick bars close on trade count, not elapsed time, so the candle-close countdown is hidden on
+    tick panes. The time axis still shows UTC times for each bar open; crosshair, drawings and
+    alerts evaluate closed tick bars like any other closed bars (alerts treat consecutive tick
+    bars as adjacent). Cached tick history reloads instantly on revisits like time-frame bars.
 - **Venues:** the **Venue** dropdown selects `DEMO` (default, no network) or any of the seven
   wave-1 keyless venues: **BINANCE**, **BYBIT**, **OKX**, **COINBASE**, **KRAKEN**,
   **HYPERLIQUID**, **DERIBIT**. Switching venue keeps the current symbol when it is in the
@@ -934,7 +961,10 @@ pane from `DEMO` to that venue:
   keepalive text, reconnect gap refetch and scroll-left pagination are verified against local
   mock HTTP/WebSocket servers in the automated suite (not yet against every real venue
   endpoint), and live feeds require network access, so the demo workspace and `--smoke` stay
-  completely offline.
+  completely offline. Tick timeframes depend on each venue's public trade stream: trade-history
+  REST shapes were tested against synthetic fixtures and local mock servers, not yet verified
+  against live endpoints (the opt-in `live_trade_smoke_all_venues` test exists for that), and
+  only Binance and Deribit support older tick-bar paging today.
 
 ## 11. Importing data
 

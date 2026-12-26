@@ -65,6 +65,16 @@ drawings and settings to their own serialized DTOs.
   bar slot's open time and `bar_step_ms` is the spacing of the last two bar slots (60 s fallback).
   `index_to_time` is the inverse (rounded to the nearest millisecond). This is how trendlines and
   rays extend into the right margin or before the first bar.
+- **Irregular-time series (tick bars):** when `SeriesData::irregular_time` is true (the app sets
+  it for tick timeframes via `SeriesData::with_irregular_time`), `PlotTransform::new` records
+  the actual open time of every bar slot in `bar_times`. `time_to_index` then binary-searches
+  the slot times and interpolates linearly between the two neighbouring bars (extrapolating
+  before the first/after the last bar with the first/last adjacent step), and `index_to_time`
+  inverts that piecewise-linear mapping; `time_to_x`, `x_to_time`, `anchor_to_point` and
+  `point_to_anchor` inherit the mapping for drawings and the crosshair. Regular time series keep
+  `bar_times = None` and the constant-step formula unchanged. `series_bar_step_ms` uses the
+  average spacing for irregular series only as the tick-label granularity hint; time axis labels
+  still tick on the first visible bar whose local time enters a new timezone bucket.
 - **Data/time/pixel helpers:** `Chart::data_to_pixel`, `Chart::pixel_to_data`,
   `Chart::transform(pane)`; `PlotTransform` exposes `index_to_x`, `x_to_index`, `time_to_index`,
   `index_to_time`, `time_to_x`, `x_to_time`, `price_to_y`, `y_to_price`, `anchor_to_point` and
@@ -156,7 +166,7 @@ the closed history per update:
 | Type | Key API |
 |---|---|
 | `SeriesKind` | `Candles` (default), `Ohlc`, `Line`, `Area`; `label()`, `default_volume()` (true for Candles/OHLC). |
-| `SeriesData` | `new(key, kind, bars)`, `with_color`, `with_volume`, `with_forming`; fields `key`, `kind`, `bars`, `forming`, `color: Option<Color>`, `show_volume`, `visible`; helpers `len`, `is_empty`, `total_slots`, `sample_at(index)`, `last_sample`, `last_price`, `last_time`, in-place live update `set_forming(forming)`, `push_closed(bar) -> bool`, `extend_closed(&[ClosedBar]) -> usize`. |
+| `SeriesData` | `new(key, kind, bars)`, `with_color`, `with_volume`, `with_forming`, `with_irregular_time(bool)`; fields `key`, `kind`, `bars`, `forming`, `color: Option<Color>`, `show_volume`, `visible`, `irregular_time`; helpers `len`, `is_empty`, `total_slots`, `sample_at(index)`, `last_sample`, `last_price`, `last_time`, in-place live update `set_forming(forming)`, `push_closed(bar) -> bool`, `extend_closed(&[ClosedBar]) -> usize`. |
 | `BarData` | Flattened bar slot: `time`, `open`, `high`, `low`, `close`, `volume`, `forming`; `is_up()`, `nearest_ohlc(price)`. |
 | `StudyPlot` | `new(study_id, plot_id, label, placement, kind, color, values)` plus `overlay(..)` / `own_pane(..)` convenience constructors and `with_visible`. `values` aligns with closed bars by index; NaN or missing entries mean "no value". `value_at(index)` returns only finite values. |
 | `PlotPlacement` | `Overlay` (price plot, price scale) or `OwnPane` (sub-plot below the main plot grouped by `study_id`). |
@@ -752,6 +762,17 @@ forming or live feed updates never enter the replay view. The scheduler reports 
 the cursor catches up with not-yet-loaded history so the app can show a buffering indicator and
 call `set_available` as pages arrive.
 
+### History-start marker
+
+`Chart::history_start: Option<HistoryStart>` (also `with_history_start` / `set_history_start`) lets
+the app mark where loaded history begins. `HistoryStart` carries the UTC epoch-millisecond `time`,
+a short `label` (for example "History begins") and an optional `detail` line. When set and the
+marker time maps inside the primary pane's plot, `build_display_list` draws a dashed vertical line
+across that pane in `theme.alert` with a rounded tag near the top of the plot containing the label
+and optional detail (flipped to the left of the line when it would overflow the right edge). The
+app sets it each frame for tick panes from the first loaded trade/oldest tick bar. See
+`Chart::history_start` and `render_history_start` in `ochart-engine`.
+
 ## 10. Golden snapshots
 
 Thirteen CPU snapshots live under `crates/ochart-engine/tests/goldens/*.png` (600x380, RGBA). They are
@@ -775,6 +796,7 @@ PNG encoder from `ochart-render`, so each file is ~912 KB).
 | `empty_chart.png` | Empty candle series: background, axis columns, rules and active-pane outline only, proving empty-state safety. |
 | `custom_style_watermark_countdown.png` | Custom candle body/border/wick colours, 32-band gradient background, custom grid/axis/price-line colours, translucent "OCHART DEMO" watermark, yellow last-price tag with countdown `01:15` beneath it and an SMA overlay. |
 | `minimal_chart_hidden_scales.png` | Hidden price/time axes, grid off, price line off (no tag or countdown), crosshair off despite an active hover, watermark "OCHART" behind an SMA overlay on the expanded plot. |
+| `tick_history_start.png` | Irregular-time tick candles (`irregular_time = true`, uneven millisecond gaps), orange dashed **History begins** boundary at the first slot and two-line tag `History begins` / `Tick history starts 2026-01-01 00:00 UTC` (issue #72). |
 
 Additional tests (`themes_are_distinct_and_rendering_is_deterministic`,
 `zoom_levels_and_dpi_scaled_areas_render`) verify all four themes produce distinct deterministic
@@ -786,7 +808,7 @@ visibility (every body/border/wick up/down flag alone and combined, outline-only
 borderless-fill rects, untranslated defaults and doji combined-switch rules), gradient bands
 tiling and colour interpolation, watermark sanitization/centering/z-order,
 grid/crosshair/price-line/axis-colour switches, price-line contrast labels, and hidden-scale
-layout with transforms and drawings. The 12 engine golden PNGs are unchanged by #70.
+layout with transforms and drawings. The 12 existing engine golden PNGs are unchanged by #70 and #72; #72 added `tick_history_start.png`.
 
 Regenerate after an intentional visual change (then inspect every PNG before committing):
 
