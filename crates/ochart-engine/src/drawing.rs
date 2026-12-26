@@ -720,44 +720,87 @@ pub fn constrain_angle(origin: Point, target: Point, step_degrees: f32) -> Point
     if result.is_finite() { result } else { target }
 }
 
+/// Result of resolving a raw pointer pixel through the chart's shared OHLC snapping path.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SnapResult {
+    /// Data anchor for the point: the snapped bar-time + nearest-OHLC anchor when
+    /// [`SnapResult::snapped_to_ohlc`] is true, otherwise the direct pixel-to-data conversion.
+    pub anchor: DataAnchor,
+    /// Nearest bar slot under the cursor's x coordinate, if any. Computed whether snapping is
+    /// enabled or not so readouts (the crosshair) keep their bar index without snapping.
+    pub bar_index: Option<usize>,
+    /// True when `anchor` snapped to the nearest open/high/low/close of the bar under the
+    /// cursor.
+    pub snapped_to_ohlc: bool,
+}
+
+/// The single snapping path shared by drawing creation, handle resizing, whole-drawing body
+/// drags and the crosshair.
+///
+/// `enabled` is the effective snap state (`magnet || snap modifier held`). When snapping is
+/// enabled and a bar slot lies under `pixel.x`, the returned anchor uses that bar's open time
+/// and whichever of open, high, low or close is nearest to the pixel's price, and
+/// `snapped_to_ohlc` is true. Otherwise the anchor is the direct pixel-to-data conversion and
+/// `snapped_to_ohlc` is false. `bar_index` is the nearest bar slot under the cursor
+/// regardless of `enabled`.
+pub fn snap_pixel(
+    series: &SeriesData,
+    tf: &PlotTransform,
+    pixel: Point,
+    enabled: bool,
+) -> SnapResult {
+    let mut result = SnapResult {
+        anchor: tf.point_to_anchor(pixel),
+        bar_index: None,
+        snapped_to_ohlc: false,
+    };
+    if tf.total_bars == 0 || !pixel.x.is_finite() || !pixel.y.is_finite() {
+        return result;
+    }
+    let rounded = tf.x_to_index(pixel.x).round();
+    if !rounded.is_finite() || rounded < 0.0 || (rounded as usize) >= tf.total_bars {
+        return result;
+    }
+    let index = rounded as usize;
+    let Some(bar) = series.sample_at(index) else {
+        return result;
+    };
+    result.bar_index = Some(index);
+    if enabled {
+        let raw_price = tf.y_to_price(pixel.y);
+        let price = if raw_price.is_finite() {
+            bar.nearest_ohlc(raw_price)
+        } else {
+            bar.close
+        };
+        result.anchor = DataAnchor::new(bar.time, price);
+        result.snapped_to_ohlc = true;
+    }
+    result
+}
+
 /// Converts a pixel to a data anchor, optionally snapping to the nearest bar and its OHLC.
 ///
-/// With `magnet = true` the x coordinate snaps to the centre of the nearest bar slot and the
-/// price snaps to whichever of open, high, low or close is nearest to the pointer's price. With
-/// `magnet = false` the pixel is converted directly (time rounded to the nearest millisecond).
+/// Wrapper around [`snap_pixel`] kept for callers that only need the anchor. With snapping
+/// enabled (`magnet = true`) the x coordinate snaps to the centre of the nearest bar slot and
+/// the price snaps to whichever of open, high, low or close is nearest to the pointer's price.
+/// With `magnet = false` the pixel is converted directly (time rounded to the nearest
+/// millisecond).
 pub fn snap_anchor(
     series: &SeriesData,
     tf: &PlotTransform,
     pixel: Point,
     magnet: bool,
 ) -> DataAnchor {
-    if magnet && tf.total_bars > 0 && pixel.x.is_finite() && pixel.y.is_finite() {
-        let rounded = tf.x_to_index(pixel.x).round();
-        if rounded.is_finite() && rounded >= 0.0 && (rounded as usize) < tf.total_bars {
-            let index = rounded as usize;
-            if let Some(bar) = series.sample_at(index) {
-                let raw_price = tf.y_to_price(pixel.y);
-                let price = if raw_price.is_finite() {
-                    bar.nearest_ohlc(raw_price)
-                } else {
-                    bar.close
-                };
-                return DataAnchor::new(bar.time, price);
-            }
-        }
-    }
-    tf.point_to_anchor(pixel)
+    snap_pixel(series, tf, pixel, magnet).anchor
 }
 
-/// Translates every anchor of a drawing by a pixel delta (for drag-to-move).
-///
-/// The conversion goes through the plot transform, so a vertical drag on a logarithmic price
-/// scale changes prices proportionally, matching what the user sees on screen.
-pub fn translate_drawing(drawing: &mut Drawing, tf: &PlotTransform, dx: f32, dy: f32) {
+/// Translates anchors by a pixel delta through the plot transform.
+fn translate_anchors(anchors: &mut [DataAnchor], tf: &PlotTransform, dx: f32, dy: f32) {
     if !dx.is_finite() || !dy.is_finite() {
         return;
     }
-    for anchor in &mut drawing.anchors {
+    for anchor in anchors {
         let point = tf.anchor_to_point(anchor);
         if !point.is_finite() {
             continue;
@@ -769,6 +812,79 @@ pub fn translate_drawing(drawing: &mut Drawing, tf: &PlotTransform, dx: f32, dy:
         let next = tf.point_to_anchor(moved);
         anchor.time = next.time;
         anchor.price = sanitize_price(next.price, anchor.price);
+    }
+}
+
+/// Translates every anchor of a drawing by a pixel delta (for drag-to-move).
+///
+/// The conversion goes through the plot transform, so a vertical drag on a logarithmic price
+/// scale changes prices proportionally, matching what the user sees on screen.
+pub fn translate_drawing(drawing: &mut Drawing, tf: &PlotTransform, dx: f32, dy: f32) {
+    translate_anchors(&mut drawing.anchors, tf, dx, dy);
+}
+
+/// Computes the anchors of a drawing dragged by its body, starting from its press-time snapshot.
+///
+/// `press` and `last` are raw pointer pixels (where the drag started and the latest raw
+/// pointer position). `grab` is the data-space point under the cursor at `press`. With
+/// snapping disabled the drawing moves freely by the raw pixel delta `last - press` (the same
+/// screen-space translation as [`translate_drawing`]). With snapping enabled the grabbed point
+/// lands on the nearest OHLC of the bar under the cursor at `last` (through [`snap_pixel`])
+/// and every anchor is translated by the same data-space delta, preserving the drawing's
+/// shape. When snapping is enabled but no bar lies under the cursor the free translation is
+/// used.
+pub fn drag_move_anchors(
+    start_anchors: &[DataAnchor],
+    tf: &PlotTransform,
+    series: &SeriesData,
+    press: Point,
+    last: Point,
+    grab: DataAnchor,
+    snap_enabled: bool,
+) -> Vec<DataAnchor> {
+    let mut anchors = start_anchors.to_vec();
+    if snap_enabled {
+        let snapped = snap_pixel(series, tf, last, true);
+        if snapped.snapped_to_ohlc && snapped.anchor.is_finite() && grab.is_finite() {
+            let time_delta = snapped.anchor.time.saturating_sub(grab.time);
+            let price_delta = snapped.anchor.price - grab.price;
+            if price_delta.is_finite() {
+                for anchor in &mut anchors {
+                    let next_price = sanitize_price(anchor.price + price_delta, anchor.price);
+                    anchor.time = anchor.time.saturating_add(time_delta);
+                    anchor.price = next_price;
+                }
+                return anchors;
+            }
+        }
+    }
+    translate_anchors(&mut anchors, tf, last.x - press.x, last.y - press.y);
+    anchors
+}
+
+/// Applies a resize target data anchor to the anchor at `handle` according to the tool:
+/// horizontal lines only update the price, vertical lines only update the time, and all other
+/// drawings replace the full anchor. Returns `true` when the anchor changed.
+fn apply_resize_target(drawing: &mut Drawing, handle: usize, target: DataAnchor) -> bool {
+    let previous = drawing.anchors[handle];
+    let mut next = previous;
+    match drawing.tool {
+        DrawingTool::HorizontalLine => {
+            next.price = sanitize_price(target.price, previous.price);
+        }
+        DrawingTool::VerticalLine => {
+            next.time = target.time;
+        }
+        _ => {
+            next.time = target.time;
+            next.price = sanitize_price(target.price, previous.price);
+        }
+    }
+    if next != previous {
+        drawing.anchors[handle] = next;
+        true
+    } else {
+        false
     }
 }
 
@@ -799,27 +915,42 @@ pub fn resize_drawing_handle(
             target = constrain_angle(origin, target, ANGLE_SNAP_STEP_DEGREES);
         }
     }
-    let previous = drawing.anchors[handle];
-    let mut next = previous;
-    match drawing.tool {
-        DrawingTool::HorizontalLine => {
-            next.price = sanitize_price(tf.y_to_price(target.y), previous.price);
-        }
-        DrawingTool::VerticalLine => {
-            next.time = tf.x_to_time(target.x);
-        }
-        _ => {
-            let anchor = tf.point_to_anchor(target);
-            next.time = anchor.time;
-            next.price = sanitize_price(anchor.price, previous.price);
+    apply_resize_target(drawing, handle, tf.point_to_anchor(target))
+}
+
+/// Resizes (or moves) the anchor at `handle` to a snapped data anchor.
+///
+/// Used by the chart's shared snapping path while snapping is active: like
+/// [`resize_drawing_handle`], but the target is already a data-space anchor (for example the
+/// OHLC anchor from [`snap_pixel`]), so a snapped handle lands exactly on the bar time and OHLC
+/// instead of round-tripping through pixel coordinates. Horizontal lines still update only the
+/// price and vertical lines only the time. When `constrain_angle_enabled` applies to trendlines
+/// and rays, the target is constrained in pixel space around the other anchor. Returns `true`
+/// when the anchor changed.
+pub fn resize_drawing_handle_to_anchor(
+    drawing: &mut Drawing,
+    tf: &PlotTransform,
+    handle: usize,
+    target: DataAnchor,
+    constrain_angle_enabled: bool,
+) -> bool {
+    if handle >= drawing.anchors.len() || !target.is_finite() {
+        return false;
+    }
+    let mut target = target;
+    if constrain_angle_enabled
+        && matches!(drawing.tool, DrawingTool::Trendline | DrawingTool::Ray)
+        && drawing.anchors.len() >= 2
+    {
+        let other = if handle == 0 { 1 } else { 0 };
+        let origin = tf.anchor_to_point(&drawing.anchors[other]);
+        if origin.is_finite() {
+            let target_pixel = tf.anchor_to_point(&target);
+            let constrained = constrain_angle(origin, target_pixel, ANGLE_SNAP_STEP_DEGREES);
+            target = tf.point_to_anchor(constrained);
         }
     }
-    if next != previous {
-        drawing.anchors[handle] = next;
-        true
-    } else {
-        false
-    }
+    apply_resize_target(drawing, handle, target)
 }
 
 fn sanitize_price(price: f64, fallback: f64) -> f64 {
@@ -1363,5 +1494,119 @@ mod tests {
         ));
         assert_eq!(vertical.anchors[0].time, 9 * 60_000);
         assert_eq!(vertical.anchors[0].price, 120.0);
+    }
+
+    #[test]
+    fn snap_pixel_is_the_shared_helper_for_bar_index_and_nearest_ohlc() {
+        let series = sample_series();
+        let tf = transform(&series);
+        // Bar 3: open 106, high 111, low 101, close 107. Pointer near its high.
+        let x = tf.index_to_x(3.0) + 3.0;
+        let high_y = tf.price_to_y(110.4);
+        let pixel = Point::new(x, high_y);
+        let free = snap_pixel(&series, &tf, pixel, false);
+        assert_eq!(free.bar_index, Some(3));
+        assert!(!free.snapped_to_ohlc);
+        assert_eq!(free.anchor, tf.point_to_anchor(pixel));
+        assert!((free.anchor.price - 110.4).abs() < 0.5);
+
+        let snapped = snap_pixel(&series, &tf, pixel, true);
+        assert_eq!(snapped.bar_index, Some(3));
+        assert!(snapped.snapped_to_ohlc);
+        assert_eq!(snapped.anchor.time, 3 * 60_000);
+        assert_eq!(snapped.anchor.price, 111.0);
+
+        // Every OHLC candidate is reachable from its nearest price.
+        let cases = [
+            (105.8, 106.0), // open
+            (111.4, 111.0), // high
+            (100.7, 101.0), // low
+            (107.3, 107.0), // close
+        ];
+        for (price, expected) in cases {
+            let result = snap_pixel(
+                &series,
+                &tf,
+                Point::new(tf.index_to_x(3.0), tf.price_to_y(price)),
+                true,
+            );
+            assert!(result.snapped_to_ohlc, "price {price}");
+            assert_eq!(result.bar_index, Some(3));
+            assert_eq!(result.anchor.price, expected, "price {price}");
+            assert_eq!(result.anchor.time, 3 * 60_000);
+        }
+
+        // No bar slot under the cursor: bar_index is None, snapping falls back to free.
+        let beyond = Point::new(tf.index_to_x(40.0), tf.price_to_y(110.0));
+        let result = snap_pixel(&series, &tf, beyond, true);
+        assert_eq!(result.bar_index, None);
+        assert!(!result.snapped_to_ohlc);
+        assert_eq!(result.anchor, tf.point_to_anchor(beyond));
+
+        // Empty series and non-finite pixels never claim a snap.
+        let empty = SeriesData::new("E", SeriesKind::Line, Vec::new());
+        let tf_empty = PlotTransform::new(tf.plot, tf.time, tf.price.clone(), &empty);
+        let result = snap_pixel(&empty, &tf_empty, Point::new(100.0, 100.0), true);
+        assert_eq!(result.bar_index, None);
+        assert!(!result.snapped_to_ohlc);
+        assert!(result.anchor.is_finite());
+        let result = snap_pixel(&series, &tf, Point::new(f32::NAN, 100.0), true);
+        assert_eq!(result.bar_index, None);
+        assert!(!result.snapped_to_ohlc);
+    }
+
+    #[test]
+    fn drag_move_anchors_snaps_grab_to_ohlc_preserves_shape_and_reverts_free() {
+        let series = sample_series();
+        let tf = transform(&series);
+        let start = [
+            DataAnchor::new(2 * 60_000, 103.0),
+            DataAnchor::new(8 * 60_000, 112.0),
+        ];
+        let press = Point::new(200.0, 150.0);
+        let grab = tf.point_to_anchor(press);
+        // Bar 12: base 124, high 129, low 119, close 125. End near its high.
+        let bar12 = series.sample_at(12).expect("bar 12");
+        let last = Point::new(tf.index_to_x(12.0) + 2.0, tf.price_to_y(128.6));
+        let target = snap_pixel(&series, &tf, last, true).anchor;
+        assert!(target.time == bar12.time && target.price == bar12.high);
+
+        let snapped = drag_move_anchors(&start, &tf, &series, press, last, grab, true);
+        let time_delta = target.time - grab.time;
+        let price_delta = target.price - grab.price;
+        for (before, after) in start.iter().zip(snapped.iter()) {
+            assert_eq!(after.time, before.time + time_delta);
+            assert!((after.price - (before.price + price_delta)).abs() < 1e-9);
+        }
+        // The grabbed point lands on the OHLC anchor and the shape is preserved in data space.
+        assert_eq!(grab.time + (snapped[0].time - start[0].time), target.time);
+        assert!((grab.price + (snapped[0].price - start[0].price) - target.price).abs() < 1e-9);
+        assert_eq!(
+            snapped[1].time - snapped[0].time,
+            start[1].time - start[0].time
+        );
+        assert!(
+            (snapped[1].price - snapped[0].price - (start[1].price - start[0].price)).abs() < 1e-9
+        );
+
+        // Free path matches translate_drawing with the raw pixel delta from the press pixel.
+        let free = drag_move_anchors(&start, &tf, &series, press, last, grab, false);
+        let mut expected = Drawing::new(DrawingId(30), DrawingTool::Trendline, start.to_vec());
+        translate_drawing(&mut expected, &tf, last.x - press.x, last.y - press.y);
+        assert_eq!(free, expected.anchors);
+        assert_ne!(free, snapped);
+
+        // Snapping enabled with no bar under the cursor falls back to the free translation.
+        let beyond = Point::new(tf.index_to_x(40.0), tf.price_to_y(110.0));
+        let fallback = drag_move_anchors(&start, &tf, &series, press, beyond, grab, true);
+        let mut expected_beyond =
+            Drawing::new(DrawingId(31), DrawingTool::Trendline, start.to_vec());
+        translate_drawing(
+            &mut expected_beyond,
+            &tf,
+            beyond.x - press.x,
+            beyond.y - press.y,
+        );
+        assert_eq!(fallback, expected_beyond.anchors);
     }
 }
