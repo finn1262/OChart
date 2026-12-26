@@ -1,11 +1,23 @@
 //! Chart layout: splits the chart area into panes, plots, price axis columns, own-pane study
 //! sub-plots, splitters and the shared time axis.
 
+use ochart_core::format::{decimals_for_range, format_price};
 use ochart_render::{Point, Rect};
 
 use crate::chart::Chart;
 use crate::model::{PaneId, PaneModel, PlotKind, PlotPlacement};
 use crate::scale::PriceScale;
+use crate::ticks::{MAX_PRICE_TICKS, price_ticks};
+
+/// Horizontal padding reserved inside the price-axis column for label text (2 px left inset
+/// plus 6 px right inset, mirroring the renderer's label layout box).
+const AXIS_LABEL_PADDING: f32 = 8.0;
+/// Conservative per-character advance of axis digits as a fraction of the axis font size. At the
+/// default 11 px font (and 68 px axis) this fits 10-character labels such as `0.00000391`
+/// without widening the default layout.
+const AXIS_LABEL_ADVANCE_EM: f32 = 0.545;
+/// Maximum widening passes when a pane needs a wider price axis for its labels.
+const AXIS_WIDTH_PASSES: usize = 4;
 
 /// Minimum height of a top-level pane when the area has room for it.
 pub const MIN_PANE_HEIGHT: f32 = 72.0;
@@ -289,13 +301,62 @@ fn sub_plot_scale(pane: &PaneModel, study_id: &str, plot_width: f32) -> PriceSca
     scale
 }
 
+/// Width the price-axis column needs so that price tick labels and the last-price tag fit for
+/// the labels produced at `plot_width`. Returns `base_width` unless a pane's formatted labels
+/// need more room (normal-priced charts keep the theme/default axis width unchanged).
+fn required_axis_width(chart: &Chart, area: Rect, base_width: f32, max_width: f32) -> f32 {
+    let plot_width = (area.w - base_width).max(1.0);
+    let font_px = if chart.theme.axis_font_px.is_finite() {
+        chart.theme.axis_font_px.clamp(6.0, 48.0)
+    } else {
+        11.0
+    };
+    let mut widest_chars = 0usize;
+    for pane in &chart.panes {
+        let probe = Rect::new(area.x, area.y, plot_width, 1.0);
+        let scale = effective_price_scale(pane, probe);
+        let (lo, hi) = scale.sanitized();
+        if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+            continue;
+        }
+        let decimals = decimals_for_range(lo, hi);
+        for value in [lo, hi] {
+            widest_chars = widest_chars.max(format_price(value, decimals).chars().count());
+        }
+        if let Some(last) = pane.series.last_sample() {
+            widest_chars = widest_chars.max(format_price(last.close, decimals).chars().count());
+        }
+        for tick in price_ticks(&scale, 0.0, 1.0, MAX_PRICE_TICKS) {
+            widest_chars = widest_chars.max(tick.label.chars().count());
+        }
+    }
+    if widest_chars == 0 {
+        return base_width;
+    }
+    let needed =
+        (AXIS_LABEL_PADDING + widest_chars as f32 * font_px * AXIS_LABEL_ADVANCE_EM).ceil();
+    needed.clamp(base_width, max_width)
+}
+
 /// Computes the layout of `chart` for its current area, panes and theme metrics.
+///
+/// The price-axis column starts at `theme.axis_width` (68 px default) and is widened only when a
+/// pane's formatted price labels would not fit (up to 40% of the chart width).
 pub fn compute_layout(chart: &Chart) -> ChartLayout {
     let area = sanitize_area(chart.area);
     // Hidden scales reserve no space: the plot expands into the axis column/strip while every
     // transform, drawing and hit-test keeps using the same layout rects.
     let axis_width = if chart.theme.show_price_axis {
-        sanitize_metric(chart.theme.axis_width, 68.0).min(area.w * 0.4)
+        let max_axis_width = (area.w * 0.4).max(0.0);
+        let mut width = sanitize_metric(chart.theme.axis_width, 68.0).min(max_axis_width);
+        for _ in 0..AXIS_WIDTH_PASSES {
+            let needed = required_axis_width(chart, area, width, max_axis_width);
+            if needed <= width + 0.01 {
+                break;
+            }
+            width = needed;
+        }
+        width
     } else {
         0.0
     };

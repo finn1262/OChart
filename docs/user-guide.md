@@ -951,7 +951,7 @@ The complete, verified map is in **[docs/shortcuts.md](shortcuts.md)**. Most use
 | `Ctrl+Shift+1`..`4` | Layout: single pane, 2 vertical, 2 horizontal, 4-pane grid |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom in / zoom out / reset active chart view |
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` / `Ctrl+D` | Drawing copy / cut / paste / duplicate |
-| `Delete` / `F2` / `Ctrl+L` | Delete drawing(s) / edit text drawing / lock-unlock selection |
+| `Delete` / `Backspace` / `F2` / `Ctrl+L` | Delete drawing(s) / edit text drawing / lock-unlock selection |
 | `Ctrl+Shift+]` / `Ctrl+Shift+[` | Bring drawings to front / send to back |
 | `Esc` | Toolkit built-in: close palette/dropdown/menu/modal, revert a focused field first, or cancel a pending chart drawing preview and return to Select; never exits the app |
 | `Space` (replay active) | Play/pause replay (when focus is not on a control that consumes Space; a focused button is activated instead) |

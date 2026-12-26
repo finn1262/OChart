@@ -55,21 +55,6 @@ fn compact_autosave_text(data: &AppData) -> String {
     }
 }
 
-fn status_decimals(pane: &PaneRuntime) -> u32 {
-    let start = pane.bars.len().saturating_sub(120);
-    let mut low = f64::INFINITY;
-    let mut high = f64::NEG_INFINITY;
-    for bar in &pane.bars[start..] {
-        low = low.min(bar.low());
-        high = high.max(bar.high());
-    }
-    if low.is_finite() && high.is_finite() {
-        decimals_for_range(low, high).clamp(2, 4)
-    } else {
-        2
-    }
-}
-
 /// Signed absolute change with an explicit sign (never relying on colour): `+0.50`, `-1.25`.
 fn format_signed_change(delta: f64, decimals: u32) -> String {
     if !delta.is_finite() {
@@ -93,7 +78,7 @@ pub(crate) fn status_ohlc_text(pane: &PaneRuntime) -> String {
     let Some(bar) = legend.bar else {
         return String::new();
     };
-    let decimals = status_decimals(pane);
+    let decimals = pane.price_decimals();
     let delta = bar.close - bar.open;
     let percent = if bar.open != 0.0 {
         Some(delta / bar.open * 100.0)

@@ -3,23 +3,8 @@
 
 use super::*;
 
-fn pane_decimals(pane: &PaneRuntime) -> u32 {
-    let start = pane.bars.len().saturating_sub(120);
-    let mut low = f64::INFINITY;
-    let mut high = f64::NEG_INFINITY;
-    for bar in &pane.bars[start..] {
-        low = low.min(bar.low());
-        high = high.max(bar.high());
-    }
-    if low.is_finite() && high.is_finite() {
-        decimals_for_range(low, high).clamp(2, 4)
-    } else {
-        2
-    }
-}
-
 fn pane_readout(pane: &PaneRuntime) -> String {
-    let decimals = pane_decimals(pane);
+    let decimals = pane.price_decimals();
     if let Some(legend) = pane.chart.legend_info(0)
         && let Some(bar) = legend.bar
     {

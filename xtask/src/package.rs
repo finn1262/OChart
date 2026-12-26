@@ -15,6 +15,7 @@
 //! implemented here so packaging adds no dependencies.
 
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -61,7 +62,8 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
     println!("xtask package: OChart {version}");
 
     build_release(root)?;
-    let exe = root.join("target").join("release").join(EXE_NAME);
+    let target_dir = target_dir(root);
+    let exe = target_dir.join("release").join(EXE_NAME);
     if !exe.is_file() {
         return Err(format!(
             "release executable not found after build: {}",
@@ -76,8 +78,8 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
     let portable_name = format!("ochart-{version}-windows-x64-portable.zip");
     let setup_name = format!("ochart-{version}-windows-x64-setup.exe");
     let portable_base = format!("ochart-{version}-windows-x64-portable");
-    let staging = root.join("target").join("package").join(&portable_base);
-    let scratch = root.join("target").join("package").join("smoke");
+    let staging = target_dir.join("package").join(&portable_base);
+    let scratch = target_dir.join("package").join("smoke");
 
     let portable_zip = dist.join(&portable_name);
     let setup_exe = dist.join(&setup_name);
@@ -122,6 +124,27 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
 
     println!("xtask package: done");
     Ok(())
+}
+
+/// Resolves the Cargo build output directory the same way Cargo does for the inherited
+/// environment: `CARGO_TARGET_DIR` when set and non-empty (an absolute path is used as-is, a
+/// relative path is resolved against `root`, the directory Cargo runs from), otherwise
+/// `root/target`. `xtask package` uses it for the release executable, the portable staging
+/// folder and the smoke scratch folder so packaging works with a custom target dir.
+fn resolve_target_dir(root: &Path, cargo_target_dir: Option<&OsStr>) -> PathBuf {
+    match cargo_target_dir
+        .map(Path::new)
+        .filter(|path| !path.as_os_str().is_empty())
+    {
+        Some(path) if path.is_absolute() => path.to_path_buf(),
+        Some(path) => root.join(path),
+        None => root.join("target"),
+    }
+}
+
+/// Cargo target directory for the current process environment.
+fn target_dir(root: &Path) -> PathBuf {
+    resolve_target_dir(root, env::var_os("CARGO_TARGET_DIR").as_deref())
 }
 
 fn build_release(root: &Path) -> Result<(), String> {
@@ -772,6 +795,32 @@ mod tests {
         assert_eq!(crc, crc32(b"hello"));
         let size = u32::from_le_bytes([archive[18], archive[19], archive[20], archive[21]]);
         assert_eq!(size, 5);
+    }
+
+    #[test]
+    fn target_dir_resolution_honors_cargo_target_dir_else_root_target() {
+        let root = Path::new("work").join("repo");
+        assert_eq!(
+            resolve_target_dir(&root, None),
+            root.join("target"),
+            "unset CARGO_TARGET_DIR falls back to root/target"
+        );
+        assert_eq!(
+            resolve_target_dir(&root, Some(OsStr::new(""))),
+            root.join("target"),
+            "empty CARGO_TARGET_DIR falls back to root/target"
+        );
+        assert_eq!(
+            resolve_target_dir(&root, Some(OsStr::new("custom-target"))),
+            root.join("custom-target"),
+            "relative CARGO_TARGET_DIR resolves against the repository root"
+        );
+        let absolute = env::temp_dir().join("ochart-custom-target");
+        assert_eq!(
+            resolve_target_dir(&root, Some(absolute.as_os_str())),
+            absolute,
+            "absolute CARGO_TARGET_DIR is used as-is"
+        );
     }
 
     #[test]

@@ -443,6 +443,28 @@ pub struct PaneRuntime {
 }
 
 impl PaneRuntime {
+    /// Price decimals used by the pane header, status line, study legends and alert labels.
+    ///
+    /// Derived from the low/high range of the most recent 120 closed bars through
+    /// [`ochart_core::format::decimals_for_range`]: normal-priced instruments keep 2-4 decimals,
+    /// while micro-priced values (for example PEPE-like `0.00000391`) keep enough significant
+    /// digits (up to 12 decimals) so OHLC readouts never round to `0.0000`. Falls back to 2
+    /// decimals when no finite bars are loaded.
+    pub fn price_decimals(&self) -> u32 {
+        let start = self.bars.len().saturating_sub(120);
+        let mut low = f64::INFINITY;
+        let mut high = f64::NEG_INFINITY;
+        for bar in &self.bars[start..] {
+            low = low.min(bar.low());
+            high = high.max(bar.high());
+        }
+        if low.is_finite() && high.is_finite() {
+            ochart_core::format::decimals_for_range(low, high)
+        } else {
+            2
+        }
+    }
+
     /// Creates an idle pane in the loading state with an empty chart.
     pub fn new(config: PaneConfig) -> Self {
         Self {
