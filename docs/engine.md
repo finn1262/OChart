@@ -338,26 +338,36 @@ family `"Segoe UI"` with `theme.axis_font_px` (11 px) or the drawing's font size
 
 Paint order:
 
-1. Chart background over `area`; time-axis background.
-2. For each pane: axis-column background, main plot background, vertical time grid
-   (`theme.grid_minor`, skipped when equal to the plot background as in HC themes), horizontal
-   price grid (`theme.grid_major`, 1 px snapped to half-pixel coordinates).
+1. Chart background over `area`; time-axis background (skipped when the time axis is hidden).
+2. For each pane: axis-column background (skipped when the price axis is hidden / zero width),
+   main plot background - either the solid `pane_background` or, when `pane_gradient` is
+   `Some((top, bottom))`, `GRADIENT_BANDS` (32) horizontal `Rect` bands interpolated top to
+   bottom (no new display item type) - then the optional **watermark** on the primary pane
+   (centered, sanitized single-line text up to 40 characters, bold `"Segoe UI"`, size derived
+   from plot size and text length, drawn behind grid and candles), then when `show_grid` is
+   true the vertical time grid (`grid_minor_color()`, skipped when equal to the plot
+   background as in HC themes) and horizontal price grid (`grid_major_color()`, 1 px snapped to
+   half-pixel coordinates); `grid_color: Some(c)` overrides both.
 3. Clipped to the main plot: volume histogram, price series, overlay studies, last-price dashed
-   line.
-4. Price axis labels for the ticks (skipping labels within 13 px of the last-price tag), the
-   last-price tag (`theme.bullish/bearish/neutral` fill with matching label colours), the axis
-   rule, own-pane sub-plots (background, horizontal grid, plots, study title, up-to-4 axis
+   line (only when `show_price_line` is true).
+4. Price axis labels for the ticks (using `axis_text_color()`; skipping labels within 13 px of
+   the last-price tag and labels whose 16 px band overlaps the countdown rect), the last-price
+   tag (`bullish/bearish/neutral` fill with matching label colours, or `price_line_color` with
+   a dark/white contrast label), the **candle-close countdown** directly beneath the tag (or
+   flipped above it near the bottom edge; skipped when the plot is too short), the axis rule,
+   own-pane sub-plots (background/gradient, horizontal grid, plots, study title, up-to-4 axis
    labels, axis rule) and the pane separator.
 5. Time axis: top rule, divider, tick marks and centered labels (`HH:MM` etc. formatted in the
-   display timezone). Ticks come from the bottom-most pane that has bars, so an empty bottom pane
-   does not blank the shared axis while upper panes show data. Labels within 24 px of a plot edge
-   keep only their tick mark so centered text never overlaps its neighbour.
+   display timezone, coloured `axis_text_color()`). Ticks come from the bottom-most pane that
+   has bars, so an empty bottom pane does not blank the shared axis while upper panes show data.
+   Labels within 24 px of a plot edge keep only their tick mark so centered text never overlaps
+   its neighbour. When `show_time_axis` is false the strip reserves zero height.
 6. Drawings of the primary pane (bodies clipped to the main plot) and the selected drawing's
    8x8 handles (drawn unclipped when within 8 px of the plot), then the pending creation preview
    on top of existing drawings.
-7. Crosshair: 4-3 dashed vertical/horizontal lines snapped to the bar centre and price, a price
-   tag on the pane's axis column and a time tag (`YYYY-MM-DD HH:MM` for intraday bars,
-   `YYYY-MM-DD` otherwise) on the shared time axis.
+7. Crosshair (skipped entirely when `show_crosshair` is false): 4-3 dashed vertical/horizontal
+   lines snapped to the bar centre and price, a price tag on the pane's axis column and a time
+   tag (`YYYY-MM-DD HH:MM` for intraday bars, `YYYY-MM-DD` otherwise) on the shared time axis.
 8. Pane splitter grips (24x4 rounded) and the active pane outline (`theme.selection`, 1 px inset
    rect).
 
@@ -365,7 +375,7 @@ Series rendering rules (design tokens in `docs/design/tokens.md`):
 
 | Kind | Rendering |
 |---|---|
-| `Candles` | Body width `0.7 * bar_width` (≥ 1 px). Up (close > open): hollow body (`pane_background` fill) with 1 px border, wick in `bullish`. Down: solid `bearish` body + border, `bearish` wick. Doji (close == open): neutral wick + 1 px horizontal tick. High-contrast themes use 2 px candle strokes. |
+| `Candles` | Body width `0.7 * bar_width` (≥ 1 px). Up (close > open): body fill `candle_body_up` (default `Color::TRANSPARENT`: on a solid background the body is filled with `pane_background` to keep the classic hollow look and cover grid lines; with `pane_gradient` the body is left unfilled so gradient bands show through), border `candle_border_up` (default bullish), wick `wick_up`. Down: fill `candle_body_down`, border `candle_border_down`, wick `wick_down` (defaults bearish). Doji (close == open): neutral wick + 1 px horizontal tick. `Ohlc` bars also use `candle_border_up/down`. High-contrast themes use 2 px candle strokes. |
 | `Ohlc` | Vertical high-low bar with left open tick and right close tick (length `0.3 * bar_width` clamped to `1.5..=6` px), bullish/bearish/neutral colour. |
 | `Line` | Polyline through closes (and forming close) in `series.color` or `theme.series[0]`, width `theme.stroke_width` (1.5 px, 2 px HC). |
 | `Area` | Same line plus a polygon filled down to the plot bottom with the line colour at alpha `0x30`. |
@@ -387,11 +397,45 @@ selection, handle fill, measure fill, drawing default, alert colours and an 8-sl
 `axis_width` 68, `time_axis_height` 24, `pane_gap` 6, `stroke_width` 1.5 (2.0 HC),
 `candle_stroke_width` 1.0 (2.0 HC), `grid_width` 1.0, `crosshair_width` 1.0.
 
+**Chart appearance extensions (issue #58, additive with defaults preserving the four palettes
+exactly):**
+
+- `candle_body_up`, `candle_body_down`, `candle_border_up`, `candle_border_down`: split candle
+  colours (defaults: transparent/hollow up body, bearish down body, bullish/bearish borders).
+- `pane_gradient: Option<(Color, Color)>`: top-to-bottom gradient painted as 32 horizontal
+  rectangle bands for the main plot and own-pane sub-plots; `None` keeps solid
+  `pane_background`.
+- `show_grid` + `grid_color: Option<Color>` (single override for horizontal and vertical lines).
+- `show_crosshair` (crosshair lines/tags are not emitted when false).
+- `show_price_axis` / `show_time_axis`: hidden scales reserve zero width/height in
+  `compute_layout`; the plot expands into the freed space and every transform, hit test and
+  drawing keeps using the layout rects. The axis rule and axis-fill rects are skipped when the
+  column is empty.
+- `axis_text_color: Option<Color>`: overrides tick label colour on price/time/own-pane axes
+  (last-price/crosshair tag labels keep their contrast colour).
+- `show_price_line`: hides the dashed last-price line, its tag and the countdown together.
+- `price_line_color: Option<Color>`: overrides the last-price line and tag fill; the tag label
+  picks dark `#0D1117` for light fills and white for dark fills by relative luminance.
+- `Chart::watermark: Option<Watermark>` (`Watermark { text, color }`, `Watermark::new`,
+  `sanitize_watermark_text`, `WATERMARK_MAX_CHARS` = 40): control characters/newlines become
+  spaces, whitespace runs collapse, surrounding whitespace is trimmed and the text is capped at
+  40 Unicode scalar values; empty text renders nothing. The watermark is drawn only in the
+  primary pane's main plot, centered and behind grid/series.
+- `Chart::countdown: Option<i64>` (remaining milliseconds supplied by the app clock each frame;
+  the engine never reads a clock): drawn beneath the last-price tag inside the price axis
+  column, flips above the tag when the tag is near the bottom edge, clamps/hides when the plot
+  is too short, and is skipped with the last-price line. Tick labels overlapping the countdown
+  band are suppressed. `format_countdown(remaining_ms) -> String` (module `countdown`, re-exported
+  at the crate root) rounds positive remainders up to the next second and formats `MM:SS`
+  (< 1 h), `HH:MM:SS` (1 h..1 day) or `Xd HH:MM` (>= 1 day; e.g. weekly `7d 00:00`); zero or
+  negative remainders format `00:00`.
+
 ## 7. Interaction and `Chart` state
 
 `Chart` public fields: `panes`, `active_pane`, `area`, `theme`, `drawings`, `selection`
-(`Option<DrawingId>`), `drawing_tool`, `magnet`, `timezone`, `sync_time`. Input methods return
-`Option<ChartEvent>`:
+(`Option<DrawingId>`), `drawing_tool`, `magnet`, `timezone`, `sync_time`, `watermark`
+(`Option<Watermark>`) and `countdown` (`Option<i64>` remaining ms to the candle close, set by
+the app every frame). Input methods return `Option<ChartEvent>`:
 
 | Event | When |
 |---|---|
@@ -599,7 +643,7 @@ call `set_available` as pages arrive.
 
 ## 10. Golden snapshots
 
-Ten CPU snapshots live under `crates/ochart-engine/tests/goldens/*.png` (600x380, RGBA). They are
+Twelve CPU snapshots live under `crates/ochart-engine/tests/goldens/*.png` (600x380, RGBA). They are
 rendered through `ochart_render::Renderer` and the CPU reference rasterizer using a deterministic
 test-only bitmap `TextRasterizer` (3x5 glyphs at 2x scale, so glyph shapes differ from DirectWrite
 in production). Each image is compared pixel-for-pixel with the committed PNG (stored-deflate
@@ -617,11 +661,18 @@ PNG encoder from `ochart-render`, so each file is ~912 KB).
 | `crosshair.png` | Magnet crosshair snapped to bar 42: 4-3 dashed lines, price tag `107.420` and time tag `2026-03-02 15:12`. |
 | `own_pane_oscillators.png` | Light theme Line series with a Dots overlay plus RSI and MACD own-pane groups; exercises `Dots`, `Histogram` and line plots. |
 | `empty_chart.png` | Empty candle series: background, axis columns, rules and active-pane outline only, proving empty-state safety. |
+| `custom_style_watermark_countdown.png` | Custom candle body/border/wick colours, 32-band gradient background, custom grid/axis/price-line colours, translucent "OCHART DEMO" watermark, yellow last-price tag with countdown `01:15` beneath it and an SMA overlay. |
+| `minimal_chart_hidden_scales.png` | Hidden price/time axes, grid off, price line off (no tag or countdown), crosshair off despite an active hover, watermark "OCHART" behind an SMA overlay on the expanded plot. |
 
 Additional tests (`themes_are_distinct_and_rendering_is_deterministic`,
 `zoom_levels_and_dpi_scaled_areas_render`) verify all four themes produce distinct deterministic
 frames, the background fill is the first display item, and zoom levels (1 px, 24 px bars) and a
-2x-DPI 1200x760 canvas render safely.
+2x-DPI 1200x760 canvas render safely. `tests/chart_experience.rs` covers the countdown
+placement/edge flip/tick-label avoidance/short panes, `format_countdown` formatting and the
+`countdown`/`watermark` module unit tests, split candle fills and strokes, gradient bands tiling
+and colour interpolation, watermark sanitization/centering/z-order, grid/crosshair/price-line/
+axis-colour switches, price-line contrast labels, and hidden-scale layout with transforms and
+drawings.
 
 Regenerate after an intentional visual change (then inspect every PNG before committing):
 

@@ -155,7 +155,14 @@ A clean open shows no recovery notice. Everything in the demo path works offline
 
 ![OChart desktop shell (dark theme, demo workspace)](images/app-shell-dark.png)
 
-*CPU golden of the merged desktop shell: top bar with venue/symbol/timeframe pickers, watchlist, chart pane with feed chip and study/tool rails, status strip, and the saved-workspace toast.*
+*CPU golden of the merged desktop shell: top bar with venue/symbol/timeframe pickers and the Chart settings button, left drawing toolbar, centre chart pane with the right price scale, bottom time scale and last-price countdown, right watchlist, status strip with OHLC + change, and the saved-workspace toast.*
+
+The shell follows a TradingView-style arrangement at every supported window size (verified at
+1024x640, 1440x900 and 1440x900 at 125% DPI): **top toolbar** across the top, **left drawing
+toolbar** on the far left, **chart column** in the centre with the engine's **right price
+scale** and **bottom time scale**, and the **watchlist** on the right when shown. Narrow windows
+compact the toolbar control widths and the status strip (secondary items such as the delay text
+and swarm label collapse) so nothing overlaps or clips at 1024x640.
 
 ### Top bar
 
@@ -173,11 +180,16 @@ A clean open shows no recovery notice. Everything in the demo path works offline
   or toggles play/pause while replay is active), **Alerts** (opens the Alerts dialog on the
   Rules tab; its tooltip shows the rule count), **Notification center** (opens the Alerts dialog
   on the Notifications tab; tooltip shows the unread count), **Studies** (opens the Studies
-  panel), **Export and import** (opens the Export and import dialog), **Command palette**
-  (`Ctrl+K`) and **Settings** (`Ctrl+,`). The top bar is compacted so it fits the 1366 px
-  window width; at the 1024 px minimum the search box and longest tooltips clip gracefully.
+  panel), **Export and import** (opens the Export and import dialog), **Chart settings** (opens
+  the Chart settings dialog), **Command palette** (`Ctrl+K`) and **Settings** (`Ctrl+,`).
+  The search/venue/symbol/timeframe widths shrink on narrow windows so every toolbar control
+  (including the Chart settings button) stays inside 1024 px without overlap; at 1440 px the full
+  widths are used.
 
-### Watchlist
+### Watchlist (right side)
+
+Shown on the right side of the chart column by default; `Ctrl+B` hides it and the chart column
+expands into the freed width (the drawing toolbar stays on the left).
 
 - Header shows the symbol count; candidate dropdown with **Add** and a **Remove** icon button
   (enabled when the active symbol is listed).
@@ -212,7 +224,10 @@ and symbol dropdowns, watchlist rows, tool rail, status strip, dialogs, alerts t
 controls) is projected to Windows UI Automation by the app window loop (see
 [docs/uia.md](uia.md)).
 
-### Right tool rail
+### Left drawing toolbar
+
+The drawing toolbar is the leftmost column of the shell (to the left of the chart column and
+watchlist).
 
 - **TOOL** code (`SEL`, `TL`, `RAY`, `HL`, `VL`, `BOX`, `FIB`, `TXT`, `MEA`) and nine tool
   buttons: **Select** plus **Trend line**, **Ray**, **Horizontal line**, **Vertical line**,
@@ -231,9 +246,50 @@ controls) is projected to Windows UI Automation by the app window loop (see
   Degraded states are never shown as `LIVE`.
 - Active pane `VENUE SYMBOL TF` (or `DATASET name 1m`), study count, timezone dropdown (bundled
   IANA zones; view-only - stored timestamps always stay UTC epoch milliseconds), delay/last-bar
-  text, clock, `Swarm: on/off`, autosave state (`Autosave: Saved` / `Saving...` / `Failed`),
-  background job count and the `Recovered` button when a notice is active.
+  text, clock, **OHLC + change** readout, `Swarm: on/off`, autosave state (`Autosave: Saved` /
+  `Saving...` / `Failed`), background job count and the `Recovered` button when a notice is
+  active.
+- **OHLC + change** (on by default; toggle in Chart settings): shows the active pane's hovered
+  crosshair bar, or its latest bar (including the forming bar) when the pointer is away, as
+  `O 100.00 H 101.00 L 99.00 C 100.50 +0.50 (+0.50%)` using the pane's display decimals. The
+  absolute change and percent always carry an explicit `+` or `-` sign so direction never relies
+  on colour alone. During replay it reads the cursor bar instead of the latest bar.
+- On windows narrower than 1180 logical pixels the strip hides the delay text, studies count
+  and swarm label and shortens the autosave caption (`Saved` / `Saving...` / `Failed`) so the
+  OHLC readout and every control fit without overlap (verified at 1024x640).
 - The strip is 32 DIP tall (design token 24) so the 28 DIP dropdown is not clipped.
+
+### Candle-close countdown
+
+Every chart with a loaded series shows the time remaining until the current candle closes as a
+small label directly beneath the last-price tag on the right price scale (it flips above the tag
+when the last price is near the bottom edge and is skipped only when the pane is too short).
+Formats fit the axis on every timeframe: `MM:SS` under one hour (`00:55`), `HH:MM:SS` from one
+hour up to a day (`01:27:55`), and `Xd HH:MM` from one day up (`6d 09:27` for weekly candles;
+weeks are UTC epoch-aligned, starting Thursday 00:00 UTC). The countdown is rounded up to the
+next whole second so a forming candle never shows `00:00`; at the bucket boundary it rolls over
+to the next candle's duration.
+
+- **Clock source:** the countdown always uses the data source's clock, never a bare PC clock for
+  live venues. **Live venue panes** sample the venue's public server-time endpoint through the
+  adapter's source-clock helper on a background worker thread (`ochart-clock-<venue>`, checked
+  by the blocking-work probe): Binance `/api/v3/time`, Bybit `/v5/market/time`, OKX
+  `/api/v5/public/time`, Coinbase `/api/v3/brokerage/time`, Kraken `/0/public/Time`, Deribit
+  `/api/v2/public/get_time`, and Hyperliquid `POST /info {"type":"time"}` (its HTTP 422 falls
+  back to the HTTP `Date` header, whole-second resolution). The worker records
+  `offset = server_time - local_midpoint` (half the request round trip compensated) per venue;
+  the pane's source clock is `app tick clock + offset`. Offsets refresh every 60 seconds; a
+  failed sample keeps the last known offset (or 0 = local clock fallback) and retries after
+  15 seconds. Selecting a venue, reconnecting or retrying schedules a sample when due.
+- **Demo panes** use a deterministic synthetic clock anchored at the configured demo data end
+  time plus elapsed app time, so the demo countdown ticks with the workspace clock and never
+  reads the network or wall clock.
+- **Visibility:** the countdown is shown for demo panes and live venue panes whose feed is
+  `LIVE`, `DELAYED` or `STALE` (the source clock keeps counting while data is stale or
+  delayed), and hidden while a live pane is `CONNECTING`, `RECONNECTING`, `OFFLINE` or
+  `ERROR`, for frozen `DATASET` panes, on the replaying pane during replay, when the pane has
+  no loaded bars, when **Show countdown** is off, or when **Show last-price line** is off (the
+  countdown follows the last-price label visibility).
 
 ## 4. Symbols, watchlists and timeframes
 
@@ -681,6 +737,11 @@ pane from `DEMO` to that venue:
   WebSocket handshake succeeds. Re-selecting the same live venue (Venue dropdown), symbol or
   timeframe on an `OFFLINE`/`ERROR` pane also retries it. All retries reload from history, so
   recovered bars are normalized without duplicates or gaps.
+- **Venue clock for the countdown:** live panes sample the venue's server-time endpoint on the
+  background `ochart-clock-<venue>` worker (60 s refresh, 15 s retry after failure; a failed
+  sample keeps the last offset or falls back to the local clock) so the candle-close countdown
+  under the last-price tag counts to the venue's candle close rather than the PC's clock. See
+  **Candle-close countdown** in section 3.
 - **Explicit states:** each live pane has a state chip in its header and the active pane's state
   drives the status strip:
 
@@ -818,7 +879,35 @@ background persistence worker, and **Done** or `Esc` closes the dialog:
 | Compute swarm: concurrency (1-16 workers) and work budget (100-1,000,000 units) | Passed to `SwarmConfig` whenever studies run through the compute swarm or a comparison runs. |
 | Run studies with the compute swarm | Off: incremental `IndicatorRuntime` on the study worker. On: `ComputeSwarm` for study batches. Toggling immediately recomputes studies on loaded panes through the newly selected path. |
 | Export defaults: PNG at 2x resolution, PNG includes drawings | Initial values used by the Export and import dialog and the `export.png` command. |
+| **Chart settings...** button | Opens the Chart settings dialog (also available from the top-bar **Chart settings** icon button and the palette command `app.chart_settings` / **Open chart settings**, no default shortcut). |
 
+### Chart settings dialog
+
+The dedicated **Chart settings** modal (about 720 DIP wide, two columns, scrolls on short
+windows) edits every chart appearance control. All changes apply immediately to every pane chart
+without resetting the view, zoom, drawings or studies, and persist with the next autosave
+(`app-prefs.conf` `chart.*` keys plus the workspace `show_grid`/`show_crosshair` mirror):
+
+| Section | Controls |
+|---|---|
+| Grid and crosshair | **Show grid** and **Grid colour**; **Show crosshair** and **Crosshair colour**. |
+| Candles | Separate colour overrides for **Candle body up/down**, **Candle border up/down** and **Wick up/down**. The default bullish body is hollow (theme background shows through); with a gradient background hollow bodies stay transparent. |
+| Background | **Background mode** dropdown (**Solid** / **Gradient**) plus colour overrides for **Background (solid)**, **Gradient top** and **Gradient bottom**. Gradient mode paints the plot as 32 horizontal bands interpolated top-to-bottom using ordinary display-list rectangles. |
+| Scales and price line | **Show price scale** (right axis), **Show time scale** (bottom axis), **Axis text colour**, **Show last-price line** (dashed last-price line, its label tag and the countdown), **Price line colour**, **Show countdown**. Hidden scales reserve no space: the plot expands into the axis column/strip while pan/zoom, crosshair and drawings keep working. |
+| Timezone and status line | **Display timezone** (same bundled zone list as Settings and the status strip) and **Show status line OHLC** (default on). |
+| Watermark | **Show watermark** (default off), **Watermark text** (single line, control characters stripped, whitespace collapsed, capped at 40 characters; default `OCHART`) and **Watermark colour** (default is the theme's muted text at ~35% alpha). The watermark is drawn centred in the primary plot behind the grid and candles. |
+| Footer | **Reset defaults** restores the theme appearance for every colour/candle/background/grid/crosshair/scale/price-line/countdown/status/watermark control and the display timezone (UTC) immediately and persists; **Done** (or the modal close button) closes the list. |
+
+Colour fields accept `#RRGGBB` or `#RRGGBBAA` (case-insensitive surrounding whitespace ignored).
+An **empty field means the active theme default**: the swatch beside it and the empty input's
+placeholder show the resolved colour that will be used (for example `#2FBF8F`). Typing a valid
+hex value applies it immediately; clearing the field (select all + Backspace/Delete) returns to
+the theme default. Invalid input shows a visible `Invalid colour: ...` message below the field
+(carried in the semantics tree) and leaves the last valid setting untouched until corrected.
+Switching the app theme keeps explicit overrides while every empty field follows the new theme.
+Leaving the watermark text empty while editing keeps the last non-empty text (default `OCHART`).
+Reset defaults also clears the dialog drafts and returns the timezone dropdown to UTC and the
+watermark text to `OCHART`.
 ## 14. Keyboard shortcuts
 
 ![Command palette filtering registered commands](images/command-palette.png)
@@ -863,7 +952,7 @@ equivalent is described in [docs/accessibility.md](accessibility.md).
 | `workspace\workspace.json` | Current checksummed workspace snapshot (preferences, watchlist, layouts with **all four pane slots**, studies, drawings, alert rules, dataset metadata) |
 | `workspace\workspace.json.bak` | Previous good snapshot, rotated on every snapshot |
 | `workspace\journal.jsonl` | Append-only journal of saved documents since the snapshot; replayed on start |
-| `workspace\app-prefs.conf` | UI sidecar written atomically (temp file, `sync_all`, rename) by the persistence worker: `theme` (`dark`/`light`/`high_contrast`), reduced motion, alert sound, local webhook opt-in, swarm workers/budget, `study_swarm`, `export_scale_2x`, `export_include_drawings` and watchlist visibility |
+| `workspace\app-prefs.conf` | UI sidecar written atomically (temp file, `sync_all`, rename) by the persistence worker: `theme` (`dark`/`light`/`high_contrast`), reduced motion, alert sound, local webhook opt-in, swarm workers/budget, `study_swarm`, `export_scale_2x`, `export_include_drawings`, watchlist visibility and the chart appearance block `chart.body_up`, `chart.body_down`, `chart.border_up`, `chart.border_down`, `chart.wick_up`, `chart.wick_down`, `chart.background`, `chart.gradient_top`, `chart.gradient_bottom`, `chart.grid`, `chart.crosshair`, `chart.axis_text`, `chart.price_line`, `chart.watermark` (each empty for theme default or `#RRGGBB`/`#RRGGBBAA`), `chart.background_mode` (`solid`/`gradient`), `chart.show_grid`, `chart.show_crosshair`, `chart.show_price_scale`, `chart.show_time_scale`, `chart.show_price_line`, `chart.show_countdown`, `chart.show_status_ohlc`, `chart.show_watermark` (`0`/`1`) and `chart.watermark_text`. Unknown keys and malformed values are ignored; an old sidecar without any `chart.*` line keeps the workspace `show_grid`/`show_crosshair` preferences |
 | `workspace\alert-state.json` | Authoritative alert state written atomically by the persistence worker beside the workspace: full rule definitions (including webhook URL and opaque secret id), per-rule baselines, `once_triggered` flags, persisted dedupe keys and the redacted History log (with delivery attempts). Never contains secret values. The workspace document `alerts` array holds a lossy mirror for schema compatibility |
 | `workspace\alert-state.json.corrupt` | Quarantined invalid alert state file; the app starts with no rules and shows a recovery warning |
 | `workspace\symbols-<venue>.cache` | Cached discovered instrument list per live venue (plain text header with fetch time + one symbol per line; written atomically by `ochart-symbols-<venue>` workers, 24 h TTL; not part of the workspace document or export) |
@@ -881,8 +970,10 @@ equivalent is described in [docs/accessibility.md](accessibility.md).
   pane, all four pane symbols/venues/timeframes/dataset sources, studies with scalar settings,
   drawings (time/price anchors, tool, colour/width, text, lock/visibility, z-order), alert rules
   (workspace mirror) with the full alert state, dedupe keys, log and delivery attempts in
-  `alert-state.json`, and the sidecar values listed above. Webhook secrets live only in DPAPI
-  blobs under `secrets`.
+  `alert-state.json`, chart appearance settings (sidecar `chart.*` block; `show_grid` and
+  `show_crosshair` are mirrored in the workspace `preferences`, so they also restore from the
+  workspace alone when the sidecar is missing), and the other sidecar values listed above.
+  Webhook secrets live only in DPAPI blobs under `secrets`.
 - **Background persistence:** workspace saves (`save_document`), snapshots (`snapshot`), the
   alert-state sidecar and prefs writes run on the dedicated `ochart-persist` worker thread
   through a channel; the UI thread only enqueues requests and drains acknowledgements. Edits and
@@ -890,8 +981,9 @@ equivalent is described in [docs/accessibility.md](accessibility.md).
   while editing, on `Ctrl+S`, and on exit. Alert webhook deliveries run on the separate
   `ochart-alert-webhook` worker; live history fetches on `ochart-live-hist-<pane>`, live
   WebSocket streams on `ochart-live-ws-<pane>`, reconnect gap refetches on
-  `ochart-live-gap-<pane>`, live history cache writes on `ochart-live-cache` and symbol-catalog
-  refreshes on `ochart-symbols-<venue>`. The undo stack retains 200 edits.
+  `ochart-live-gap-<pane>`, live history cache writes on `ochart-live-cache`, symbol-catalog
+  refreshes on `ochart-symbols-<venue>` and venue server-clock samples for the countdown on
+  `ochart-clock-<venue>`. The undo stack retains 200 edits.
 - **Theme mapping:** Dark is stored as `dark` and Light as `light` in both the workspace
   document and the sidecar. High contrast is stored as `theme=high_contrast` in the sidecar and
   as `system` in the workspace document's `preferences.theme` (the remaining schema value,
