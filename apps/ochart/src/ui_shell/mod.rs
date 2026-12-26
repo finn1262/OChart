@@ -32,6 +32,7 @@ mod top_bar;
 pub(crate) mod venue_logo;
 mod watchlist;
 
+use crate::drawing_toolbar::toolbar_layout as favourites_toolbar_layout;
 use chart_column::chart_column;
 use overlays::{drawing_context_menu, toasts};
 use status_strip::status_strip;
@@ -193,9 +194,10 @@ pub(crate) fn build(
             |ui| body(ui, data, replay),
             |ui| status_strip(ui, data, replay),
         );
-        // Toasts float above the shell; while a modal dialog or the symbol search popup is
-        // open they are suppressed so their overlay can never cover modal controls.
+        // Draggable favourites toolbar floats above the chart and below toasts/dialogs; both
+        // are suppressed while a modal dialog or the centred symbol search popup is open.
         if data.dialog.is_none() && !data.symbol_search.open {
+            drawing_toolbar(ui, data);
             toasts(ui, data);
         }
         crate::dialogs::build(ui, data, alerts, replay);
@@ -203,12 +205,67 @@ pub(crate) fn build(
     });
 }
 
+/// Draggable floating favourites toolbar over the active chart pane: a drag-handle grip plus
+/// one icon button per favourite drawing tool. Geometry is shared with input routing through
+/// [`crate::drawing_toolbar`] so chart clicks outside its bounds fall through untouched.
+fn drawing_toolbar(ui: &mut UiFrame<'_>, data: &AppData) {
+    let theme = ui.theme().clone();
+    let Some(layout) = favourites_toolbar_layout(data) else {
+        return;
+    };
+    let active_pane = &data.panes[data.active_index()];
+    let active_tool = active_pane.chart.drawing_tool;
+    let favourites = data.settings.drawing_favourites.clone();
+    ui.floating_row(
+        ids::drawing_toolbar(),
+        FrameStyle::new()
+            .fill(theme.surfaces.panel)
+            .border(theme.strokes.hairline, theme.borders.default)
+            .radius(theme.radii.md)
+            .padding(Insets::all(layout.padding))
+            .gap(layout.gap),
+        layout.x,
+        layout.y,
+        layout.w,
+        layout.h,
+        |ui| {
+            ui.tooltip("Drag to move the favourites toolbar", |ui| {
+                ui.icon_button(
+                    ids::drawing_toolbar_handle(),
+                    BuiltinIcon::Dots,
+                    "Move favourites toolbar",
+                );
+            });
+            for (index, tool) in favourites.iter().enumerate() {
+                let tip = format!(
+                    "{} ({}){}",
+                    tool.label(),
+                    tool_rail::tool_hint(*tool),
+                    if *tool == active_tool {
+                        " — active"
+                    } else {
+                        ""
+                    }
+                );
+                ui.tooltip(&tip, |ui| {
+                    ui.icon_button_active(
+                        ids::drawing_toolbar_tool(index),
+                        tool_rail::tool_icon(*tool),
+                        tool.label(),
+                        *tool == active_tool,
+                    );
+                });
+            }
+        },
+    );
+}
+
 fn body(ui: &mut UiFrame<'_>, data: &AppData, replay: &ReplayController) {
     let theme = ui.theme().clone();
     let dpi = data.viewport.dpi_scale.max(0.5);
     let logical_w = data.viewport.width_px as f32 / dpi;
     let logical_h = data.viewport.height_px as f32 / dpi;
-    let rail_w = theme.sizes.rail_width;
+    let rail_w = tool_rail::rail_width(&theme, data);
     let watch_w = theme.sizes.watchlist_width;
     let handle = theme.sizes.splitter;
     // TradingView-style shell: drawing toolbar on the far left, chart column in the centre,

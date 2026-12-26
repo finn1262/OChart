@@ -7,11 +7,16 @@
 //! engine chart API.
 
 use ochart_core::Timeframe;
-use ochart_engine::{Chart, DataAnchor, Drawing, DrawingId, DrawingStyle, DrawingTool};
+use ochart_engine::{
+    Chart, DataAnchor, Drawing, DrawingId, DrawingStyle, DrawingTool, LineStyle as EngineLineStyle,
+};
 use ochart_render::Color;
-use ochart_storage::{Drawing as StoredDrawing, DrawingAnchor, LineStyle};
+use ochart_storage::{
+    Drawing as StoredDrawing, DrawingAnchor, DrawingStyle as StoredDrawingStyle,
+    LineStyle as StoredLineStyle,
+};
 
-use crate::state::{MAX_PANES, PaneRuntime};
+use crate::state::{AppData, DATASET_VENUE, MAX_PANES, PaneConfig, PaneRuntime};
 
 /// Default RGBA color written for drawings that follow the theme (`ochart-storage` default).
 pub const DEFAULT_DRAWING_COLOR: [u8; 4] = [59, 130, 246, 255];
@@ -30,6 +35,11 @@ pub const fn tool_storage_id(tool: DrawingTool) -> Option<&'static str> {
         DrawingTool::Fibonacci => Some("fibonacci"),
         DrawingTool::Text => Some("text"),
         DrawingTool::Measure => Some("measure"),
+        DrawingTool::Circle => Some("circle"),
+        DrawingTool::Path => Some("path"),
+        DrawingTool::Brush => Some("brush"),
+        DrawingTool::LongPosition => Some("long_position"),
+        DrawingTool::ShortPosition => Some("short_position"),
     }
 }
 
@@ -44,8 +54,148 @@ pub fn tool_from_storage_id(id: &str) -> Option<DrawingTool> {
         "fibonacci" => Some(DrawingTool::Fibonacci),
         "text" => Some(DrawingTool::Text),
         "measure" => Some(DrawingTool::Measure),
+        "circle" => Some(DrawingTool::Circle),
+        "path" => Some(DrawingTool::Path),
+        "brush" => Some(DrawingTool::Brush),
+        "long_position" => Some(DrawingTool::LongPosition),
+        "short_position" => Some(DrawingTool::ShortPosition),
         _ => None,
     }
+}
+
+/// True for tools that draw a filled closed region and therefore also persist the fill alpha in
+/// the storage `fill` colour slot.
+pub const fn tool_uses_fill(tool: DrawingTool) -> bool {
+    matches!(
+        tool,
+        DrawingTool::Rectangle
+            | DrawingTool::Circle
+            | DrawingTool::Fibonacci
+            | DrawingTool::Measure
+            | DrawingTool::LongPosition
+            | DrawingTool::ShortPosition
+    )
+}
+
+/// Maps an engine line style to the storage schema enum.
+pub const fn line_style_to_storage(style: EngineLineStyle) -> StoredLineStyle {
+    match style {
+        EngineLineStyle::Solid => StoredLineStyle::Solid,
+        EngineLineStyle::Dashed => StoredLineStyle::Dashed,
+        EngineLineStyle::Dotted => StoredLineStyle::Dotted,
+    }
+}
+
+/// Maps a storage line style to the engine enum.
+pub const fn line_style_from_storage(style: StoredLineStyle) -> EngineLineStyle {
+    match style {
+        StoredLineStyle::Solid => EngineLineStyle::Solid,
+        StoredLineStyle::Dashed => EngineLineStyle::Dashed,
+        StoredLineStyle::Dotted => EngineLineStyle::Dotted,
+    }
+}
+
+/// Canonical `(venue, symbol)` binding of a pane's current series. Dataset panes bind to
+/// `("DATASET", dataset name)`; timeframe changes keep the same binding.
+pub fn pane_series_binding(config: &PaneConfig) -> (String, String) {
+    if let Some(dataset) = &config.dataset {
+        (String::from(DATASET_VENUE), dataset.clone())
+    } else {
+        (config.venue.clone(), config.symbol.clone())
+    }
+}
+
+/// FNV-1a 64-bit hash used to keep storage drawing ids unique across symbols of one pane.
+fn series_hash(venue: &str, symbol: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in venue
+        .bytes()
+        .chain(std::iter::once(0))
+        .chain(symbol.bytes())
+    {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// True when a stored drawing's optional series binding matches `(venue, symbol)`. Records with
+/// neither field are legacy unbound records and match any series.
+pub fn drawing_matches_series(record: &StoredDrawing, venue: &str, symbol: &str) -> bool {
+    let venue_ok = record
+        .venue
+        .as_deref()
+        .is_none_or(|bound| bound.eq_ignore_ascii_case(venue));
+    let symbol_ok = record
+        .symbol
+        .as_deref()
+        .is_none_or(|bound| bound.eq_ignore_ascii_case(symbol));
+    venue_ok && symbol_ok
+}
+
+/// Drawings targeted by the rail HIDE/LOCK toggles: the active pane's selected drawings when
+/// anything is selected, otherwise every drawing in every pane.
+pub(crate) fn rail_flag_targets(data: &AppData) -> Vec<(usize, DrawingId)> {
+    let active = data.active_index();
+    let mut ids: Vec<DrawingId> = data
+        .selected_drawings
+        .iter()
+        .copied()
+        .filter(|id| {
+            data.panes
+                .get(active)
+                .is_some_and(|pane| pane.chart.drawing(*id).is_some())
+        })
+        .collect();
+    if let Some(primary) = data.panes.get(active).and_then(|pane| pane.chart.selection)
+        && data
+            .panes
+            .get(active)
+            .is_some_and(|pane| pane.chart.drawing(primary).is_some())
+        && !ids.contains(&primary)
+    {
+        ids.push(primary);
+    }
+    if !ids.is_empty() {
+        return ids.into_iter().map(|id| (active, id)).collect();
+    }
+    let mut targets = Vec::new();
+    for (index, pane) in data.panes.iter().enumerate().take(MAX_PANES) {
+        for drawing in &pane.chart.drawings {
+            targets.push((index, drawing.id));
+        }
+    }
+    targets
+}
+
+/// True when the rail HIDE toggle should show as on: every targeted drawing is hidden (or the
+/// legacy flag when there are no drawings).
+pub(crate) fn rail_hide_active(data: &AppData) -> bool {
+    let targets = rail_flag_targets(data);
+    if targets.is_empty() {
+        return data.hide_drawings;
+    }
+    targets.iter().all(|(pane, id)| {
+        data.panes
+            .get(*pane)
+            .and_then(|pane| pane.chart.drawing(*id))
+            .is_some_and(|drawing| !drawing.visible)
+    })
+}
+
+/// True when the rail LOCK toggle should show as on: every targeted drawing is locked (or the
+/// legacy flag when there are no drawings).
+pub(crate) fn rail_lock_active(data: &AppData) -> bool {
+    let targets = rail_flag_targets(data);
+    if targets.is_empty() {
+        return data.lock_drawings;
+    }
+    targets.iter().all(|(pane, id)| {
+        data.panes
+            .get(*pane)
+            .and_then(|pane| pane.chart.drawing(*id))
+            .is_some_and(|drawing| drawing.locked)
+    })
 }
 
 /// Strips control characters except tab/newline and truncates to [`MAX_DRAWING_TEXT_BYTES`] on
@@ -80,12 +230,16 @@ pub fn stable_price(price: f64) -> f64 {
     if rounded == 0.0 { 0.0 } else { rounded }
 }
 
-/// Converts an engine drawing to a workspace storage drawing bound to `pane_index`.
+/// Converts an engine drawing to a workspace storage drawing bound to `pane_index`, the active
+/// layout and the pane's `(venue, symbol)` series.
 ///
-/// The stored id is `p{panel}-d{raw}` so ids stay unique across panes within the document.
+/// The stored id is `p{pane}-s{series hash}-d{raw}` so ids stay unique across panes and symbols
+/// within the document (and fit the 64-byte id limit).
 pub fn drawing_to_storage(
     pane_index: usize,
     layout_id: &str,
+    venue: &str,
+    symbol: &str,
     drawing: &Drawing,
 ) -> Option<StoredDrawing> {
     let tool = tool_storage_id(drawing.tool)?;
@@ -94,6 +248,13 @@ pub fn drawing_to_storage(
         .color
         .map(|color| [color.r, color.g, color.b, color.a])
         .unwrap_or(DEFAULT_DRAWING_COLOR);
+    // Closed shapes persist the fill alpha in the existing `fill` RGBA slot (using the stroke
+    // RGB); every drawing also writes the additive `fill_alpha` field.
+    let fill = if tool_uses_fill(drawing.tool) {
+        Some([color[0], color[1], color[2], style.fill_alpha])
+    } else {
+        None
+    };
     let anchors = drawing
         .anchors
         .iter()
@@ -102,18 +263,24 @@ pub fn drawing_to_storage(
             price: stable_price(anchor.price),
         })
         .collect();
+    let hash = series_hash(venue, symbol);
     Some(StoredDrawing {
-        id: format!("p{pane_index}-d{}", drawing.id.raw()),
+        id: format!("p{pane_index}-s{hash:016x}-d{}", drawing.id.raw()),
         tool: tool.to_owned(),
         layout_id: Some(layout_id.to_owned()),
         pane_id: Some(format!("pane{pane_index}")),
+        venue: Some(venue.to_owned()),
+        symbol: Some(symbol.to_owned()),
         anchors,
-        style: ochart_storage::DrawingStyle {
+        style: StoredDrawingStyle {
             color,
-            fill: None,
+            fill,
             line_width: style.width.clamp(0.25, 32.0),
-            line_style: LineStyle::Solid,
-            show_labels: false,
+            line_style: line_style_to_storage(style.line_style),
+            show_labels: style.show_labels,
+            stroke_alpha: style.stroke_alpha,
+            fill_alpha: style.fill_alpha,
+            font_size_px: style.text_size(),
         },
         text: drawing
             .text
@@ -136,15 +303,19 @@ pub fn storage_to_drawing(stored: &StoredDrawing) -> Result<Drawing, String> {
     }
     let tool = tool_from_storage_id(&stored.tool)
         .ok_or_else(|| format!("unknown drawing tool '{}'", stored.tool))?;
-    let needed = tool.anchor_count();
-    if stored.anchors.len() != needed {
+    if !tool.valid_anchor_count(stored.anchors.len()) {
         return Err(format!(
-            "tool '{}' needs {needed} anchor(s) but record has {}",
+            "tool '{}' needs {} anchor(s) but record has {}",
             stored.tool,
+            if tool.has_variable_anchors() {
+                format!("{}..={}", tool.anchor_count(), tool.max_anchors())
+            } else {
+                tool.anchor_count().to_string()
+            },
             stored.anchors.len()
         ));
     }
-    let mut anchors = Vec::with_capacity(needed);
+    let mut anchors = Vec::with_capacity(stored.anchors.len());
     for anchor in &stored.anchors {
         if !anchor.price.is_finite() {
             return Err(String::from("non-finite anchor price"));
@@ -154,10 +325,33 @@ pub fn storage_to_drawing(stored: &StoredDrawing) -> Result<Drawing, String> {
     if !stored.style.line_width.is_finite() {
         return Err(String::from("non-finite line width"));
     }
+    if !stored.style.font_size_px.is_finite() {
+        return Err(String::from("non-finite font size"));
+    }
     let [r, g, b, a] = stored.style.color;
+    // Pre-#68 records have no venue/symbol binding and were written while the renderer ignored
+    // the storage `show_labels` flag (always showing labels); keep that visual behaviour for
+    // unbound legacy records. New records always carry a series binding and round-trip the flag.
+    let legacy_unbound = stored.venue.is_none() && stored.symbol.is_none();
+    // Older records stored the fill alpha only in `fill[3]`; newer records also carry the
+    // additive `fill_alpha` field (identical when both are present).
+    let fill_alpha = stored
+        .style
+        .fill
+        .map(|fill| fill[3])
+        .unwrap_or(stored.style.fill_alpha);
     let style = DrawingStyle::new()
         .with_color(Color::rgba(r, g, b, a))
-        .with_width(stored.style.line_width.clamp(0.5, 8.0));
+        .with_width(stored.style.line_width.clamp(0.5, 8.0))
+        .with_fill_alpha(fill_alpha)
+        .with_font_size(stored.style.font_size_px.clamp(8.0, 48.0))
+        .with_line_style(line_style_from_storage(stored.style.line_style))
+        .with_stroke_alpha(stored.style.stroke_alpha)
+        .with_show_labels(if legacy_unbound {
+            true
+        } else {
+            stored.style.show_labels
+        });
     let mut drawing = Drawing::new(DrawingId::new(1), tool, anchors).with_style(style);
     if let Some(text) = &stored.text {
         drawing = drawing.with_text(sanitize_drawing_text(text));
@@ -178,21 +372,27 @@ pub fn pane_index_from_id(pane_id: &str) -> Option<usize> {
     (index < MAX_PANES).then_some(index)
 }
 
-/// Restores stored drawings into per-pane engine drawing lists.
+/// Splits stored drawings into the engine drawings restored into the active panes and the
+/// records kept untouched for other layouts or series.
 ///
-/// Drawings whose layout does not match `layout_id` are ignored (they belong to another layout
-/// and are kept untouched in the base document). Invalid records are skipped and reported in
-/// `warnings`; nothing panics.
-pub fn restore_stored_drawings(
+/// Records bound to an allowed layout and pane whose `(venue, symbol)` matches that pane's
+/// current series (or legacy records with no series binding) are converted and assigned
+/// sequential per-pane ids. Records for other layouts or series are returned as `inactive` so
+/// they survive saving and can be restored when that series is shown again. Invalid records for
+/// an active pane/series are skipped and reported in `warnings`; nothing panics.
+pub fn partition_stored_drawings(
     stored: &[StoredDrawing],
     allowed_layouts: &[&str],
+    pane_series: &[(String, String)],
     warnings: &mut Vec<String>,
-) -> [Vec<Drawing>; MAX_PANES] {
+) -> ([Vec<Drawing>; MAX_PANES], Vec<StoredDrawing>) {
     let mut panes: [Vec<Drawing>; MAX_PANES] = std::array::from_fn(|_| Vec::new());
+    let mut inactive: Vec<StoredDrawing> = Vec::new();
     for record in stored {
         if let Some(bound_layout) = record.layout_id.as_deref()
             && !allowed_layouts.contains(&bound_layout)
         {
+            inactive.push(record.clone());
             continue;
         }
         let Some(pane_id) = record.pane_id.as_deref() else {
@@ -209,6 +409,12 @@ pub fn restore_stored_drawings(
             ));
             continue;
         };
+        if let Some((venue, symbol)) = pane_series.get(pane_index)
+            && !drawing_matches_series(record, venue, symbol)
+        {
+            inactive.push(record.clone());
+            continue;
+        }
         match storage_to_drawing(record) {
             Ok(mut drawing) => {
                 let raw = panes[pane_index].len() as u64 + 1;
@@ -218,7 +424,7 @@ pub fn restore_stored_drawings(
             Err(reason) => warnings.push(format!("Skipped drawing '{}': {reason}.", record.id)),
         }
     }
-    panes
+    (panes, inactive)
 }
 
 /// Serializable snapshot of drawing clipboard entries (data-space anchors, style, text, flags).

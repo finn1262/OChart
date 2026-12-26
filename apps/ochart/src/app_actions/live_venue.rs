@@ -165,6 +165,7 @@ impl App {
                 }
             }
         };
+        self.stash_pane_drawings(index);
         self.live_feed.cancel_pane(index);
         if let Some(pane) = self.data.panes.get_mut(index) {
             pane.config.venue = target.clone();
@@ -172,6 +173,7 @@ impl App {
             pane.config.dataset = None;
         }
         self.reset_pane_runtime(index);
+        self.load_pane_series_drawings(index);
         if target != DEMO_VENUE {
             self.ensure_symbol_catalog(&target, true, false);
         }

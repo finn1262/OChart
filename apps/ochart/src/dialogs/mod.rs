@@ -43,7 +43,10 @@ use alerts::{alert_editor_dialog, alerts_dialog};
 use chart_settings::chart_settings_dialog;
 use export::export_dialog;
 use import::import_dialog;
-use misc::{drawing_text_dialog, recovery_dialog, workspace_import_confirm_dialog};
+use misc::{
+    drawing_properties_dialog, drawing_text_dialog, recovery_dialog,
+    workspace_import_confirm_dialog,
+};
 use replay::replay_start_dialog;
 use settings::settings_dialog;
 use studies::{diagnostics_dialog, studies_dialog, study_settings_dialog};
@@ -69,6 +72,7 @@ pub(crate) fn build(
         Some(Dialog::Diagnostics) => diagnostics_dialog(ui, data),
         Some(Dialog::Export) => export_dialog(ui, data),
         Some(Dialog::DrawingText) => drawing_text_dialog(ui, data),
+        Some(Dialog::DrawingProperties) => drawing_properties_dialog(ui, data),
         Some(Dialog::WorkspaceImportConfirm) => workspace_import_confirm_dialog(ui, data),
         None => {}
     }
