@@ -612,10 +612,12 @@ Choose a venue in the top bar (or a venue's symbol in the Symbol dropdown) to sw
 pane from `DEMO` to that venue:
 
 - **History and scroll-left older bars:** the pane shows a loading state while a named worker
-  thread (`ochart-live-hist-<pane>`) fetches a small **first batch of about 500 recent closed
-  bars** (`LIVE_INITIAL_HISTORY_BARS`, capped by the venue's documented depth) from the venue's
-  public REST endpoint and normalizes it through `ochart-data`'s `SeriesStore`, so the first
-  candles paint as soon as that single batch arrives. When you pan or zoom the chart so its
+  thread (`ochart-live-hist-<pane>`) fetches a small **first batch of 299 recent closed bars**
+  (`LIVE_INITIAL_HISTORY_BARS`, capped by the venue's documented depth; 299 closed bars plus
+  the forming bucket fit one 300-candle OKX page and sit inside Coinbase's 350-candle page, so
+  every venue's first batch is a single REST request) from the venue's public REST endpoint
+  and normalizes it through `ochart-data`'s `SeriesStore`, so the first candles paint as soon
+  as that single batch arrives. When you pan or zoom the chart so its
   leftmost visible bar reaches the oldest loaded bar, an `ochart-live-older-<pane>` worker
   requests the next **500 older bars** (as-of cutoff = the oldest loaded bar), and they are
   merged ahead of the existing history without duplicates, rewrites or reordering while
@@ -625,38 +627,63 @@ pane from `DEMO` to that venue:
   Hyperliquid's 5,000). A failed older-history page shows `older history fetch failed` and backs
   off exponentially (2 s, doubling to 30 s) instead of retrying every frame; the retry succeeds
   normally once the venue recovers. Changing source cancels pagination.
-- **Live stream:** once history is loaded a dedicated I/O thread (`ochart-live-ws-<pane>`)
-  opens the venue's public WebSocket candle stream, sends any subscribe frames, decodes each
-  text message with the adapter and posts validated bar updates to the UI thread. Venue pings
-  are answered automatically, and for venues that need client keepalive text (Bybit, OKX,
-  Kraken, Hyperliquid, Deribit) the worker sends the adapter's keepalive message at the
-  subscription interval whenever the socket has been idle; any received traffic resets the
-  timer. Forming updates render as a provisional bar; a closed update for the same bucket
-  replaces it exactly once, duplicate/out-of-order/non-finite updates are rejected by
-  `SeriesStore`, and each newly closed bar updates studies and alerts. Malformed messages are
-  ignored, counted and recorded as the pane's last feed error (visible in the pane header
-  tooltip) without breaking the stream.
+- **Cached history and instant revisits:** the closed history of every live series is cached
+  in `workspace\live-cache\live-<hash>.cache` (validated tab-separated text with a versioned
+  header, 24 h TTL, at most 48 series, newest 2,000 closed bars per series, 1 MiB per file and
+  12 MiB total; written atomically - temp file, `sync_all`, rename - on a background
+  `ochart-live-cache` writer thread after fresh history loads, closed bars, gap heals and
+  older-history pages, throttled to one save per series every 2 s during live updates; old
+  entries are evicted oldest-first and expired entries removed by the writer). Selecting a
+  series whose closed history is cached (same session or after a restart) paints the cached
+  bars **in the same frame** with the explicit `CONNECTING` chip while the history refresh and
+  WebSocket start; cached bars are never shown as `LIVE`. When the refresh lands the fresh
+  history replaces the preview and any early socket updates buffered during the refresh are
+  applied in order. If the refresh fails the cached bars stay visible with the `OFFLINE` chip,
+  the error detail and the header **Retry** button. Entries older than 24 hours are ignored and
+  fetched normally. Corrupt, oversized, misnamed or non-UTF-8 cache files are ignored, moved to
+  a `.corrupt` file and reported as a visible load warning; hidden leftover temp files from an
+  interrupted write are removed on start. The cache directory is separate from the workspace
+  store files and never modifies them.
+- **Live stream:** the WebSocket worker (`ochart-live-ws-<pane>`, a dedicated I/O thread)
+  starts **in parallel with the history fetch** (same cancellation token) and opens the venue's
+  public WebSocket candle stream, sends any subscribe frames, decodes each text message with
+  the adapter and posts validated bar updates to the UI thread. Both workers share one
+  long-lived keep-alive HTTP client and one cached adapter instance per venue, so TLS/keep-alive
+  pools and the venue rate-limiter bucket survive across history, older-history, gap and live
+  requests. Forming and closed updates that arrive before the history result are buffered per
+  pane (bounded; oldest forming updates are dropped first if the bound is ever reached) and
+  applied in arrival order once history lands. Venue pings are answered automatically, and for
+  venues that need client keepalive text (Bybit, OKX, Kraken, Hyperliquid, Deribit) the worker
+  sends the adapter's keepalive message at the subscription interval whenever the socket has
+  been idle; any received traffic resets the timer. Forming updates render as a provisional bar
+  by mutating the chart series' forming bar in place (no bar-vector copy); a closed update for
+  the same bucket replaces it exactly once and updates the existing series buffers, studies and
+  alerts; duplicate/out-of-order/non-finite updates are rejected by `SeriesStore`. Malformed
+  messages are ignored, counted and recorded as the pane's last feed error (visible in the pane
+  header tooltip) without breaking the stream.
 - **Reconnect, gap healing and Retry:** when the socket drops or the venue closes it, the pane
   switches to `RECONNECTING` and the thread reconnects with exponential backoff (base 250 ms,
   cap 5 s), re-sending the subscription each time. On every reconnect - and on the first socket
-  open when at least one bar should already have closed since the initial history fetch - the
-  worker first refetches recent REST history covering the bars that closed while disconnected
-  (limit = bars expected since the last closed bar plus a small margin, capped by venue depth),
-  merges it into the pane with `merge_history(KeepExisting)` (no duplicates, no rewrites of
-  existing closed bars, conflicts reported in the pane's feed error), and re-establishes the
-  forming bar before the stream resumes. After 5 consecutive failed attempts it reports
-  `OFFLINE` and stops; cached bars stay on the chart and are never shown as live. An `OFFLINE`
-  pane shows a **Retry** button in its header: Retry cancels any old feed work, resets the pane,
-  fetches history again, moves the chip to `CONNECTING` and resumes `LIVE` streaming once the
-  new WebSocket handshake succeeds. Re-selecting the same live venue (Venue dropdown), symbol
-  or timeframe on an `OFFLINE`/`ERROR` pane also retries it. All retries reload from history,
-  so recovered bars are normalized without duplicates or gaps.
+  open when at least one bar should already have closed since the initial history fetch - a
+  separate gap-refetch worker (`ochart-live-gap-<pane>`) refetches recent REST history
+  covering the bars that closed while disconnected (limit = bars expected since the last closed
+  bar plus a small margin, capped by venue depth) while the socket resumes immediately: the
+  REST call never blocks `State::Live` or incoming frames. The app merges the result into the
+  pane with `merge_history(KeepExisting)` (no duplicates, no rewrites of existing closed bars,
+  conflicts reported in the pane's feed error) and re-establishes the forming bar. After 5
+  consecutive failed attempts it reports `OFFLINE` and stops; cached bars stay on the chart and
+  are never shown as live. An `OFFLINE` pane shows a **Retry** button in its header: Retry
+  cancels any old feed work, resets the pane, paints any cached bars for that series, fetches
+  history again, moves the chip to `CONNECTING` and resumes `LIVE` streaming once the new
+  WebSocket handshake succeeds. Re-selecting the same live venue (Venue dropdown), symbol or
+  timeframe on an `OFFLINE`/`ERROR` pane also retries it. All retries reload from history, so
+  recovered bars are normalized without duplicates or gaps.
 - **Explicit states:** each live pane has a state chip in its header and the active pane's state
   drives the status strip:
 
   | Chip | Meaning |
   |---|---|
-  | `CONNECTING` | History loading or first WebSocket handshake in progress. |
+  | `CONNECTING` | History loading (or cached bars previewing a background refresh) or the WebSocket handshake in progress. |
   | `LIVE` | Streaming; the latest bar is not significantly behind the app clock. |
   | `RECONNECTING` | Connection lost or refused; backing off before the next attempt. |
   | `STALE` | Connected but no valid live data for 30 seconds. A new message clears it. |
@@ -838,6 +865,8 @@ equivalent is described in [docs/accessibility.md](accessibility.md).
 | `workspace\alert-state.json.corrupt` | Quarantined invalid alert state file; the app starts with no rules and shows a recovery warning |
 | `workspace\symbols-<venue>.cache` | Cached discovered instrument list per live venue (plain text header with fetch time + one symbol per line; written atomically by `ochart-symbols-<venue>` workers, 24 h TTL; not part of the workspace document or export) |
 | `workspace\symbols-<venue>.cache.corrupt` | Quarantined corrupt symbol cache; ignored with a visible recovery warning and the default symbols are used until the next successful refresh |
+| `workspace\live-cache\live-<hash>.cache` | Cached closed history per live venue/symbol/timeframe (validated tab-separated text header + bars; written atomically by the `ochart-live-cache` writer thread; 24 h TTL, max 48 files / 2,000 bars per series / 1 MiB per file / 12 MiB total; not part of the workspace document or export) |
+| `workspace\live-cache\live-<hash>.cache.corrupt` | Quarantined corrupt/oversized/misnamed history cache file; ignored with a visible recovery warning and re-fetched on the next live load |
 | `secrets\<id>.bin` | DPAPI-encrypted (current Windows user) webhook signing secret blobs referenced by `webhook_secret_id`. Remove a blob by deleting the rule that uses it; they are never written to the workspace, logs or exports |
 | `workspace\workspace.corrupt.<n>.json` | Quarantined corrupt files, preserved and never deleted |
 | `workspace\*.tmp` | Temporary files left by a crash; removed with a warning on next start |
@@ -857,8 +886,9 @@ equivalent is described in [docs/accessibility.md](accessibility.md).
   alert state changes are autosaved after a 250 ms debounce and snapshotted every 30 seconds
   while editing, on `Ctrl+S`, and on exit. Alert webhook deliveries run on the separate
   `ochart-alert-webhook` worker; live history fetches on `ochart-live-hist-<pane>`, live
-  WebSocket streams on `ochart-live-ws-<pane>` and symbol-catalog refreshes on
-  `ochart-symbols-<venue>`. The undo stack retains 200 edits.
+  WebSocket streams on `ochart-live-ws-<pane>`, reconnect gap refetches on
+  `ochart-live-gap-<pane>`, live history cache writes on `ochart-live-cache` and symbol-catalog
+  refreshes on `ochart-symbols-<venue>`. The undo stack retains 200 edits.
 - **Theme mapping:** Dark is stored as `dark` and Light as `light` in both the workspace
   document and the sidecar. High contrast is stored as `theme=high_contrast` in the sidecar and
   as `system` in the workspace document's `preferences.theme` (the remaining schema value,

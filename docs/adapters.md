@@ -27,22 +27,28 @@ ochart-sdk DataAdapter):
   data-stream.binance.vision.
 - The placeholder adapter stays available as ochart_adapters::PlaceholderAdapter (an
   ochart-sdk DataAdapter). The venue registry is separate.
-- **App wiring (merged, beta-hardening #52):** `apps/ochart/src/live_feed.rs` uses this
-  registry on background history/WebSocket worker threads, normalizing updates through
-  `SeriesStore` and exposing explicit per-pane feed states with reconnect/Retry (see
+- **App wiring (merged, beta-hardening #52 and live speed #57):** `apps/ochart/src/live_feed.rs`
+  uses this registry on background history/WebSocket worker threads, normalizing updates
+  through `SeriesStore` and exposing explicit per-pane feed states with reconnect/Retry (see
   [docs/user-guide.md](user-guide.md) section 10). Live panes request a small first batch
-  (`LIVE_INITIAL_HISTORY_BARS` = 500 closed bars) so the first candles paint quickly and page
-  older bars in on demand when the chart is panned/zoomed to its left edge (cutoff = oldest
-  loaded bar, 500 bars per page, stops on a short/empty page or the adapter depth cap; failed
-  pages back off 2 s doubling to 30 s with automatic recovery). The
-  socket worker sends `adapter.keepalive_message()` at `subscription.keepalive_interval_ms`
-  whenever the socket is idle, using `ochart_net::WebSocket::read_message_timeout`, and on
+  (`LIVE_INITIAL_HISTORY_BARS` = 299 closed bars, which with the forming bucket fits one
+  300-candle OKX page and Coinbase's 350-candle page, so every venue's first batch is a single
+  REST request) and page older bars in on demand when the chart is panned/zoomed to its left
+  edge (cutoff = oldest loaded bar, 500 bars per page, stops on a short/empty page or the
+  adapter depth cap; failed pages back off 2 s doubling to 30 s with automatic recovery). The
+  history, older-page, gap-refetch and socket workers share one long-lived keep-alive
+  `HttpClient` and one cached adapter instance per venue. The socket worker starts in parallel
+  with the history fetch (early updates/states buffered and applied in order once history
+  lands), sends `adapter.keepalive_message()` at `subscription.keepalive_interval_ms`
+  whenever the socket is idle (via `ochart_net::WebSocket::read_message_timeout`), and on
   every reconnect (plus the first open when a bar should already have closed since the initial
-  history fetch) refetches recent REST history covering the gap and merges it with
-  `ochart_data::merge_history(KeepExisting)` before resuming the stream. Automated tests use
-  local mock HTTP/WebSocket servers (including keepalive, outage gap-heal and slow older-page
-  pagination cases); the manual 1-hour real-endpoint soak per venue remains an open release
-  check.
+  history fetch) refetches recent REST history covering the gap on a separate worker so socket
+  reads are never blocked, merging it with `ochart_data::merge_history(KeepExisting)`. Closed
+  history is cached per series under `workspace\live-cache` for instant cached revisits
+  (see [docs/benchmarks.md](benchmarks.md) 5.2 for before/after latency). Automated tests use
+  local mock HTTP/WebSocket servers (including keepalive, outage gap-heal, slow older-page
+  pagination, cached previews/offline behavior, restart/TTL and latency budgets); the manual
+  1-hour real-endpoint soak per venue remains an open release check.
 - **Symbol discovery and source clock (issue #55):** every adapter implements
   `fetch_symbols` (`symbols_request` + `parse_symbols`, overridden for Bybit/Coinbase cursor
   pagination) and the server-clock helper (`server_time_request` +
