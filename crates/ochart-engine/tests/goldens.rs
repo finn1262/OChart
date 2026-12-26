@@ -15,8 +15,8 @@ mod common;
 use common::*;
 use ochart_core::ClosedBar;
 use ochart_engine::{
-    Chart, ChartTheme, DataAnchor, DrawingTool, InputModifiers, PaneId, PaneModel, PlotKind,
-    SeriesData, SeriesKind, StudyPlot, ThemeKind, TimeScale,
+    Chart, ChartTheme, DataAnchor, DrawingStyle, DrawingTool, InputModifiers, LineStyle, PaneId,
+    PaneModel, PlotKind, SeriesData, SeriesKind, StudyPlot, ThemeKind, TimeScale,
 };
 use ochart_render::{Point, Rect};
 
@@ -258,6 +258,111 @@ fn golden_drawings_all_eight_tools() {
     chart.select_drawing(Some(fibonacci));
     assert_eq!(chart.drawings.len(), 8);
     golden("drawings_all_tools.png", &chart);
+}
+
+#[test]
+fn golden_drawings_full_tool_set_with_styles() {
+    let bars = golden_series();
+    let theme = ChartTheme::dark();
+    let series =
+        SeriesData::new("DEMO:BTCUSD", SeriesKind::Candles, bars.clone()).with_volume(false);
+    let mut chart = Chart::new(AREA, series).with_theme(theme);
+    chart.panes[0].time_scale = TimeScale::with_bar_width(6.0);
+    chart.refresh_scales();
+
+    let circle = chart
+        .create_drawing(
+            DrawingTool::Circle,
+            vec![anchor(&bars, 8, 99.5), anchor(&bars, 22, 104.5)],
+        )
+        .expect("circle");
+    chart.set_drawing_style(
+        circle,
+        DrawingStyle::new()
+            .with_color(ochart_render::Color::rgba(59, 130, 246, 255))
+            .with_width(2.0)
+            .with_line_style(LineStyle::Dotted)
+            .with_fill_alpha(40),
+    );
+    let path = chart
+        .create_drawing(
+            DrawingTool::Path,
+            vec![
+                anchor(&bars, 4, 104.0),
+                anchor(&bars, 10, 107.0),
+                anchor(&bars, 16, 103.5),
+                anchor(&bars, 22, 106.5),
+            ],
+        )
+        .expect("path");
+    chart.set_drawing_style(
+        path,
+        DrawingStyle::new()
+            .with_color(ochart_render::Color::rgba(34, 197, 94, 255))
+            .with_width(2.0)
+            .with_line_style(LineStyle::Dashed)
+            .with_stroke_alpha(200),
+    );
+    let brush = chart
+        .create_drawing(
+            DrawingTool::Brush,
+            vec![
+                anchor(&bars, 26, 100.8),
+                anchor(&bars, 29, 101.6),
+                anchor(&bars, 32, 100.7),
+                anchor(&bars, 35, 101.8),
+                anchor(&bars, 38, 100.5),
+                anchor(&bars, 41, 101.4),
+            ],
+        )
+        .expect("brush");
+    chart.set_drawing_style(
+        brush,
+        DrawingStyle::new()
+            .with_color(ochart_render::Color::rgba(249, 115, 22, 255))
+            .with_width(3.0),
+    );
+    let trendline = chart
+        .create_drawing(
+            DrawingTool::Trendline,
+            vec![anchor(&bars, 24, 108.0), anchor(&bars, 42, 110.0)],
+        )
+        .expect("trendline");
+    chart.set_drawing_style(
+        trendline,
+        DrawingStyle::new()
+            .with_color(ochart_render::Color::rgba(168, 85, 247, 255))
+            .with_line_style(LineStyle::Dashed)
+            .with_stroke_alpha(160),
+    );
+    let long = chart
+        .create_drawing(
+            DrawingTool::LongPosition,
+            vec![anchor(&bars, 48, 102.0), anchor(&bars, 62, 105.0)],
+        )
+        .expect("long");
+    chart.set_drawing_style(
+        long,
+        DrawingStyle::new()
+            .with_color(ochart_render::Color::rgba(34, 197, 94, 255))
+            .with_width(1.5),
+    );
+    let short = chart
+        .create_drawing(
+            DrawingTool::ShortPosition,
+            vec![anchor(&bars, 48, 108.0), anchor(&bars, 62, 105.0)],
+        )
+        .expect("short");
+    chart.set_drawing_style(
+        short,
+        DrawingStyle::new()
+            .with_color(ochart_render::Color::rgba(239, 68, 68, 255))
+            .with_width(1.5),
+    );
+    // Selecting the Brush shows only its first and last handles in the golden.
+    chart.select_drawing(Some(brush));
+    assert_eq!(chart.drawings.len(), 6);
+    golden("drawings_full_tool_set.png", &chart);
 }
 
 #[test]
