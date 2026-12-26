@@ -9,7 +9,7 @@
 //! and parse at least one message. They never print prices and never write any venue data
 //! to the repository.
 
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ochart_adapters::adapter_for_venue;
 use ochart_core::{BarUpdate, Timeframe};
@@ -219,4 +219,177 @@ fn live_smoke_hyperliquid() {
 #[ignore = "opt-in live network smoke test; set OCHART_LIVE_SMOKE=1 and run with --ignored"]
 fn live_smoke_deribit() {
     smoke_venue("deribit");
+}
+
+/// Opt-in live instrument-list check for all seven venues: fetches the complete tradable list,
+/// verifies the discovery contract for every returned symbol (round-trip, validate every
+/// timeframe, history request, live subscription), reads the venue server clock and loads a
+/// few M1 candles for a non-default listed symbol. Prints counts and timings only - never
+/// prices, payloads or files.
+///
+/// Run with:
+///   $env:OCHART_LIVE_SMOKE="1"
+///   cargo test -p ochart-adapters --test live_smoke live_symbol_discovery_all_venues -- --ignored --nocapture
+#[test]
+#[ignore = "opt-in live network smoke test; set OCHART_LIVE_SMOKE=1 and run with --ignored"]
+fn live_symbol_discovery_all_venues() {
+    if !live_enabled() {
+        println!("SKIP live_symbol_discovery_all_venues: set OCHART_LIVE_SMOKE=1");
+        return;
+    }
+    let client = HttpClient::new();
+    let cancel = CancelToken::new();
+    let local_now = i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_millis(),
+    )
+    .expect("ms fits i64");
+    let venues = [
+        "binance",
+        "bybit",
+        "okx",
+        "coinbase",
+        "kraken",
+        "hyperliquid",
+        "deribit",
+    ];
+    for id in venues {
+        let adapter = adapter_for_venue(id).unwrap_or_else(|| panic!("{id}: adapter missing"));
+        let started = Instant::now();
+        let symbols = adapter
+            .fetch_symbols(&client, &cancel)
+            .unwrap_or_else(|error| panic!("{id}: fetch_symbols failed: {error}"));
+        let fetch_ms = started.elapsed().as_millis();
+        assert!(!symbols.is_empty(), "{id}: no symbols listed");
+        let mut previous: Option<&str> = None;
+        for symbol in &symbols {
+            if let Some(previous) = previous {
+                assert!(
+                    previous < symbol.symbol(),
+                    "{id}: symbols are not strictly sorted/deduped: {previous} then {}",
+                    symbol.symbol()
+                );
+            }
+            previous = Some(symbol.symbol());
+            let mapped = adapter
+                .canonical_symbol(symbol.symbol())
+                .unwrap_or_else(|| panic!("{id}: {} does not canonicalize", symbol.symbol()));
+            assert_eq!(
+                &mapped,
+                symbol,
+                "{id}: {} does not round-trip",
+                symbol.symbol()
+            );
+            for timeframe in Timeframe::ALL {
+                let series = symbol
+                    .series_key(timeframe)
+                    .unwrap_or_else(|error| panic!("{id}: {error}"));
+                adapter.validate_series(&series).unwrap_or_else(|error| {
+                    panic!("{id}: {} {} {error}", series, timeframe.code())
+                });
+            }
+            let m1 = symbol.series_key(Timeframe::M1).expect("m1 series");
+            adapter
+                .history_request(&m1, 1, None)
+                .unwrap_or_else(|error| {
+                    panic!("{id}: {} history request: {error}", symbol.symbol())
+                });
+            if adapter.descriptor().supports_live() {
+                let subscription = adapter.live_subscription(&m1).unwrap_or_else(|error| {
+                    panic!("{id}: {} subscription: {error}", symbol.symbol())
+                });
+                assert!(
+                    subscription.ws_url.to_string().starts_with("wss://"),
+                    "{id}"
+                );
+            }
+        }
+        let defaults: Vec<String> = adapter
+            .default_symbols()
+            .into_iter()
+            .map(|symbol| symbol.symbol().to_owned())
+            .collect();
+        for default in &defaults {
+            assert!(
+                symbols.iter().any(|symbol| symbol.symbol() == default),
+                "{id}: default symbol {default} is not in the live list"
+            );
+        }
+        let server_time = adapter
+            .fetch_server_time(&client, &cancel)
+            .unwrap_or_else(|error| panic!("{id}: fetch_server_time failed: {error}"));
+        let skew_ms = server_time - local_now;
+        assert!(
+            skew_ms.abs() < 120_000,
+            "{id}: server time skew {skew_ms} ms is implausible"
+        );
+
+        let preferred: &[&str] = match id {
+            "binance" => &["PEPEUSDT", "DOGEUSDT", "XRPUSDT", "ADAUSDT"],
+            "bybit" => &["PEPEUSDT", "DOGEUSDT", "XRPUSDT", "ADAUSDT"],
+            "okx" => &["PEPE-USDT", "DOGE-USDT", "XRP-USDT", "ADA-USDT"],
+            "coinbase" => &["PEPE-USD", "DOGE-USD", "XRP-USD", "ADA-USD"],
+            "kraken" => &["PEPEUSD", "XDGUSD", "DOGEUSD", "XRPUSD"],
+            "hyperliquid" => &["kPEPE", "WIF", "SUI", "AVAX"],
+            "deribit" => &[
+                "BTC_USDC-PERPETUAL",
+                "ETH_USDC-PERPETUAL",
+                "SOL_USDC-PERPETUAL",
+                "XRP_USDC-PERPETUAL",
+            ],
+            _ => &[],
+        };
+        let non_defaults: Vec<&ochart_adapters::CanonicalSymbol> = symbols
+            .iter()
+            .filter(|symbol| !defaults.iter().any(|name| name == symbol.symbol()))
+            .collect();
+        assert!(
+            !non_defaults.is_empty(),
+            "{id}: live list has no non-default symbols"
+        );
+        let preferred_pick = preferred.iter().find_map(|name| {
+            symbols
+                .iter()
+                .find(|symbol| symbol.symbol() == *name)
+                .filter(|symbol| !defaults.iter().any(|default| default == symbol.symbol()))
+        });
+        let mut attempts: Vec<&ochart_adapters::CanonicalSymbol> = Vec::new();
+        if let Some(pick) = preferred_pick {
+            attempts.push(pick);
+        }
+        for candidate in &non_defaults {
+            if attempts.len() >= 3 {
+                break;
+            }
+            if !attempts
+                .iter()
+                .any(|existing| existing.symbol() == candidate.symbol())
+            {
+                attempts.push(candidate);
+            }
+        }
+        let mut loaded = None;
+        for candidate in attempts {
+            let series = candidate.series_key(Timeframe::M1).expect("series");
+            match adapter.fetch_history(&client, &series, 3, None, &cancel) {
+                Ok(updates) => {
+                    let closed = updates.iter().filter(|update| !update.is_forming()).count();
+                    if closed > 0 {
+                        loaded = Some((candidate.symbol().to_owned(), closed, updates.len()));
+                        break;
+                    }
+                }
+                Err(_) => continue,
+            }
+        }
+        let (loaded_symbol, closed, total_updates) = loaded
+            .unwrap_or_else(|| panic!("{id}: no non-default listed symbol loaded M1 candles"));
+        println!(
+            "LIVE SYMBOLS OK {id}: listed={} defaults={} fetch_ms={fetch_ms} server_time_ms={server_time} skew_ms={skew_ms} non_default={loaded_symbol} closed={closed} updates={total_updates}",
+            symbols.len(),
+            defaults.len()
+        );
+    }
 }

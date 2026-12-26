@@ -27,6 +27,7 @@ mod bybit;
 mod coinbase;
 mod deribit;
 mod descriptor;
+mod discovery;
 mod history;
 mod hyperliquid;
 mod kraken;
@@ -48,6 +49,10 @@ pub use deribit::DeribitAdapter;
 pub use descriptor::{
     AssetClass, IntervalMode, IntervalSupport, KEYLESS_LOCAL_USE_NOTICE, RateLimitBasis,
     RateLimitSpec, TERMS_SNAPSHOT_DATE, VenueDescriptor, VenueDescriptorBuilder,
+};
+pub use discovery::{
+    MAX_SERVER_TIME_BODY_BYTES, MAX_SYMBOL_PAGES, MAX_SYMBOLS, MAX_SYMBOLS_BODY_BYTES,
+    MAX_SYMBOLS_PAGE_BYTES, SERVER_TIME_TIMEOUT_MS, SYMBOLS_TIMEOUT_MS,
 };
 pub use history::{HISTORY_MAX_REDIRECTS, HISTORY_TIMEOUT_MS, MAX_FETCH_PAGES};
 pub use hyperliquid::HyperliquidAdapter;

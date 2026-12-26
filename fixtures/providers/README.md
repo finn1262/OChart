@@ -17,6 +17,21 @@ near 100 with fixed decimal text; they do not correspond to any real market.
 | Hyperliquid | POST /info candleSnapshot array of 10 candles | candle frame for the 00:09 minute | unrelated trades frame ignored |
 | Deribit | GET get_tradingview_chart_data parallel arrays for 10 one-minute ticks | chart.trades.BTC-PERPETUAL.1 update for the 00:09 minute | unrelated ticker frame ignored |
 
+Instrument-list fixtures (synthetic, provider-shaped; issue #55):
+
+| Venue | File(s) | Response shape | Symbols that survive the adapter scope |
+| --- | --- | --- | --- |
+| Binance | symbols.json | GET /api/v3/exchangeInfo `{timezone, serverTime, symbols[]}` with symbol, status, baseAsset, quoteAsset, isSpotTradingAllowed | 8 listed (BTCUSDT, ETHUSDT, XAAAUSDT, XBBBUSDT, XCCCUSDC, XDDDBTC, XEEEETH, XFFFTRY); excludes non-tradable, non-spot, JPY quote, non-ASCII base, suffix-ambiguous USDTUSD/BNBUSD and a duplicate |
+| Bybit | symbols.json + symbols_page2.json | GET /v5/market/instruments-info two cursor pages (`nextPageCursor` in page 1, omitted on the last page) | 8 listed across both pages (BTCUSDT, ETHUSDT, XAAAUSDT, XBBBUSDT, XCCCEUR, XDDDUSDC, XHHHUSDT, XIIIBTC); excludes PreLaunch/Delisted, JPY quote and a duplicate |
+| OKX | symbols.json | GET /api/v5/public/instruments?instType=SPOT `{code,msg,data[]}` with instId, baseCcy, quoteCcy, state | 7 listed (BTC-USDT, ETH-USDT, XAAA-USDT, XBBB-USDC, XCCC-EUR, XDDD-BTC, XEEE-TRY); excludes suspend/preopen and a duplicate |
+| Coinbase | symbols.json + symbols_page2.json | GET /api/v3/brokerage/market/products two pages (`pagination.next_cursor` in page 1, empty on page 2) | 7 listed (BTC-USD, ETH-USD, XAAA-USDC, XDDD-EUR, XEEE-GBP, XFFF-BTC, XGGG-INR); excludes delisted and trading-disabled products and a duplicate |
+| Kraken | symbols.json | GET /0/public/AssetPairs `{error:[],result:{KEY:{altname,wsname,base,quote,status}}}` | 8 listed (ETHUSD, XAAAUSD, XBBBUSD, XBTUSD, XCCCEUR, XDDDUSDT, XEEEETH, XHHHGBP); excludes cancel_only/post_only, short altname, CHF quote, PYUSD mis-split, legacy XBT quote and a duplicate |
+| Hyperliquid | symbols.json | POST /info {"type":"meta"} `{universe:[{name,szDecimals,maxLeverage,marginTableId,isDelisted?}]}` | 5 listed (BTC, ETH, XAAA, XBBB, kPEPE); excludes delisted entries, a name with ':' and a duplicate |
+| Deribit | symbols.json | GET /api/v2/public/get_instruments `{jsonrpc,result:[{instrument_name,kind,state,is_active,...}]}` | 6 listed (BTC-27MAR26, BTC-PERPETUAL, ETH-PERPETUAL, SOL_USDC-PERPETUAL, XAAA_USDC-PERPETUAL, XBBB-25DEC26); excludes options, closed/inactive instruments, a name with a space and a duplicate |
+
+Server-clock responses are plain JSON literals embedded in crates/ochart-adapters/tests/symbols.rs
+(synthetic timestamps; Hyperliquid uses a synthetic HTTP Date header with HTTP 422).
+
 Notes:
 
 - Timestamps are UTC epoch milliseconds (or seconds/RFC 3339 where the venue uses those).

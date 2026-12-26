@@ -1,0 +1,62 @@
+{
+  "universe": [
+    {
+      "name": "BTC",
+      "szDecimals": 5,
+      "maxLeverage": 40,
+      "marginTableId": 56
+    },
+    {
+      "name": "ETH",
+      "szDecimals": 4,
+      "maxLeverage": 25,
+      "marginTableId": 56
+    },
+    {
+      "name": "XAAA",
+      "szDecimals": 2,
+      "maxLeverage": 10,
+      "marginTableId": 56
+    },
+    {
+      "name": "XBBB",
+      "szDecimals": 2,
+      "maxLeverage": 10,
+      "marginTableId": 56
+    },
+    {
+      "name": "kPEPE",
+      "szDecimals": 0,
+      "maxLeverage": 10,
+      "marginTableId": 56
+    },
+    {
+      "name": "DELISTED",
+      "szDecimals": 2,
+      "maxLeverage": 10,
+      "marginTableId": 56,
+      "isDelisted": true
+    },
+    {
+      "name": "OLD",
+      "szDecimals": 2,
+      "maxLeverage": 10,
+      "marginTableId": 56,
+      "isDelisted": true
+    },
+    {
+      "name": "xyz:BAD",
+      "szDecimals": 2,
+      "maxLeverage": 10,
+      "marginTableId": 56
+    },
+    {
+      "name": "BTC",
+      "szDecimals": 5,
+      "maxLeverage": 40,
+      "marginTableId": 56
+    }
+  ],
+  "marginTables": [],
+  "collateralToken": 0
+}

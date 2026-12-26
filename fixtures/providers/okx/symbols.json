@@ -1,0 +1,66 @@
+{
+  "code": "0",
+  "msg": "",
+  "data": [
+    {
+      "instId": "BTC-USDT",
+      "baseCcy": "BTC",
+      "quoteCcy": "USDT",
+      "state": "live"
+    },
+    {
+      "instId": "ETH-USDT",
+      "baseCcy": "ETH",
+      "quoteCcy": "USDT",
+      "state": "live"
+    },
+    {
+      "instId": "XAAA-USDT",
+      "baseCcy": "XAAA",
+      "quoteCcy": "USDT",
+      "state": "live"
+    },
+    {
+      "instId": "XBBB-USDC",
+      "baseCcy": "XBBB",
+      "quoteCcy": "USDC",
+      "state": "live"
+    },
+    {
+      "instId": "XCCC-EUR",
+      "baseCcy": "XCCC",
+      "quoteCcy": "EUR",
+      "state": "live"
+    },
+    {
+      "instId": "XDDD-BTC",
+      "baseCcy": "XDDD",
+      "quoteCcy": "BTC",
+      "state": "live"
+    },
+    {
+      "instId": "XEEE-TRY",
+      "baseCcy": "XEEE",
+      "quoteCcy": "TRY",
+      "state": "live"
+    },
+    {
+      "instId": "XFFF-USDT",
+      "baseCcy": "XFFF",
+      "quoteCcy": "USDT",
+      "state": "suspend"
+    },
+    {
+      "instId": "XGGG-USDT",
+      "baseCcy": "XGGG",
+      "quoteCcy": "USDT",
+      "state": "preopen"
+    },
+    {
+      "instId": "XAAA-USDT",
+      "baseCcy": "XAAA",
+      "quoteCcy": "USDT",
+      "state": "live"
+    }
+  ]
+}

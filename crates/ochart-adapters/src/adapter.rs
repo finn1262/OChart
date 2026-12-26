@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use ochart_core::{BarUpdate, SeriesKey, Time, Timeframe};
-use ochart_net::{CancelToken, HttpClient, HttpRequest};
+use ochart_net::{CancelToken, HttpClient, HttpRequest, HttpResponse};
 use ochart_sdk::AdapterError;
 
 use crate::binance::BinanceAdapter;
@@ -11,6 +11,7 @@ use crate::bybit::BybitAdapter;
 use crate::coinbase::CoinbaseAdapter;
 use crate::deribit::DeribitAdapter;
 use crate::descriptor::{IntervalSupport, VenueDescriptor};
+use crate::discovery::send_symbols_request;
 use crate::hyperliquid::HyperliquidAdapter;
 use crate::kraken::KrakenAdapter;
 use crate::okx::OkxAdapter;
@@ -205,6 +206,128 @@ pub trait VenueAdapter: Send + Sync {
     /// Optional client keepalive text sent at the subscription interval when the socket is idle.
     fn keepalive_message(&self) -> Option<&'static str> {
         None
+    }
+
+    /// Builds the first REST request used to discover the venue's tradable instruments.
+    ///
+    /// Venues that paginate with a cursor override [VenueAdapter::fetch_symbols] to follow
+    /// their cursor field. Returns None for adapters without a symbol-discovery endpoint
+    /// (for example the synthetic placeholder); the default is None.
+    fn symbols_request(&self) -> Option<HttpRequest> {
+        None
+    }
+
+    /// Parses one instrument-list response body into canonical symbols.
+    ///
+    /// Implementations apply the venue's documented tradable scope (status, instrument kind,
+    /// quote allowlist or pair rules), drop untradable or unmappable entries and return
+    /// symbols sorted by canonical symbol and deduplicated. Every returned symbol satisfies
+    /// the discovery contract: it round-trips through [VenueAdapter::canonical_symbol],
+    /// validates for every mapped timeframe with [VenueAdapter::validate_series],
+    /// [VenueAdapter::history_request] builds a request for it and, when the venue supports
+    /// live data, [VenueAdapter::live_subscription] builds a subscription for it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an adapter error for malformed, oversized or venue-error payloads, or when
+    /// symbol discovery is not supported by the adapter.
+    fn parse_symbols(&self, _body: &[u8]) -> Result<Vec<CanonicalSymbol>, AdapterError> {
+        Err(AdapterError::new(format!(
+            "{}: symbol discovery is not supported",
+            self.descriptor().id()
+        )))
+    }
+
+    /// Fetches the venue's complete tradable instrument list.
+    ///
+    /// The default implementation builds [VenueAdapter::symbols_request], waits for the
+    /// adapter's request throttle, requires an HTTP 2xx response and delegates to
+    /// [VenueAdapter::parse_symbols]. Paginated venues (Bybit, Coinbase) override this to
+    /// follow their cursor field within [`MAX_SYMBOL_PAGES`]
+    /// (crate::MAX_SYMBOL_PAGES) requests. Cancellation is honoured before and during each
+    /// request.
+    ///
+    /// # Errors
+    ///
+    /// Returns an adapter error when discovery is unsupported, cancelled, throttled out,
+    /// the HTTP request fails or returns a non-2xx status, pagination loops or exceeds the
+    /// page bound, or a payload is malformed.
+    fn fetch_symbols(
+        &self,
+        client: &HttpClient,
+        cancel: &CancelToken,
+    ) -> Result<Vec<CanonicalSymbol>, AdapterError> {
+        let id = self.descriptor().id();
+        if cancel.is_cancelled() {
+            return Err(AdapterError::new(format!(
+                "{id}: symbol discovery was cancelled"
+            )));
+        }
+        let Some(request) = self.symbols_request() else {
+            return Err(AdapterError::new(format!(
+                "{id}: symbol discovery is not supported"
+            )));
+        };
+        let response = send_symbols_request(self, client, &request, cancel, "symbol discovery")?;
+        self.parse_symbols(&response.body)
+    }
+
+    /// Builds the venue server-clock HTTP request, when the venue exposes one.
+    ///
+    /// The default is None. Implemented for all seven wave-1 venues; Hyperliquid uses
+    /// POST /info {"type":"time"} and falls back to the HTTP Date header (see
+    /// [VenueAdapter::parse_server_time_response]). Requests are lightweight, bounded by
+    /// [`SERVER_TIME_TIMEOUT_MS`](crate::SERVER_TIME_TIMEOUT_MS) and a 64 KiB response cap.
+    fn server_time_request(&self) -> Option<HttpRequest> {
+        None
+    }
+
+    /// Parses a venue server-clock HTTP response into UTC epoch milliseconds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an adapter error for non-2xx responses, malformed payloads, missing or
+    /// non-positive timestamps, or when server time is not supported by the adapter.
+    fn parse_server_time_response(&self, response: &HttpResponse) -> Result<i64, AdapterError> {
+        Err(AdapterError::new(format!(
+            "{}: server time is not supported (HTTP status {})",
+            self.descriptor().id(),
+            response.status
+        )))
+    }
+
+    /// Fetches the current venue server time as UTC epoch milliseconds.
+    ///
+    /// Sends [VenueAdapter::server_time_request] through the caller's [HttpClient] (honouring
+    /// cancellation) and parses the response with
+    /// [VenueAdapter::parse_server_time_response]. Server-clock requests do not consume the
+    /// history request throttle; callers control the refresh cadence (for example once on
+    /// venue selection and again on reconnect) and keep the call off the UI thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns an adapter error when server time is unsupported, cancelled, the request
+    /// fails or the response cannot be parsed.
+    fn fetch_server_time(
+        &self,
+        client: &HttpClient,
+        cancel: &CancelToken,
+    ) -> Result<i64, AdapterError> {
+        let id = self.descriptor().id();
+        if cancel.is_cancelled() {
+            return Err(AdapterError::new(format!(
+                "{id}: server time request was cancelled"
+            )));
+        }
+        let Some(request) = self.server_time_request() else {
+            return Err(AdapterError::new(format!(
+                "{id}: server time is not supported"
+            )));
+        };
+        let response = client.send(&request, cancel).map_err(|error| {
+            AdapterError::new(format!("{id}: server time request failed: {error}"))
+        })?;
+        self.parse_server_time_response(&response)
     }
 
     /// Blocks until the adapter's history rate-limit budget allows one request.

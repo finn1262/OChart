@@ -1,0 +1,103 @@
+{
+  "error": [],
+  "result": {
+    "XXBTZUSD": {
+      "altname": "XBTUSD",
+      "wsname": "XBT/USD",
+      "base": "XXBT",
+      "quote": "ZUSD",
+      "status": "online"
+    },
+    "XETHZUSD": {
+      "altname": "ETHUSD",
+      "wsname": "ETH/USD",
+      "base": "XETH",
+      "quote": "ZUSD",
+      "status": "online"
+    },
+    "XAAAUSD": {
+      "altname": "XAAAUSD",
+      "wsname": "XAAA/USD",
+      "base": "XAAA",
+      "quote": "ZUSD",
+      "status": "online"
+    },
+    "XBBBUSD": {
+      "altname": "XBBBUSD",
+      "wsname": "XBBB/USD",
+      "base": "XBBB",
+      "quote": "ZUSD",
+      "status": "online"
+    },
+    "XCCCEUR": {
+      "altname": "XCCCEUR",
+      "wsname": "XCCC/EUR",
+      "base": "XCCC",
+      "quote": "ZEUR",
+      "status": "online"
+    },
+    "XDDDUSDT": {
+      "altname": "XDDDUSDT",
+      "wsname": "XDDD/USDT",
+      "base": "XDDD",
+      "quote": "USDT",
+      "status": "online"
+    },
+    "XEEEETH": {
+      "altname": "XEEEETH",
+      "wsname": "XEEE/ETH",
+      "base": "XEEE",
+      "quote": "XETH",
+      "status": "online"
+    },
+    "XHHHGBP": {
+      "altname": "XHHHGBP",
+      "wsname": "XHHH/GBP",
+      "base": "XHHH",
+      "quote": "ZGBP",
+      "status": "online"
+    },
+    "XFFFUSD": {
+      "altname": "XFFFUSD",
+      "wsname": "XFFF/USD",
+      "base": "XFFF",
+      "quote": "ZUSD",
+      "status": "cancel_only"
+    },
+    "XGGGUSD": {
+      "altname": "XGGGUSD",
+      "wsname": "XGGG/USD",
+      "base": "XGGG",
+      "quote": "ZUSD",
+      "status": "post_only"
+    },
+    "AEUR": {
+      "altname": "AEUR",
+      "wsname": "AEUR/USD",
+      "base": "AEUR",
+      "quote": "ZUSD",
+      "status": "online"
+    },
+    "XJJJCHF": {
+      "altname": "XJJJCHF",
+      "wsname": "XJJJ/CHF",
+      "base": "XJJJ",
+      "quote": "CHF",
+      "status": "online"
+    },
+    "XKKKPYUSD": {
+      "altname": "XKKKPYUSD",
+      "wsname": "XKKK/PYUSD",
+      "base": "XKKK",
+      "quote": "PYUSD",
+      "status": "online"
+    },
+    "XLLLXBT": {
+      "altname": "XLLLXBT",
+      "wsname": "XLLL/XBT",
+      "base": "XLLL",
+      "quote": "XXBT",
+      "status": "online"
+    }
+  }
+}

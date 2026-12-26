@@ -6,7 +6,7 @@
 //! default 1D bar opens at 00:00 UTC+8.
 
 use ochart_core::{BarUpdate, SeriesKey, Time, Timeframe};
-use ochart_net::{CancelToken, HttpClient, HttpRequest, Url};
+use ochart_net::{CancelToken, HttpClient, HttpRequest, HttpResponse, Url};
 use ochart_sdk::AdapterError;
 use serde_json::{Map, Value};
 
@@ -14,14 +14,18 @@ use crate::adapter::{VenueAdapter, history_cap_for, plan_series};
 use crate::descriptor::{
     AssetClass, IntervalMode, RateLimitSpec, VenueDescriptor, VenueDescriptorBuilder,
 };
+use crate::discovery::{
+    MAX_SERVER_TIME_BODY_BYTES, MAX_SYMBOLS_PAGE_BYTES, finalize_symbols, require_positive,
+    require_success, server_time_get, symbols_get,
+};
 use crate::history::{
     HistoryThrottle, endpoint_url, fetch_history as fetch_history_shared, history_get,
     page_base_count, validate_rest_base, validate_ws_base,
 };
 use crate::live::{LiveAggregator, dispatch_live};
 use crate::parse::{
-    BarStatus, RawBar, as_array, as_object, field, parse_json_text, parse_json_value,
-    raw_bar_from_fields, updates_from_base, value_f64, value_i64, value_str,
+    BarStatus, RawBar, as_array, as_object, field, parse_json_limited, parse_json_text,
+    parse_json_value, raw_bar_from_fields, updates_from_base, value_f64, value_i64, value_str,
 };
 use crate::subscription::LiveSubscription;
 use crate::symbol::{
@@ -204,6 +208,108 @@ impl VenueAdapter for OkxAdapter {
         Some(CanonicalSymbol::builtin(
             VENUE, &symbol, &symbol, &display, base, quote,
         ))
+    }
+
+    fn symbols_request(&self) -> Option<HttpRequest> {
+        let url = endpoint_url(
+            format!("{}/api/v5/public/instruments?instType=SPOT", self.rest_base),
+            ID,
+            "instruments",
+        )
+        .ok()?;
+        Some(symbols_get(url, MAX_SYMBOLS_PAGE_BYTES))
+    }
+
+    fn parse_symbols(&self, body: &[u8]) -> Result<Vec<CanonicalSymbol>, AdapterError> {
+        let value = parse_json_limited(body, ID, "instruments", MAX_SYMBOLS_PAGE_BYTES)?;
+        let object = as_object(&value, ID, "instruments")?;
+        let code = value_str(
+            field(object, "code", ID, "instruments")?,
+            ID,
+            "instruments code",
+        )?;
+        if code != "0" {
+            let message = object
+                .get("msg")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown error");
+            return Err(err(format!("OKX returned code {code}: {message}")));
+        }
+        let data = as_array(
+            field(object, "data", ID, "instruments")?,
+            ID,
+            "instruments data",
+        )?;
+        let mut candidates = Vec::new();
+        for row in data {
+            let entry = as_object(row, ID, "instruments item")?;
+            let state = value_str(field(entry, "state", ID, "instruments item")?, ID, "state")?;
+            if state != "live" {
+                continue;
+            }
+            let base = value_str(
+                field(entry, "baseCcy", ID, "instruments item")?,
+                ID,
+                "baseCcy",
+            )?;
+            let quote = value_str(
+                field(entry, "quoteCcy", ID, "instruments item")?,
+                ID,
+                "quoteCcy",
+            )?;
+            let inst_id = value_str(
+                field(entry, "instId", ID, "instruments item")?,
+                ID,
+                "instId",
+            )?;
+            let display = format!("{base}/{quote}");
+            if let Ok(candidate) =
+                CanonicalSymbol::new(VENUE, inst_id, inst_id, display, base, quote)
+            {
+                candidates.push(candidate);
+            }
+        }
+        Ok(finalize_symbols(self, candidates))
+    }
+
+    fn server_time_request(&self) -> Option<HttpRequest> {
+        let url =
+            endpoint_url(format!("{}/api/v5/public/time", self.rest_base), ID, "time").ok()?;
+        Some(server_time_get(url))
+    }
+
+    fn parse_server_time_response(&self, response: &HttpResponse) -> Result<i64, AdapterError> {
+        require_success(ID, response, "server time")?;
+        let value = parse_json_limited(
+            &response.body,
+            ID,
+            "server time",
+            MAX_SERVER_TIME_BODY_BYTES,
+        )?;
+        let object = as_object(&value, ID, "server time")?;
+        let code = value_str(
+            field(object, "code", ID, "server time")?,
+            ID,
+            "server time code",
+        )?;
+        if code != "0" {
+            let message = object
+                .get("msg")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown error");
+            return Err(err(format!("OKX returned code {code}: {message}")));
+        }
+        let data = as_array(
+            field(object, "data", ID, "server time")?,
+            ID,
+            "server time data",
+        )?;
+        let first = data
+            .first()
+            .ok_or_else(|| err("server time: data array is empty"))?;
+        let entry = as_object(first, ID, "server time data")?;
+        let ts = value_i64(field(entry, "ts", ID, "server time")?, ID, "server time ts")?;
+        require_positive(ID, ts, "server time")
     }
 
     fn max_history_bars(&self, timeframe: Timeframe) -> usize {

@@ -1,0 +1,111 @@
+{
+  "timezone": "UTC",
+  "serverTime": 1767225600000,
+  "symbols": [
+    {
+      "symbol": "BTCUSDT",
+      "status": "TRADING",
+      "baseAsset": "BTC",
+      "quoteAsset": "USDT",
+      "isSpotTradingAllowed": true
+    },
+    {
+      "symbol": "ETHUSDT",
+      "status": "TRADING",
+      "baseAsset": "ETH",
+      "quoteAsset": "USDT",
+      "isSpotTradingAllowed": true
+    },
+    {
+      "symbol": "XAAAUSDT",
+      "status": "TRADING",
+      "baseAsset": "XAAA",
+      "quoteAsset": "USDT",
+      "isSpotTradingAllowed": true
+    },
+    {
+      "symbol": "XBBBUSDT",
+      "status": "TRADING",
+      "baseAsset": "XBBB",
+      "quoteAsset": "USDT",
+      "isSpotTradingAllowed": true
+    },
+    {
+      "symbol": "XCCCUSDC",
+      "status": "TRADING",
+      "baseAsset": "XCCC",
+      "quoteAsset": "USDC",
+      "isSpotTradingAllowed": true
+    },
+    {
+      "symbol": "XDDDBTC",
+      "status": "TRADING",
+      "baseAsset": "XDDD",
+      "quoteAsset": "BTC",
+      "isSpotTradingAllowed": true
+    },
+    {
+      "symbol": "XEEEETH",
+      "status": "TRADING",
+      "baseAsset": "XEEE",
+      "quoteAsset": "ETH",
+      "isSpotTradingAllowed": true
+    },
+    {
+      "symbol": "XFFFTRY",
+      "status": "TRADING",
+      "baseAsset": "XFFF",
+      "quoteAsset": "TRY",
+      "isSpotTradingAllowed": true
+    },
+    {
+      "symbol": "XGGGJPY",
+      "status": "TRADING",
+      "baseAsset": "XGGG",
+      "quoteAsset": "JPY",
+      "isSpotTradingAllowed": true
+    },
+    {
+      "symbol": "XHHHUSDT",
+      "status": "TRADING",
+      "baseAsset": "XHHH",
+      "quoteAsset": "USDT",
+      "isSpotTradingAllowed": false
+    },
+    {
+      "symbol": "XIIIUSDT",
+      "status": "BREAK",
+      "baseAsset": "XIII",
+      "quoteAsset": "USDT",
+      "isSpotTradingAllowed": true
+    },
+    {
+      "symbol": "测试USDT",
+      "status": "TRADING",
+      "baseAsset": "测试",
+      "quoteAsset": "USDT",
+      "isSpotTradingAllowed": true
+    },
+    {
+      "symbol": "USDTUSD",
+      "status": "TRADING",
+      "baseAsset": "USDT",
+      "quoteAsset": "USD",
+      "isSpotTradingAllowed": true
+    },
+    {
+      "symbol": "BNBUSD",
+      "status": "TRADING",
+      "baseAsset": "BNB",
+      "quoteAsset": "USD",
+      "isSpotTradingAllowed": true
+    },
+    {
+      "symbol": "XAAAUSDT",
+      "status": "TRADING",
+      "baseAsset": "XAAA",
+      "quoteAsset": "USDT",
+      "isSpotTradingAllowed": true
+    }
+  ]
+}

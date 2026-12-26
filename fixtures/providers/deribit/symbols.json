@@ -1,0 +1,96 @@
+{
+  "jsonrpc": "2.0",
+  "result": [
+    {
+      "instrument_name": "BTC-PERPETUAL",
+      "kind": "future",
+      "state": "open",
+      "is_active": true,
+      "base_currency": "BTC",
+      "quote_currency": "USD"
+    },
+    {
+      "instrument_name": "ETH-PERPETUAL",
+      "kind": "future",
+      "state": "open",
+      "is_active": true,
+      "base_currency": "ETH",
+      "quote_currency": "USD"
+    },
+    {
+      "instrument_name": "SOL_USDC-PERPETUAL",
+      "kind": "future",
+      "state": "open",
+      "is_active": true,
+      "base_currency": "SOL",
+      "quote_currency": "USDC"
+    },
+    {
+      "instrument_name": "XAAA_USDC-PERPETUAL",
+      "kind": "future",
+      "state": "open",
+      "is_active": true,
+      "base_currency": "XAAA",
+      "quote_currency": "USDC"
+    },
+    {
+      "instrument_name": "BTC-27MAR26",
+      "kind": "future",
+      "state": "open",
+      "is_active": true,
+      "base_currency": "BTC",
+      "quote_currency": "USD"
+    },
+    {
+      "instrument_name": "XBBB-25DEC26",
+      "kind": "future",
+      "state": "open",
+      "is_active": true,
+      "base_currency": "XBBB",
+      "quote_currency": "USDC"
+    },
+    {
+      "instrument_name": "BTC-27MAR26-100000-C",
+      "kind": "option",
+      "state": "open",
+      "is_active": true,
+      "base_currency": "BTC",
+      "quote_currency": "USD"
+    },
+    {
+      "instrument_name": "BTC-EXPIRED",
+      "kind": "future",
+      "state": "closed",
+      "is_active": false,
+      "base_currency": "BTC",
+      "quote_currency": "USD"
+    },
+    {
+      "instrument_name": "ETH-INACTIVE",
+      "kind": "future",
+      "state": "open",
+      "is_active": false,
+      "base_currency": "ETH",
+      "quote_currency": "USD"
+    },
+    {
+      "instrument_name": "bad name",
+      "kind": "future",
+      "state": "open",
+      "is_active": true,
+      "base_currency": "BAD",
+      "quote_currency": "USD"
+    },
+    {
+      "instrument_name": "BTC-PERPETUAL",
+      "kind": "future",
+      "state": "open",
+      "is_active": true,
+      "base_currency": "BTC",
+      "quote_currency": "USD"
+    }
+  ],
+  "usIn": 1767225600000000,
+  "usOut": 1767225600000100,
+  "usDiff": 100
+}

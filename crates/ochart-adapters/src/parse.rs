@@ -104,14 +104,27 @@ pub(crate) fn parse_json_value(
     adapter: &str,
     context: &str,
 ) -> Result<Value, AdapterError> {
+    parse_json_limited(body, adapter, context, MAX_HISTORY_BODY_BYTES)
+}
+
+/// Parses a JSON payload with an explicit maximum accepted body size in bytes.
+///
+/// Used by instrument-list discovery, whose venue payloads have their own documented size
+/// caps (for example Binance exchangeInfo is about 18.3 MB, above the 4 MiB history cap).
+pub(crate) fn parse_json_limited(
+    body: &[u8],
+    adapter: &str,
+    context: &str,
+    max_bytes: usize,
+) -> Result<Value, AdapterError> {
     if body.is_empty() {
         return Err(adapter_error(adapter, format!("{context}: empty payload")));
     }
-    if body.len() > MAX_HISTORY_BODY_BYTES {
+    if body.len() > max_bytes {
         return Err(adapter_error(
             adapter,
             format!(
-                "{context}: payload of {} bytes exceeds the {MAX_HISTORY_BODY_BYTES} byte limit",
+                "{context}: payload of {} bytes exceeds the {max_bytes} byte limit",
                 body.len()
             ),
         ));
@@ -390,7 +403,7 @@ fn days_in_month(year: i64, month: i64) -> i64 {
     }
 }
 
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+pub(crate) fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let adjusted_year = if month <= 2 { year - 1 } else { year };
     let era = if adjusted_year >= 0 {
         adjusted_year

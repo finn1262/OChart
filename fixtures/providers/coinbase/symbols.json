@@ -1,0 +1,53 @@
+{
+  "products": [
+    {
+      "product_id": "BTC-USD",
+      "base_currency_id": "BTC",
+      "quote_currency_id": "USD",
+      "status": "online",
+      "trading_disabled": false
+    },
+    {
+      "product_id": "ETH-USD",
+      "base_currency_id": "ETH",
+      "quote_currency_id": "USD",
+      "status": "online",
+      "trading_disabled": false
+    },
+    {
+      "product_id": "XAAA-USDC",
+      "base_currency_id": "XAAA",
+      "quote_currency_id": "USDC",
+      "status": "online",
+      "trading_disabled": false
+    },
+    {
+      "product_id": "XBBB-USD",
+      "base_currency_id": "XBBB",
+      "quote_currency_id": "USD",
+      "status": "delisted",
+      "trading_disabled": true
+    },
+    {
+      "product_id": "XCCC-USD",
+      "base_currency_id": "XCCC",
+      "quote_currency_id": "USD",
+      "status": "online",
+      "trading_disabled": true
+    },
+    {
+      "product_id": "BTC-USD",
+      "base_currency_id": "BTC",
+      "quote_currency_id": "USD",
+      "status": "online",
+      "trading_disabled": false
+    }
+  ],
+  "num_products": 6,
+  "pagination": {
+    "prev_cursor": "",
+    "next_cursor": "cHJvZHVjdHNfY3Vyc29yOlBBR0Uy",
+    "has_next": true,
+    "has_prev": false
+  }
+}

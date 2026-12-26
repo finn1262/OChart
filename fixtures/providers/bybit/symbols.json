@@ -1,0 +1,72 @@
+{
+  "retCode": 0,
+  "retMsg": "OK",
+  "result": {
+    "category": "spot",
+    "list": [
+      {
+        "symbol": "BTCUSDT",
+        "baseCoin": "BTC",
+        "quoteCoin": "USDT",
+        "status": "Trading"
+      },
+      {
+        "symbol": "ETHUSDT",
+        "baseCoin": "ETH",
+        "quoteCoin": "USDT",
+        "status": "Trading"
+      },
+      {
+        "symbol": "XAAAUSDT",
+        "baseCoin": "XAAA",
+        "quoteCoin": "USDT",
+        "status": "Trading"
+      },
+      {
+        "symbol": "XBBBUSDT",
+        "baseCoin": "XBBB",
+        "quoteCoin": "USDT",
+        "status": "Trading"
+      },
+      {
+        "symbol": "XCCCEUR",
+        "baseCoin": "XCCC",
+        "quoteCoin": "EUR",
+        "status": "Trading"
+      },
+      {
+        "symbol": "XDDDUSDC",
+        "baseCoin": "XDDD",
+        "quoteCoin": "USDC",
+        "status": "Trading"
+      },
+      {
+        "symbol": "XEEEJPY",
+        "baseCoin": "XEEE",
+        "quoteCoin": "JPY",
+        "status": "Trading"
+      },
+      {
+        "symbol": "XFFFUSDT",
+        "baseCoin": "XFFF",
+        "quoteCoin": "USDT",
+        "status": "PreLaunch"
+      },
+      {
+        "symbol": "XGGGUSDT",
+        "baseCoin": "XGGG",
+        "quoteCoin": "USDT",
+        "status": "Delisted"
+      },
+      {
+        "symbol": "XAAAUSDT",
+        "baseCoin": "XAAA",
+        "quoteCoin": "USDT",
+        "status": "Trading"
+      }
+    ],
+    "nextPageCursor": "c3ludGhldGljLXBhZ2UtMg=="
+  },
+  "retExtInfo": {},
+  "time": 1767225600000
+}
