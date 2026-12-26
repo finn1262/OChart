@@ -22,8 +22,7 @@
 //!   times, finite OHLCV through `ClosedBar::new`), and their file name must match the hash of
 //!   the stored series key. Corrupt/oversized/mismatched files are ignored, quarantined as
 //!   `.corrupt` and reported as a visible load warning; they never crash or block the app.
-//! - Hidden `.live-*.cache.tmp.*` leftovers from an interrupted write are removed on load and
-//!   before each save.
+//! - Hidden `.live-*.cache.tmp.*` leftovers from an interrupted write are removed on load.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -280,7 +279,6 @@ struct CacheWrite {
 
 fn write_cache_file(dir: &Path, write: &CacheWrite) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|error| format!("create cache directory: {error}"))?;
-    cleanup_stale_cache_temps(dir);
     let text = format_cache(&write.key, &write.bars, write.saved_at_ms);
     let target = dir.join(&write.file_name);
     let temp = dir.join(format!(
@@ -529,8 +527,13 @@ impl HistoryCache {
     /// `force_disk` writes on every call (fresh history, older pages, gap heals); otherwise the
     /// write is throttled to one per [`CACHE_SAVE_MIN_INTERVAL_MS`] per series while the
     /// in-memory entry is always updated. Only the newest [`MAX_CACHED_BARS`] bars are kept.
+    ///
+    /// A non-positive `now_ms` (the app clock before its first tick while a restored live pane
+    /// refreshes during `App::open`) is ignored: the saved timestamp must be positive or the
+    /// strict loader would quarantine the file as corrupt on the next launch. The next store
+    /// after the first tick persists the history normally.
     pub fn store(&mut self, key: &SeriesKey, bars: &[ClosedBar], now_ms: i64, force_disk: bool) {
-        if bars.is_empty() {
+        if bars.is_empty() || now_ms <= 0 {
             return;
         }
         let key_text = cache_key_text(key);
@@ -686,6 +689,62 @@ mod tests {
         let (mut reloaded, warnings) = HistoryCache::load(&dir);
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(reloaded.entry_count(), 1);
+        assert_eq!(
+            reloaded.get(&series, 12_000).as_deref(),
+            Some(data.as_slice())
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nonpositive_clock_store_is_skipped_and_never_writes_unloadable_cache() {
+        let dir = temp_dir("zero-clock");
+        let (mut cache, warnings) = HistoryCache::load(&dir);
+        assert!(warnings.is_empty());
+        let series = key("BTCUSDT");
+        let data = bars(T0, 3);
+        // App::open requests a restored live pane before the first tick publishes now_ms = 0.
+        cache.store(&series, &data, 0, true);
+        cache.store(&series, &data, -5, true);
+        assert_eq!(
+            cache.entry_count(),
+            0,
+            "non-positive clock store is skipped"
+        );
+        cache.flush_and_join();
+        assert!(
+            cache_files(&cache_dir(&dir)).is_empty(),
+            "no cache file is written before the clock is known"
+        );
+        drop(cache);
+
+        // The next launch finds no file to quarantine and reports no false recovery warning.
+        let (mut reopened, warnings) = HistoryCache::load(&dir);
+        assert!(warnings.is_empty(), "no quarantine warning: {warnings:?}");
+        assert_eq!(reopened.entry_count(), 0);
+        let leftovers: Vec<String> = fs::read_dir(cache_dir(&dir))
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter_map(|entry| entry.file_name().into_string().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            leftovers.is_empty(),
+            "no cache or quarantine files: {leftovers:?}"
+        );
+
+        // Once the first tick publishes the clock the same history caches normally.
+        reopened.store(&series, &data, 10_000, true);
+        assert_eq!(
+            reopened.get(&series, 10_000).as_deref(),
+            Some(data.as_slice())
+        );
+        reopened.flush_and_join();
+        drop(reopened);
+        let (mut reloaded, warnings) = HistoryCache::load(&dir);
+        assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(
             reloaded.get(&series, 12_000).as_deref(),
             Some(data.as_slice())

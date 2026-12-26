@@ -565,9 +565,7 @@ fn mock_ws_send_to_chart_latency_and_early_update_buffering() {
             t.app.pane_bar_count(0) == LIVE_INITIAL_HISTORY_BARS + 1
                 && t.app.pane_chart(0).is_some_and(|chart| {
                     chart.panes[0].series.bars.last().is_some_and(|bar| {
-                        bar.time() == next_bar
-                            && (bar.close() - 202.0).abs() < 1e-9
-                            && bar.time() == next_bar
+                        bar.time() == next_bar && (bar.close() - 202.0).abs() < 1e-9
                     }) && chart.panes[0].series.forming.is_none()
                 })
         },

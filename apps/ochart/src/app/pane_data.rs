@@ -88,18 +88,29 @@ impl App {
                     }
                     let history_ready =
                         self.live_history_conn.get(pane).and_then(|conn| *conn) == Some(conn_id);
-                    if history_ready
-                        || matches!(
-                            state,
-                            PaneFeedState::Connecting | PaneFeedState::Reconnecting { .. }
-                        )
-                    {
+                    if history_ready {
+                        // History is already applied: this state is the latest socket state and
+                        // can be shown immediately.
+                        if let Some(slot) = self.live_pending_state.get_mut(pane) {
+                            *slot = None;
+                        }
                         self.apply_live_state(pane, state);
-                    } else if let Some(slot) = self.live_pending_state.get_mut(pane) {
-                        // State::Live (and subscription errors) before the refresh landed must
-                        // not show unrefreshed cached bars as LIVE: hold it until the history
-                        // result is applied.
-                        *slot = Some((conn_id, state));
+                        continue;
+                    }
+                    // History is still in flight. Always keep the latest socket state (not the
+                    // first one) so a stale pending Live cannot override a later Reconnecting
+                    // or Connecting when early updates drain; reconnect/connecting states are
+                    // still shown immediately on any cached preview.
+                    let visible_now = matches!(
+                        state,
+                        PaneFeedState::Connecting | PaneFeedState::Reconnecting { .. }
+                    );
+                    let state_for_later = state.clone();
+                    if let Some(slot) = self.live_pending_state.get_mut(pane) {
+                        *slot = Some((conn_id, state_for_later));
+                    }
+                    if visible_now {
+                        self.apply_live_state(pane, state);
                     }
                 }
                 LiveMessage::Updates {
@@ -141,10 +152,14 @@ impl App {
                     }
                     let offline = PaneFeedState::Offline(detail);
                     if self.live_history_conn.get(pane).and_then(|conn| *conn) == Some(conn_id) {
+                        if let Some(slot) = self.live_pending_state.get_mut(pane) {
+                            *slot = None;
+                        }
                         self.apply_live_state(pane, offline);
                     } else if let Some(slot) = self.live_pending_state.get_mut(pane) {
                         // The socket gave up before the history refresh landed: report OFFLINE
-                        // only after the fresh history (or cached bars) is on screen.
+                        // only after the fresh history (or cached bars) is on screen, replacing
+                        // any earlier pending Live/Reconnecting state.
                         *slot = Some((conn_id, offline));
                     }
                 }
@@ -286,6 +301,9 @@ impl App {
         if self.live_feed.active_conn(pane) != Some(conn_id) {
             return;
         }
+        // Early updates can set the feed state through `live_state_for_bar`; the latest socket
+        // state recorded for this connection must win after them (for example RECONNECTING
+        // while the socket is in backoff, never a stale LIVE).
         let pending = self.live_pending_state.get_mut(pane).and_then(Option::take);
         if let Some((pending_conn, state)) = pending
             && pending_conn == conn_id
@@ -384,6 +402,11 @@ impl App {
             return;
         };
         let now = self.data.now_ms;
+        // The app clock is 0 until the first tick publishes it (a restored live pane can
+        // refresh during `App::open`); `HistoryCache::store` also ignores non-positive clocks.
+        if now <= 0 {
+            return;
+        }
         self.history_cache.store(&key, &pane_rt.bars, now, force);
     }
 
@@ -1427,14 +1450,9 @@ impl App {
         for study in &mut pane.studies {
             study.mark_calculating();
         }
-        let quote = quote_from_bars(&pane.bars);
-        let symbol = pane.config.symbol.clone();
         self.rebuild_pane_study_plots(pane_index);
         self.prune_selection();
         self.submit_studies(pane_index);
-        if let Some(quote) = quote {
-            self.data.quotes.insert(symbol, quote);
-        }
         self.refresh_status_if_pane(pane_index);
     }
 
