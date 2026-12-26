@@ -148,7 +148,7 @@ and its **Run comparison** button.
 | — | `tool.select`, `tool.trend_line`, `tool.ray`, `tool.horizontal_line`, `tool.vertical_line`, `tool.rectangle`, `tool.fibonacci`, `tool.text`, `tool.measure` | Select a drawing tool (same as the left drawing toolbar buttons). |
 
 Locked drawings and hidden drawings cannot be hit-tested or edited; use **Unlock all** /
-**Show all** (or the rail toggles) to make them editable again.
+**Show all** (or the toolbar toggles) to make them editable again.
 
 **Delete / Backspace / context menu rules:** both `Delete` and `Backspace` are shortcuts of
 `drawing.delete`. They only remove drawings when the command fires at the top level: while any
@@ -251,12 +251,12 @@ saved drawing or study records are skipped with a visible recovery notice and De
 
 - `Tab` / `Shift+Tab` traverse the shell in build order: top bar (search, Venue, Symbol,
   Timeframe, Indicator menu, Layout menu, Replay, Alerts, Notification center, Studies, Export
-  and import, command palette, Settings), watchlist (candidate dropdown, Add, Remove, virtual
-  and import, Chart settings, command palette, Settings), the left drawing toolbar (9 tool
-  buttons, MAG/HIDE/LOCK toggles, Undo, Redo, Delete), the chart column (pane headers, plus the
+  and import, Chart settings, command palette, Settings); the left drawing toolbar (9 tool
+  buttons, MAG/HIDE/LOCK toggles, Undo, Redo, Delete); the chart column (pane headers, plus the
   replay bar controls when replay is active: play/pause, step back, step forward, speed, jump
-  input, Jump, Exit replay), the right watchlist (candidate dropdown, Add, Remove, virtual
-  list), status strip (timezone dropdown, Recovered button when present), and the open modal.
+  input, Jump, Exit replay); the right watchlist when shown (candidate dropdown, Add, Remove,
+  virtual list); the status strip (timezone dropdown, Recovered button when present); and the
+  open modal (focus is trapped inside the modal and restored when it closes).
 - Keyboard focus draws the toolkit's dual focus ring; pointer focus shows the caret/selection in
   text fields. All core flows (import, export, workspace transfer, studies, drawings, layouts,
   themes, snapshots, alerts, replay, venue/symbol selection) are reachable from the keyboard.

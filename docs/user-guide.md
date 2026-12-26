@@ -134,7 +134,11 @@ access starts only when you select a live venue or save a webhook URL) with:
   loading state until history arrives, then candles with volume lane, major/minor grid,
   price/time axes, last-price line and tag, and crosshair. Wheel zoom and drag pan explore the
   history.
-- **Watchlist** on the left: `BTCUSD`, `ETHUSD`, `SOLUSD` with synthetic last price and signed
+- **Shell layout:** **top toolbar** across the top, **left drawing toolbar** on the far left,
+  the **chart column** in the centre (engine **right price scale**, **bottom time scale**,
+  last-price tag with candle-close countdown) and the **watchlist** on the right (`Ctrl+B`
+  hides it and the chart column expands into the freed width).
+- **Watchlist** on the right: `BTCUSD`, `ETHUSD`, `SOLUSD` with synthetic last price and signed
   percent change sampled from the same deterministic demo series a pane loads (so the quote
   matches the pane's last close). The list is virtualized (visible rows plus four overscan rows;
   28 DIP rows).
@@ -155,14 +159,20 @@ A clean open shows no recovery notice. Everything in the demo path works offline
 
 ![OChart desktop shell (dark theme, demo workspace)](images/app-shell-dark.png)
 
-*CPU golden of the merged desktop shell: top bar with venue/symbol/timeframe pickers and the Chart settings button, left drawing toolbar, centre chart pane with the right price scale, bottom time scale and last-price countdown, right watchlist, status strip with OHLC + change, and the saved-workspace toast.*
+*CPU golden of the desktop shell at 1440x900 (dark theme, demo workspace): top bar with venue/symbol/timeframe pickers and the Chart settings button, left drawing toolbar, centre chart pane with the right price scale, bottom time scale and last-price countdown `01:00`, right watchlist, status strip with OHLC + change, and the saved-workspace toast.*
 
-The shell follows a TradingView-style arrangement at every supported window size (verified at
-1024x640, 1440x900 and 1440x900 at 125% DPI): **top toolbar** across the top, **left drawing
-toolbar** on the far left, **chart column** in the centre with the engine's **right price
-scale** and **bottom time scale**, and the **watchlist** on the right when shown. Narrow windows
-compact the toolbar control widths and the status strip (secondary items such as the delay text
-and swarm label collapse) so nothing overlaps or clips at 1024x640.
+The shell follows a TradingView-style arrangement at every supported window size (geometry
+assertions cover 1024x640, 1440x900 and 1280x800 at 125% DPI; the real-window GPU smoke frame in
+[README](../README.md) was captured at 1440x900 physical on a 125%-DPI desktop): **top
+toolbar** across the top, **left drawing toolbar** on the far left, **chart column** in the
+centre with the engine's **right price scale** and **bottom time scale**, and the **watchlist**
+on the right when shown. Narrow windows compact the toolbar control widths and the status strip
+(secondary items such as the delay text and swarm label collapse) so nothing overlaps or clips
+at 1024x640.
+
+![Compact OChart shell at 1024x640](images/layout-1024x640.png)
+
+*Compact layout at 1024x640 (CPU golden, `layout_1024x640`): compact top-bar control widths, left drawing toolbar, chart column with countdown, right watchlist and a trimmed status strip that keeps the OHLC + change readout and every control inside the window.*
 
 ### Top bar
 
@@ -220,8 +230,8 @@ Interactions: pointer move for the crosshair; wheel zooms time; `Ctrl`+wheel zoo
 axis; left-drag on empty plot pans with the Select tool; clicking a pane header or body
 activates it. `Ctrl+=` / `Ctrl+-` zoom and `Ctrl+0` resets the active pane. The chart canvas
 itself is not a UI Automation element in this build; the shell semantics tree (top bar, venue
-and symbol dropdowns, watchlist rows, tool rail, status strip, dialogs, alerts tabs and rule
-controls) is projected to Windows UI Automation by the app window loop (see
+and symbol dropdowns, watchlist rows, left drawing toolbar, status strip, dialogs, alerts tabs
+and rule controls) is projected to Windows UI Automation by the app window loop (see
 [docs/uia.md](uia.md)).
 
 ### Left drawing toolbar
@@ -355,8 +365,8 @@ to the next candle's duration.
   `Ctrl+Shift+1..4`. Multi-pane layouts have draggable splitters; newly visible panes load their
   history on the background worker.
 - Each pane keeps its own symbol, timeframe, dataset source, engine chart, studies and drawings
-  plus the active-pane highlight; the active pane drives the top-bar controls, tool rail and
-  status strip.
+  plus the active-pane highlight; the active pane drives the top-bar controls, left drawing
+  toolbar and status strip.
 - **All four pane slots persist** (symbol, timeframe, dataset source, studies and drawings),
   including slots hidden by the current layout; they are restored on restart and shown again when
   a larger layout is selected.
@@ -433,14 +443,15 @@ changes are undoable and persisted per pane slot in the workspace document.
 
 *Fibonacci retracement levels and a Measure box with stats, drawn on the demo chart (CPU golden).*
 
-The right-hand tool rail offers Select plus eight drawing tools: **Trend line**, **Ray**,
-**Horizontal line**, **Vertical line**, **Rectangle**, **Fibonacci retracement** (levels 0,
-0.236, 0.382, 0.5, 0.618, 0.786, 1 with price labels), **Text** and **Measure**.
+The left drawing toolbar (the leftmost shell column) offers Select plus eight drawing tools:
+**Trend line**, **Ray**, **Horizontal line**, **Vertical line**, **Rectangle**,
+**Fibonacci retracement** (levels 0, 0.236, 0.382, 0.5, 0.618, 0.786, 1 with price labels),
+**Text** and **Measure**.
 
-- **Create:** choose a tool (rail button or palette `tool.<id>`), then click one point for
+- **Create:** choose a tool (toolbar button or palette `tool.<id>`), then click one point for
   horizontal/vertical line and Text, or two points for the two-click tools (trend line, ray,
   rectangle, Fibonacci, measure). Two-click tools arm a pending preview; `Shift` constrains
-  trend line/ray angles to 45° steps; magnet snap (rail **MAG** or Settings) snaps anchors and
+  trend line/ray angles to 45° steps; magnet snap (toolbar **MAG** or Settings) snaps anchors and
   the crosshair to the nearest bar OHLC values. Text opens a text dialog (up to 512 bytes of UTF-8;
   empty text renders a placeholder). After placing a drawing the tool returns to Select; `Esc`
   cancels a pending preview and returns to Select.
@@ -451,7 +462,7 @@ The right-hand tool rail offers Select plus eight drawing tools: **Trend line**,
   resize. Each drag is one undo step.
 - **Clipboard / duplicate / delete:** `Ctrl+C`, `Ctrl+X`, `Ctrl+V` (paste into the active pane,
   shifted one bar later), `Ctrl+D` duplicate (one bar later, unlocked), `Delete` or `Backspace`
-  (when the chart has focus and no text/numeric field is focused), or the rail Delete button. Also
+  (when the chart has focus and no text/numeric field is focused), or the toolbar Delete button. Also
   in the palette: copy/cut/paste/duplicate/delete. Deleting removes every drawing in the
   multi-selection as one undo step.
 - **Right-click context menu:** right-click a visible, unlocked drawing to select it and open the
@@ -466,12 +477,12 @@ The right-hand tool rail offers Select plus eight drawing tools: **Trend line**,
 - **Remove all drawings:** **Remove all drawings** in the chart context menu or palette
   `drawing.delete_all` (**Drawing: remove all on pane**) clears every drawing on the active pane
   (including locked and hidden ones) as a single undoable edit; the toast offers **Undo**, and the
-  rail **Undo**/**Redo** or `Ctrl+Z`/`Ctrl+Y` restore/reapply the whole set. Other panes are not
+  toolbar **Undo**/**Redo** or `Ctrl+Z`/`Ctrl+Y` restore/reapply the whole set. Other panes are not
   touched.
 - **Lock / hide:** `Ctrl+L` locks or unlocks the selection (locked drawings render normally but
   ignore hit-testing and cannot be edited); palette `drawing.unlock_all` unlocks the pane.
   `drawing.hide` hides the selected drawings and clears the selection; `drawing.show_all`
-  shows them again. The rail **HIDE** / **LOCK** switches act on all drawings in every pane.
+  shows them again. The toolbar **HIDE** / **LOCK** switches act on all drawings in every pane.
 - **Z-order:** `Ctrl+Shift+]` bring to front, `Ctrl+Shift+[` send to back; palette
   `drawing.raise` / `drawing.lower` step one place.
 - **Text:** `F2` (or palette `drawing.edit_text`) edits the selected Text drawing; applying is
@@ -872,7 +883,7 @@ background persistence worker, and **Done** or `Esc` closes the dialog:
 |---|---|
 | Theme | Dark / Light / High contrast. `Ctrl+Shift+T` toggles dark/light (from high contrast it returns to dark); the palette offers all three. |
 | Display timezone | Same list as the status-strip dropdown; applies to axes, legend/readouts and clock immediately (view-only). |
-| Magnet snap | Snaps drawing anchors and crosshair price to OHLC values (same as the rail `MAG` toggle). |
+| Magnet snap | Snaps drawing anchors and crosshair price to OHLC values (same as the left drawing toolbar `MAG` toggle). |
 | Reduce motion | Stops the toolkit's rotating busy spinner and disables motion. |
 | Alert sound | Master switch for the alert beep: a triggering rule beeps only when both its own **Play sound on trigger** switch and this setting are on. Native notifications always fire. |
 | Allow local/private webhook endpoints | Explicit opt-in for the webhook SSRF policy: when on, rule webhook URLs may target loopback/private/link-local addresses (for example a local test receiver); when off they are rejected in the editor and again before every delivery attempt. |
@@ -883,8 +894,17 @@ background persistence worker, and **Done** or `Esc` closes the dialog:
 
 ### Chart settings dialog
 
+![Chart settings dialog](images/chart-settings-modal.png)
+
+*Chart settings dialog (CPU golden, 1440x900): Grid and crosshair, Candles, Background, Scales and price line, Timezone and status line, and Watermark sections with **Reset defaults** and **Done**; edits apply instantly behind the modal.*
+
+![Custom chart style with gradient background, custom candle colours, watermark, countdown and OHLC status line](images/custom-chart-style.png)
+
+*Custom chart style applied live (CPU golden, `custom_chart_style`): gradient background, custom candle body/border/wick colours, an `OCHART PRO` watermark behind the candles, the last-price tag with countdown `01:00` and the status-strip OHLC + signed change.*
+
 The dedicated **Chart settings** modal (about 720 DIP wide, two columns, scrolls on short
-windows) edits every chart appearance control. All changes apply immediately to every pane chart
+windows) edits every chart appearance control; it also shows a colour swatch and the resolved
+hex placeholder for every empty override. All changes apply immediately to every pane chart
 without resetting the view, zoom, drawings or studies, and persist with the next autosave
 (`app-prefs.conf` `chart.*` keys plus the workspace `show_grid`/`show_crosshair` mirror):
 
