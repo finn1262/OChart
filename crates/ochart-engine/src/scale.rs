@@ -614,6 +614,19 @@ impl TimeScale {
 pub(crate) fn series_bar_step_ms(series: &SeriesData) -> i64 {
     let total = series.total_slots();
     if total >= 2 {
+        if series.irregular_time {
+            let first = series.sample_at(0).map(|bar| bar.time);
+            let last = series.sample_at(total - 1).map(|bar| bar.time);
+            if let (Some(first), Some(last)) = (first, last) {
+                let span = i128::from(last) - i128::from(first);
+                if span > 0 {
+                    let step = span / (total as i128 - 1);
+                    if step > 0 {
+                        return i64::try_from(step).unwrap_or(i64::MAX);
+                    }
+                }
+            }
+        }
         let last = series.sample_at(total - 1).map(|bar| bar.time);
         let previous = series.sample_at(total - 2).map(|bar| bar.time);
         if let (Some(last), Some(previous)) = (last, previous) {

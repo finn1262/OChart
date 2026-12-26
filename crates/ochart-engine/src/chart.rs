@@ -201,6 +201,35 @@ enum DragState {
     },
 }
 
+/// Marker drawn in the primary pane where loaded history begins (for example the first
+/// trade of a tick chart or the oldest fetched bar of a live series).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryStart {
+    /// UTC epoch milliseconds of the first loaded bar or trade.
+    pub time: i64,
+    /// Short tag label, for example "History begins".
+    pub label: String,
+    /// Optional second line shown under the label (for example the UTC start time).
+    pub detail: Option<String>,
+}
+
+impl HistoryStart {
+    /// Creates a history-start marker at `time` with `label`.
+    pub fn new(time: i64, label: impl Into<String>) -> Self {
+        Self {
+            time,
+            label: label.into(),
+            detail: None,
+        }
+    }
+
+    /// Sets the optional detail line shown under the label.
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+}
+
 /// Interactive chart state.
 ///
 /// The public fields mirror the model the app reads and edits directly (`panes`, `area`,
@@ -243,6 +272,9 @@ pub struct Chart {
     /// data source's server clock). Rendered beneath the last-price tag on the price axis while
     /// the last-price label is visible.
     pub countdown: Option<i64>,
+    /// Optional dashed boundary and tag in the primary pane marking where loaded history
+    /// begins. The app sets this from the pane's history-start state each frame.
+    pub history_start: Option<HistoryStart>,
     pub(crate) crosshair: Option<CrosshairState>,
     pub(crate) pending: Option<PendingCreate>,
     drag: Option<DragState>,
@@ -293,6 +325,7 @@ impl Chart {
             sync_time: true,
             watermark: None,
             countdown: None,
+            history_start: None,
             crosshair: None,
             pending: None,
             drag: None,
@@ -315,6 +348,17 @@ impl Chart {
     pub fn with_theme(mut self, theme: ChartTheme) -> Self {
         self.theme = theme;
         self
+    }
+
+    /// Sets or clears the primary-pane history-start marker (builder style, chainable).
+    pub fn with_history_start(mut self, marker: Option<HistoryStart>) -> Self {
+        self.history_start = marker;
+        self
+    }
+
+    /// Sets or clears the primary-pane history-start marker.
+    pub fn set_history_start(&mut self, marker: Option<HistoryStart>) {
+        self.history_start = marker;
     }
 
     /// Sets the chart bounds in window pixels.
@@ -3724,5 +3768,59 @@ mod tests {
         assert_eq!(chart.panes[0].series.forming, None);
         // Out-of-range pane indexes are a no-op.
         assert_eq!(chart.append_live_bars(9, &[next_b], None), 0);
+    }
+
+    #[test]
+    fn history_start_marker_emits_dashed_boundary_and_two_line_tag() {
+        let mut chart = chart();
+        assert!(chart.history_start.is_none());
+        let list = chart.build_display_list();
+        assert!(!list.items.iter().any(|item| matches!(
+            item,
+            DisplayItem::Text { text, .. } if text == "History begins"
+        )));
+        let marker = HistoryStart::new(0, "History begins")
+            .with_detail("Tick history starts 2026-01-01 00:00 UTC");
+        chart.set_history_start(Some(marker.clone()));
+        assert_eq!(chart.history_start.as_ref(), Some(&marker));
+        let list = chart.build_display_list();
+        let mut label = false;
+        let mut detail = false;
+        for item in &list.items {
+            if let DisplayItem::Text { text, .. } = item {
+                label |= text == "History begins";
+                detail |= text == "Tick history starts 2026-01-01 00:00 UTC";
+            }
+        }
+        assert!(label, "marker label text emitted");
+        assert!(detail, "marker detail text emitted");
+        let plot = chart.plot_rect(0).expect("plot");
+        let scale = chart.panes[0].price_scale.clone();
+        let tf = crate::drawing::PlotTransform::new(
+            plot,
+            chart.panes[0].time_scale,
+            scale,
+            &chart.panes[0].series,
+        );
+        let marker_x = tf.time_to_x(0).clamp(plot.x, plot.right());
+        let dashed_segments = list
+            .items
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item,
+                    DisplayItem::Line { from, to, color, .. }
+                        if (from.x - marker_x).abs() <= 0.5
+                            && (to.x - marker_x).abs() <= 0.5
+                            && *color == chart.theme.alert
+                )
+            })
+            .count();
+        assert!(
+            dashed_segments >= 3,
+            "dashed boundary drawn: {dashed_segments}"
+        );
+        chart.set_history_start(None);
+        assert!(chart.history_start.is_none());
     }
 }

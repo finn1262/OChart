@@ -56,7 +56,9 @@ pub mod theme;
 pub mod ticks;
 pub mod watermark;
 
-pub use chart::{Chart, ChartEvent, CrosshairInfo, InputModifiers, LegendInfo, LegendPlot};
+pub use chart::{
+    Chart, ChartEvent, CrosshairInfo, HistoryStart, InputModifiers, LegendInfo, LegendPlot,
+};
 pub use countdown::format_countdown;
 pub use drawing::{
     ANGLE_SNAP_STEP_DEGREES, BRUSH_MAX_ANCHORS, BRUSH_SAMPLE_DISTANCE, DEFAULT_HIT_TOLERANCE,

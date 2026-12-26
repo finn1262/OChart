@@ -258,7 +258,7 @@ fn countdown_follows_price_line_and_axis_visibility_and_short_panes() {
 #[test]
 fn countdown_text_formats_every_timeframe_duration() {
     for tf in ochart_core::Timeframe::ALL {
-        let full = format_countdown(tf.duration_ms());
+        let full = format_countdown(tf.duration_ms().expect("time timeframe"));
         assert!(!full.is_empty());
         assert!(full.chars().count() <= 10);
     }

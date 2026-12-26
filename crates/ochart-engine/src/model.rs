@@ -128,6 +128,9 @@ pub struct SeriesData {
     pub show_volume: bool,
     /// When false the series is not drawn (the pane still renders).
     pub visible: bool,
+    /// When true bar open times are irregular (tick bars) and time-to-index mapping
+    /// interpolates between the actual bar slot times instead of assuming constant spacing.
+    pub irregular_time: bool,
 }
 
 impl SeriesData {
@@ -141,6 +144,7 @@ impl SeriesData {
             color: None,
             show_volume: kind.default_volume(),
             visible: true,
+            irregular_time: false,
         }
     }
 
@@ -153,6 +157,13 @@ impl SeriesData {
     /// Enables or disables the volume histogram.
     pub fn with_volume(mut self, show: bool) -> Self {
         self.show_volume = show;
+        self
+    }
+
+    /// Marks the series as having irregular bar times (tick bars) so time/index mapping
+    /// interpolates between the actual bar times.
+    pub fn with_irregular_time(mut self, irregular: bool) -> Self {
+        self.irregular_time = irregular;
         self
     }
 

@@ -506,18 +506,42 @@ pub struct PlotTransform {
     pub reference_time: i64,
     /// Positive bar spacing in milliseconds used for time extrapolation.
     pub bar_step_ms: i64,
+    /// Actual open time of every bar slot when the series has irregular times (tick bars);
+    /// `None` for regular time series, which keep the linear time mapping.
+    pub bar_times: Option<Vec<i64>>,
 }
 
 impl PlotTransform {
     /// Builds a transform for `series` inside `plot` using the given scales.
     pub fn new(plot: Rect, time: TimeScale, price: PriceScale, series: &SeriesData) -> Self {
+        let total_bars = series.total_slots();
+        let bar_times = if series.irregular_time {
+            let mut times: Vec<i64> = Vec::with_capacity(total_bars);
+            let mut strictly_ascending = true;
+            for bar_time in series
+                .bars
+                .iter()
+                .map(|bar| bar.time())
+                .chain(series.forming.map(|forming| forming.time()))
+            {
+                if times.last().is_some_and(|last| bar_time <= *last) {
+                    strictly_ascending = false;
+                    break;
+                }
+                times.push(bar_time);
+            }
+            (strictly_ascending && times.len() == total_bars && !times.is_empty()).then_some(times)
+        } else {
+            None
+        };
         Self {
             plot,
             time,
             price,
-            total_bars: series.total_slots(),
+            total_bars,
             reference_time: series.last_time().unwrap_or(0),
             bar_step_ms: series_bar_step_ms(series),
+            bar_times,
         }
     }
 
@@ -539,7 +563,14 @@ impl PlotTransform {
     }
 
     /// Fractional bar index for a UTC time, extrapolating beyond the data.
+    ///
+    /// For irregular-time series (tick bars) the index interpolates between the actual bar
+    /// slot times and extrapolates using the first/last adjacent step; regular series keep
+    /// the constant bar-step mapping.
     pub fn time_to_index(&self, time: i64) -> f32 {
+        if let Some(times) = self.bar_times.as_deref() {
+            return irregular_time_to_index(times, time, self.bar_step_ms);
+        }
         let base = self.total_bars as f64 - 1.0;
         let delta = (i128::from(time) - i128::from(self.reference_time)) as f64;
         let relative = delta / self.bar_step_ms.max(1) as f64;
@@ -555,6 +586,9 @@ impl PlotTransform {
     pub fn index_to_time(&self, index: f32) -> i64 {
         if !index.is_finite() {
             return self.reference_time;
+        }
+        if let Some(times) = self.bar_times.as_deref() {
+            return irregular_index_to_time(times, index, self.bar_step_ms);
         }
         let base = self.total_bars as f64 - 1.0;
         let offset = (index as f64 - base) * self.bar_step_ms.max(1) as f64;
@@ -1321,11 +1355,76 @@ fn rect_from_points(a: Point, b: Point) -> Rect {
     )
 }
 
+fn irregular_time_to_index(times: &[i64], time: i64, fallback_step: i64) -> f32 {
+    let raw = if times.len() == 1 {
+        (i128::from(time) - i128::from(times[0])) as f64 / fallback_step.max(1) as f64
+    } else {
+        let first = times[0];
+        let last = times[times.len() - 1];
+        if time <= first {
+            let step = (i128::from(times[1]) - i128::from(first)) as f64;
+            (i128::from(time) - i128::from(first)) as f64 / step
+        } else if time >= last {
+            let last_index = times.len() - 1;
+            let step = (i128::from(last) - i128::from(times[last_index - 1])) as f64;
+            last_index as f64 + (i128::from(time) - i128::from(last)) as f64 / step
+        } else {
+            let upper = times.partition_point(|&slot| slot <= time);
+            if upper > 0 && times[upper - 1] == time {
+                (upper - 1) as f64
+            } else {
+                let left = upper.saturating_sub(1);
+                let left_time = i128::from(times[left]);
+                let right_time = i128::from(times[(left + 1).min(times.len() - 1)]);
+                let fraction =
+                    (i128::from(time) - left_time) as f64 / (right_time - left_time).max(1) as f64;
+                left as f64 + fraction
+            }
+        }
+    };
+    if raw.is_finite() {
+        raw.clamp(-1.0e9, 1.0e9) as f32
+    } else if time < times[0] {
+        -1.0e9
+    } else {
+        1.0e9
+    }
+}
+
+fn irregular_index_to_time(times: &[i64], index: f32, fallback_step: i64) -> i64 {
+    if times.len() == 1 {
+        let offset = (f64::from(index) * fallback_step.max(1) as f64).round();
+        return times[0].saturating_add(offset as i64);
+    }
+    let last_index = (times.len() - 1) as f64;
+    let idx = f64::from(index);
+    let value = if idx <= 0.0 {
+        times[0] as f64 + idx * (i128::from(times[1]) - i128::from(times[0])) as f64
+    } else if idx >= last_index {
+        let last = times[times.len() - 1];
+        let step = (i128::from(last) - i128::from(times[times.len() - 2])) as f64;
+        last as f64 + (idx - last_index) * step
+    } else {
+        let left = idx.floor() as usize;
+        let fraction = idx - left as f64;
+        let left_time = i128::from(times[left]);
+        let right_time = i128::from(times[(left + 1).min(times.len() - 1)]);
+        left_time as f64 + fraction * (right_time - left_time) as f64
+    };
+    if value.is_finite() {
+        value.round() as i64
+    } else if idx < 0.0 {
+        i64::MIN
+    } else {
+        i64::MAX
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::SeriesKind;
-    use ochart_core::ClosedBar;
+    use ochart_core::{ClosedBar, FormingBar};
 
     fn sample_series() -> SeriesData {
         let bars: Vec<ClosedBar> = (0..20)
@@ -2035,5 +2134,60 @@ mod tests {
             beyond.y - press.y,
         );
         assert_eq!(fallback, expected_beyond.anchors);
+    }
+
+    #[test]
+    fn irregular_tick_bar_times_round_trip_and_interpolate() {
+        let times = [1_000i64, 1_003, 1_100, 1_101, 5_000];
+        let mut bars: Vec<ClosedBar> = times
+            .iter()
+            .map(|&time| ClosedBar::new(time, 100.0, 101.0, 99.0, 100.5, 1.0).expect("bar"))
+            .collect();
+        bars.pop();
+        let forming = FormingBar::new(5_000, 100.0, 101.0, 99.0, 100.5, 1.0).expect("forming");
+        let series = SeriesData::new("TICKS", SeriesKind::Candles, bars)
+            .with_irregular_time(true)
+            .with_forming(Some(forming));
+        let tf = transform(&series);
+        assert_eq!(tf.bar_times.as_deref(), Some(times.as_slice()));
+        for (slot, &time) in times.iter().enumerate() {
+            let index = tf.time_to_index(time);
+            assert!((index - slot as f32).abs() < 1e-4, "slot {slot}: {index}");
+            assert_eq!(tf.index_to_time(slot as f32), time);
+        }
+        // Unevenly spaced bars interpolate between their actual times.
+        let mid = tf.time_to_index(1_052);
+        assert!((mid - (1.0 + 49.0 / 97.0)).abs() < 1e-4, "mid {mid}");
+        assert_eq!(tf.index_to_time(1.5), 1_052);
+        // Extrapolation uses the first/last adjacent step.
+        assert!((tf.time_to_index(994) - (-2.0)).abs() < 1e-4);
+        assert_eq!(tf.index_to_time(-2.0), 994);
+        assert_eq!(tf.index_to_time(5.0), 8_899);
+        // Pixel round trip within a narrow tolerance.
+        let x = tf.time_to_x(1_101);
+        assert!((tf.x_to_index(x) - 3.0).abs() < 0.02);
+        // Regular series keep the linear mapping and carry no bar_times.
+        assert!(transform(&sample_series()).bar_times.is_none());
+        // A single irregular bar uses the default step for extrapolation.
+        let single = SeriesData::new(
+            "ONE",
+            SeriesKind::Candles,
+            vec![ClosedBar::new(10_000, 100.0, 101.0, 99.0, 100.5, 1.0).expect("bar")],
+        )
+        .with_irregular_time(true);
+        let single_tf = transform(&single);
+        assert_eq!(single_tf.index_to_time(0.0), 10_000);
+        assert_eq!(single_tf.time_to_index(10_000), 0.0);
+        // Non-ascending irregular input disables bar_times instead of mis-mapping.
+        let bad = SeriesData::new(
+            "BAD",
+            SeriesKind::Candles,
+            vec![
+                ClosedBar::new(2_000, 100.0, 101.0, 99.0, 100.5, 1.0).expect("a"),
+                ClosedBar::new(1_000, 100.0, 101.0, 99.0, 100.5, 1.0).expect("b"),
+            ],
+        )
+        .with_irregular_time(true);
+        assert!(transform(&bad).bar_times.is_none());
     }
 }
