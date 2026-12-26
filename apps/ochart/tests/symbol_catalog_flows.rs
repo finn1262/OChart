@@ -336,7 +336,6 @@ fn live_options() -> LiveFeedOptions {
         delayed_after_ms: 1_000_000_000_000,
         backoff_base_ms: 20,
         backoff_max_ms: 100,
-        max_attempts: 2,
         connect_timeout_ms: 2_000,
         keepalive_override_ms: None,
     }

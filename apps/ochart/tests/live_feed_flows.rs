@@ -75,7 +75,6 @@ fn live_options() -> LiveFeedOptions {
         delayed_after_ms: 1_000_000_000_000,
         backoff_base_ms: 20,
         backoff_max_ms: 100,
-        max_attempts: 3,
         connect_timeout_ms: 2_000,
         keepalive_override_ms: None,
     }
@@ -311,7 +310,6 @@ fn live_reconnect_after_disconnect_heals_without_duplicates_or_gaps() {
         ],
     ]);
     let mut options = live_options();
-    options.max_attempts = 4;
     options.backoff_base_ms = 400;
     options.backoff_max_ms = 600;
     let mut t = launch_live(&root, 3, provider(&history, &ws), options, None);
@@ -715,195 +713,277 @@ fn watchlist_with_1000_rows_virtualizes_realized_items_within_budget() {
 }
 
 #[test]
-fn offline_after_reconnect_exhaustion_exposes_retry_and_heals() {
+fn auto_reconnect_beyond_old_limit_retries_gap_refetch_and_heals() {
     let root = TestRoot::new();
-    let base = floor_minute(START_TIME_MS) - 3 * MINUTE;
-    let history = MockHistoryServer::start(&history_rows(base, 2));
+    let base = floor_minute(START_TIME_MS) - 2 * MINUTE;
+    let t1 = base + MINUTE;
     let t2 = base + 2 * MINUTE;
     let t3 = base + 3 * MINUTE;
-    // Outage: the first three sockets close immediately (initial connect + 2 retries).
-    // Once the reconnect budget is exhausted the pane goes OFFLINE; every later socket
-    // (after pressing Retry) runs the healthy fallback script.
-    let ws = MockWsServer::start_with_fallback(
-        vec![
-            vec![WsStep::RejectHandshake],
-            vec![WsStep::RejectHandshake],
-            vec![WsStep::RejectHandshake],
-        ],
-        vec![
-            WsStep::Text(binance_ws_kline(
-                "BTCUSDT", "1m", t2, 149.0, 151.0, 148.0, 150.0, 2.0, false,
-            )),
-            WsStep::Sleep(100),
-            WsStep::Text(binance_ws_kline(
-                "BTCUSDT", "1m", t2, 149.0, 152.0, 148.0, 151.0, 3.0, true,
-            )),
-            WsStep::Sleep(60),
-            WsStep::Text(binance_ws_kline(
-                "BTCUSDT", "1m", t3, 151.0, 153.0, 150.5, 152.0, 2.0, false,
-            )),
-            // Keep the fresh socket open so the assertion on the connection count cannot race
-            // an unrelated reconnect after the scripted updates.
-            WsStep::Sleep(5_000),
-        ],
-    );
+    let t4 = base + 4 * MINUTE;
+    // Connection 1 connects and drops; connections 2-8 (seven consecutive attempts) are
+    // rejected during the outage - more than the old five-attempt reconnect budget. The ninth
+    // connection succeeds and streams a fresh forming tick.
+    let mut scripts: Vec<Vec<WsStep>> = vec![vec![WsStep::Sleep(30), WsStep::CloseAbrupt]];
+    scripts.extend((0..7).map(|_| vec![WsStep::RejectHandshake]));
+    scripts.push(vec![
+        WsStep::Text(binance_ws_kline(
+            "BTCUSDT", "1m", t4, 152.0, 154.0, 151.5, 153.0, 2.0, false,
+        )),
+        WsStep::Sleep(5_000),
+    ]);
+    let ws = MockWsServer::start(scripts);
+    let server = RangeHistoryServer::start(history_rows(base, 2), 0);
     let mut options = live_options();
-    options.max_attempts = 2;
     options.backoff_base_ms = 40;
     options.backoff_max_ms = 80;
-    let mut t = launch_live(&root, 2, provider(&history, &ws), options, None);
+    let adapter = MockProvider {
+        rest: server.base_url.clone(),
+        ws: ws.url.clone(),
+    };
+    let mut t = launch_live(&root, 2, adapter, options, None);
     t.choose_dropdown(ids::top_venue(), 1);
     wait_live_condition(&mut t, Duration::from_secs(15), |app| {
-        matches!(app.app.pane_feed_state(0), Some(PaneFeedState::Offline(_)))
-            && app.app.pane_load_state(0) == Some(&PaneLoadState::Loaded)
+        app.app.pane_load_state(0) == Some(&PaneLoadState::Loaded)
             && app.app.pane_bar_count(0) == 2
-            && ws.connection_count() >= 3
+            && ws.connection_count() >= 1
+            && app
+                .app
+                .pane_feed_transitions(0)
+                .iter()
+                .any(|state| matches!(state, PaneFeedState::Reconnecting { .. }))
     });
-    let offline_detail = match t.app.pane_feed_state(0) {
-        Some(PaneFeedState::Offline(detail)) => detail.clone(),
-        other => panic!("expected Offline, got {other:?}"),
-    };
-    assert!(!offline_detail.is_empty());
-    assert_eq!(
-        ws.connection_count(),
-        3,
-        "initial connection + 2 reconnect attempts"
-    );
-    assert!(
-        t.app
-            .pane_feed_transitions(0)
-            .iter()
-            .any(|state| matches!(state, PaneFeedState::Reconnecting { .. })),
-        "reconnect attempts were recorded: {:?}",
-        t.app.pane_feed_transitions(0)
-    );
-    // The OFFLINE pane keeps cached bars, shows the chip and exposes a header Retry button.
-    assert_eq!(t.app.feed_state(), FeedState::Offline);
-    let text = t.semantics_text();
-    assert!(text.contains("OFFLINE"), "{text}");
-    let retry = t.ensure_node(ids::pane_feed_retry(0));
-    assert_eq!(retry.name, "Retry");
-    assert!(retry.bounds.w > 0.0 && retry.bounds.h > 0.0);
-    let history_requests = history.count();
-    assert!(history_requests >= 1);
-
-    // Retry restarts history + WebSocket for the pane and heals with no duplicate bars.
-    t.click_id(ids::pane_feed_retry(0));
+    // While the socket is down two bars close (t2, t3) and the REST history endpoint is also
+    // failing, so the reconnect gap refetch must retry until the venue recovers.
+    {
+        let mut rows = server.rows.lock().expect("rows");
+        rows.push((t2, 150.0, 151.0, 149.0, 150.5, 10.0));
+        rows.push((t3, 150.5, 152.0, 150.0, 151.5, 10.0));
+    }
+    server.fail_all.store(true, Ordering::SeqCst);
+    // The worker keeps reconnecting past the old limit: the ninth connection opens, reports
+    // LIVE and streams the forming bar even while the REST gap refetch is failing.
     wait_live_condition(&mut t, Duration::from_secs(15), |app| {
         app.app.pane_feed_state(0) == Some(&PaneFeedState::Live)
-            && app.app.pane_forming(0).map(|bar| bar.close()) == Some(152.0)
-            && app.app.pane_bar_count(0) == 3
+            && app.app.pane_forming(0).map(|bar| bar.close()) == Some(153.0)
+            && ws.connection_count() >= 9
     });
-    assert!(
-        history.count() > history_requests,
-        "retry fetched history again"
+    // The gap refetch failed at least once (initial history + at least two failed gap
+    // attempts) and reported the retrying detail while the socket stayed LIVE.
+    wait_live_condition(&mut t, Duration::from_secs(15), |app| {
+        app.app
+            .pane_feed_error(0)
+            .is_some_and(|error| error.contains("history refetch after reconnect failed"))
+            && kline_requests(&server).len() >= 3
+    });
+    assert_eq!(
+        t.app.pane_feed_state(0),
+        Some(&PaneFeedState::Live),
+        "gap refetch failures never drop the live socket"
     );
     assert_eq!(
-        ws.connection_count(),
-        4,
-        "retry opened exactly one new socket"
+        t.app.pane_bar_count(0),
+        2,
+        "missed bars stay unhealed while the REST endpoint fails"
     );
-    let labels: Vec<&str> = t
-        .app
-        .pane_feed_transitions(0)
-        .iter()
-        .map(|state| state.label())
-        .collect();
-    let offline_pos = labels
-        .iter()
-        .rposition(|label| *label == "OFFLINE")
-        .expect("offline recorded");
-    let after_retry = &labels[offline_pos + 1..];
-    assert!(
-        after_retry.contains(&"LIVE"),
-        "retry reached LIVE: {after_retry:?}"
-    );
-    assert!(
-        after_retry
-            .iter()
-            .any(|label| *label == "CONNECTING" || *label == "RECONNECTING"),
-        "retry passed through CONNECTING/RECONNECTING: {after_retry:?}"
-    );
+    // Venue REST recovers: the retrying gap worker succeeds, backfills t2/t3 without
+    // duplicates, clears the error detail and refreshes the persistent history cache.
+    server.fail_all.store(false, Ordering::SeqCst);
+    wait_live_condition(&mut t, Duration::from_secs(15), |app| {
+        app.app.pane_bar_count(0) == 4
+            && app.app.pane_feed_error(0).is_none()
+            && app.app.pane_feed_state(0) == Some(&PaneFeedState::Live)
+    });
     let chart = t.app.pane_chart(0).expect("chart");
     let series = &chart.panes[0].series;
     let times: Vec<i64> = series.bars.iter().map(|bar| bar.time()).collect();
-    assert_eq!(times, vec![base, base + MINUTE, t2]);
-    assert_eq!(series.bars[2].close(), 151.0);
+    assert_eq!(times, vec![base, t1, t2, t3]);
     let forming = series.forming.expect("healed forming bar");
-    assert_eq!(forming.time(), t3);
-    assert_eq!(forming.close(), 152.0);
-    // Retry is only offered while the feed is failed.
+    assert_eq!(forming.time(), t4);
+    assert_eq!(forming.close(), 153.0);
+    let cache_dir = ochart::history_cache::cache_dir(&root.workspace_dir());
+    let cached_rows = || -> usize {
+        let mut rows = 0usize;
+        if let Ok(entries) = std::fs::read_dir(&cache_dir) {
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().ends_with(".cache")
+                    && let Ok(text) = std::fs::read_to_string(entry.path())
+                    && let Some(header) = text.lines().next()
+                {
+                    rows = rows.max(
+                        header
+                            .split('\t')
+                            .nth(6)
+                            .and_then(|value| value.parse::<usize>().ok())
+                            .unwrap_or(0),
+                    );
+                }
+            }
+        }
+        rows
+    };
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        t.frame();
+        if cached_rows() >= 4 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "gap heal never refreshed the persistent cache (rows={})",
+            cached_rows()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The outage healed automatically: no Retry action was needed or offered, and the transient
+    // network failure never became OFFLINE.
     assert!(t.node(ids::pane_feed_retry(0)).is_none());
     assert!(
         !t.app.retry_pane_feed(0),
         "healthy feed does not need a retry"
     );
-}
-
-#[test]
-fn reselecting_same_venue_after_offline_retries_the_feed() {
-    let root = TestRoot::new();
-    let base = floor_minute(START_TIME_MS) - 2 * MINUTE;
-    let history = MockHistoryServer::start(&history_rows(base, 2));
-    let t2 = base + 2 * MINUTE;
-    let ws = MockWsServer::start_with_fallback(
-        vec![
-            vec![WsStep::RejectHandshake],
-            vec![WsStep::RejectHandshake],
-            vec![WsStep::RejectHandshake],
-        ],
-        vec![
-            WsStep::Text(binance_ws_kline(
-                "BTCUSDT", "1m", t2, 139.0, 141.0, 138.0, 140.0, 2.0, false,
-            )),
-            WsStep::Text(binance_ws_kline(
-                "BTCUSDT", "1m", t2, 139.0, 142.0, 138.0, 141.0, 3.0, true,
-            )),
-            // Keep the fresh socket open so the connection-count assertion cannot race a
-            // scripted disconnect/reconnect under heavy parallel test load.
-            WsStep::Sleep(5_000),
-        ],
-    );
-    let mut options = live_options();
-    options.max_attempts = 2;
-    options.backoff_base_ms = 40;
-    options.backoff_max_ms = 80;
-    let mut t = launch_live(&root, 2, provider(&history, &ws), options, None);
-    t.choose_dropdown(ids::top_venue(), 1);
-    wait_live_condition(&mut t, Duration::from_secs(15), |app| {
-        matches!(app.app.pane_feed_state(0), Some(PaneFeedState::Offline(_)))
-            && app.app.pane_load_state(0) == Some(&PaneLoadState::Loaded)
-            && ws.connection_count() >= 3
-    });
-    let history_requests = history.count();
-    // Selecting the same live venue again retries instead of doing nothing.
-    t.choose_dropdown(ids::top_venue(), 1);
-    wait_live_condition(&mut t, Duration::from_secs(15), |app| {
-        app.app.pane_feed_state(0) == Some(&PaneFeedState::Live)
-            && app.app.pane_bar_count(0) == 3
-            && app.app.pane_chart(0).is_some_and(|chart| {
-                chart.panes[0]
-                    .series
-                    .bars
-                    .last()
-                    .is_some_and(|bar| bar.close() == 141.0)
-            })
-    });
-    assert!(history.count() > history_requests);
-    assert_eq!(ws.connection_count(), 4);
-    assert_eq!(t.app.pane_venue(0), Some("BINANCE"));
-    assert_eq!(t.app.pane_symbol(0), Some("BTCUSDT"));
     let labels: Vec<&str> = t
         .app
         .pane_feed_transitions(0)
         .iter()
         .map(|state| state.label())
         .collect();
-    let offline_pos = labels
+    assert!(labels.contains(&"RECONNECTING"), "{labels:?}");
+    assert!(labels.contains(&"LIVE"), "{labels:?}");
+    assert!(
+        !labels.contains(&"OFFLINE"),
+        "transient socket failures never report OFFLINE: {labels:?}"
+    );
+    assert!(
+        labels
+            .iter()
+            .filter(|label| **label == "RECONNECTING")
+            .count()
+            >= 2,
+        "multiple reconnect states were recorded: {labels:?}"
+    );
+}
+
+#[test]
+fn reconnecting_outage_never_reports_offline_or_retry_and_heals_on_its_own() {
+    let root = TestRoot::new();
+    let base = floor_minute(START_TIME_MS) - 2 * MINUTE;
+    let history = MockHistoryServer::start(&history_rows(base, 2));
+    let t2 = base + 2 * MINUTE;
+    // Six rejected handshakes in a row (old budget was five attempts), then a healthy stream.
+    let mut scripts: Vec<Vec<WsStep>> = (0..6).map(|_| vec![WsStep::RejectHandshake]).collect();
+    scripts.push(vec![
+        WsStep::Text(binance_ws_kline(
+            "BTCUSDT", "1m", t2, 139.0, 141.0, 138.0, 140.0, 2.0, false,
+        )),
+        WsStep::Text(binance_ws_kline(
+            "BTCUSDT", "1m", t2, 139.0, 142.0, 138.0, 141.0, 3.0, false,
+        )),
+        WsStep::Sleep(5_000),
+    ]);
+    let ws = MockWsServer::start(scripts);
+    let mut options = live_options();
+    options.backoff_base_ms = 40;
+    options.backoff_max_ms = 80;
+    let mut t = launch_live(&root, 2, provider(&history, &ws), options, None);
+    t.choose_dropdown(ids::top_venue(), 1);
+    wait_live_condition(&mut t, Duration::from_secs(15), |app| {
+        app.app.pane_load_state(0) == Some(&PaneLoadState::Loaded)
+            && app.app.pane_bar_count(0) == 2
+            && app.app.pane_feed_state(0).is_some_and(|state| {
+                matches!(
+                    state,
+                    PaneFeedState::Connecting | PaneFeedState::Reconnecting { .. }
+                )
+            })
+            && ws.connection_count() >= 3
+    });
+    // While the handshakes are still being rejected the pane is CONNECTING/RECONNECTING with
+    // no Retry button; it never reports OFFLINE and never stops retrying.
+    t.frame();
+    assert!(
+        t.node(ids::pane_feed_retry(0)).is_none(),
+        "Retry is only offered for OFFLINE/ERROR, not while reconnecting"
+    );
+    let text = t.semantics_text();
+    assert!(!text.contains("OFFLINE"), "{text}");
+    // Without any user action the worker keeps retrying and heals the pane.
+    wait_live_condition(&mut t, Duration::from_secs(15), |app| {
+        app.app.pane_feed_state(0) == Some(&PaneFeedState::Live)
+            && app.app.pane_forming(0).map(|bar| bar.close()) == Some(141.0)
+            && app.app.pane_bar_count(0) == 2
+            && ws.connection_count() == 7
+    });
+    assert!(!t.app.retry_pane_feed(0));
+    assert_eq!(t.app.pane_venue(0), Some("BINANCE"));
+    let labels: Vec<&str> = t
+        .app
+        .pane_feed_transitions(0)
         .iter()
-        .rposition(|label| *label == "OFFLINE")
-        .expect("offline recorded");
-    assert!(labels[offline_pos + 1..].contains(&"LIVE"));
+        .map(|state| state.label())
+        .collect();
+    assert!(labels.contains(&"RECONNECTING"), "{labels:?}");
+    assert!(labels.contains(&"LIVE"), "{labels:?}");
+    assert!(!labels.contains(&"OFFLINE"), "{labels:?}");
+}
+
+#[test]
+fn reselecting_same_venue_after_history_failure_retries_the_feed() {
+    let root = TestRoot::new();
+    let base = floor_minute(START_TIME_MS) - 2 * MINUTE;
+    let t2 = base + 2 * MINUTE;
+    // The first history fetch fails (HTTP 500 for every request): no cached bars exist, so the
+    // pane reports OFFLINE/ERROR with a Retry affordance. Transient socket failures never reach
+    // this state (they stay RECONNECTING), but a history failure still requires an explicit
+    // retry - selecting the same venue again on the recovered server must retry the feed.
+    let server = RangeHistoryServer::start(history_rows(base, 2), 0);
+    server.fail_all.store(true, Ordering::SeqCst);
+    let ws = MockWsServer::start(vec![vec![
+        WsStep::Text(binance_ws_kline(
+            "BTCUSDT", "1m", t2, 139.0, 141.0, 138.0, 140.0, 2.0, false,
+        )),
+        WsStep::Text(binance_ws_kline(
+            "BTCUSDT", "1m", t2, 139.0, 142.0, 138.0, 141.0, 3.0, false,
+        )),
+        WsStep::Sleep(5_000),
+    ]]);
+    let adapter = MockProvider {
+        rest: server.base_url.clone(),
+        ws: ws.url.clone(),
+    };
+    let mut t = launch_live(&root, 2, adapter, live_options(), None);
+    t.choose_dropdown(ids::top_venue(), 1);
+    wait_live_condition(&mut t, Duration::from_secs(15), |app| {
+        matches!(app.app.pane_feed_state(0), Some(PaneFeedState::Offline(_)))
+            && matches!(app.app.pane_load_state(0), Some(PaneLoadState::Error(_)))
+            && app.app.pane_feed_error(0).is_some()
+            && app.app.pane_bar_count(0) == 0
+    });
+    assert_eq!(t.app.feed_state(), FeedState::Offline);
+    assert!(matches!(
+        t.app.pane_feed_state(0),
+        Some(PaneFeedState::Offline(_))
+    ));
+    assert!(t.app.pane_feed_error(0).is_some());
+    // Venue recovers; selecting the same live venue again retries instead of doing nothing.
+    server.fail_all.store(false, Ordering::SeqCst);
+    t.choose_dropdown(ids::top_venue(), 1);
+    wait_live_condition(&mut t, Duration::from_secs(15), |app| {
+        app.app.pane_feed_state(0) == Some(&PaneFeedState::Live)
+            && app.app.pane_load_state(0) == Some(&PaneLoadState::Loaded)
+            && app.app.pane_bar_count(0) == 2
+            && app.app.pane_forming(0).map(|bar| bar.close()) == Some(141.0)
+    });
+    assert_eq!(t.app.pane_venue(0), Some("BINANCE"));
+    assert_eq!(t.app.pane_symbol(0), Some("BTCUSDT"));
+    assert!(t.app.pane_feed_error(0).is_none());
+    let labels: Vec<&str> = t
+        .app
+        .pane_feed_transitions(0)
+        .iter()
+        .map(|state| state.label())
+        .collect();
+    assert!(labels.contains(&"LIVE"), "{labels:?}");
+    assert!(!t.app.retry_pane_feed(0), "healthy feed needs no retry");
 }
 
 /// Binance adapter wrapper that advertises venue keepalive text and a keepalive interval.
@@ -1144,7 +1224,6 @@ fn live_reconnect_refetches_rest_history_and_heals_bars_closed_during_outage() {
     let mut options = live_options();
     options.backoff_base_ms = 350;
     options.backoff_max_ms = 600;
-    options.max_attempts = 4;
     let provider = MockProvider {
         rest: server.base_url.clone(),
         ws: ws.url.clone(),
@@ -1358,7 +1437,6 @@ fn early_live_then_disconnect_before_delayed_history_never_shows_live() {
     let mut options = live_options();
     options.backoff_base_ms = 100;
     options.backoff_max_ms = 100;
-    options.max_attempts = 100;
     let mut t = launch_live(&root, 2, provider, options, None);
     t.choose_dropdown(ids::top_venue(), 1);
 
@@ -1467,9 +1545,15 @@ fn live_initial_history_is_small_and_scroll_left_pages_older_bars_until_exhauste
         first_paint.as_secs_f64() * 1000.0
     );
     let initial_requests = kline_requests(&server);
+    // Structural proof that the first paint never waited for older-history pagination: the
+    // only kline request is the as-of-now initial batch asserted below (no older page was
+    // requested before paint), while every older page the test later requests is delayed by
+    // older_delay_ms. A generous wall-clock ceiling still catches stalls without flaking under
+    // parallel workspace test load (the previous < older_delay_ms bound once tripped at 1.5 s
+    // on a loaded shared runner).
     assert!(
-        first_paint < Duration::from_millis(older_delay_ms),
-        "first live batch painted in {first_paint:?}, before the slow older-page delay; requests: {initial_requests:?}"
+        first_paint < Duration::from_secs(5),
+        "first live batch painted in {first_paint:?}; requests: {initial_requests:?}"
     );
     {
         let requests = initial_requests;

@@ -27,10 +27,26 @@ ochart-sdk DataAdapter):
   data-stream.binance.vision.
 - The placeholder adapter stays available as ochart_adapters::PlaceholderAdapter (an
   ochart-sdk DataAdapter). The venue registry is separate.
-- **App wiring (merged, beta-hardening #52 and live speed #57):** `apps/ochart/src/live_feed.rs`
+- **App wiring (merged, beta-hardening #52, live speed #57 and realtime #71):** `apps/ochart/src/live_feed.rs`
   uses this registry on background history/WebSocket worker threads, normalizing updates
-  through `SeriesStore` and exposing explicit per-pane feed states with reconnect/Retry (see
-  [docs/user-guide.md](user-guide.md) section 10). Live panes request a small first batch
+  through `SeriesStore` and exposing explicit per-pane feed states (see
+  [docs/user-guide.md](user-guide.md) section 10). Live updates travel over the venue
+  WebSocket only - there is no REST polling while a socket streams; REST history is fetched
+  for the initial batch, scroll-left older pages and gap backfill. Every frame drains all
+  queued socket messages and applies one coalesced batch per pane (closed bars appended in
+  place through `Chart::append_live_bars` / `SeriesData::push_closed`, the latest forming
+  bar committed once, scales refreshed once, studies submitted at most once and fed only the
+  appended bars through a worker-side closed-history mirror), with cumulative coalescing
+  counters (`App::live_update_stats`) and per-message receipt/apply latency samples
+  (`App::take_live_latency_samples`). The socket worker retries transient network/socket
+  failures for as long as the pane is active with capped exponential backoff
+  (`backoff_base_ms` 250 ms -> `backoff_max_ms` 5 s), reports `Reconnecting { attempt }`
+  immediately when an attempt fails, resets the count after a successful connection and only
+  reports `Fatal`/`OFFLINE` for non-retryable URL/request/unsupported-endpoint errors; an
+  unavailable adapter or failed history fetch stays `ERROR`/`OFFLINE` with Retry. Every
+  reconnect (and the first open when a bar should already have closed) spawns a gap-refetch
+  worker that retries with the same capped backoff until it succeeds or the feed is
+  cancelled. Live panes request a small first batch
   (`LIVE_INITIAL_HISTORY_BARS` = 299 closed bars, which with the forming bucket fits one
   300-candle OKX page and Coinbase's 350-candle page, so every venue's first batch is a single
   REST request) and page older bars in on demand when the chart is panned/zoomed to its left
@@ -201,7 +217,8 @@ socket is idle it waits with `socket.read_message_timeout(remaining)` (an `Ok(No
 expiry is not an error and never tears a partial frame) and sends `adapter.keepalive_message()`
 every `subscription.keepalive_interval_ms` when both are present; any received traffic resets
 the idle timer. On each reconnect it calls `fetch_history` for the bars that should have
-closed while disconnected and merges them into the pane history. tests/live_smoke.rs is a
+closed while disconnected, retries that gap refetch with capped backoff if it fails, and
+merges the result into the pane history without duplicates. tests/live_smoke.rs is a
 complete worked example driving ochart-net directly.
 
 Every adapter can also be constructed directly (BinanceAdapter::new() or

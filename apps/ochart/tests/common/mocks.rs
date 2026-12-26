@@ -524,7 +524,8 @@ pub enum WsStep {
     CloseAbrupt,
     CloseFrame,
     /// Close the TCP connection before completing the WebSocket handshake, so the client's
-    /// connect attempt fails (used to simulate a venue outage that exhausts reconnects).
+    /// connect attempt fails (used to simulate a venue outage while the script rejects
+    /// attempts; a later fallback script can end the outage).
     RejectHandshake,
     /// Wait up to `timeout_ms` for one client text frame (for example venue keepalive text) and
     /// append it to the server's `client_texts` / `client_text_times` logs. The script
@@ -536,6 +537,14 @@ pub enum WsStep {
     /// Records `(label, Instant::now())` in the server's `marks` log (for timing assertions
     /// such as proving traffic resets the keepalive idle timer).
     Mark(String),
+    /// Records `(label, Instant::now())` in the server's `marks` log immediately before
+    /// sending the text frame (the mock venue's send timestamp for latency probes).
+    TextMarked {
+        /// Mark label stored in the marks log.
+        label: String,
+        /// WebSocket text frame payload.
+        text: String,
+    },
 }
 
 /// Mock WebSocket server: each accepted connection runs the next script (the last script
@@ -672,6 +681,15 @@ impl MockWsServer {
                                                     .lock()
                                                     .expect("lock")
                                                     .push((label, std::time::Instant::now()));
+                                            }
+                                            WsStep::TextMarked { label, text } => {
+                                                marks_log
+                                                    .lock()
+                                                    .expect("lock")
+                                                    .push((label, std::time::Instant::now()));
+                                                if send_text_frame(&mut stream, &text).is_err() {
+                                                    break;
+                                                }
                                             }
                                         }
                                     }

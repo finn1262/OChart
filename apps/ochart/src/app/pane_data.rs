@@ -5,6 +5,12 @@ use super::*;
 
 /// Bound on WebSocket updates buffered per pane while its history refresh is in flight.
 const MAX_EARLY_LIVE_UPDATES: usize = 2048;
+/// Bound on the retained live-update latency samples (probes drain them every frame).
+const MAX_LIVE_LATENCY_SAMPLES: usize = 512;
+
+/// One WebSocket update message waiting to be coalesced with the other messages drained in
+/// the same frame pump for a pane: (conn_id, updates, received_at).
+type PendingLiveUpdates = Vec<(u64, Vec<BarUpdate>, std::time::Instant)>;
 
 fn quote_from_bars(bars: &[ClosedBar]) -> Option<Quote> {
     let last = bars.last()?;
@@ -39,161 +45,224 @@ impl App {
 
     pub(super) fn pump_live_feed(&mut self) {
         let messages = self.live_feed.poll();
+        let mut pending: [PendingLiveUpdates; MAX_PANES] = std::array::from_fn(|_| Vec::new());
         for message in messages {
             match message {
-                LiveMessage::History {
-                    conn_id,
-                    pane,
-                    job_id,
-                    series,
-                    venue,
-                    result,
-                    elapsed_ms: _,
-                } => {
-                    if self.live_feed.active_conn(pane) != Some(conn_id) {
-                        continue;
-                    }
-                    let matches = self.data.panes.get(pane).is_some_and(|pane_rt| {
-                        pane_rt.request_id == job_id
-                            && pane_rt.config.series_key().as_ref() == Some(&series)
-                    });
-                    if !matches {
-                        continue;
-                    }
-                    match result {
-                        Ok(updates) => {
-                            match self.live_feed.insert_history(pane, series.clone(), updates) {
-                                Ok(history) => {
-                                    self.apply_live_history_to_pane(
-                                        pane, conn_id, &series, &venue, history,
-                                    );
-                                    // Drain socket messages that arrived while the REST refresh
-                                    // was in flight, in arrival order, once the series store is
-                                    // ready.
-                                    self.drain_early_live_messages(pane, conn_id);
-                                }
-                                Err(error) => self.fail_live_history(pane, &venue, &series, &error),
-                            }
-                        }
-                        Err(error) => self.fail_live_history(pane, &venue, &series, &error),
-                    }
-                }
-                LiveMessage::State {
-                    conn_id,
-                    pane,
-                    state,
-                } => {
-                    if self.live_feed.active_conn(pane) != Some(conn_id) {
-                        continue;
-                    }
-                    let history_ready =
-                        self.live_history_conn.get(pane).and_then(|conn| *conn) == Some(conn_id);
-                    if history_ready {
-                        // History is already applied: this state is the latest socket state and
-                        // can be shown immediately.
-                        if let Some(slot) = self.live_pending_state.get_mut(pane) {
-                            *slot = None;
-                        }
-                        self.apply_live_state(pane, state);
-                        continue;
-                    }
-                    // History is still in flight. Always keep the latest socket state (not the
-                    // first one) so a stale pending Live cannot override a later Reconnecting
-                    // or Connecting when early updates drain; reconnect/connecting states are
-                    // still shown immediately on any cached preview.
-                    let visible_now = matches!(
-                        state,
-                        PaneFeedState::Connecting | PaneFeedState::Reconnecting { .. }
-                    );
-                    let state_for_later = state.clone();
-                    if let Some(slot) = self.live_pending_state.get_mut(pane) {
-                        *slot = Some((conn_id, state_for_later));
-                    }
-                    if visible_now {
-                        self.apply_live_state(pane, state);
-                    }
-                }
                 LiveMessage::Updates {
                     conn_id,
                     pane,
                     updates,
+                    received_at,
                 } => {
-                    if self.live_feed.active_conn(pane) != Some(conn_id) {
-                        continue;
-                    }
-                    if self.live_history_conn.get(pane).and_then(|conn| *conn) == Some(conn_id)
-                        || (self.replay.is_active() && self.replay.pane() == pane)
-                    {
-                        // While replaying, live updates go straight to the replay buffer.
-                        self.on_live_updates(pane, updates);
-                    } else {
-                        self.buffer_early_live_updates(pane, updates);
+                    if pane < MAX_PANES {
+                        pending[pane].push((conn_id, updates, received_at));
                     }
                 }
-                LiveMessage::ProtocolIssue {
-                    conn_id,
-                    pane,
-                    detail,
-                } => {
-                    if self.live_feed.active_conn(pane) == Some(conn_id)
-                        && let Some(pane_rt) = self.data.panes.get_mut(pane)
-                    {
-                        pane_rt.feed_malformed = pane_rt.feed_malformed.saturating_add(1);
-                        pane_rt.feed_error = Some(detail);
+                other => {
+                    let pane = match &other {
+                        LiveMessage::History { pane, .. }
+                        | LiveMessage::State { pane, .. }
+                        | LiveMessage::ProtocolIssue { pane, .. }
+                        | LiveMessage::Fatal { pane, .. }
+                        | LiveMessage::GapHistory { pane, .. }
+                        | LiveMessage::OlderHistory { pane, .. } => *pane,
+                        LiveMessage::Updates { .. } => continue,
+                    };
+                    if pane < MAX_PANES {
+                        self.flush_pending_live_updates(pane, &mut pending[pane]);
                     }
+                    self.handle_live_message(other);
                 }
-                LiveMessage::Fatal {
-                    conn_id,
-                    pane,
-                    detail,
-                } => {
-                    if self.live_feed.active_conn(pane) != Some(conn_id) {
-                        continue;
-                    }
-                    let offline = PaneFeedState::Offline(detail);
-                    if self.live_history_conn.get(pane).and_then(|conn| *conn) == Some(conn_id) {
-                        if let Some(slot) = self.live_pending_state.get_mut(pane) {
-                            *slot = None;
+            }
+        }
+        for (pane, slot) in pending.iter_mut().enumerate() {
+            self.flush_pending_live_updates(pane, slot);
+        }
+    }
+
+    /// Flushes the WebSocket update messages drained for `pane` in this frame pump as one
+    /// coalesced batch (or buffers them while the pane's history refresh is still in flight).
+    fn flush_pending_live_updates(&mut self, pane: usize, pending: &mut PendingLiveUpdates) {
+        if pending.is_empty() {
+            return;
+        }
+        let drained = std::mem::take(pending);
+        let Some(conn_id) = self.live_feed.active_conn(pane) else {
+            return;
+        };
+        let history_ready =
+            self.live_history_conn.get(pane).and_then(|conn| *conn) == Some(conn_id);
+        let replay_live = self.replay.is_active() && self.replay.pane() == pane;
+        let mut updates: Vec<BarUpdate> = Vec::new();
+        let mut receipts: Vec<(std::time::Instant, usize)> = Vec::new();
+        for (update_conn, message_updates, received_at) in drained {
+            if update_conn != conn_id || message_updates.is_empty() {
+                continue;
+            }
+            if history_ready || replay_live {
+                receipts.push((received_at, message_updates.len()));
+                updates.extend(message_updates);
+            } else {
+                self.buffer_early_live_updates(pane, message_updates);
+            }
+        }
+        if !updates.is_empty() {
+            self.on_live_updates(pane, updates, &receipts);
+        }
+    }
+
+    /// Handles one non-update live-feed message. Update messages are coalesced per pane by
+    /// `pump_live_feed` so every frame applies at most one batch per pane.
+    fn handle_live_message(&mut self, message: LiveMessage) {
+        match message {
+            LiveMessage::History {
+                conn_id,
+                pane,
+                job_id,
+                series,
+                venue,
+                result,
+                elapsed_ms: _,
+            } => {
+                if self.live_feed.active_conn(pane) != Some(conn_id) {
+                    return;
+                }
+                let matches = self.data.panes.get(pane).is_some_and(|pane_rt| {
+                    pane_rt.request_id == job_id
+                        && pane_rt.config.series_key().as_ref() == Some(&series)
+                });
+                if !matches {
+                    return;
+                }
+                match result {
+                    Ok(updates) => {
+                        match self.live_feed.insert_history(pane, series.clone(), updates) {
+                            Ok(history) => {
+                                self.apply_live_history_to_pane(
+                                    pane, conn_id, &series, &venue, history,
+                                );
+                                // Drain socket messages that arrived while the REST refresh
+                                // was in flight, in arrival order, once the series store is
+                                // ready.
+                                self.drain_early_live_messages(pane, conn_id);
+                            }
+                            Err(error) => self.fail_live_history(pane, &venue, &series, &error),
                         }
-                        self.apply_live_state(pane, offline);
-                    } else if let Some(slot) = self.live_pending_state.get_mut(pane) {
-                        // The socket gave up before the history refresh landed: report OFFLINE
-                        // only after the fresh history (or cached bars) is on screen, replacing
-                        // any earlier pending Live/Reconnecting state.
-                        *slot = Some((conn_id, offline));
                     }
+                    Err(error) => self.fail_live_history(pane, &venue, &series, &error),
                 }
-                LiveMessage::GapHistory {
-                    conn_id,
-                    pane,
-                    updates,
-                    error,
-                    elapsed_ms: _,
-                } => {
-                    if self.live_feed.active_conn(pane) == Some(conn_id) {
-                        if let Some(detail) = error
-                            && let Some(pane_rt) = self.data.panes.get_mut(pane)
-                        {
-                            pane_rt.feed_error =
-                                Some(format!("history refetch after reconnect failed: {detail}"));
+            }
+            LiveMessage::State {
+                conn_id,
+                pane,
+                state,
+            } => {
+                if self.live_feed.active_conn(pane) != Some(conn_id) {
+                    return;
+                }
+                let history_ready =
+                    self.live_history_conn.get(pane).and_then(|conn| *conn) == Some(conn_id);
+                if history_ready {
+                    // History is already applied: this state is the latest socket state and
+                    // can be shown immediately.
+                    if let Some(slot) = self.live_pending_state.get_mut(pane) {
+                        *slot = None;
+                    }
+                    self.apply_live_state(pane, state);
+                    return;
+                }
+                // History is still in flight. Always keep the latest socket state (not the
+                // first one) so a stale pending Live cannot override a later Reconnecting
+                // or Connecting when early updates drain; reconnect/connecting states are
+                // still shown immediately on any cached preview.
+                let visible_now = matches!(
+                    state,
+                    PaneFeedState::Connecting | PaneFeedState::Reconnecting { .. }
+                );
+                let state_for_later = state.clone();
+                if let Some(slot) = self.live_pending_state.get_mut(pane) {
+                    *slot = Some((conn_id, state_for_later));
+                }
+                if visible_now {
+                    self.apply_live_state(pane, state);
+                }
+            }
+            LiveMessage::Updates { .. } => {}
+            LiveMessage::ProtocolIssue {
+                conn_id,
+                pane,
+                detail,
+            } => {
+                if self.live_feed.active_conn(pane) == Some(conn_id)
+                    && let Some(pane_rt) = self.data.panes.get_mut(pane)
+                {
+                    pane_rt.feed_malformed = pane_rt.feed_malformed.saturating_add(1);
+                    pane_rt.feed_error = Some(detail);
+                }
+            }
+            LiveMessage::Fatal {
+                conn_id,
+                pane,
+                detail,
+            } => {
+                if self.live_feed.active_conn(pane) != Some(conn_id) {
+                    return;
+                }
+                let offline = PaneFeedState::Offline(detail);
+                if self.live_history_conn.get(pane).and_then(|conn| *conn) == Some(conn_id) {
+                    if let Some(slot) = self.live_pending_state.get_mut(pane) {
+                        *slot = None;
+                    }
+                    self.apply_live_state(pane, offline);
+                } else if let Some(slot) = self.live_pending_state.get_mut(pane) {
+                    // A fatal socket error arrived before the history refresh landed: report
+                    // OFFLINE only after the fresh history (or cached bars) is on screen,
+                    // replacing any earlier pending Live/Reconnecting state.
+                    *slot = Some((conn_id, offline));
+                }
+            }
+            LiveMessage::GapHistory {
+                conn_id,
+                pane,
+                updates,
+                error,
+                elapsed_ms: _,
+            } => {
+                if self.live_feed.active_conn(pane) == Some(conn_id) {
+                    if let Some(detail) = error {
+                        if let Some(pane_rt) = self.data.panes.get_mut(pane) {
+                            pane_rt.feed_error = Some(format!(
+                                "history refetch after reconnect failed (retrying): {detail}"
+                            ));
+                        }
+                    } else {
+                        // A retry succeeded: clear the gap-refetch error detail, then merge
+                        // any missing closed bars and refresh the history cache.
+                        let clear_issue = self.data.panes.get(pane).is_some_and(|pane_rt| {
+                            pane_rt.feed_error.as_deref().is_some_and(|error| {
+                                error.starts_with("history refetch after reconnect failed")
+                            })
+                        });
+                        if clear_issue && let Some(pane_rt) = self.data.panes.get_mut(pane) {
+                            pane_rt.feed_error = None;
                         }
                         if !updates.is_empty() {
                             self.on_gap_history(pane, updates);
                         }
                     }
                 }
-                LiveMessage::OlderHistory {
-                    conn_id,
-                    pane,
-                    job_id,
-                    series,
-                    before_time,
-                    result,
-                    elapsed_ms: _,
-                } => {
-                    if self.live_feed.active_conn(pane) == Some(conn_id) {
-                        self.on_older_history(pane, job_id, &series, before_time, result);
-                    }
+            }
+            LiveMessage::OlderHistory {
+                conn_id,
+                pane,
+                job_id,
+                series,
+                before_time,
+                result,
+                elapsed_ms: _,
+            } => {
+                if self.live_feed.active_conn(pane) == Some(conn_id) {
+                    self.on_older_history(pane, job_id, &series, before_time, result);
                 }
             }
         }
@@ -228,6 +297,7 @@ impl App {
             pane_rt.feed_error = Some(error.to_owned());
             pane_rt.bars.clear();
             pane_rt.forming = None;
+            pane_rt.invalidate_study_bars();
             pane_rt.older_loading = false;
             pane_rt.older_requested = 0;
             pane_rt.older_retries = 0;
@@ -296,7 +366,7 @@ impl App {
         };
         let updates = std::mem::take(buffer);
         if !updates.is_empty() {
-            self.on_live_updates(pane, updates);
+            self.on_live_updates(pane, updates, &[]);
         }
         if self.live_feed.active_conn(pane) != Some(conn_id) {
             return;
@@ -350,6 +420,7 @@ impl App {
         pane.forming = forming;
         pane.load = PaneLoadState::Loaded;
         pane.chart = chart;
+        pane.invalidate_study_bars();
         pane.series_revision = pane.series_revision.saturating_add(1);
         pane.study_job_id = 0;
         // History is loaded, but the feed stays CONNECTING until the socket worker reports
@@ -410,7 +481,21 @@ impl App {
         self.history_cache.store(&key, &pane_rt.bars, now, force);
     }
 
-    fn on_live_updates(&mut self, pane: usize, updates: Vec<BarUpdate>) {
+    /// Applies one coalesced batch of live WebSocket updates to `pane`.
+    ///
+    /// Forming updates and closed bars are validated sequentially in arrival order through
+    /// the live feed's `SeriesStore`; the pane history and chart series are then updated once:
+    /// closed bars are appended in place (no history clone and no `SeriesData` rebuild), the
+    /// latest forming bar is committed once, auto price scales refresh once and studies are
+    /// marked/submitted at most once for the batch. `receipts` carries `(received_at,
+    /// updates)` for every message coalesced into the batch (receipt -> apply latency
+    /// samples). While replaying, updates only go to the replay buffer.
+    fn on_live_updates(
+        &mut self,
+        pane: usize,
+        updates: Vec<BarUpdate>,
+        receipts: &[(std::time::Instant, usize)],
+    ) {
         let now = self.data.now_ms;
         if self.replay.is_active() && self.replay.pane() == pane {
             let mut latest: Option<i64> = None;
@@ -439,120 +524,176 @@ impl App {
             self.refresh_status_if_pane(pane);
             return;
         }
-        let mut any_data = false;
-        let mut latest_time: Option<i64> = None;
-        for update in updates {
-            let is_closed = matches!(update, BarUpdate::Closed(..));
-            let series_key = self
-                .data
-                .panes
-                .get(pane)
-                .and_then(|p| p.config.series_key());
-            let timeframe = self
-                .data
-                .panes
-                .get(pane)
-                .map(|p| p.config.timeframe)
-                .unwrap_or(Timeframe::M1);
-            match self.live_feed.apply_update(pane, &update) {
-                LiveApply::Forming(bar) => {
-                    any_data = true;
-                    latest_time =
-                        Some(latest_time.map_or(bar.time(), |current| current.max(bar.time())));
-                    if let Some(pane_rt) = self.data.panes.get_mut(pane) {
-                        pane_rt.forming = Some(bar);
-                        pane_rt.feed_last_message_ms = Some(now);
-                        pane_rt.feed_state =
-                            live_state_for_bar(&self.live_options, timeframe, latest_time, now);
-                        // Forming updates render immediately on the chart (provisional bar):
-                        // mutate the existing chart series in place (no bars Vec clone, no new
-                        // SeriesData allocation) so ticks stay O(1) in the history length.
-                        if let Some(model) = pane_rt.chart.panes.first_mut() {
-                            model.series.forming = pane_rt.forming;
-                        }
-                        pane_rt.chart.refresh_scales();
-                    }
-                }
-                LiveApply::Closed {
-                    bars,
-                    forming,
-                    newly_closed,
-                } => {
-                    any_data = true;
-                    if let Some(last) = newly_closed.last() {
-                        latest_time = Some(
-                            latest_time.map_or(last.time(), |current| current.max(last.time())),
-                        );
-                    }
-                    self.apply_closed_to_pane(
-                        pane,
-                        bars,
-                        forming,
-                        &newly_closed,
-                        now,
-                        timeframe,
-                        Some(latest_time),
-                    );
-                    if is_closed && let Some(key) = &series_key {
-                        for bar in &newly_closed {
-                            self.evaluate_alerts_closed(key, bar);
-                        }
-                    }
-                    // Refresh the cache for instant revisits (disk write throttled per series).
-                    self.cache_pane_history(pane, false);
-                    self.mark_dirty();
-                }
-                LiveApply::Duplicate => {}
-                LiveApply::Rejected(reason) => {
-                    if let Some(pane_rt) = self.data.panes.get_mut(pane) {
-                        pane_rt.feed_error = Some(format!("ignored update: {reason}"));
-                    }
-                }
-                LiveApply::NoSeries => {}
-            }
+        if updates.is_empty() {
+            return;
         }
-        if any_data {
+        let Some((timeframe, series_key)) = self
+            .data
+            .panes
+            .get(pane)
+            .map(|pane_rt| (pane_rt.config.timeframe, pane_rt.config.series_key()))
+        else {
+            return;
+        };
+        let update_count = updates.len();
+        let batch = self.live_feed.apply_batch(pane, &updates);
+        self.live_stats.batches = self.live_stats.batches.saturating_add(1);
+        self.live_stats.updates = self.live_stats.updates.saturating_add(update_count as u64);
+        let rejected = !batch.rejected.is_empty();
+        if let Some(reason) = batch.rejected.last()
+            && let Some(pane_rt) = self.data.panes.get_mut(pane)
+        {
+            pane_rt.feed_error = Some(format!("ignored update: {reason}"));
+        }
+        if batch.has_series && batch.changed {
+            self.commit_live_batch(pane, &batch, now, timeframe);
+            if let Some(key) = &series_key {
+                for bar in &batch.closed {
+                    self.evaluate_alerts_closed(key, bar);
+                }
+            }
+            if !batch.closed.is_empty() {
+                // Refresh the cache for instant revisits (disk write throttled per series).
+                self.cache_pane_history(pane, false);
+                self.mark_dirty();
+            }
+            let applied_at = std::time::Instant::now();
+            let latest_price = self.data.panes.get(pane).and_then(|pane_rt| {
+                pane_rt
+                    .forming
+                    .map(|bar| bar.close())
+                    .or_else(|| pane_rt.bars.last().map(|bar| bar.close()))
+            });
+            for (received_at, count) in receipts {
+                self.live_latency_samples.push(LiveLatencySample {
+                    pane,
+                    received_at: *received_at,
+                    applied_at,
+                    updates: *count,
+                    closed_bars: batch.closed.len(),
+                    latest_price,
+                });
+            }
+            if self.live_latency_samples.len() > MAX_LIVE_LATENCY_SAMPLES {
+                let overflow = self.live_latency_samples.len() - MAX_LIVE_LATENCY_SAMPLES;
+                self.live_latency_samples.drain(0..overflow);
+            }
+            self.refresh_status_if_pane(pane);
+        } else if rejected {
             self.refresh_status_if_pane(pane);
         }
     }
 
-    /// Applies a replaced closed-history snapshot (from a closed live update or a gap-heal
-    /// merge) to a pane: series, forming bar, viewport-preserving chart refresh, studies and
-    /// quote. `live_latest_time` is `Some` when the snapshot came from a live WebSocket update
-    /// (refreshes the feed freshness clock/state); gap-heal merges pass `None`.
-    #[allow(clippy::too_many_arguments)]
-    fn apply_closed_to_pane(
+    /// Commits one validated coalesced live batch to `pane`.
+    ///
+    /// Closed bars are appended in place to the pane history and chart series, the latest
+    /// forming bar is committed once, auto price scales refresh once and studies are marked
+    /// calculating and submitted at most once (only when closed bars arrived). The UI thread
+    /// never clones the closed history here.
+    fn commit_live_batch(
+        &mut self,
+        pane: usize,
+        batch: &LiveBatch,
+        now: i64,
+        timeframe: Timeframe,
+    ) {
+        let closed_count = batch.closed.len();
+        let mut latest_time: Option<i64> = batch.last_closed_time();
+        if let Some(forming) = batch.forming {
+            latest_time =
+                Some(latest_time.map_or(forming.time(), |current| current.max(forming.time())));
+        }
+        let mut quote_update: Option<(String, Quote)> = None;
+        let mut forming_committed = false;
+        if let Some(pane_rt) = self.data.panes.get_mut(pane) {
+            let previous_forming = pane_rt.forming;
+            if batch.evicted_closed > 0 && !pane_rt.bars.is_empty() {
+                let drain = batch.evicted_closed.min(pane_rt.bars.len());
+                pane_rt.bars.drain(0..drain);
+            }
+            if closed_count > 0 {
+                pane_rt.bars.extend_from_slice(&batch.closed);
+                pane_rt.series_revision =
+                    pane_rt.series_revision.saturating_add(closed_count as u64);
+            }
+            pane_rt.forming = batch.forming;
+            forming_committed = batch.forming_updated || batch.forming != previous_forming;
+            pane_rt.feed_last_message_ms = Some(now);
+            pane_rt.feed_state =
+                live_state_for_bar(&self.live_options, timeframe, latest_time, now);
+            // Chart series: append the closed bars and commit the forming bar in place, then
+            // refresh auto price scales once for the whole batch (no history clone and no
+            // SeriesData rebuild).
+            if batch.evicted_closed > 0
+                && let Some(model) = pane_rt.chart.panes.first_mut()
+                && !model.series.bars.is_empty()
+            {
+                let drain = batch.evicted_closed.min(model.series.bars.len());
+                model.series.bars.drain(0..drain);
+            }
+            let added = pane_rt
+                .chart
+                .append_live_bars(0, &batch.closed, batch.forming);
+            debug_assert_eq!(added, closed_count, "validated closed bars append in order");
+            if closed_count > 0 {
+                pane_rt.study_job_id = 0;
+                for study in &mut pane_rt.studies {
+                    study.mark_calculating();
+                }
+            }
+            if let Some(quote) = quote_from_bars(&pane_rt.bars) {
+                quote_update = Some((pane_rt.config.symbol.clone(), quote));
+            }
+        }
+        self.live_stats.chart_commits = self.live_stats.chart_commits.saturating_add(1);
+        self.live_stats.closed_bars = self
+            .live_stats
+            .closed_bars
+            .saturating_add(closed_count as u64);
+        if forming_committed {
+            self.live_stats.forming_commits = self.live_stats.forming_commits.saturating_add(1);
+        }
+        if let Some((symbol, quote)) = quote_update {
+            self.data.quotes.insert(symbol, quote);
+        }
+        if closed_count > 0 {
+            self.rebuild_pane_study_plots(pane);
+            self.submit_studies(pane);
+        }
+    }
+
+    /// Applies a merged gap-heal history to `pane`: replaces the closed history and forming
+    /// bar, extends the chart series in place when the merged history keeps the existing
+    /// history as a prefix (otherwise copies the merged history into the existing series
+    /// buffer), refreshes scales once, invalidates the study worker mirror (history changed)
+    /// and submits studies once.
+    fn apply_gap_heal_to_pane(
         &mut self,
         pane: usize,
         bars: Vec<ClosedBar>,
         forming: Option<FormingBar>,
         newly_closed: &[ClosedBar],
-        now: i64,
-        timeframe: Timeframe,
-        live_latest_time: Option<Option<i64>>,
     ) {
         let mut quote_update: Option<(String, Quote)> = None;
-        let mut latest_time: Option<i64> = live_latest_time.flatten();
-        if let Some(last) = newly_closed.last() {
-            latest_time = Some(latest_time.map_or(last.time(), |current| current.max(last.time())));
-        }
         if let Some(pane_rt) = self.data.panes.get_mut(pane) {
             pane_rt.bars = bars;
             pane_rt.forming = forming;
-            if live_latest_time.is_some() {
-                pane_rt.feed_last_message_ms = Some(now);
-                pane_rt.feed_state =
-                    live_state_for_bar(&self.live_options, timeframe, latest_time, now);
-            }
-            // Reuse the existing chart series buffers: update closed history and forming bar
-            // in place instead of allocating a new SeriesData and cloning the bars Vec.
             if let Some(model) = pane_rt.chart.panes.first_mut() {
-                model.series.bars.clone_from(&pane_rt.bars);
-                model.series.forming = pane_rt.forming;
+                if pane_rt.bars.starts_with(&model.series.bars) {
+                    let old_len = model.series.bars.len();
+                    model.series.extend_closed(&pane_rt.bars[old_len..]);
+                    model.series.set_forming(forming);
+                } else {
+                    model.series.bars.clone_from(&pane_rt.bars);
+                    model.series.set_forming(forming);
+                }
             }
             pane_rt.chart.refresh_scales();
-            pane_rt.series_revision = pane_rt.series_revision.saturating_add(1);
+            pane_rt.series_revision = pane_rt
+                .series_revision
+                .saturating_add(newly_closed.len().max(1) as u64);
             pane_rt.study_job_id = 0;
+            pane_rt.invalidate_study_bars();
             for study in &mut pane_rt.studies {
                 study.mark_calculating();
             }
@@ -573,9 +714,6 @@ impl App {
         if self.replay_locked_pane_index(pane) {
             return;
         }
-        let Some(timeframe) = self.data.panes.get(pane).map(|p| p.config.timeframe) else {
-            return;
-        };
         let series_key = self
             .data
             .panes
@@ -590,16 +728,10 @@ impl App {
                 heal.conflicts
             ));
         }
-        if let LiveApply::Closed {
-            bars,
-            forming,
-            newly_closed,
-        } = heal.apply
-        {
-            let now = self.data.now_ms;
-            self.apply_closed_to_pane(pane, bars, forming, &newly_closed, now, timeframe, None);
+        if heal.changed {
+            self.apply_gap_heal_to_pane(pane, heal.bars, heal.forming, &heal.newly_closed);
             if let Some(key) = &series_key {
-                for bar in &newly_closed {
+                for bar in &heal.newly_closed {
                     self.evaluate_alerts_closed(key, bar);
                 }
             }
@@ -713,6 +845,7 @@ impl App {
         chart.refresh_scales();
         pane_rt.chart = chart;
         pane_rt.bars = heal.bars;
+        pane_rt.invalidate_study_bars();
         pane_rt.series_revision = pane_rt.series_revision.saturating_add(1);
         pane_rt.study_job_id = 0;
         for study in &mut pane_rt.studies {
@@ -937,14 +1070,12 @@ impl App {
             pane.forming = None;
         }
         pane.series_revision = pane.series_revision.saturating_add(1);
-        let key = pane.config.display_key();
-        let series = SeriesData::new(key, SeriesKind::Candles, pane.bars.clone())
-            .with_volume(true)
-            .with_forming(pane.forming);
-        if let Some(model) = pane.chart.panes.first_mut() {
-            model.series = series;
-        }
-        pane.chart.refresh_scales();
+        // Append in place: the chart series reuses its history buffer and the study worker
+        // mirror stays incremental (no full bars Vec clone and no SeriesData rebuild).
+        let added = pane
+            .chart
+            .append_live_bars(0, std::slice::from_ref(&bar), pane.forming);
+        debug_assert_eq!(added, 1, "bar is strictly newer than the last closed bar");
         for study in &mut pane.studies {
             study.mark_calculating();
         }
@@ -984,17 +1115,15 @@ impl App {
             }
             return false;
         }
-        let display_key = pane.config.display_key();
         let forming = Some(bar);
         let Some(pane) = self.data.panes.get_mut(index) else {
             return false;
         };
         pane.forming = forming;
-        let series = SeriesData::new(display_key, SeriesKind::Candles, pane.bars.clone())
-            .with_volume(true)
-            .with_forming(forming);
+        // In-place provisional-bar update: O(1) in the closed-history length (no bars clone
+        // and no SeriesData rebuild).
         if let Some(model) = pane.chart.panes.first_mut() {
-            model.series = series;
+            model.series.set_forming(forming);
         }
         pane.chart.refresh_scales();
         pane.series_revision = pane.series_revision.saturating_add(1);
@@ -1034,17 +1163,62 @@ impl App {
                         settings: study.settings.clone(),
                     })
                     .collect();
-                let (bars, forming) = match replay_revealed {
-                    Some(revealed) => (
-                        Arc::new(pane.bars[..revealed.min(pane.bars.len())].to_vec()),
-                        None,
-                    ),
-                    None => (Arc::new(pane.bars.clone()), pane.forming),
+                let total = pane.bars.len();
+                let (bars, forming, next_mirror_len) = match replay_revealed {
+                    Some(revealed) => {
+                        let len = revealed.min(total);
+                        (
+                            StudyBarsUpdate::Snapshot(Arc::new(pane.bars[..len].to_vec())),
+                            None,
+                            len,
+                        )
+                    }
+                    None => {
+                        // Share bars with the study worker without cloning the whole history:
+                        // when the worker mirror already holds this series' history, send only
+                        // the bars appended since (usually zero or one bar).
+                        let mirror =
+                            pane.study_worker_bars
+                                .as_ref()
+                                .filter(|(mirror_series, len)| {
+                                    *mirror_series == series && *len <= total
+                                });
+                        match mirror {
+                            Some((_, base_len)) => {
+                                let base_len = *base_len;
+                                let anchor = base_len
+                                    .checked_sub(1)
+                                    .and_then(|index| pane.bars.get(index))
+                                    .map(ClosedBar::time);
+                                (
+                                    StudyBarsUpdate::Append {
+                                        base_len,
+                                        anchor,
+                                        appended: pane.bars[base_len..].to_vec(),
+                                    },
+                                    pane.forming,
+                                    total,
+                                )
+                            }
+                            None => (
+                                StudyBarsUpdate::Snapshot(Arc::new(pane.bars.clone())),
+                                pane.forming,
+                                total,
+                            ),
+                        }
+                    }
                 };
-                (series, pane.series_revision, bars, forming, specs)
+                (
+                    series,
+                    pane.series_revision,
+                    bars,
+                    forming,
+                    next_mirror_len,
+                    specs,
+                )
             })
         };
-        let Some((series, revision, bars, forming, specs)) = prepared else {
+        let Some((series, revision, bars, forming, next_mirror_len, specs)) = prepared else {
             return;
         };
         let job_id = self.data.study_job_counter;
@@ -1063,7 +1237,7 @@ impl App {
         let request = StudyRequestMsg::Compute {
             job_id,
             pane: pane_index,
-            series,
+            series: series.clone(),
             revision,
             bars,
             forming,
@@ -1072,7 +1246,18 @@ impl App {
             cancel: cancel.clone(),
         };
         self.study_tokens[pane_index] = Some(cancel);
-        if !self.study_mgr.request_compute(request) {
+        if self.study_mgr.request_compute(request) {
+            // The worker syncs its closed-bar mirror from every queued request in channel
+            // order (even superseded ones), so record the length the mirror will hold once
+            // this request is processed.
+            if let Some(pane) = self.data.panes.get_mut(pane_index) {
+                pane.study_worker_bars = Some((series, next_mirror_len));
+            }
+            self.live_stats.study_submits = self.live_stats.study_submits.saturating_add(1);
+        } else {
+            if let Some(pane) = self.data.panes.get_mut(pane_index) {
+                pane.study_worker_bars = None;
+            }
             for study in &mut self.data.panes[pane_index].studies {
                 study.status =
                     studies::StudyStatus::Error(String::from("study worker is not running"));
@@ -1100,6 +1285,7 @@ impl App {
         pane.load = PaneLoadState::Loading;
         pane.bars.clear();
         pane.forming = None;
+        pane.invalidate_study_bars();
         pane.series_revision = pane.series_revision.saturating_add(1);
         pane.study_job_id = 0;
         for study in &mut pane.studies {
@@ -1148,6 +1334,7 @@ impl App {
             if let Some(pane) = self.data.panes.get_mut(pane_index) {
                 pane.bars.clear();
                 pane.forming = None;
+                pane.invalidate_study_bars();
                 pane.load = PaneLoadState::Empty(format!(
                     "No demo bars were generated for {} {}.",
                     pane.config.symbol,
@@ -1189,6 +1376,7 @@ impl App {
         pane.forming = forming;
         pane.load = PaneLoadState::Loaded;
         pane.chart = chart;
+        pane.invalidate_study_bars();
         pane.series_revision = pane.series_revision.saturating_add(1);
         pane.study_job_id = 0;
         pane.feed_state = PaneFeedState::Demo;
@@ -1241,6 +1429,7 @@ impl App {
                 pane.forming = None;
                 pane.load = PaneLoadState::Loaded;
                 pane.chart = chart;
+                pane.invalidate_study_bars();
                 pane.series_revision = pane.series_revision.saturating_add(1);
                 pane.study_job_id = 0;
                 for study in &mut pane.studies {
@@ -1333,6 +1522,7 @@ impl App {
         pane.request_id = job_id;
         pane.bars.clear();
         pane.forming = None;
+        pane.invalidate_study_bars();
         pane.load = PaneLoadState::Loading;
         pane.series_revision = pane.series_revision.saturating_add(1);
         pane.study_job_id = 0;
@@ -1438,6 +1628,7 @@ impl App {
         pane.forming = None;
         pane.load = PaneLoadState::Loaded;
         pane.chart = chart;
+        pane.invalidate_study_bars();
         pane.series_revision = pane.series_revision.saturating_add(1);
         pane.study_job_id = 0;
         pane.feed_error = None;
@@ -1634,7 +1825,8 @@ impl App {
 }
 
 impl App {
-    /// Retries a live venue pane whose feed failed or exhausted its reconnect attempts.
+    /// Retries a live venue pane whose history fetch failed or whose adapter/endpoint is
+    /// unavailable (`OFFLINE`/`ERROR`).
     ///
     /// Cancels any prior feed work, resets the pane runtime, starts a fresh history fetch and
     /// moves the pane to `CONNECTING` until the new WebSocket handshake succeeds. Returns false

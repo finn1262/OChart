@@ -645,6 +645,27 @@ pub struct StudySpec {
     pub settings: StudySettings,
 }
 
+/// Closed-bar payload carried by a compute request.
+///
+/// The UI thread never clones the full closed history for an incremental live closed-bar
+/// update. The study worker keeps a per-pane mirror of the closed history: history loads,
+/// refetches and replay changes send a full [StudyBarsUpdate::Snapshot], while appended
+/// closed bars send only [StudyBarsUpdate::Append] with the new bars. The worker syncs its
+/// mirror from every request in channel order (even superseded ones) before computing.
+pub enum StudyBarsUpdate {
+    /// Full closed-history snapshot replacing the worker-side mirror for the pane.
+    Snapshot(Arc<Vec<ClosedBar>>),
+    /// Closed bars appended to the history the worker already mirrors for the pane.
+    Append {
+        /// Number of closed bars the worker mirror must hold before this append.
+        base_len: usize,
+        /// Open time of the last mirrored bar at base_len - 1 (None when base_len is 0).
+        anchor: Option<i64>,
+        /// Closed bars at indices base_len.. in strictly ascending time order.
+        appended: Vec<ClosedBar>,
+    },
+}
+
 /// Request sent from the UI thread to the study worker.
 pub enum StudyRequestMsg {
     /// Compute every study of one pane for a series revision.
@@ -657,8 +678,8 @@ pub enum StudyRequestMsg {
         series: SeriesKey,
         /// Series revision (increments by one per appended closed bar).
         revision: u64,
-        /// Closed bars snapshot shared by all studies.
-        bars: Arc<Vec<ClosedBar>>,
+        /// Closed bars (full snapshot or append delta for the worker-side mirror).
+        bars: StudyBarsUpdate,
         /// Optional provisional forming bar preview.
         forming: Option<FormingBar>,
         /// Execution mode.
@@ -772,6 +793,16 @@ pub enum StudyMessage {
         /// True when the request was superseded before completing.
         cancelled: bool,
     },
+    /// The worker-side closed-bar mirror did not match an incremental append; the app should
+    /// resubmit the pane's studies with a full snapshot.
+    Resync {
+        /// Matching job identifier.
+        job_id: u64,
+        /// Pane slot.
+        pane: usize,
+        /// Series revision of the rejected request.
+        revision: u64,
+    },
     /// Swarm vs single comparison finished.
     Compared {
         /// Matching request identifier.
@@ -873,6 +904,65 @@ fn run_swarm(
     Ok((results, info))
 }
 
+/// Worker-side mirror of one pane's closed history (shared with the study runtime).
+struct StudyBarMirror {
+    series: SeriesKey,
+    bars: Arc<Vec<ClosedBar>>,
+}
+
+/// Synchronizes the worker-side closed-bar mirror for the pane from one compute request and
+/// returns the mirrored closed history shared with the study runtime.
+///
+/// Snapshot replaces the mirror (history load, refetch, replay or series change). Append
+/// extends the existing mirror when the mirror matches the expected prefix length and anchor,
+/// which never clones the history on the UI thread. A mismatch returns Err so the worker can
+/// ask the app to resubmit a full snapshot instead of computing over the wrong history.
+fn sync_study_bars(
+    mirrors: &mut [Option<StudyBarMirror>],
+    pane: usize,
+    series: &SeriesKey,
+    update: StudyBarsUpdate,
+) -> Result<Arc<Vec<ClosedBar>>, ()> {
+    let Some(slot) = mirrors.get_mut(pane) else {
+        return Err(());
+    };
+    match update {
+        StudyBarsUpdate::Snapshot(bars) => {
+            *slot = Some(StudyBarMirror {
+                series: series.clone(),
+                bars: Arc::clone(&bars),
+            });
+            Ok(bars)
+        }
+        StudyBarsUpdate::Append {
+            base_len,
+            anchor,
+            appended,
+        } => {
+            let Some(mirror) = slot.as_mut() else {
+                return Err(());
+            };
+            if mirror.series != *series || mirror.bars.len() != base_len {
+                return Err(());
+            }
+            if mirror.bars.last().map(ClosedBar::time) != anchor {
+                return Err(());
+            }
+            if !appended.is_empty() {
+                let mut previous = anchor;
+                for bar in &appended {
+                    if previous.is_some_and(|last| bar.time() <= last) {
+                        return Err(());
+                    }
+                    previous = Some(bar.time());
+                }
+                Arc::make_mut(&mut mirror.bars).extend_from_slice(&appended);
+            }
+            Ok(Arc::clone(&mirror.bars))
+        }
+    }
+}
+
 fn worker_loop(
     receiver: Receiver<StudyRequestMsg>,
     sender: Sender<StudyMessage>,
@@ -880,6 +970,7 @@ fn worker_loop(
     latest: Arc<[AtomicU64; MAX_PANES]>,
 ) {
     let mut runtime = IndicatorRuntime::new(RuntimeConfig::default()).ok();
+    let mut mirrors: Vec<Option<StudyBarMirror>> = (0..MAX_PANES).map(|_| None).collect();
     while let Ok(message) = receiver.recv() {
         match message {
             StudyRequestMsg::Shutdown => break,
@@ -896,6 +987,19 @@ fn worker_loop(
             } => {
                 hook.on_work(WorkKind::Studies);
                 let started = Instant::now();
+                // Sync the worker-side closed-bar mirror for every request in channel order,
+                // including superseded/cancelled ones, so later incremental appends stay valid.
+                let bars = match sync_study_bars(&mut mirrors, pane, &series, bars) {
+                    Ok(bars) => bars,
+                    Err(()) => {
+                        let _ = sender.send(StudyMessage::Resync {
+                            job_id,
+                            pane,
+                            revision,
+                        });
+                        continue;
+                    }
+                };
                 if superseded(&latest, pane, job_id) {
                     let _ = sender.send(StudyMessage::Done {
                         job_id,
@@ -1176,5 +1280,156 @@ impl StudyManager {
 impl Drop for StudyManager {
     fn drop(&mut self) {
         self.shutdown_and_join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ochart_core::Timeframe;
+
+    fn series(venue: &str) -> SeriesKey {
+        SeriesKey::new(venue, "BTCUSDT", Timeframe::M1).expect("series")
+    }
+
+    fn bar(minute: i64, close: f64) -> ClosedBar {
+        ClosedBar::new(minute * 60_000, close, close + 1.0, close - 1.0, close, 1.0).expect("bar")
+    }
+
+    #[test]
+    fn sync_study_bars_snapshots_and_appends_without_full_copies() {
+        let binance = series("BINANCE");
+        let coinbase = series("COINBASE");
+        let mut mirrors: Vec<Option<StudyBarMirror>> = (0..MAX_PANES).map(|_| None).collect();
+        // Append without a snapshot is rejected.
+        assert!(
+            sync_study_bars(
+                &mut mirrors,
+                0,
+                &binance,
+                StudyBarsUpdate::Append {
+                    base_len: 0,
+                    anchor: None,
+                    appended: vec![bar(0, 100.0)],
+                },
+            )
+            .is_err()
+        );
+        let snapshot = Arc::new(vec![bar(0, 100.0), bar(1, 101.0)]);
+        let synced = sync_study_bars(
+            &mut mirrors,
+            0,
+            &binance,
+            StudyBarsUpdate::Snapshot(Arc::clone(&snapshot)),
+        )
+        .expect("snapshot");
+        assert!(
+            Arc::ptr_eq(&synced, &snapshot),
+            "snapshot shared without copying"
+        );
+        // Append extends the mirror in place and shares the same history buffer.
+        let appended = sync_study_bars(
+            &mut mirrors,
+            0,
+            &binance,
+            StudyBarsUpdate::Append {
+                base_len: 2,
+                anchor: Some(60_000),
+                appended: vec![bar(2, 102.0)],
+            },
+        )
+        .expect("append");
+        assert_eq!(appended.len(), 3);
+        assert_eq!(appended[2].close(), 102.0);
+        // Wrong base length, anchor or ordering is rejected; other panes/series are isolated.
+        assert!(
+            sync_study_bars(
+                &mut mirrors,
+                0,
+                &binance,
+                StudyBarsUpdate::Append {
+                    base_len: 1,
+                    anchor: Some(60_000),
+                    appended: vec![bar(3, 103.0)],
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            sync_study_bars(
+                &mut mirrors,
+                0,
+                &binance,
+                StudyBarsUpdate::Append {
+                    base_len: 2,
+                    anchor: Some(0),
+                    appended: vec![bar(3, 103.0)],
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            sync_study_bars(
+                &mut mirrors,
+                0,
+                &binance,
+                StudyBarsUpdate::Append {
+                    base_len: 3,
+                    anchor: Some(120_000),
+                    appended: vec![bar(2, 104.0)],
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            sync_study_bars(
+                &mut mirrors,
+                0,
+                &coinbase,
+                StudyBarsUpdate::Append {
+                    base_len: 3,
+                    anchor: Some(120_000),
+                    appended: vec![bar(3, 103.0)],
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            sync_study_bars(
+                &mut mirrors,
+                1,
+                &binance,
+                StudyBarsUpdate::Append {
+                    base_len: 0,
+                    anchor: None,
+                    appended: vec![bar(0, 100.0)],
+                },
+            )
+            .is_err()
+        );
+        // Empty append at the current length is a cheap no-op.
+        let same = sync_study_bars(
+            &mut mirrors,
+            0,
+            &binance,
+            StudyBarsUpdate::Append {
+                base_len: 3,
+                anchor: Some(120_000),
+                appended: Vec::new(),
+            },
+        )
+        .expect("empty append");
+        assert_eq!(same.len(), 3);
+        // A new snapshot replaces the mirror (history refetch / replay).
+        let replaced = Arc::new(vec![bar(10, 200.0)]);
+        let synced = sync_study_bars(
+            &mut mirrors,
+            0,
+            &binance,
+            StudyBarsUpdate::Snapshot(Arc::clone(&replaced)),
+        )
+        .expect("replace");
+        assert!(Arc::ptr_eq(&synced, &replaced));
+        assert_eq!(mirrors[0].as_ref().map(|m| m.bars.len()), Some(1));
     }
 }

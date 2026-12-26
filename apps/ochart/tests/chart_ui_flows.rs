@@ -231,7 +231,6 @@ fn live_options(stale_after_ms: i64) -> LiveFeedOptions {
         delayed_after_ms: 1_000_000_000_000,
         backoff_base_ms: 20,
         backoff_max_ms: 100,
-        max_attempts: 2,
         connect_timeout_ms: 2_000,
         keepalive_override_ms: None,
     }
@@ -2412,64 +2411,67 @@ fn source_clock_failure_falls_back_to_local_clock_and_retries() {
 }
 
 #[test]
-fn countdown_hidden_while_live_feed_is_offline_and_returns_after_retry() {
+fn countdown_hidden_while_live_feed_is_reconnecting_and_returns_when_live() {
     let root = TestRoot::new();
     let base = floor_minute(START_TIME_MS) - 4 * MINUTE;
     let rows = history_rows(base, 4);
     let klines = binance_kline_history(&rows);
     let server = binance_dynamic_server(klines, 3_500);
     let forming_time = floor_minute(START_TIME_MS);
-    let ws = MockWsServer::start_with_fallback(
-        vec![
-            vec![WsStep::RejectHandshake],
-            vec![WsStep::RejectHandshake],
-            vec![WsStep::RejectHandshake],
-        ],
-        vec![
-            WsStep::Text(binance_ws_kline(
-                "BTCUSDT",
-                "1m",
-                forming_time,
-                104.0,
-                106.0,
-                103.0,
-                105.0,
-                5.0,
-                false,
-            )),
-            WsStep::Sleep(20_000),
-        ],
-    );
+    // Five rejected handshakes keep the pane RECONNECTING (the feed keeps retrying past the
+    // old five-attempt budget); the sixth connection streams a forming tick and heals it.
+    let mut scripts: Vec<Vec<WsStep>> = (0..5).map(|_| vec![WsStep::RejectHandshake]).collect();
+    scripts.push(vec![
+        WsStep::Text(binance_ws_kline(
+            "BTCUSDT",
+            "1m",
+            forming_time,
+            104.0,
+            106.0,
+            103.0,
+            105.0,
+            5.0,
+            false,
+        )),
+        WsStep::Sleep(20_000),
+    ]);
+    let ws = MockWsServer::start(scripts);
     let provider = BinanceMockProvider {
         rest: server.base_url.clone(),
         ws: ws.url.clone(),
     };
     let mut options = live_options(1_000_000);
-    options.max_attempts = 2;
     options.backoff_base_ms = 40;
     options.backoff_max_ms = 80;
     let mut t = launch_live(&root, provider, options);
     t.choose_dropdown(ids::top_venue(), 1);
     wait_for(&mut t, Duration::from_secs(15), |app| {
-        matches!(app.app.pane_feed_state(0), Some(PaneFeedState::Offline(_)))
-            && app.app.pane_load_state(0) == Some(&PaneLoadState::Loaded)
+        matches!(
+            app.app.pane_feed_state(0),
+            Some(PaneFeedState::Reconnecting { .. })
+        ) && app.app.pane_load_state(0) == Some(&PaneLoadState::Loaded)
             && app.app.pane_bar_count(0) == 4
+            && app.app.source_clock_synced("BINANCE")
     });
     t.frame();
     assert_eq!(
         t.app.countdown_for_pane(0),
         None,
-        "offline hides the countdown"
+        "reconnecting hides the countdown"
     );
     assert_eq!(t.app.pane_countdown_ms(0), None);
     assert!(
         t.app.pane_source_now_ms(0).is_some(),
         "clock estimate still exists"
     );
+    assert!(
+        t.node(ids::pane_feed_retry(0)).is_none(),
+        "reconnecting offers no Retry button (only OFFLINE/ERROR does)"
+    );
     let chart = t.app.pane_chart(0).unwrap();
     assert!(
         !tag_rects(chart).is_empty(),
-        "cached bars and last-price tag remain"
+        "bars and last-price tag remain"
     );
     assert!(
         !chart_texts(chart)
@@ -2477,8 +2479,8 @@ fn countdown_hidden_while_live_feed_is_offline_and_returns_after_retry() {
             .any(|text| text.contains("00:52") || text.contains("00:55"))
     );
 
-    // Retry heals the feed; the countdown returns using the venue clock offset.
-    t.click_id(ids::pane_feed_retry(0));
+    // Without any user action the worker keeps retrying; LIVE heals the feed and the
+    // countdown returns using the venue clock offset.
     wait_for(&mut t, Duration::from_secs(15), |app| {
         app.app.pane_feed_state(0) == Some(&PaneFeedState::Live)
             && app.app.pane_forming(0).map(|bar| bar.close()) == Some(105.0)

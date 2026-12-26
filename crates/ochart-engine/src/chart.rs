@@ -10,6 +10,7 @@
 //! text and emits the same items for the same state.
 
 use ochart_core::civil::TimeZone;
+use ochart_core::{ClosedBar, FormingBar};
 use ochart_render::{Color, Point, Rect};
 
 use crate::drawing::{
@@ -443,6 +444,28 @@ impl Chart {
                 pane.price_scale.max = fitted.max;
             }
         }
+    }
+
+    /// Applies a coalesced live update batch to pane `pane_index`'s main series in place.
+    ///
+    /// Appends each closed bar strictly newer than the history in place through
+    /// [`SeriesData::push_closed`] (no history clone and no `SeriesData` rebuild), sets the
+    /// pane's forming bar to `forming`, and refreshes auto price scales once for the whole
+    /// batch. Returns the number of closed bars appended (0 when the pane does not exist or
+    /// every bar was not newer than the existing history).
+    pub fn append_live_bars(
+        &mut self,
+        pane_index: usize,
+        closed: &[ClosedBar],
+        forming: Option<FormingBar>,
+    ) -> usize {
+        let Some(pane) = self.panes.get_mut(pane_index) else {
+            return 0;
+        };
+        let added = pane.series.extend_closed(closed);
+        pane.series.set_forming(forming);
+        self.refresh_scales();
+        added
     }
 
     /// Builds the pixel/data transform for a pane's main plot using its effective price scale.
@@ -3411,5 +3434,35 @@ mod tests {
         multi.pointer_leave();
         let legend1 = multi.legend_info(1).expect("pane 1 legend after leave");
         assert_eq!(legend1.bar.map(|bar| bar.time), Some(29 * 60_000));
+    }
+
+    #[test]
+    fn append_live_bars_appends_in_place_and_refreshes_auto_scale_once() {
+        let mut chart = Chart::empty(Rect::new(0.0, 0.0, 800.0, 560.0), ChartTheme::dark());
+        chart.add_pane(PaneModel::new(PaneId(1), "A", series(80)));
+        let before_len = chart.panes[0].series.len();
+        let last = *chart.panes[0].series.bars.last().expect("last bar");
+        let next_a = bar(last.time() + 60_000, 180.0, 181.0, 179.0, 180.5, 5.0);
+        let next_b = bar(last.time() + 120_000, 180.5, 520.0, 180.0, 500.0, 9.0);
+        let forming = FormingBar::new(last.time() + 180_000, 500.0, 505.0, 499.0, 503.0, 2.0)
+            .expect("forming");
+        let scale_before = chart.panes[0].price_scale.max;
+        let added = chart.append_live_bars(0, &[next_a, next_b], Some(forming));
+        assert_eq!(added, 2);
+        assert_eq!(chart.panes[0].series.len(), before_len + 2);
+        assert_eq!(chart.panes[0].series.bars.last(), Some(&next_b));
+        assert_eq!(chart.panes[0].series.forming, Some(forming));
+        assert!(
+            chart.panes[0].price_scale.max > scale_before,
+            "auto price scale refreshed from the appended high"
+        );
+        assert!(chart.panes[0].price_scale.max >= 520.0);
+        // Repeating the same bars is ignored and the forming bar still applies.
+        let cleared = chart.append_live_bars(0, &[next_b], None);
+        assert_eq!(cleared, 0);
+        assert_eq!(chart.panes[0].series.len(), before_len + 2);
+        assert_eq!(chart.panes[0].series.forming, None);
+        // Out-of-range pane indexes are a no-op.
+        assert_eq!(chart.append_live_bars(9, &[next_b], None), 0);
     }
 }

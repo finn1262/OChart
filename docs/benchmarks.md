@@ -226,9 +226,67 @@ All seven venues are inside both budgets on the real endpoints: uncached first p
 
 **Caveats:** debug test binaries (release builds render/app frames are faster; see section 5.1); single machine/network/session with shared-desktop noise, so tens of milliseconds of run-to-run variation are expected; background symbol-catalog refreshes run concurrently on venue selection and compete for network; real venue WebSocket send timestamps are not observable from the public feeds, so source-send-to-chart latency is measured on the mock (2.8-4.9 ms) and real GUI worst case adds at most one vsync (~16.7 ms at 60 Hz) plus the release frame cost in section 5.1, leaving the 500 ms budget dominated by venue/network delivery; real 1-hour per-venue soak, keepalive/gap-heal behavior against every venue and GPU-synced live update-to-paint timing remain M9/manual checks. No new external crates were added; the cache uses plain tab-separated text with a versioned header.
 
+### 5.3 Realtime live latency: coalescing, in-place updates, auto-reconnect (issue #71)
+
+**Method.** The repeatable probe is `apps/ochart/tests/live_timing_probe.rs` (`#[ignore]` timing tests, no pass/fail budget assertions; run with `--ignored --nocapture --test-threads=1`). It uses local 127.0.0.1 mock HTTP + WebSocket servers with synthetic Binance-shaped data, the real `App` composition root on a headless 1440x900 viewport, and the real `Renderer::build_frame`; no real venue data is used. "Before" is unmodified main `9faa0a3`; "after" is this change. Hardware/build: AMD Ryzen 5 2600 (6C/12T), 11.9 GiB RAM, Windows 10 Pro 22H2 19045, Radeon RX 570, release test binary (workspace version `0.1.0-beta.1`, rustc 1.100.1, `lto = "thin"`). Three sequential runs per side were recorded on the shared desktop while other work ran on the same machine, so p95 and especially max carry scheduling noise (one 50-70 ms desktop preemption stall hits the tick probe in every few runs); p50 and the receipt/processing split are stable.
+
+What each probe separates:
+
+- **`probe_live_tick_latency`** (299 closed bars, 80 forming ticks sent 8 ms apart): the mock records the venue send instant immediately before writing each WebSocket text frame. Since #71 every `LiveMessage::Updates` carries the socket worker's frame receipt instant (captured after `read_message_timeout` returns and before adapter parsing) and the app records per-message receipt -> applied samples (`App::take_live_latency_samples`). **Network** = mock send -> socket receipt; **processing** = receipt -> pane model updated (`applied_at`); **receipt -> state frame** = receipt -> end of the `App::frame` whose display list contains the new price tag text (checked for every observed tick frame: 0 missing price tags; coalesced frames carry several ticks, so hit frames range 74-80 across runs); **receipt -> draw frame** = receipt -> after `Renderer::build_frame` (the CPU stage the windowed loop hands to Direct3D 11). The baseline had no receipt hook, so only venue send -> state / send -> draw frame are comparable there.
+- **`probe_update_cost_scaling`** (299 vs 20,000 demo bars, SMA + EMA + Bollinger attached): one `apply_forming_bar` or `append_closed_bar` call (the same app-level paths used by injected live updates); the forming loop runs 10 warm-up calls then 50 measured calls, the closed-append loop runs 50 measured calls.
+- **`probe_live_burst`** (299 bars + SMA, 20 closed bars and 10 forming ticks sent back-to-back while no frame is pumped, then one `App::frame`): after #71 the probe waits for `App::queued_live_updates()` to cover the whole burst before pumping, so the frame provably sees all 30 messages.
+- **`probe_streaming_pan`** (12 minutes x 10 forming ticks 8 ms apart + 1 closed bar each, 3 overlay studies, repeating wheel zoom + 8 px drag pan on every frame).
+
+The CPU reference `rasterize()` is **not** used by the windowed app (it is the headless golden/reference path); at 1440x900 it takes ~396-566 ms in release for the same frame and is reported separately so it does not pace the loop. The real windowed GPU path is `--bench-app` (section 5.1: `frame_total` p95 6.5-8.0 ms at 100k bars + 3 studies with uncapped Present(0); the GUI loop presents once per frame with vsync, adding at most one refresh interval of ~16.7 ms at 60 Hz).
+
+**Table 1 - venue send -> on-screen split (mock loopback, 80 forming ticks, ms, 3 runs each):**
+
+| Stage | Before `9faa0a3` | After #71 |
+|---|---:|---:|
+| Network: mock send -> socket receipt | not instrumented | p50 0.20-0.21, p95 2.9-4.5 |
+| Processing: receipt -> pane state applied | not instrumented (part of send -> state) | p50 0.59-0.87, p95 1.6-3.6 |
+| Receipt -> state visible in frame (display list price text present) | not instrumented | p50 1.54-1.79, p95 2.6-5.4 |
+| Receipt -> draw frame built (`Renderer::build_frame`) | not instrumented | p50 2.08-2.36, p95 3.4-6.0 |
+| Venue send -> state visible in frame | p50 2.16-3.38, p95 4.0-18.9 | p50 1.84-2.08, p95 4.6-20.3 |
+| Venue send -> draw frame built | p50 2.73-4.71, p95 4.8-22.9 | p50 2.32-2.74, p95 4.9-20.8 |
+| `App::frame` (pump + UI + chart display list) | p50 1.20-1.51, p95 2.1-4.2 | p50 0.78-0.90, p95 1.6-2.1 |
+| `Renderer::build_frame` | p50 0.58-0.77, p95 1.1-2.4 | p50 0.38-0.45, p95 0.8-1.0 |
+| CPU reference `rasterize` (headless only, 5 frames) | p50 432-566 | p50 396-446 |
+
+Reading Table 1: on the mock, app processing p95 is **1.6-3.6 ms**, receipt -> state frame p95 is **2.6-5.4 ms**, and receipt -> draw frame p95 is **3.4-6.0 ms** - inside the 50 ms p95 goal with the remaining budget left for one vsync/present interval. The send -> state p95 range is wider (18.9 ms before vs 20.3 ms after) because the shared desktop occasionally pre-empted the test loop itself (single-run maxima 67-90 ms in both directions); the receipt split shows that the app-side part stays in single-digit milliseconds. One additional post-rebase confirmation run on the final commit (after #66 merged) measured network p50 0.16 / p95 0.83 ms, processing p50 0.99 / p95 16.2 ms, receipt -> state frame p95 17.5 ms and receipt -> draw frame p95 18.0 ms during a busy shared-desktop window (one preemption stall landed in that run; still inside the 50 ms p95 goal), with the same burst counters and flat update costs (p50 0.016-0.017 ms at 20,000 bars). Network and exchange/server delay on real venues (typically tens to hundreds of ms for internet RTT and venue emission) is outside the app and is **not** measured or claimed here; the opt-in real probes cover REST first paint only.
+
+**Table 2 - update cost per call with 3 overlay studies (50 measured calls; forming after 10 warm-up calls; p50 / p95 ms, 3 runs):**
+
+| Scenario | Before `9faa0a3` | After #71 |
+|---|---:|---:|
+| Forming update, 299 bars | 0.016-0.023 / 0.031-0.088 | 0.010-0.018 / 0.018-0.029 |
+| Closed append, 299 bars | 0.025-0.028 / 0.060-0.317 | 0.010-0.019 / 0.015-0.035 |
+| Forming update, 20,000 bars | 0.214-0.674 / 0.353-3.342 | 0.013-0.017 / 0.018-0.028 |
+| Closed append, 20,000 bars | 0.631-2.503 / 2.534-6.244 | 0.014 / 0.023-0.160 |
+
+Before #71 both forming and closed calls scaled with history length because the chart series and every study job cloned the full closed-bar vector (~0.96 MB at 20k bars); at 20,000 bars the closed append took up to 2.5 ms p50 / 6.2 ms p95. After #71 the same calls are flat at ~0.01-0.02 ms p50 at 299 and 20,000 bars: forming writes the provisional slot in place, closed bars append through `Chart::append_live_bars` / `SeriesData::push_closed` into the reserved history buffer, and the study worker's per-pane mirror receives only the appended bars (`StudyBarsUpdate::Append`) instead of a UI-thread snapshot clone. The 20k closed max of 0.7-5.1 ms in two runs is one scheduler-preemption outlier; p95 is 0.16 ms or lower.
+
+**Table 3 - coalesced burst (20 closed + 10 forming in one frame, 299 bars + SMA) and streaming pan (12 closed + 121 forming updates, 3 studies, pan/zoom every frame):**
+
+| Probe metric | Before `9faa0a3` | After #71 |
+|---|---:|---:|
+| Burst frame `App::frame` | 2.77-4.75 ms | 1.44-3.30 ms |
+| Burst frame `Renderer::build_frame` | 1.41-2.30 ms | 1.34-2.41 ms |
+| Burst batches / chart commits / forming commits | 30 separate messages applied (20 closed commits + 10 forming commits) | **1 batch, 1 chart commit, 1 forming commit** |
+| Burst study jobs submitted | 20 (one per closed message) | **1** |
+| Burst receipt -> applied (coalesced batch) | not instrumented | 2.0-6.0 ms |
+| Streaming pan frames recorded | 770-1044 | 1394-2846 |
+| Streaming pan updates / closed bars / study submits | not counted (every forming tick committed chart + scales; every closed bar submitted a job) | 133 updates, 12 closed bars, 120-123 batches + chart commits, **12 study submits** |
+| Streaming pan `App::frame` p50 / p95 | 1.52-1.60 / 3.30-4.53 ms | 1.10-1.28 / 2.11-2.82 ms |
+| Streaming pan `Renderer::build_frame` p50 / p95 | 0.80 / 1.83-2.24 ms | 0.57-0.66 / 1.18-1.53 ms |
+
+The burst and streaming probes confirm the once-per-frame commit: 30 queued messages became one batch, one scale refresh, one forming commit and one study job (final bars 319 = 299 + 20, latest forming close 242.25, SMA recomputed incrementally and equal to batch). During streaming panning the 12 closed bars caused at most 12 study submissions (never one per forming tick or frame) and every pan frame stayed in the low single-digit milliseconds at p95; the 51-127 ms max in two after runs is a shared-desktop scheduling outlier, not app work (p50/p95 are lower than before).
+
+**Limits:** mock servers run on loopback, so the "network" column measures the app's socket read/queue path, not internet or venue latency; real venue WebSocket send timestamps are not observable from public feeds, so receipt -> on-screen is the app-side claim and venue/network delay is explicitly excluded. The GUI frame path is measured as `App::frame` + `Renderer::build_frame` in the probe and as D3D11 submit/Present without vsync in `--bench-app`; a vsync-locked live-present timestamp (receipt -> first presented vsync) and a multi-hour real-endpoint live soak remain manual/M9 checks.
+
 ## 6. Coverage, limits and what remains open
 
-- **Covered here:** fixture generation/validation/normalization/5m rollup/lookup/CSV I/O (section 2); engine display-list emission and CPU interpreter/rasterizer cost (section 3); built-in study incremental and forming-preview cost plus deterministic swarm speedup (section 4); app-level CPU frame build + display-list + D3D11 submission/Present timings, working set, cold start and final GPU readback for 100k + 3 overlays and 4 x 10k (section 5.1); live first-batch history latency on a mock and on the Binance/Coinbase public endpoints (issue #52) plus cached/uncached first paint, symbol/timeframe switches, WebSocket send-to-chart updates, offline cached behavior and restart/TTL cache flows on mock servers and all seven public venues (issue #57, section 5.2). Release budget assertions exist for incremental studies (<= 10 ms average & p95, passing) and display-list emission stays far below 16.7 ms.
+- **Covered here:** fixture generation/validation/normalization/5m rollup/lookup/CSV I/O (section 2); engine display-list emission and CPU interpreter/rasterizer cost (section 3); built-in study incremental and forming-preview cost plus deterministic swarm speedup (section 4); app-level CPU frame build + display-list + D3D11 submission/Present timings, working set, cold start and final GPU readback for 100k + 3 overlays and 4 x 10k (section 5.1); live first-batch history latency on a mock and on the Binance/Coinbase public endpoints (issue #52) plus cached/uncached first paint, symbol/timeframe switches, WebSocket send-to-chart updates, offline cached behavior and restart/TTL cache flows on mock servers and all seven public venues (issue #57, section 5.2) and coalesced newest-bar updates, the network/processing/render split, update-cost scaling at 299 vs 20,000 bars, burst coalescing and streaming-pan frame costs (issue #71, section 5.3). Release budget assertions exist for incremental studies (<= 10 ms average & p95, passing) and display-list emission stays far below 16.7 ms.
 - **Not measured in these harnesses:** GPU-synced per-frame execution time (no D3D11 timestamp queries; `Present(0)` return time includes DXGI/DWM pacing), 100%-DPI 1920x1080 and multi-vendor GPU/DPI runs, live bar update-to-paint p95 <= 16.7 ms, end-to-end 100k-row CSV/JSON import through the app UI (crate-level import tests exist, not this harness), clean install to first chart <= 2 minutes, 8-hour leak check, and real 1-hour per-venue live soak (including keepalive and gap-heal behavior against every real venue). These remain M9/manual release checks or are not claimed here.
 - **Packaging size budget:** the portable zip 30 MiB limit is enforced by `cargo xtask package` (see [docs/testing.md](testing.md)), not by this benchmark harness.
 - **Method notes:** the fixture harness measures single-process single-thread operations with small sample counts (15/10/7 measured iterations for 10k/100k/1M) and reports percentiles by R-7 interpolation; engine/indicator measurements come from release tests with their own seeds/iteration counts; app-level benchmarks are 240-frame shared-desktop runs with nearest-rank percentiles, three single-pane runs and two four-pane runs. CPU/GPU frequency, background load, DPI and OS scheduling shift timings run to run.

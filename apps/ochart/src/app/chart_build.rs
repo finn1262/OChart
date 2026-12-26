@@ -75,9 +75,12 @@ pub(super) fn build_chart(
     dpi: f32,
 ) -> Chart {
     let key = config.display_key();
-    let series = SeriesData::new(key, SeriesKind::Candles, bars.to_vec())
+    let mut series = SeriesData::new(key, SeriesKind::Candles, bars.to_vec())
         .with_volume(true)
         .with_forming(forming);
+    // Headroom so the first appended live closed bars extend the existing history buffer in
+    // place instead of reallocating on the first closed update (amortized O(1) appends).
+    series.bars.reserve(64);
     let mut chart = Chart::new(area, series);
     let base_theme = chart_theme(settings.theme.chart_kind(), dpi, true);
     chart.set_theme(resolved_chart_theme(settings, dpi, true));

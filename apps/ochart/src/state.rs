@@ -440,6 +440,11 @@ pub struct PaneRuntime {
     pub older_retries: u32,
     /// App-clock timestamp (ms) before which a failed older-history page is not retried.
     pub older_retry_after_ms: i64,
+    /// Series and closed-bar count the study worker's per-pane history mirror is known to
+    /// hold. `Some((series, len))` lets the next study job send only appended closed bars
+    /// instead of cloning the full history on the UI thread; `None` forces a full snapshot
+    /// (history load, refetch, older-history prepend, gap heal, replay or series change).
+    pub study_worker_bars: Option<(SeriesKey, usize)>,
 }
 
 impl PaneRuntime {
@@ -489,12 +494,19 @@ impl PaneRuntime {
             history_exhausted: false,
             older_retries: 0,
             older_retry_after_ms: 0,
+            study_worker_bars: None,
         }
     }
 
     /// True when the pane has bars ready to draw.
     pub fn is_loaded(&self) -> bool {
         self.load == PaneLoadState::Loaded
+    }
+
+    /// Invalidates the study worker's closed-history mirror for this pane so the next study
+    /// job submits a full snapshot instead of an incremental append delta.
+    pub fn invalidate_study_bars(&mut self) {
+        self.study_worker_bars = None;
     }
 }
 
@@ -631,7 +643,8 @@ pub enum PaneFeedState {
     Stale,
     /// Streaming but behind the expected venue time.
     Delayed,
-    /// Feed gave up or history failed; cached bars may remain.
+    /// History fetch failed or the adapter/endpoint is unavailable; cached bars may remain.
+    /// Transient socket failures stay `Reconnecting` and retry automatically.
     Offline(String),
     /// Configuration/adapter error (unsupported symbol, missing adapter, ...).
     Error(String),
