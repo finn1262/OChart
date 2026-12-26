@@ -2070,7 +2070,7 @@ impl PaintCtx<'_, '_> {
                         theme.accent.default,
                     );
                 }
-                let shortcut = command.shortcut.map(|shortcut| shortcut.label());
+                let shortcut = command.shortcut_hint();
                 let hint_w = match &shortcut {
                     Some(text) => {
                         text_util::measure_line(
@@ -3055,8 +3055,8 @@ impl SemCtx<'_, '_> {
                 )
                 .with_state(state)
                 .with_actions(&[SemanticsAction::Select, SemanticsAction::Invoke]);
-                if let Some(shortcut) = command.shortcut {
-                    item = item.with_description(shortcut.label());
+                if let Some(shortcut) = command.shortcut_hint() {
+                    item = item.with_description(shortcut);
                 }
                 list.children.push(item);
             }

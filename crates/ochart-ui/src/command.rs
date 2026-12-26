@@ -203,8 +203,11 @@ pub struct CommandSpec {
     pub id: String,
     /// Human-readable label shown in menus and the command palette.
     pub label: String,
-    /// Optional keyboard shortcut.
+    /// Primary keyboard shortcut.
     pub shortcut: Option<Shortcut>,
+    /// Additional alternative shortcuts that fire the same command (for example
+    /// `Backspace` alongside `Delete`).
+    pub extra_shortcuts: Vec<Shortcut>,
     /// Disabled commands do not fire shortcuts and are hidden from the palette.
     pub enabled: bool,
 }
@@ -216,14 +219,60 @@ impl CommandSpec {
             id: id.into(),
             label: label.into(),
             shortcut: None,
+            extra_shortcuts: Vec::new(),
             enabled: true,
         }
     }
 
-    /// Attaches a parsed shortcut.
+    /// Attaches a parsed primary shortcut.
     pub fn with_shortcut(mut self, shortcut: Shortcut) -> Self {
         self.shortcut = Some(shortcut);
         self
+    }
+
+    /// Attaches an alternative shortcut (ignored when it duplicates an existing binding).
+    pub fn with_extra_shortcut(mut self, shortcut: Shortcut) -> Self {
+        if self.shortcut != Some(shortcut) && !self.extra_shortcuts.contains(&shortcut) {
+            self.extra_shortcuts.push(shortcut);
+        }
+        self
+    }
+
+    /// Parses `text` and attaches it as an alternative shortcut.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShortcutError`] when the shortcut string is invalid.
+    pub fn with_extra_shortcut_str(mut self, text: &str) -> Result<Self, ShortcutError> {
+        let shortcut = Shortcut::parse(text)?;
+        if self.shortcut != Some(shortcut) && !self.extra_shortcuts.contains(&shortcut) {
+            self.extra_shortcuts.push(shortcut);
+        }
+        Ok(self)
+    }
+
+    /// True when `key` + `modifiers` match the primary shortcut or any alternative binding.
+    pub fn matches_shortcut(&self, key: Key, modifiers: Modifiers) -> bool {
+        self.shortcut
+            .iter()
+            .chain(self.extra_shortcuts.iter())
+            .any(|shortcut| shortcut.matches(key, modifiers))
+    }
+
+    /// All shortcut hints joined for display (for example `"Del / Backspace"`), when bound.
+    pub fn shortcut_hint(&self) -> Option<String> {
+        let mut labels = self
+            .shortcut
+            .iter()
+            .chain(self.extra_shortcuts.iter())
+            .map(|shortcut| shortcut.label());
+        let first = labels.next()?;
+        let rest: Vec<String> = labels.collect();
+        if rest.is_empty() {
+            Some(first)
+        } else {
+            Some(format!("{first} / {}", rest.join(" / ")))
+        }
     }
 
     /// Parses `text` and attaches it as the shortcut.
@@ -310,14 +359,12 @@ impl CommandRegistry {
             .map(|shortcut| shortcut.label())
     }
 
-    /// Finds the first enabled command whose shortcut matches the key event exactly.
+    /// Finds the first enabled command whose primary or alternative shortcut matches the key
+    /// event exactly.
     pub fn match_shortcut(&self, key: Key, modifiers: Modifiers) -> Option<&CommandSpec> {
-        self.commands.iter().find(|command| {
-            command.enabled
-                && command
-                    .shortcut
-                    .is_some_and(|shortcut| shortcut.matches(key, modifiers))
-        })
+        self.commands
+            .iter()
+            .find(|command| command.enabled && command.matches_shortcut(key, modifiers))
     }
 
     /// Lists enabled commands whose label fuzzy-matches `query` (case-insensitive subsequence).
@@ -447,5 +494,43 @@ mod tests {
         assert!(!fuzzy_match("Import data...", "xyz"));
         assert!(fuzzy_match("anything", ""));
         let _ = &mut registry.get_mut("save").expect("exists");
+
+        // Alternative shortcuts fire the same command; primary lookup/hint stay stable.
+        registry.register(
+            CommandSpec::new("delete", "Delete drawing")
+                .with_shortcut_str("Delete")
+                .expect("shortcut")
+                .with_extra_shortcut_str("Backspace")
+                .expect("shortcut")
+                .with_extra_shortcut_str("Delete")
+                .expect("duplicate is ignored"),
+        );
+        let delete = registry.get("delete").expect("delete registered");
+        assert_eq!(delete.extra_shortcuts.len(), 1);
+        assert_eq!(delete.shortcut_hint().as_deref(), Some("Del / Backspace"));
+        assert_eq!(
+            registry
+                .match_shortcut(Key::Delete, Modifiers::NONE)
+                .map(|command| command.id.as_str()),
+            Some("delete")
+        );
+        assert_eq!(
+            registry
+                .match_shortcut(Key::Backspace, Modifiers::NONE)
+                .map(|command| command.id.as_str()),
+            Some("delete")
+        );
+        assert!(
+            registry
+                .match_shortcut(Key::Backspace, Modifiers::NONE.with_ctrl())
+                .is_none()
+        );
+        registry.set_enabled("delete", false);
+        assert!(
+            registry
+                .match_shortcut(Key::Backspace, Modifiers::NONE)
+                .is_none()
+        );
+        registry.set_enabled("delete", true);
     }
 }

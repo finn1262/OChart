@@ -460,6 +460,13 @@ impl Ui {
         self.state.focus_visible
     }
 
+    /// Clears keyboard focus (for example when the chart canvas is clicked or right-clicked),
+    /// so single-key command shortcuts fire again on the next frame.
+    pub fn clear_focus(&mut self) {
+        self.state.focus = None;
+        self.state.focus_visible = false;
+    }
+
     /// True while the command palette is open.
     pub fn palette_open(&self) -> bool {
         self.state.palette_open

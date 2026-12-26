@@ -755,7 +755,9 @@ pub(crate) fn menu_item_width(label_w: f32, shortcut_w: f32) -> f32 {
     } else {
         0.0
     };
-    let right_pad = 10.0;
+    // The painter starts labels at `rect.x + 26` inside the padded item rect and reserves a
+    // 10 DIP right gap; shortcut-less items need 8 DIP more so long labels never ellipsize.
+    let right_pad = if shortcut_w > 0.0 { 10.0 } else { 18.0 };
     left_pad + icon_col + label_w + shortcut_col + right_pad
 }
 
