@@ -437,10 +437,16 @@ fn webhook_secret_stays_out_of_workspace_logs_and_delivery_is_signed_once() {
     t.set_text_input(ids::alert_editor_webhook_secret(), "s3cr3t-webhook-key");
     save_rule(&mut t);
     // The rule is saved immediately; the DPAPI secret write + SSRF validation finish on the
-    // `ochart-alert-save` worker.
-    assert_eq!(
-        t.app.alert_webhook_state("rule-1"),
-        Some(&WebhookValidationState::Pending)
+    // `ochart-alert-save` worker. The worker may already have validated the secret by the
+    // time the click handler returns, so accept Pending or Valid here (never Failed/Invalid),
+    // then wait deterministically for Valid below.
+    let state = t.app.alert_webhook_state("rule-1").cloned();
+    assert!(
+        matches!(
+            state,
+            Some(WebhookValidationState::Pending | WebhookValidationState::Valid)
+        ),
+        "webhook validation must be Pending or Valid right after save, got {state:?}"
     );
     wait_webhook_valid(&mut t, "rule-1");
     close_alerts(&mut t);
