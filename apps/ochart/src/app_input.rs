@@ -2,11 +2,13 @@
 //! pending previews, text tool) and display-list assembly with study legends.
 
 use super::*;
+use crate::state::DrawingContextMenu;
 use ochart_engine::{
     ChartEvent, DEFAULT_HIT_TOLERANCE, HANDLE_HIT_TOLERANCE, hit_handle, hit_test,
 };
 use ochart_platform::MouseButton;
 use ochart_render::Point;
+use ochart_ui::UiAction;
 
 impl App {
     pub(crate) fn pane_at_point(
@@ -40,10 +42,22 @@ impl App {
     pub(crate) fn handle_chart_input(&mut self, events: &[InputEvent], out: &UiOutput, dpi: f32) {
         let overlay_open =
             out.active_modal.is_some() || out.palette_open || has_popup_semantics(out);
+        // A chart context-menu item click, click-away close or Escape close was handled by the
+        // toolkit popup layer this frame; the same pointer/key events must not reach the chart.
+        let context_menu_consumed = out.actions.iter().any(|action| match action {
+            UiAction::MenuClosed(owner) => *owner == ids::chart_context_menu(),
+            UiAction::Clicked(widget) => {
+                *widget == ids::ctx_delete_drawing() || *widget == ids::ctx_remove_all_drawings()
+            }
+            _ => false,
+        });
         for event in events {
             match event {
                 InputEvent::KeyDown { key, modifiers, .. } => {
                     self.modifiers = *modifiers;
+                    if context_menu_consumed {
+                        continue;
+                    }
                     if self.replay.is_active()
                         && !overlay_open
                         && !focus_uses_key(out, *key)
@@ -99,13 +113,25 @@ impl App {
                     self.drawing_drag = None;
                 }
                 InputEvent::MouseDown {
+                    button: MouseButton::Right,
+                    x,
+                    y,
+                    modifiers,
+                } => {
+                    self.modifiers = *modifiers;
+                    if out.active_modal.is_some() || out.palette_open {
+                        continue;
+                    }
+                    self.handle_chart_right_click(*x, *y, dpi);
+                }
+                InputEvent::MouseDown {
                     button: MouseButton::Left,
                     x,
                     y,
                     modifiers,
                 } => {
                     self.modifiers = *modifiers;
-                    if overlay_open {
+                    if overlay_open || context_menu_consumed {
                         continue;
                     }
                     let Some(index) = self.pane_at_point(*x, *y, dpi, true) else {
@@ -218,7 +244,7 @@ impl App {
                     }
                 }
                 InputEvent::MouseMove { x, y } => {
-                    if overlay_open {
+                    if overlay_open || context_menu_consumed {
                         continue;
                     }
                     if let Some(index) = self.interaction_pane {
@@ -272,6 +298,9 @@ impl App {
                     modifiers,
                 } => {
                     self.modifiers = *modifiers;
+                    if context_menu_consumed {
+                        continue;
+                    }
                     if let Some(index) = self.interaction_pane.take() {
                         let point = Point::new(*x, *y);
                         let mods = engine_modifiers(*modifiers);
@@ -301,7 +330,7 @@ impl App {
                     ..
                 } => {
                     self.modifiers = *modifiers;
-                    if overlay_open {
+                    if overlay_open || context_menu_consumed {
                         continue;
                     }
                     if let Some(index) = self.pane_at_point(*x, *y, dpi, false)
@@ -316,6 +345,54 @@ impl App {
                 }
                 _ => {}
             }
+        }
+    }
+}
+
+impl App {
+    /// Right-click on a chart pane: hit-test visible unlocked drawings front-to-back, select the
+    /// hit drawing (clearing the selection on empty canvas), and open the chart context menu at
+    /// the pointer's logical position. Does nothing when the pane has no drawings.
+    fn handle_chart_right_click(&mut self, x: f32, y: f32, dpi: f32) {
+        let Some(index) = self.pane_at_point(x, y, dpi, false) else {
+            self.dismiss_chart_context_menu();
+            return;
+        };
+        let point = Point::new(x, y);
+        let target = {
+            let chart = &self.data.panes[index].chart;
+            chart.transform(0).and_then(|tf| {
+                chart.drawings.iter().rev().find_map(|drawing| {
+                    hit_test(drawing, &tf, point, DEFAULT_HIT_TOLERANCE).map(|_| drawing.id)
+                })
+            })
+        };
+        if target.is_none() && self.data.panes[index].chart.drawings.is_empty() {
+            self.dismiss_chart_context_menu();
+            return;
+        }
+        self.interaction_pane = None;
+        self.drawing_drag = None;
+        if self.data.active_index() != index {
+            self.set_active_pane(index);
+        }
+        let pane = self.data.active_index();
+        self.data.selected_drawings.clear();
+        let _ = self.data.panes[pane].chart.select_drawing(None);
+        if let Some(id) = target {
+            self.data.selected_drawings.push(id);
+            let _ = self.data.panes[pane].chart.select_drawing(Some(id));
+        }
+        self.data.context_menu = Some(DrawingContextMenu { pane, target });
+        self.ui.clear_focus();
+        let scale = dpi.max(0.5);
+        self.ui
+            .open_context_menu(ids::chart_context_menu(), x / scale, y / scale);
+    }
+
+    fn dismiss_chart_context_menu(&mut self) {
+        if self.data.context_menu.take().is_some() {
+            self.ui.close_popup();
         }
     }
 }

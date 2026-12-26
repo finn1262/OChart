@@ -371,8 +371,24 @@ The right-hand tool rail offers Select plus eight drawing tools: **Trend line**,
   unlocked selected drawings move by the same data-space displacement); drag an anchor handle to
   resize. Each drag is one undo step.
 - **Clipboard / duplicate / delete:** `Ctrl+C`, `Ctrl+X`, `Ctrl+V` (paste into the active pane,
-  shifted one bar later), `Ctrl+D` duplicate (one bar later, unlocked), `Delete` or the rail
-  Delete button. Also in the palette: copy/cut/paste/duplicate/delete.
+  shifted one bar later), `Ctrl+D` duplicate (one bar later, unlocked), `Delete` or `Backspace`
+  (when the chart has focus and no text/numeric field is focused), or the rail Delete button. Also
+  in the palette: copy/cut/paste/duplicate/delete. Deleting removes every drawing in the
+  multi-selection as one undo step.
+- **Right-click context menu:** right-click a visible, unlocked drawing to select it and open the
+  chart context menu with **Delete drawing** and **Remove all drawings**; right-click empty chart
+  canvas to open the menu with **Remove all drawings** only (disabled when the pane has no
+  drawings; right-clicking a pane without drawings does nothing). `Esc` or a left click away
+  closes the menu without beginning a drag or creating a drawing. Right-click also clears focus
+  from a text field, and clicking the chart always moves keyboard focus off text fields so
+  `Delete`/`Backspace` act on the drawing selection again. While you type in any text or numeric
+  field (symbol search, drawing text dialog, alert/study/import/export/settings fields), or while a
+  modal, the command palette or a popup is open, `Delete`/`Backspace` never delete drawings.
+- **Remove all drawings:** **Remove all drawings** in the chart context menu or palette
+  `drawing.delete_all` (**Drawing: remove all on pane**) clears every drawing on the active pane
+  (including locked and hidden ones) as a single undoable edit; the toast offers **Undo**, and the
+  rail **Undo**/**Redo** or `Ctrl+Z`/`Ctrl+Y` restore/reapply the whole set. Other panes are not
+  touched.
 - **Lock / hide:** `Ctrl+L` locks or unlocks the selection (locked drawings render normally but
   ignore hit-testing and cannot be edited); palette `drawing.unlock_all` unlocks the pane.
   `drawing.hide` hides the selected drawings and clears the selection; `drawing.show_all`
@@ -387,6 +403,10 @@ The right-hand tool rail offers Select plus eight drawing tools: **Trend line**,
   (default blue RGBA 59,130,246,255) and line width; prices are rounded to four decimals on save
   so stored JSON floats stay checksum-stable. Other storage DTO style fields (fill, dashed/dotted
   line style, show-labels) are reset to defaults because the engine style does not use them yet.
+- **Deletion persistence:** deleting a drawing, cutting, or removing all drawings is written by
+  the normal autosave/snapshot path; after closing (or `Ctrl+S`) and reopening the app the
+  deleted drawings stay gone. Undo/redo history is session-only: a fresh launch starts with an
+  empty history, so undo/redo can never resurrect a drawing removed before the reload.
 - **Validation:** invalid/corrupt saved drawing records (unknown tool, wrong anchor count,
   non-finite price) are skipped on load/import with a visible notice banner, a `Recovered`
   status button and a Details dialog listing each skipped record; valid drawings in the same

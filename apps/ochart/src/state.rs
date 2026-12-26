@@ -503,6 +503,17 @@ pub struct Toast {
     pub action: Option<(Id, String)>,
 }
 
+/// Chart right-click context-menu target: the pane it was opened on and the drawing that was
+/// hit (when the right-click landed on a visible, unlocked drawing). Cleared when the menu
+/// closes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrawingContextMenu {
+    /// Pane slot the context menu was opened on.
+    pub pane: usize,
+    /// Drawing selected by the right-click, when one was hit.
+    pub target: Option<DrawingId>,
+}
+
 /// Modal dialogs owned by the app.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Dialog {
@@ -1276,6 +1287,7 @@ pub(crate) struct AppData {
     pub swarm_compare_result: Option<SwarmCompareResult>,
     pub swarm_compare_error: Option<String>,
     pub selected_drawings: Vec<DrawingId>,
+    pub context_menu: Option<DrawingContextMenu>,
     pub drawing_clipboard: Vec<Drawing>,
     pub drawing_text_draft: String,
     pub drawing_text_target: Option<(usize, DrawingId)>,
@@ -1366,6 +1378,7 @@ impl AppData {
             swarm_compare_result: None,
             swarm_compare_error: None,
             selected_drawings: Vec::new(),
+            context_menu: None,
             drawing_clipboard: Vec::new(),
             drawing_text_draft: String::new(),
             drawing_text_target: None,

@@ -30,7 +30,7 @@ mod top_bar;
 mod watchlist;
 
 use chart_column::chart_column;
-use overlays::toasts;
+use overlays::{drawing_context_menu, toasts};
 use status_strip::status_strip;
 use tool_rail::rail;
 use top_bar::top_bar;
@@ -131,6 +131,7 @@ pub(crate) fn build(
             toasts(ui, data);
         }
         crate::dialogs::build(ui, data, alerts, replay);
+        drawing_context_menu(ui, data);
     });
 }
 
