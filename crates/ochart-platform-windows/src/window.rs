@@ -25,7 +25,9 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, GWLP_USERDATA, GetClientRect, GetSystemMetrics, GetWindowLongPtrW,
@@ -48,6 +50,10 @@ const CLASS_NAME: PCWSTR = w!("OChartWindow");
 pub(crate) const CLASS_NAME_TEXT: &str = "OChartWindow";
 const MAX_WINDOW_SIDE: u32 = 16_384;
 const LEGACY_VK_ESCAPE: u16 = 0x1B;
+/// `WM_MOUSELEAVE` (0x02A3): posted once by the system after `TrackMouseEvent(TME_LEAVE)` when
+/// the pointer leaves the client area. Defined locally because it lives in the `Win32_UI_Controls`
+/// binding feature, which this crate does not enable.
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
 /// Errors returned when creating or querying the legacy native window.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,6 +141,8 @@ struct WindowShared {
     min_size: Cell<Option<(u32, u32)>>,
     cursor: Cell<Cursor>,
     pending_high_surrogate: Cell<Option<u16>>,
+    /// True while a `TrackMouseEvent(TME_LEAVE)` request is armed for the next `WM_MOUSELEAVE`.
+    tracking_mouse_leave: Cell<bool>,
 }
 
 impl WindowShared {
@@ -144,6 +152,7 @@ impl WindowShared {
             min_size: Cell::new(min_size),
             cursor: Cell::new(Cursor::Arrow),
             pending_high_surrogate: Cell::new(None),
+            tracking_mouse_leave: Cell::new(false),
         }
     }
 
@@ -665,10 +674,29 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
+            if !shared.tracking_mouse_leave.get() {
+                // Arm a one-shot WM_MOUSELEAVE for this entry of the pointer into the client
+                // area. Tracking is re-armed by the next WM_MOUSEMOVE after each MouseLeave.
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                // SAFETY: track is a valid TRACKMOUSEEVENT for the live window handle.
+                if unsafe { TrackMouseEvent(&mut track) }.is_ok() {
+                    shared.tracking_mouse_leave.set(true);
+                }
+            }
             shared.push(InputEvent::MouseMove {
                 x: low_word(lparam) as f32,
                 y: high_word(lparam) as f32,
             });
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            shared.tracking_mouse_leave.set(false);
+            shared.push(InputEvent::MouseLeave);
             LRESULT(0)
         }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {

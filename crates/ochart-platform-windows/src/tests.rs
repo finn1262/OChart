@@ -30,6 +30,9 @@ pub(crate) fn window_test_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// `WM_MOUSELEAVE` (0x02A3), sent directly in tests to exercise the MouseLeave translation.
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
 fn lparam_xy(x: i32, y: i32) -> isize {
     ((((y as u16) as u32) << 16) | ((x as u16) as u32)) as isize
 }
@@ -355,7 +358,14 @@ fn windows_window_pumps_translated_input_events() {
     send(hwnd, WM_MOUSEWHEEL, wheel_wparam(-120), wheel_position);
     send(hwnd, WM_MOUSEHWHEEL, wheel_wparam(120), wheel_position);
 
-    let events = window.pump_events();
+    // The synthetic WM_MOUSEMOVE above arms TrackMouseEvent(TME_LEAVE); when the real cursor
+    // is outside the test window Windows may append one asynchronous MouseLeave while pumping.
+    // A dedicated test below covers WM_MOUSELEAVE deterministically, so ignore MouseLeave here.
+    let events: Vec<InputEvent> = window
+        .pump_events()
+        .into_iter()
+        .filter(|event| !matches!(event, InputEvent::MouseLeave))
+        .collect();
     assert_eq!(events.len(), 26, "events: {events:?}");
 
     assert_eq!(events[0], InputEvent::TextInput("ab\u{1F600}".to_owned()));
@@ -533,7 +543,17 @@ fn windows_window_pumps_translated_input_events() {
     let _ = window.pump_events();
 
     send(hwnd, WM_CLOSE, 0, 0);
-    assert_eq!(window.pump_events(), vec![InputEvent::CloseRequested]);
+    let close_events = window.pump_events();
+    assert!(
+        close_events.contains(&InputEvent::CloseRequested),
+        "events: {close_events:?}"
+    );
+    assert!(
+        close_events
+            .iter()
+            .all(|event| matches!(event, InputEvent::CloseRequested | InputEvent::MouseLeave)),
+        "unexpected events on close: {close_events:?}"
+    );
 
     // The trait object surface behaves identically.
     let mut boxed: Box<dyn PlatformWindow> = Box::new(window);
@@ -543,6 +563,22 @@ fn windows_window_pumps_translated_input_events() {
     assert_eq!(boxed.client_size(), (480, 300));
     assert_eq!(boxed.raw_handle(), hwnd.0 as isize);
     let _ = boxed.pump_events();
+}
+
+#[test]
+fn windows_window_emits_mouse_leave() {
+    let _window_guard = window_test_lock();
+    let options = WindowOptions::popup("OChart mouse leave test", 320, 200);
+    let mut window = WindowsWindow::create(&options).expect("window is created");
+    let hwnd = HWND(window.raw_handle() as *mut c_void);
+    // Drain creation messages without sending WM_MOUSEMOVE, so TrackMouseEvent is not armed.
+    let _ = window.pump_events();
+    send(hwnd, WM_MOUSELEAVE, 0, 0);
+    assert_eq!(window.pump_events(), vec![InputEvent::MouseLeave]);
+    // A re-entered pointer arms tracking again on the next WM_MOUSEMOVE; a second leave still
+    // translates through the same handler.
+    send(hwnd, WM_MOUSELEAVE, 0, 0);
+    assert_eq!(window.pump_events(), vec![InputEvent::MouseLeave]);
 }
 
 #[test]

@@ -199,6 +199,13 @@ pub enum InputEvent {
         /// Client y coordinate in physical pixels.
         y: f32,
     },
+    /// The pointer left the client area of the window.
+    ///
+    /// Emitted once after `TrackMouseEvent`/`WM_MOUSELEAVE` reports that the cursor left the
+    /// client area; `MouseMove` events resume when the pointer re-enters. Views use it to clear
+    /// hover state (for example a chart crosshair and its readouts) that would otherwise stay
+    /// stale while the pointer is outside the window.
+    MouseLeave,
     /// A mouse button was pressed. Coordinates are physical client pixels.
     MouseDown {
         /// Button that was pressed.
