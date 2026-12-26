@@ -318,86 +318,6 @@ impl App {
             }
         }
     }
-
-    pub(crate) fn attach_charts(&mut self, out: &mut UiOutput, dpi: f32) {
-        let mut marker_rects: [Option<Rect>; MAX_PANES] = [None; MAX_PANES];
-        for item in &out.display_list.items {
-            if let ochart_render::DisplayItem::Rect {
-                rect,
-                radius,
-                fill: Some(fill),
-                border: None,
-            } = item
-                && *radius == 0.0
-                && let Some(index) = ui_shell::marker_index(*fill)
-                && index < MAX_PANES
-            {
-                marker_rects[index] = Some(*rect);
-            }
-        }
-        let mut lists: Vec<Option<ochart_render::DisplayList>> = vec![None; MAX_PANES];
-        let active_index = self.data.active_index();
-        let theme_kind = self.data.settings.theme.chart_kind();
-        let timezone = self.data.settings.timezone.clone();
-        let magnet = self.data.settings.magnet;
-        let visible = self.data.visible_panes();
-        let catalog = &self.data.catalog;
-        for index in 0..visible.min(MAX_PANES) {
-            let Some(rect) = marker_rects[index] else {
-                continue;
-            };
-            let Some(pane) = self.data.panes.get_mut(index) else {
-                continue;
-            };
-            if pane.chart_rect != rect {
-                pane.chart_rect = rect;
-            }
-            if pane.chart.area != rect {
-                pane.chart.set_area(rect);
-            }
-            let theme = chart_theme(theme_kind, dpi, index == active_index);
-            pane.chart.set_theme(theme.clone());
-            let _ = pane.chart.set_timezone(&timezone);
-            pane.chart.magnet = magnet;
-            let mut list = pane.chart.build_display_list();
-            let decimals = pane_decimals(pane);
-            crate::studies::append_legend_to_list(&mut list, pane, catalog, decimals, &theme);
-            crate::alerts_ui::append_alert_lines(
-                &mut list,
-                &pane.config,
-                self.alerts.engine.rules(),
-                pane.chart.transform(0).as_ref(),
-                &theme,
-                decimals,
-            );
-            lists[index] = Some(list);
-        }
-        let old_items = std::mem::take(&mut out.display_list.items);
-        let mut merged = Vec::with_capacity(old_items.len());
-        for item in old_items {
-            let mut replaced = false;
-            if let ochart_render::DisplayItem::Rect {
-                rect,
-                radius,
-                fill: Some(fill),
-                border: None,
-            } = &item
-                && *radius == 0.0
-                && let Some(index) = ui_shell::marker_index(*fill)
-                && index < MAX_PANES
-                && marker_rects[index] == Some(*rect)
-            {
-                if let Some(list) = lists[index].as_ref() {
-                    merged.extend(list.items.iter().cloned());
-                }
-                replaced = true;
-            }
-            if !replaced {
-                merged.push(item);
-            }
-        }
-        out.display_list.items = merged;
-    }
 }
 
 fn drawing_drag_start(
@@ -454,21 +374,6 @@ fn focus_uses_key(out: &UiOutput, key: Key) -> bool {
 /// True while a non-Select drawing tool is armed on the pane (so replay keys yield to it).
 fn drawing_tool_busy(pane: &PaneRuntime) -> bool {
     pane.chart.drawing_tool != DrawingTool::Select
-}
-
-fn pane_decimals(pane: &PaneRuntime) -> u32 {
-    let start = pane.bars.len().saturating_sub(120);
-    let mut low = f64::INFINITY;
-    let mut high = f64::NEG_INFINITY;
-    for bar in &pane.bars[start..] {
-        low = low.min(bar.low());
-        high = high.max(bar.high());
-    }
-    if low.is_finite() && high.is_finite() {
-        ochart_core::format::decimals_for_range(low, high).clamp(2, 4)
-    } else {
-        2
-    }
 }
 
 fn has_popup_semantics(out: &UiOutput) -> bool {
