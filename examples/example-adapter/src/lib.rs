@@ -163,7 +163,10 @@ impl CsvAdapter {
     fn default_cutoff(&self) -> Time {
         self.bars
             .last()
-            .map(|bar| bar.time().saturating_add(FIXTURE_TIMEFRAME.duration_ms()))
+            .map(|bar| {
+                bar.time()
+                    .saturating_add(FIXTURE_TIMEFRAME.duration_ms().unwrap_or(60_000))
+            })
             .unwrap_or(0)
     }
 }
@@ -182,7 +185,11 @@ impl DataAdapter for CsvAdapter {
         let closed = if timeframe == FIXTURE_TIMEFRAME {
             self.bars
                 .iter()
-                .filter(|bar| bar.time().saturating_add(FIXTURE_TIMEFRAME.duration_ms()) <= cutoff)
+                .filter(|bar| {
+                    bar.time()
+                        .saturating_add(FIXTURE_TIMEFRAME.duration_ms().unwrap_or(60_000))
+                        <= cutoff
+                })
                 .copied()
                 .collect::<Vec<_>>()
         } else {
@@ -232,8 +239,14 @@ fn aggregate_complete(
     target: Timeframe,
     cutoff: Time,
 ) -> Result<Vec<ClosedBar>, AdapterError> {
-    let source_ms = FIXTURE_TIMEFRAME.duration_ms();
-    let target_ms = target.duration_ms();
+    let source_ms = FIXTURE_TIMEFRAME.duration_ms().unwrap_or(60_000);
+    let Some(target_ms) = target.duration_ms() else {
+        return Err(AdapterError::new(format!(
+            "timeframe '{}' is not a whole number of '{}' bars",
+            target.code(),
+            FIXTURE_TIMEFRAME.code()
+        )));
+    };
     if target_ms < source_ms || target_ms % source_ms != 0 {
         return Err(AdapterError::new(format!(
             "timeframe '{}' is not a whole number of '{}' bars",
@@ -465,7 +478,10 @@ mod tests {
             );
             for bar in bars {
                 assert_eq!(target_bucket(bar.time(), timeframe), Some(bar.time()));
-                assert!(bar.time() + timeframe.duration_ms() <= adapter.default_cutoff());
+                assert!(
+                    bar.time() + timeframe.duration_ms().expect("time timeframe")
+                        <= adapter.default_cutoff()
+                );
             }
         }
     }

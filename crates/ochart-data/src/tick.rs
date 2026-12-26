@@ -1,0 +1,735 @@
+//! Deterministic N-trade tick bars built from validated raw trades.
+//!
+//! A bar closes after exactly `n` trades: open = first trade price, high/low = extreme prices,
+//! close = last trade price, volume = sum of quantities, and the bar open time is the first
+//! trade time. While fewer than `n` trades are present the bar is a provisional
+//! [`FormingBar`]. Trades are processed in ascending time order within each batch (so
+//! newest-first venue snapshots are handled deterministically); duplicate trades are dropped by
+//! venue id or identical fingerprint, and trades older than the open forming bar are dropped and
+//! counted as late rather than rewriting closed history.
+//!
+//! Because [`ClosedBar`] timestamps must be strictly ascending and unique, a bar whose first
+//! trade shares the exact millisecond of the previous bar's open time (possible for 1-trade
+//! bars or bursts) has its stored open time nudged forward by one millisecond; the original
+//! first trade time is still reported by the history summary.
+
+use std::collections::{HashSet, VecDeque};
+use std::fmt;
+
+use ochart_core::{
+    ClosedBar, FormingBar, MAX_TICKS_PER_BAR, MIN_TICKS_PER_BAR, Time, Trade, TradeSide,
+};
+
+/// Maximum number of recent trade ids/fingerprints kept for duplicate detection.
+pub const TICK_DEDUPE_MEMORY: usize = 8192;
+
+/// Error returned when tick bars cannot be constructed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TickBuildError {
+    /// The requested bar size is outside `1..=1_000_000` trades.
+    InvalidTickCount(u32),
+    /// A bar could not be built from the accumulated trades (for example volume overflow).
+    InvalidBar(String),
+}
+
+impl fmt::Display for TickBuildError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidTickCount(count) => write!(
+                formatter,
+                "tick bar size must be between {MIN_TICKS_PER_BAR} and {MAX_TICKS_PER_BAR} trades (got {count})"
+            ),
+            Self::InvalidBar(reason) => write!(formatter, "invalid tick bar: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for TickBuildError {}
+
+/// Summary of a tick-bar backfill built from raw trades.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TickHistory {
+    /// Closed tick bars in ascending open-time order.
+    pub closed: Vec<ClosedBar>,
+    /// Provisional forming bar when the trade count is not a multiple of `n`.
+    pub forming: Option<FormingBar>,
+    /// Number of trades accumulated in the forming bar (0 when there is none).
+    pub forming_trades: u32,
+    /// Timestamp of the first trade consumed (actual first trade time, never nudged).
+    pub first_trade_time: Option<Time>,
+    /// Timestamp of the last trade consumed.
+    pub last_trade_time: Option<Time>,
+    /// Number of unique trades consumed.
+    pub trades: usize,
+    /// Duplicate trades skipped (matching id or identical fingerprint).
+    pub duplicates: usize,
+}
+
+/// Delta emitted by applying one batch of live or backfilled trades to a [`TickBarBuilder`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TickUpdate {
+    /// Closed tick bars completed by this batch, in ascending order.
+    pub closed: Vec<ClosedBar>,
+    /// Provisional forming bar after the batch (`None` when no partial bar is open).
+    pub forming: Option<FormingBar>,
+    /// Number of trades accumulated in the open forming bar after the batch.
+    pub forming_trades: u32,
+    /// Trades accepted by the builder in this batch.
+    pub accepted: usize,
+    /// Duplicate trades skipped in this batch.
+    pub duplicates: usize,
+    /// Trades dropped because they were older than the open forming bar (or than the last
+    /// completed bar boundary) and could not be applied without rewriting closed history.
+    pub late_dropped: usize,
+    /// First accepted trade time since the builder started.
+    pub first_trade_time: Option<Time>,
+    /// Most recent accepted trade time.
+    pub last_trade_time: Option<Time>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct TradeFingerprint {
+    time: Time,
+    price_bits: u64,
+    quantity_bits: u64,
+    side: u8,
+}
+
+impl TradeFingerprint {
+    fn of(trade: &Trade) -> Self {
+        let side = match trade.side() {
+            Some(TradeSide::Buy) => 1,
+            Some(TradeSide::Sell) => 2,
+            None => 0,
+        };
+        Self {
+            time: trade.time(),
+            price_bits: trade.price().to_bits(),
+            quantity_bits: trade.quantity().to_bits(),
+            side,
+        }
+    }
+}
+
+struct CurrentBar {
+    /// Stored bar open time (first trade time, nudged +1 ms only on a same-millisecond clash).
+    bar_time: Time,
+    /// Actual first trade timestamp of the bar.
+    first_trade_time: Time,
+    open: f64,
+    high: f64,
+    low: f64,
+    close: f64,
+    volume: f64,
+    count: u32,
+}
+
+impl CurrentBar {
+    fn new(bar_time: Time, trade: &Trade) -> Self {
+        Self {
+            bar_time,
+            first_trade_time: trade.time(),
+            open: trade.price(),
+            high: trade.price(),
+            low: trade.price(),
+            close: trade.price(),
+            volume: trade.quantity(),
+            count: 1,
+        }
+    }
+
+    fn push(&mut self, trade: &Trade) -> Result<(), TickBuildError> {
+        let volume = self.volume + trade.quantity();
+        if !volume.is_finite() {
+            return Err(TickBuildError::InvalidBar(String::from(
+                "trade volume overflow",
+            )));
+        }
+        self.high = self.high.max(trade.price());
+        self.low = self.low.min(trade.price());
+        self.close = trade.price();
+        self.volume = volume;
+        self.count = self.count.saturating_add(1);
+        Ok(())
+    }
+
+    fn closed(&self) -> Result<ClosedBar, TickBuildError> {
+        ClosedBar::new(
+            self.bar_time,
+            self.open,
+            self.high,
+            self.low,
+            self.close,
+            self.volume,
+        )
+        .map_err(|error| TickBuildError::InvalidBar(error.to_string()))
+    }
+
+    fn forming(&self) -> Result<FormingBar, TickBuildError> {
+        FormingBar::new(
+            self.bar_time,
+            self.open,
+            self.high,
+            self.low,
+            self.close,
+            self.volume,
+        )
+        .map_err(|error| TickBuildError::InvalidBar(error.to_string()))
+    }
+}
+
+/// Incremental N-trade bar builder with bounded duplicate memory.
+pub struct TickBarBuilder {
+    ticks_per_bar: u32,
+    seen_ids: VecDeque<String>,
+    seen_id_set: HashSet<String>,
+    seen_fingerprints: VecDeque<TradeFingerprint>,
+    seen_fingerprint_set: HashSet<TradeFingerprint>,
+    current: Option<CurrentBar>,
+    last_closed_time: Option<Time>,
+    first_trade_time: Option<Time>,
+    last_trade_time: Option<Time>,
+    duplicates: u64,
+    late_dropped: u64,
+}
+
+impl TickBarBuilder {
+    /// Creates a builder for bars of `ticks_per_bar` trades.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TickBuildError::InvalidTickCount`] when the count is outside
+    /// `1..=1_000_000`.
+    pub fn new(ticks_per_bar: u32) -> Result<Self, TickBuildError> {
+        if !(MIN_TICKS_PER_BAR..=MAX_TICKS_PER_BAR).contains(&ticks_per_bar) {
+            return Err(TickBuildError::InvalidTickCount(ticks_per_bar));
+        }
+        Ok(Self {
+            ticks_per_bar,
+            seen_ids: VecDeque::new(),
+            seen_id_set: HashSet::new(),
+            seen_fingerprints: VecDeque::new(),
+            seen_fingerprint_set: HashSet::new(),
+            current: None,
+            last_closed_time: None,
+            first_trade_time: None,
+            last_trade_time: None,
+            duplicates: 0,
+            late_dropped: 0,
+        })
+    }
+
+    /// Builds a builder seeded with `trades` (for example trade-history backfill) and returns
+    /// it together with the resulting [`TickHistory`]. Live trades can then continue from the
+    /// open forming bar.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TickBuildError`] for an invalid bar size or invalid accumulated bar.
+    pub fn from_history(
+        ticks_per_bar: u32,
+        trades: &[Trade],
+    ) -> Result<(Self, TickHistory), TickBuildError> {
+        let mut builder = Self::new(ticks_per_bar)?;
+        let update = builder.apply_trades(trades)?;
+        let history = TickHistory {
+            closed: update.closed,
+            forming: update.forming,
+            forming_trades: update.forming_trades,
+            first_trade_time: update.first_trade_time,
+            last_trade_time: update.last_trade_time,
+            trades: update.accepted,
+            duplicates: update.duplicates,
+        };
+        Ok((builder, history))
+    }
+
+    /// Number of trades per bar.
+    pub const fn ticks_per_bar(&self) -> u32 {
+        self.ticks_per_bar
+    }
+
+    /// Number of trades in the currently open forming bar.
+    pub fn forming_trades(&self) -> u32 {
+        self.current.as_ref().map_or(0, |bar| bar.count)
+    }
+
+    /// Total duplicate trades skipped since the builder started.
+    pub const fn duplicate_count(&self) -> u64 {
+        self.duplicates
+    }
+
+    /// Total trades dropped as late since the builder started.
+    pub const fn late_dropped_count(&self) -> u64 {
+        self.late_dropped
+    }
+
+    /// First accepted trade time, if any trade was applied.
+    pub const fn first_trade_time(&self) -> Option<Time> {
+        self.first_trade_time
+    }
+
+    /// Most recent accepted trade time, if any trade was applied.
+    pub const fn last_trade_time(&self) -> Option<Time> {
+        self.last_trade_time
+    }
+
+    /// Applies a batch of trades (in any order; the batch is sorted ascending by time and id)
+    /// and returns the closed bars completed plus the current forming bar snapshot.
+    ///
+    /// Duplicate trades are skipped using venue ids or identical
+    /// `(time, price, quantity, side)` fingerprints. A trade older than the open forming
+    /// bar is counted as late and dropped so closed history is never rewritten.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TickBuildError::InvalidBar`] when accumulated volume overflows or a bar is
+    /// rejected by the core bar invariants.
+    pub fn apply_trades(&mut self, trades: &[Trade]) -> Result<TickUpdate, TickBuildError> {
+        let mut ordered: Vec<&Trade> = trades.iter().collect();
+        ordered.sort_by(|left, right| compare_trades(left, right));
+        let mut update = TickUpdate {
+            closed: Vec::new(),
+            forming: None,
+            forming_trades: 0,
+            accepted: 0,
+            duplicates: 0,
+            late_dropped: 0,
+            first_trade_time: self.first_trade_time,
+            last_trade_time: self.last_trade_time,
+        };
+        for trade in ordered {
+            if let Some(id) = trade.id() {
+                if self.seen_id_set.contains(id) {
+                    update.duplicates += 1;
+                    continue;
+                }
+                self.seen_ids.push_back(id.to_owned());
+                self.seen_id_set.insert(id.to_owned());
+                if self.seen_ids.len() > TICK_DEDUPE_MEMORY
+                    && let Some(oldest) = self.seen_ids.pop_front()
+                {
+                    self.seen_id_set.remove(&oldest);
+                }
+            } else {
+                let fingerprint = TradeFingerprint::of(trade);
+                if self.seen_fingerprint_set.contains(&fingerprint) {
+                    update.duplicates += 1;
+                    continue;
+                }
+                self.seen_fingerprints.push_back(fingerprint);
+                self.seen_fingerprint_set.insert(fingerprint);
+                if self.seen_fingerprints.len() > TICK_DEDUPE_MEMORY
+                    && let Some(oldest) = self.seen_fingerprints.pop_front()
+                {
+                    self.seen_fingerprint_set.remove(&oldest);
+                }
+            }
+            if let Some(current) = &self.current
+                && trade.time() < current.first_trade_time
+            {
+                // Older than the open forming bar: applying it would rewrite the bar's open
+                // time or reorder closed history, so report it as a late/missed trade instead.
+                update.late_dropped += 1;
+                continue;
+            }
+            update.accepted += 1;
+            self.first_trade_time = Some(
+                self.first_trade_time
+                    .map_or(trade.time(), |first| first.min(trade.time())),
+            );
+            self.last_trade_time = Some(
+                self.last_trade_time
+                    .map_or(trade.time(), |last| last.max(trade.time())),
+            );
+            let mut completed = None;
+            match &mut self.current {
+                None => {
+                    let mut bar_time = trade.time();
+                    if let Some(last_closed) = self.last_closed_time
+                        && bar_time <= last_closed
+                    {
+                        bar_time = last_closed.saturating_add(1);
+                    }
+                    self.current = Some(CurrentBar::new(bar_time, trade));
+                }
+                Some(current) => current.push(trade)?,
+            }
+            let is_complete = self
+                .current
+                .as_ref()
+                .is_some_and(|current| current.count >= self.ticks_per_bar);
+            if is_complete {
+                let current = self.current.take();
+                if let Some(current) = current {
+                    let bar = current.closed()?;
+                    self.last_closed_time = Some(bar.time());
+                    completed = Some(bar);
+                }
+            }
+            if let Some(bar) = completed {
+                update.closed.push(bar);
+            }
+        }
+        if let Some(current) = &self.current {
+            update.forming = Some(current.forming()?);
+            update.forming_trades = current.count;
+        }
+        update.first_trade_time = self.first_trade_time;
+        update.last_trade_time = self.last_trade_time;
+        self.duplicates = self.duplicates.saturating_add(update.duplicates as u64);
+        self.late_dropped = self.late_dropped.saturating_add(update.late_dropped as u64);
+        Ok(update)
+    }
+}
+
+/// Builds closed tick bars and a forming bar from a trade history slice (sorted and deduped
+/// internally; may be newest-first).
+///
+/// # Errors
+///
+/// Returns [`TickBuildError`] for an invalid bar size or invalid accumulated bar.
+pub fn build_tick_history(
+    ticks_per_bar: u32,
+    trades: &[Trade],
+) -> Result<TickHistory, TickBuildError> {
+    let (_builder, history) = TickBarBuilder::from_history(ticks_per_bar, trades)?;
+    Ok(history)
+}
+
+/// Builds closed tick bars for an older-history page whose last trade ends immediately before
+/// an existing oldest bar. The leading `len % n` trades are dropped so every remaining chunk
+/// is a complete bar aligned to the page's end; duplicates are removed first.
+///
+/// # Errors
+///
+/// Returns [`TickBuildError`] for an invalid bar size or invalid accumulated bar.
+pub fn build_aligned_tick_bars(
+    ticks_per_bar: u32,
+    trades: &[Trade],
+) -> Result<Vec<ClosedBar>, TickBuildError> {
+    let mut ordered = sorted_unique_trades(trades);
+    let per_bar = ticks_per_bar as usize;
+    if per_bar == 0 || per_bar > MAX_TICKS_PER_BAR as usize {
+        return Err(TickBuildError::InvalidTickCount(ticks_per_bar));
+    }
+    let remainder = ordered.len() % per_bar;
+    if remainder > 0 {
+        ordered.drain(..remainder);
+    }
+    if ordered.is_empty() {
+        return Ok(Vec::new());
+    }
+    let history = build_tick_history(ticks_per_bar, &ordered)?;
+    Ok(history.closed)
+}
+
+/// Sorts trades ascending by time and deterministic id tie-break and removes exact duplicates
+/// (matching venue id, or identical `(time, price, quantity, side)` fingerprint).
+pub fn sorted_unique_trades(trades: &[Trade]) -> Vec<Trade> {
+    let mut ordered: Vec<Trade> = trades.to_vec();
+    ordered.sort_by(compare_trades);
+    let mut ids: HashSet<String> = HashSet::new();
+    let mut fingerprints: HashSet<TradeFingerprint> = HashSet::new();
+    let mut out = Vec::with_capacity(ordered.len());
+    for trade in ordered {
+        let keep = match trade.id() {
+            Some(id) => ids.insert(id.to_owned()),
+            None => fingerprints.insert(TradeFingerprint::of(&trade)),
+        };
+        if keep {
+            out.push(trade);
+        }
+    }
+    out
+}
+
+fn compare_trades(left: &Trade, right: &Trade) -> std::cmp::Ordering {
+    left.time()
+        .cmp(&right.time())
+        .then_with(|| compare_ids(left.id(), right.id()))
+        .then_with(|| left.price().to_bits().cmp(&right.price().to_bits()))
+        .then_with(|| left.quantity().to_bits().cmp(&right.quantity().to_bits()))
+        .then_with(|| {
+            let side_rank = |side: Option<TradeSide>| match side {
+                Some(TradeSide::Buy) => 1u8,
+                Some(TradeSide::Sell) => 2,
+                None => 0,
+            };
+            side_rank(left.side()).cmp(&side_rank(right.side()))
+        })
+}
+
+fn compare_ids(left: Option<&str>, right: Option<&str>) -> std::cmp::Ordering {
+    match (left, right) {
+        (Some(a), Some(b)) => match (a.parse::<u128>(), b.parse::<u128>()) {
+            (Ok(a), Ok(b)) => a.cmp(&b),
+            _ => a.cmp(b),
+        },
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+}
+
+impl TickUpdate {
+    #[cfg(test)]
+    fn formed_first_last(&self) -> (Option<Time>, Option<Time>) {
+        (self.first_trade_time, self.last_trade_time)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn trade(time: Time, price: f64, quantity: f64, id: &str) -> Trade {
+        Trade::new(time, price, quantity, Some(TradeSide::Buy), Some(id)).expect("trade")
+    }
+
+    fn trade_no_id(time: Time, price: f64, quantity: f64) -> Trade {
+        Trade::new(time, price, quantity, None, None::<String>).expect("trade")
+    }
+
+    #[test]
+    fn builds_forming_and_closes_exactly_on_the_nth_trade() {
+        let trades = vec![
+            trade(1_000, 100.0, 1.5, "1"),
+            trade(1_100, 102.0, 2.0, "2"),
+            trade(1_200, 99.0, 0.5, "3"),
+            trade(1_300, 101.0, 3.0, "4"),
+        ];
+        let (mut builder, history) = TickBarBuilder::from_history(3, &trades).expect("history");
+        assert_eq!(history.closed.len(), 1);
+        let bar = &history.closed[0];
+        assert_eq!(bar.time(), 1_000);
+        assert_eq!(bar.open(), 100.0);
+        assert_eq!(bar.high(), 102.0);
+        assert_eq!(bar.low(), 99.0);
+        assert_eq!(bar.close(), 99.0);
+        assert_eq!(bar.volume(), 4.0);
+        assert_eq!(history.forming_trades, 1);
+        assert_eq!(history.first_trade_time, Some(1_000));
+        assert_eq!(history.last_trade_time, Some(1_300));
+        let forming = history.forming.expect("forming bar");
+        assert_eq!(forming.time(), 1_300);
+        assert_eq!(forming.open(), 101.0);
+        assert_eq!(forming.close(), 101.0);
+        assert_eq!(forming.volume(), 3.0);
+
+        // Live trades continue from the seeded forming bar: two more trades close bar 2.
+        let update = builder
+            .apply_trades(&[trade(1_400, 103.0, 1.0, "5"), trade(1_500, 98.0, 2.0, "6")])
+            .expect("live update");
+        assert_eq!(update.closed.len(), 1);
+        let second = &update.closed[0];
+        assert_eq!(second.time(), 1_300);
+        assert_eq!(second.open(), 101.0);
+        assert_eq!(second.high(), 103.0);
+        assert_eq!(second.low(), 98.0);
+        assert_eq!(second.close(), 98.0);
+        assert_eq!(second.volume(), 6.0);
+        assert_eq!(update.forming, None);
+        assert_eq!(update.forming_trades, 0);
+        assert_eq!(builder.forming_trades(), 0);
+
+        // The next trade opens a fresh forming bar.
+        let update = builder
+            .apply_trades(&[trade(2_000, 104.0, 0.25, "7")])
+            .expect("next bar");
+        assert!(update.closed.is_empty());
+        assert_eq!(update.forming_trades, 1);
+        assert_eq!(update.forming.expect("forming").time(), 2_000);
+        assert_eq!(update.formed_first_last(), (Some(1_000), Some(2_000)));
+        assert_eq!(update.accepted, 1);
+    }
+
+    #[test]
+    fn custom_counts_and_single_trade_bars_work() {
+        let trades: Vec<Trade> = (0..5)
+            .map(|index| {
+                trade(
+                    1_000 + index * 10,
+                    100.0 + index as f64,
+                    1.0,
+                    &index.to_string(),
+                )
+            })
+            .collect();
+        let history = build_tick_history(1, &trades).expect("1T");
+        assert_eq!(history.closed.len(), 5);
+        assert!(history.forming.is_none());
+        for (index, bar) in history.closed.iter().enumerate() {
+            assert_eq!(bar.time(), 1_000 + index as i64 * 10);
+            assert_eq!(bar.close(), 100.0 + index as f64);
+        }
+        let history = build_tick_history(10, &trades).expect("10T");
+        assert!(history.closed.is_empty());
+        assert_eq!(history.forming_trades, 5);
+        assert_eq!(history.forming.expect("forming").time(), 1_000);
+        assert_eq!(history.forming.expect("forming").high(), 104.0);
+        assert_eq!(history.forming.expect("forming").volume(), 5.0);
+    }
+
+    #[test]
+    fn invalid_tick_counts_are_rejected() {
+        assert_eq!(
+            TickBarBuilder::new(0).err(),
+            Some(TickBuildError::InvalidTickCount(0))
+        );
+        assert_eq!(
+            TickBarBuilder::new(1_000_001).err(),
+            Some(TickBuildError::InvalidTickCount(1_000_001))
+        );
+        assert!(build_tick_history(0, &[]).is_err());
+        assert!(build_aligned_tick_bars(1_000_001, &[]).is_err());
+    }
+
+    #[test]
+    fn duplicates_by_id_and_fingerprint_are_skipped_on_replay_and_backfill() {
+        let first = vec![
+            trade(1_000, 100.0, 1.0, "1"),
+            trade(1_100, 101.0, 1.0, "2"),
+            trade_no_id(1_200, 102.0, 1.0),
+        ];
+        let (mut builder, history) = TickBarBuilder::from_history(2, &first).expect("history");
+        assert_eq!(history.closed.len(), 1);
+        assert_eq!(history.forming_trades, 1);
+        // Replaying the same trades (including a repeated id with identical values and an
+        // identical fingerprint trade) changes nothing.
+        let replay = builder.apply_trades(&first).expect("replay");
+        assert_eq!(replay.accepted, 0);
+        assert_eq!(replay.duplicates, 3);
+        assert_eq!(replay.late_dropped, 0);
+        assert!(replay.closed.is_empty());
+        assert_eq!(replay.forming_trades, 1);
+        assert_eq!(builder.duplicate_count(), 3);
+        // A new trade with a fresh id completes the bar.
+        let update = builder
+            .apply_trades(&[trade(1_300, 103.0, 2.0, "4")])
+            .expect("next");
+        assert_eq!(update.closed.len(), 1);
+        assert_eq!(update.closed[0].time(), 1_200);
+        assert_eq!(update.closed[0].close(), 103.0);
+    }
+
+    #[test]
+    fn out_of_order_batches_sort_deterministically_and_late_trades_are_dropped() {
+        let batch = vec![
+            trade(3_000, 103.0, 1.0, "3"),
+            trade(1_000, 100.0, 1.0, "1"),
+            trade(2_000, 101.0, 1.0, "2"),
+            trade(2_000, 104.0, 1.0, "10"),
+        ];
+        let history = build_tick_history(2, &batch).expect("sorted batch");
+        // Sorted by time then numeric id: 1, 2, 10, 3 -> bar 1 = [1, 2] at 1000, bar 2 = [10, 3].
+        assert_eq!(history.closed.len(), 2);
+        assert_eq!(history.closed[0].time(), 1_000);
+        assert_eq!(history.closed[0].close(), 101.0);
+        assert_eq!(history.closed[0].volume(), 2.0);
+        assert_eq!(history.closed[1].time(), 2_000);
+        assert_eq!(history.closed[1].open(), 104.0);
+        assert_eq!(history.closed[1].close(), 103.0);
+        assert_eq!(history.forming, None);
+
+        // A late trade older than the open forming bar is reported and dropped, not merged.
+        let (mut builder, _) = TickBarBuilder::from_history(
+            5,
+            &[trade(5_000, 105.0, 1.0, "a"), trade(5_100, 106.0, 1.0, "b")],
+        )
+        .expect("forming");
+        let update = builder
+            .apply_trades(&[
+                trade(4_900, 90.0, 9.0, "late"),
+                trade(5_200, 107.0, 1.0, "c"),
+            ])
+            .expect("late update");
+        assert_eq!(update.late_dropped, 1);
+        assert_eq!(update.accepted, 1);
+        assert_eq!(update.forming_trades, 3);
+        let forming = update.forming.expect("forming");
+        assert_eq!(forming.open(), 105.0);
+        assert_eq!(forming.close(), 107.0);
+        assert_eq!(forming.low(), 105.0, "late low was not applied");
+        assert_eq!(builder.late_dropped_count(), 1);
+    }
+
+    #[test]
+    fn same_millisecond_bar_starts_get_strictly_ascending_open_times() {
+        let trades = vec![
+            trade(1_000, 100.0, 1.0, "1"),
+            trade(1_000, 101.0, 1.0, "2"),
+            trade(1_000, 102.0, 1.0, "3"),
+            trade(1_000, 103.0, 1.0, "4"),
+        ];
+        let history = build_tick_history(2, &trades).expect("same ms");
+        assert_eq!(history.closed.len(), 2);
+        assert_eq!(history.closed[0].time(), 1_000);
+        assert_eq!(history.closed[1].time(), 1_001, "second bar nudged +1 ms");
+        assert_eq!(history.first_trade_time, Some(1_000));
+        assert_eq!(history.last_trade_time, Some(1_000));
+        // Forming bar start is also strictly newer than the last closed bar: after two 1T
+        // closes at 1000 and 1001, trades at 1001 and 1002 close at 1002 and 1003.
+        let (mut builder, _) = TickBarBuilder::from_history(1, &trades[..2]).expect("1T");
+        let update = builder
+            .apply_trades(&[trade(1_001, 104.0, 1.0, "5"), trade(1_002, 100.0, 1.0, "6")])
+            .expect("next");
+        assert_eq!(update.closed.len(), 2);
+        assert_eq!(update.closed[0].time(), 1_002);
+        assert_eq!(update.closed[1].time(), 1_003);
+        assert_eq!(update.forming, None);
+        // A partial forming bar after a same-ms burst is also nudged past the last close.
+        let (mut builder, _) = TickBarBuilder::from_history(2, &trades).expect("2T");
+        let update = builder
+            .apply_trades(&[trade(1_000, 105.0, 1.0, "7")])
+            .expect("forming");
+        assert_eq!(update.forming.expect("forming").time(), 1_002);
+    }
+
+    #[test]
+    fn aligned_older_pages_drop_the_leading_remainder() {
+        // 7 trades with n=3: drop 1 leading trade, leaving 6 trades -> two aligned bars at the
+        // page end (times 2000 and 5000).
+        let trades: Vec<Trade> = (0..7)
+            .map(|index| {
+                trade(
+                    1_000 + index * 1_000,
+                    100.0 + index as f64,
+                    1.0,
+                    &index.to_string(),
+                )
+            })
+            .collect();
+        let bars = build_aligned_tick_bars(3, &trades).expect("aligned page");
+        assert_eq!(bars.len(), 2);
+        assert_eq!(bars[0].time(), 2_000);
+        assert_eq!(bars[1].time(), 5_000);
+        assert_eq!(bars[0].close(), 103.0);
+        assert_eq!(bars[1].close(), 106.0);
+        // Unsorted pages and duplicates are handled before alignment.
+        let mut messy = trades.clone();
+        messy.reverse();
+        messy.push(trades[3].clone());
+        let bars = build_aligned_tick_bars(3, &messy).expect("messy page");
+        assert_eq!(
+            bars,
+            build_aligned_tick_bars(3, &trades).expect("clean page")
+        );
+    }
+
+    #[test]
+    fn sorted_unique_trades_is_deterministic() {
+        let trades = vec![
+            trade(2_000, 101.0, 1.0, "2"),
+            trade(1_000, 100.0, 1.0, "1"),
+            trade(1_000, 100.0, 1.0, "1"),
+            trade_no_id(1_000, 100.0, 1.0),
+            trade_no_id(1_000, 100.0, 1.0),
+        ];
+        let unique = sorted_unique_trades(&trades);
+        assert_eq!(unique.len(), 3);
+        assert_eq!(unique[0].id(), Some("1"));
+        assert_eq!(unique[1].id(), None);
+        assert_eq!(unique[2].id(), Some("2"));
+    }
+}

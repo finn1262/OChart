@@ -50,8 +50,8 @@ pub fn can_aggregate(source: Timeframe, target: Timeframe) -> bool {
 }
 
 fn aggregation_ratio(source: Timeframe, target: Timeframe) -> Option<usize> {
-    let source_duration = source.duration_ms();
-    let target_duration = target.duration_ms();
+    let source_duration = source.duration_ms()?;
+    let target_duration = target.duration_ms()?;
     if target_duration < source_duration || target_duration % source_duration != 0 {
         return None;
     }
@@ -143,8 +143,12 @@ fn aggregate_sorted(
     ratio: usize,
     sorted: &[ClosedBar],
 ) -> Vec<ClosedBar> {
-    let source_duration = source_tf.duration_ms();
-    let target_duration = target_tf.duration_ms();
+    let Some(source_duration) = source_tf.duration_ms() else {
+        return Vec::new();
+    };
+    let Some(target_duration) = target_tf.duration_ms() else {
+        return Vec::new();
+    };
     let mut output = Vec::new();
     let mut index = 0usize;
     while index < sorted.len() {
@@ -224,7 +228,7 @@ fn aggregate_forming(
         return None;
     }
     let bucket = target_tf.bucket_start(forming.time())?;
-    let bucket_end = bucket.checked_add(target_tf.duration_ms())?;
+    let bucket_end = bucket.checked_add(target_tf.duration_ms()?)?;
     let start = sorted.partition_point(|bar| bar.time() < bucket);
     let mut open = forming.open();
     let mut high = forming.high();
@@ -280,7 +284,7 @@ mod tests {
     }
 
     fn series_bars(source: Timeframe, count: usize, start: Time) -> Vec<ClosedBar> {
-        let duration = source.duration_ms();
+        let duration = source.duration_ms().expect("time timeframe");
         (0..count)
             .map(|index| {
                 let offset = i64::try_from(index).expect("index fits") * duration;
@@ -298,8 +302,8 @@ mod tests {
         let mut aggregable_pairs = 0usize;
         for source in Timeframe::ALL {
             for target in Timeframe::ALL {
-                let source_duration = source.duration_ms();
-                let target_duration = target.duration_ms();
+                let source_duration = source.duration_ms().expect("time timeframe");
+                let target_duration = target.duration_ms().expect("time timeframe");
                 if target_duration < source_duration {
                     assert!(!can_aggregate(source, target));
                     assert_eq!(

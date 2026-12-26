@@ -29,7 +29,10 @@ pub struct Gap {
 /// trailing gaps after the last bar cannot be inferred from the data and are not reported.
 pub fn detect_gaps(bars: &[ClosedBar], timeframe: Timeframe) -> Vec<Gap> {
     let sorted = normalize_closed_bars(bars.iter().copied()).into_bars();
-    let duration = i128::from(timeframe.duration_ms());
+    let Some(duration_ms) = timeframe.duration_ms() else {
+        return Vec::new();
+    };
+    let duration = i128::from(duration_ms);
     let mut gaps = Vec::new();
     for pair in sorted.windows(2) {
         let Some((previous, next)) = pair.first().zip(pair.get(1)) else {

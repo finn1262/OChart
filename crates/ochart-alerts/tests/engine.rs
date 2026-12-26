@@ -817,7 +817,10 @@ fn rule_validation_and_series_conversion() {
         valid_series
     );
     assert_eq!(valid_series.to_series_key().expect("key"), series());
-    assert_eq!(valid_series.timeframe_duration_ms().expect("ms"), 60_000);
+    assert_eq!(
+        valid_series.timeframe_duration_ms().expect("ms"),
+        Some(60_000)
+    );
     assert!(valid_series.matches_series(&series()));
     assert!(
         !valid_series
@@ -830,7 +833,7 @@ fn rule_validation_and_series_conversion() {
         AlertSeriesKey::new("DEMO", "BTCUSD", "1w")
             .expect("1w")
             .timeframe_duration_ms()
-            == Ok(7 * 24 * 60 * 60 * 1_000)
+            == Ok(Some(7 * 24 * 60 * 60 * 1_000))
     );
     assert_eq!(valid_series.to_string(), "DEMO:BTCUSD [1m]");
 

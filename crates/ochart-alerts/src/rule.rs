@@ -100,10 +100,13 @@ impl AlertSeriesKey {
 
     /// Returns the nominal duration of one bar of this series in milliseconds.
     ///
+    /// Returns `Ok(None)` for tick timeframes (\`1T\`, \`10T\`, custom \`<N>T\`), which have
+    /// no fixed time duration; alert evaluation treats every closed tick bar as consecutive.
+    ///
     /// # Errors
     ///
     /// Returns [`AlertError::InvalidRule`] when the timeframe code is invalid.
-    pub fn timeframe_duration_ms(&self) -> Result<i64, AlertError> {
+    pub fn timeframe_duration_ms(&self) -> Result<Option<i64>, AlertError> {
         Ok(self.parsed_timeframe()?.duration_ms())
     }
 

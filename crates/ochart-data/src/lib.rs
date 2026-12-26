@@ -27,6 +27,7 @@ pub mod import;
 mod normalize;
 pub mod ochb;
 pub mod series;
+pub mod tick;
 
 pub use aggregate::{
     AggregationError, aggregate_closed, aggregate_with_forming, can_aggregate,
@@ -49,4 +50,8 @@ pub use ochb::{
 pub use series::{
     AppliedUpdate, ApplyOutcome, DEFAULT_MAX_BARS_PER_SERIES, HistoryOutcome, RejectReason,
     SeriesSnapshot, SeriesStore, SeriesStoreError,
+};
+pub use tick::{
+    TICK_DEDUPE_MEMORY, TickBarBuilder, TickBuildError, TickHistory, TickUpdate,
+    build_aligned_tick_bars, build_tick_history, sorted_unique_trades,
 };
