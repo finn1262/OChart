@@ -903,9 +903,14 @@ impl<'a, 't> PaintCtx<'a, 't> {
                     self.canvas.focus_ring(ring_rect, glyph * 0.5);
                 }
             }
-            NodeKind::Tabs { tabs, selected } => {
+            NodeKind::Tabs {
+                tabs,
+                selected,
+                vertical,
+            } => {
                 let tabs = tabs.clone();
                 let selected = (*selected).min(tabs.len().saturating_sub(1));
+                let vertical = *vertical;
                 let mut widths = Vec::with_capacity(tabs.len());
                 for tab in &tabs {
                     let (w, _) = text_util::measure_line(
@@ -920,25 +925,50 @@ impl<'a, 't> PaintCtx<'a, 't> {
                 }
                 // Tabs wider than the strip are clipped to the strip bounds.
                 self.canvas.push_clip(rect);
-                self.canvas.line(
-                    rect.x,
-                    rect.bottom() - 0.5,
-                    rect.right(),
-                    rect.bottom() - 0.5,
-                    theme.borders.default,
-                    1.0,
-                );
+                if vertical {
+                    self.canvas.line(
+                        rect.right() - 0.5,
+                        rect.y,
+                        rect.right() - 0.5,
+                        rect.bottom(),
+                        theme.borders.default,
+                        1.0,
+                    );
+                } else {
+                    self.canvas.line(
+                        rect.x,
+                        rect.bottom() - 0.5,
+                        rect.right(),
+                        rect.bottom() - 0.5,
+                        theme.borders.default,
+                        1.0,
+                    );
+                }
+                let row_h = theme.sizes.tab_height;
                 let mut cursor = rect.x;
+                let mut cursor_y = rect.y;
                 for (index, tab) in tabs.iter().enumerate() {
                     let w = widths[index];
-                    let tab_rect = LRect::new(cursor, rect.y, w, rect.h);
+                    let tab_rect = if vertical {
+                        LRect::new(rect.x, cursor_y, rect.w, row_h)
+                    } else {
+                        LRect::new(cursor, rect.y, w, rect.h)
+                    };
                     if index == selected {
                         self.canvas.fill(tab_rect, theme.surfaces.selected);
-                        self.canvas.fill(
-                            LRect::new(cursor, rect.bottom() - 2.0, w, 2.0),
-                            theme.accent.default,
-                        );
-                        let text_rect = tab_rect.shrink(crate::geom::Insets::symmetric(8.0, 0.0));
+                        if vertical {
+                            self.canvas.fill(
+                                LRect::new(tab_rect.x, tab_rect.y, 2.0, tab_rect.h),
+                                theme.accent.default,
+                            );
+                        } else {
+                            self.canvas.fill(
+                                LRect::new(cursor, rect.bottom() - 2.0, w, 2.0),
+                                theme.accent.default,
+                            );
+                        }
+                        let inset = if vertical { 12.0 } else { 8.0 };
+                        let text_rect = tab_rect.shrink(crate::geom::Insets::symmetric(inset, 0.0));
                         self.canvas.text_v(
                             text_rect,
                             tab,
@@ -948,11 +978,16 @@ impl<'a, 't> PaintCtx<'a, 't> {
                             } else {
                                 theme.text.primary
                             },
-                            TextAlign::Center,
+                            if vertical {
+                                TextAlign::Left
+                            } else {
+                                TextAlign::Center
+                            },
                             true,
                         );
                     } else {
-                        let text_rect = tab_rect.shrink(crate::geom::Insets::symmetric(8.0, 0.0));
+                        let inset = if vertical { 12.0 } else { 8.0 };
+                        let text_rect = tab_rect.shrink(crate::geom::Insets::symmetric(inset, 0.0));
                         self.canvas.text_v(
                             text_rect,
                             tab,
@@ -962,13 +997,53 @@ impl<'a, 't> PaintCtx<'a, 't> {
                             } else {
                                 theme.text.secondary
                             },
-                            TextAlign::Center,
+                            if vertical {
+                                TextAlign::Left
+                            } else {
+                                TextAlign::Center
+                            },
                             true,
                         );
                     }
-                    cursor += w;
+                    if vertical {
+                        cursor_y += row_h;
+                    } else {
+                        cursor += w;
+                    }
                 }
                 self.canvas.pop_clip();
+                if focused {
+                    self.canvas.focus_ring(rect, theme.radii.sm);
+                }
+            }
+            NodeKind::Swatch {
+                color, selected, ..
+            } => {
+                let color = *color;
+                let selected = *selected;
+                let border_w = if selected { 2.0 } else { 1.0 };
+                let border_color = if selected {
+                    theme.accent.default
+                } else if hovered || pressed {
+                    theme.borders.strong
+                } else {
+                    theme.borders.default
+                };
+                self.canvas.rounded(
+                    rect,
+                    theme.radii.sm,
+                    Some(if pressed {
+                        theme.surfaces.active
+                    } else if hovered {
+                        theme.surfaces.hover
+                    } else {
+                        theme.surfaces.input
+                    }),
+                    Some((border_w, border_color)),
+                );
+                let inner = rect.shrink(crate::geom::Insets::all(4.0));
+                self.canvas
+                    .rounded(inner, 2.0, Some(color), Some((1.0, theme.borders.subtle)));
                 if focused {
                     self.canvas.focus_ring(rect, theme.radii.sm);
                 }
@@ -2468,6 +2543,7 @@ impl SemCtx<'_, '_> {
             NodeKind::Toggle { .. } => 10,
             NodeKind::RadioGroup { .. } => 11,
             NodeKind::Tabs { .. } => 12,
+            NodeKind::Swatch { .. } => 22,
             NodeKind::TextInput { .. } => 13,
             NodeKind::NumericInput { .. } => 14,
             NodeKind::Dropdown { .. } => 15,
@@ -2624,8 +2700,12 @@ impl SemCtx<'_, '_> {
                 Some(group)
             }
             12 => {
-                let (tabs, selected) = match &self.frame.nodes[idx].kind {
-                    NodeKind::Tabs { tabs, selected } => (tabs.clone(), *selected),
+                let (tabs, selected, vertical) = match &self.frame.nodes[idx].kind {
+                    NodeKind::Tabs {
+                        tabs,
+                        selected,
+                        vertical,
+                    } => (tabs.clone(), *selected, *vertical),
                     _ => return None,
                 };
                 let rect = self.frame.nodes[idx].rect;
@@ -2645,8 +2725,14 @@ impl SemCtx<'_, '_> {
                 }
                 let mut list = SemanticsNode::new(id, Role::TabList, "", bounds).with_state(base);
                 let mut cursor = rect.x;
+                let row_h = self.theme.sizes.tab_height;
                 for (index, tab) in tabs.iter().enumerate() {
                     let w = widths[index];
+                    let tab_rect = if vertical {
+                        LRect::new(rect.x, rect.y + index as f32 * row_h, rect.w, row_h)
+                    } else {
+                        LRect::new(cursor, rect.y, w, rect.h)
+                    };
                     let mut state = StateFlags::FOCUSABLE;
                     if index == selected {
                         state.insert(StateFlags::SELECTED);
@@ -2655,7 +2741,7 @@ impl SemCtx<'_, '_> {
                         id.child(&format!("tab#{index}")),
                         Role::Tab,
                         tab.clone(),
-                        phys(self.dpi, LRect::new(cursor, rect.y, w, rect.h)),
+                        phys(self.dpi, tab_rect),
                     )
                     .with_state(state)
                     .with_actions(&[SemanticsAction::Select, SemanticsAction::Focus]);
@@ -2663,6 +2749,24 @@ impl SemCtx<'_, '_> {
                     cursor += w;
                 }
                 Some(list)
+            }
+            22 => {
+                let (name, selected) = match &self.frame.nodes[idx].kind {
+                    NodeKind::Swatch { name, selected, .. } => (name.clone(), *selected),
+                    _ => return None,
+                };
+                let mut state = base;
+                if selected {
+                    state.insert(StateFlags::SELECTED);
+                }
+                if self.state.pressed == Some(id) {
+                    state.insert(StateFlags::PRESSED);
+                }
+                Some(
+                    SemanticsNode::new(id, Role::Button, name, bounds)
+                        .with_state(state)
+                        .with_actions(&[SemanticsAction::Invoke, SemanticsAction::Focus]),
+                )
             }
             13 => {
                 let (placeholder, label) = match &self.frame.nodes[idx].kind {

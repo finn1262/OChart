@@ -71,6 +71,6 @@ pub use model::{
     BarData, PaneId, PaneModel, PlotKind, PlotPlacement, SeriesData, SeriesKind, StudyPlot,
 };
 pub use scale::{PriceScale, TimeScale};
-pub use theme::{ChartTheme, ThemeKind};
+pub use theme::{CandlePartVisibility, ChartTheme, ThemeKind};
 pub use ticks::{PriceTick, TimeGranularity, TimeTick, nice_step, price_ticks, time_ticks};
 pub use watermark::{WATERMARK_MAX_CHARS, Watermark, sanitize_watermark_text};

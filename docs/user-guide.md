@@ -928,40 +928,67 @@ background persistence worker, and **Done** or `Esc` closes the dialog:
 
 ### Chart settings dialog
 
-![Chart settings dialog](images/chart-settings-modal.png)
+![Chart settings dialog - Symbol tab](images/chart-settings-modal.png)
 
-*Chart settings dialog (CPU golden, 1440x900): Grid and crosshair, Candles, Background, Scales and price line, Timezone and status line, and Watermark sections with **Reset defaults** and **Done**; edits apply instantly behind the modal.*
+*Chart settings dialog, Symbol tab (CPU golden, 1440x900): left tab list (Symbol, Status line, Scales and lines, Canvas), six candle colours each with its own visibility switch, and the footer with Reset defaults, Cancel and OK.*
 
-![Custom chart style with gradient background, custom candle colours, watermark, countdown and OHLC status line](images/custom-chart-style.png)
+![Chart settings dialog - Canvas tab](images/chart-settings-canvas.png)
 
-*Custom chart style applied live (CPU golden, `custom_chart_style`): gradient background, custom candle body/border/wick colours, an `OCHART PRO` watermark behind the candles, the last-price tag with countdown `01:00` and the status-strip OHLC + signed change.*
+*Canvas tab: background mode and solid/gradient colours, grid and watermark controls.*
 
-The dedicated **Chart settings** modal (about 720 DIP wide, two columns, scrolls on short
-windows) edits every chart appearance control; it also shows a colour swatch and the resolved
-hex placeholder for every empty override. All changes apply immediately to every pane chart
-without resetting the view, zoom, drawings or studies, and persist with the next autosave
-(`app-prefs.conf` `chart.*` keys plus the workspace `show_grid`/`show_crosshair` mirror):
+![Colour picker](images/chart-settings-picker.png)
 
-| Section | Controls |
+*Colour picker opened from the Canvas tab's Grid colour row: current colour, 6 x 4 preset swatch grid, validated hex field and opacity slider/numeric input.*
+
+The dedicated **Chart settings** modal (about 820 DIP wide: left vertical tab list plus content panel; every tab and the footer fit a 1024x640 window without scrolling) edits every chart appearance control. All edits change a **live preview** rendered on every pane chart and in the status strip immediately without resetting the view, zoom, drawings or studies, and persist only when confirmed (`app-prefs.conf` `chart.*` keys plus the workspace `show_grid`/`show_crosshair` mirror):
+
+| Tab | Controls |
 |---|---|
-| Grid and crosshair | **Show grid** and **Grid colour**; **Show crosshair** and **Crosshair colour**. |
-| Candles | Separate colour overrides for **Candle body up/down**, **Candle border up/down** and **Wick up/down**. The default bullish body is hollow (theme background shows through); with a gradient background hollow bodies stay transparent. |
-| Background | **Background mode** dropdown (**Solid** / **Gradient**) plus colour overrides for **Background (solid)**, **Gradient top** and **Gradient bottom**. Gradient mode paints the plot as 32 horizontal bands interpolated top-to-bottom using ordinary display-list rectangles. |
-| Scales and price line | **Show price scale** (right axis), **Show time scale** (bottom axis), **Axis text colour**, **Show last-price line** (dashed last-price line, its label tag and the countdown), **Price line colour**, **Show countdown**. Hidden scales reserve no space: the plot expands into the axis column/strip while pan/zoom, crosshair and drawings keep working. |
-| Timezone and status line | **Display timezone** (same bundled zone list as Settings and the status strip) and **Show status line OHLC** (default on). |
-| Watermark | **Show watermark** (default off), **Watermark text** (single line, control characters stripped, whitespace collapsed, capped at 40 characters; default `OCHART`) and **Watermark colour** (default is the theme's muted text at ~35% alpha). The watermark is drawn centred in the primary plot behind the grid and candles. |
-| Footer | **Reset defaults** restores the theme appearance for every colour/candle/background/grid/crosshair/scale/price-line/countdown/status/watermark control and the display timezone (UTC) immediately and persists; **Done** (or the modal close button) closes the list. |
+| Symbol | Six candle colour rows — **Candle body up**, **Candle body down**, **Candle border up**, **Candle border down**, **Candle wick up**, **Candle wick down** — each with its own visibility checkbox. Hiding a body removes its rectangle (fill and outline) while the wick and an outline-only border remain; hiding a border removes only the outline; hiding a wick removes the wick line. The default bullish body is hollow (theme background shows through); with a gradient background hollow bodies stay transparent. Doji bars use the neutral theme colour: their wick is drawn while either wick switch is on and their 1 px body tick while either body switch is on (border switches do not affect doji ticks). |
+| Status line | **Show status line OHLC and change** (default on) and **Display timezone** (same bundled zone list as Settings and the status strip; previews live on the time axis, status clock and hover timestamps; stored timestamps stay UTC). |
+| Scales and lines | **Show price scale** (right axis), **Show time scale** (bottom axis), **Axis text colour**, **Show last-price line** (dashed line, label tag and countdown), **Price line colour**, **Show countdown**, **Show crosshair** and **Crosshair colour**. Hidden scales reserve no space: the plot expands into the axis column/strip while pan/zoom, crosshair and drawings keep working. Hiding the last-price line also hides the countdown. |
+| Canvas | **Background mode** (**Solid** / **Gradient**) plus **Background (solid)**, **Gradient top** and **Gradient bottom** colours (Solid uses Background; Gradient uses Gradient top and Gradient bottom painted as 32 horizontal bands); **Show grid** + **Grid colour**; **Show watermark** (default off), **Watermark text** (single line, control characters stripped, whitespace collapsed, capped at 40 characters; default `OCHART`) and **Watermark colour** (default is the theme's muted text at `35% alpha`; drawn centred in the primary plot behind the grid and candles). |
+| Footer | **Reset defaults** resets every tab's settings and the display timezone (UTC) in the live preview immediately and keeps the dialog open; **Cancel** reverts to the snapshot taken on open; **OK** commits and persists. |
 
-Colour fields accept `#RRGGBB` or `#RRGGBBAA` (case-insensitive surrounding whitespace ignored).
-An **empty field means the active theme default**: the swatch beside it and the empty input's
-placeholder show the resolved colour that will be used (for example `#2FBF8F`). Typing a valid
-hex value applies it immediately; clearing the field (select all + Backspace/Delete) returns to
-the theme default. Invalid input shows a visible `Invalid colour: ...` message below the field
-(carried in the semantics tree) and leaves the last valid setting untouched until corrected.
-Switching the app theme keeps explicit overrides while every empty field follows the new theme.
-Leaving the watermark text empty while editing keeps the last non-empty text (default `OCHART`).
-Reset defaults also clears the dialog drafts and returns the timezone dropdown to UTC and the
-watermark text to `OCHART`.
+**Live preview, OK, Cancel and Reset defaults.** Opening the dialog snapshots the committed chart
+settings and display timezone. Every edit — switches, dropdowns, watermark text and colour picker
+picks — updates the live preview; nothing is written to the settings or the sidecar while editing.
+**OK** commits the preview (marking the workspace dirty only when something changed, so the
+sidecar persists with the next autosave) and closes the dialog. **Cancel**, `Esc`, the modal close
+button and scrim clicks discard the preview and restore the chart settings and timezone from the
+snapshot; the reverted state stays persisted unchanged. Because editing only touches the preview,
+an autosave triggered by another feature during editing never stores unconfirmed picks.
+**Reset defaults** resets the preview to the theme defaults and UTC: the dialog stays open, Cancel
+still restores the snapshot taken on open, and OK commits the defaults.
+
+**Colour picker.** Every colour row shows the resolved colour swatch and the current hex value as
+a button (for example `#2FBF8F`); activating the button opens the colour picker modal above the
+dialog:
+
+- **Presets**: a 6 x 4 swatch grid including the dark and light theme defaults (backgrounds, grid,
+  axis text, crosshair, neutral, bullish, bearish) plus accents. The swatch matching the current
+  RGB is highlighted; clicking it (or focusing it with `Tab` and pressing `Space`/`Enter`) applies
+  it while keeping the current opacity.
+- **Hex**: `#RRGGBB` (opaque) or `#RRGGBBAA` (with alpha), case-insensitive, surrounding
+  whitespace ignored. Valid input applies immediately and syncs the opacity percentage; invalid
+  input shows a visible `Invalid colour: ...` message (carried in the semantics tree) and leaves
+  the previous preview colour untouched until corrected. An empty hex field is invalid: use
+  **Use theme default** to clear the override.
+- **Opacity**: slider (click/drag, arrow keys, `Home`/`End`, `PageUp`/`PageDown`) and a 0-100%
+  numeric input (`Enter` commits). Opacity is the alpha channel applied to the current RGB and
+  refreshes the hex value.
+- **Use theme default** clears the field's override (`None`) so it follows the active theme again
+  and shows the theme colour and opacity; any other picker edit stores an explicit override.
+- **Done**, `Esc` (when focus is not inside the hex text field), the close button or a scrim click
+  closes the picker and returns to the dialog with the already-previewed colour kept (Cancel or
+  Reset defaults on the dialog still discard it). `Esc` inside the focused hex field reverts that
+  field's text first, like every text input.
+
+Colour overrides are `None` (theme default) unless picked. For fields that derive from another setting, clearing the override falls back to that setting's current value: **Candle body up** follows the current background (solid background, or gradient top in Gradient mode) and **Gradient top** follows the current **Background** override, so the dialog row, the picker's Current value/hex and its highlighted preset always agree.  Switching the app theme keeps explicit
+overrides while cleared fields follow the new theme. Leaving the watermark text empty while
+editing keeps the last non-empty text (default `OCHART`). **Reset defaults** also returns the
+watermark draft to `OCHART` and the timezone dropdown to UTC.
+
 ## 14. Keyboard shortcuts
 
 ![Command palette filtering registered commands](images/command-palette.png)
@@ -1006,7 +1033,7 @@ equivalent is described in [docs/accessibility.md](accessibility.md).
 | `workspace\workspace.json` | Current checksummed workspace snapshot (preferences, watchlist, layouts with **all four pane slots**, studies, drawings, alert rules, dataset metadata) |
 | `workspace\workspace.json.bak` | Previous good snapshot, rotated on every snapshot |
 | `workspace\journal.jsonl` | Append-only journal of saved documents since the snapshot; replayed on start |
-| `workspace\app-prefs.conf` | UI sidecar written atomically (temp file, `sync_all`, rename) by the persistence worker: `theme` (`dark`/`light`/`high_contrast`), reduced motion, alert sound, local webhook opt-in, swarm workers/budget, `study_swarm`, `export_scale_2x`, `export_include_drawings`, watchlist visibility and the chart appearance block `chart.body_up`, `chart.body_down`, `chart.border_up`, `chart.border_down`, `chart.wick_up`, `chart.wick_down`, `chart.background`, `chart.gradient_top`, `chart.gradient_bottom`, `chart.grid`, `chart.crosshair`, `chart.axis_text`, `chart.price_line`, `chart.watermark` (each empty for theme default or `#RRGGBB`/`#RRGGBBAA`), `chart.background_mode` (`solid`/`gradient`), `chart.show_grid`, `chart.show_crosshair`, `chart.show_price_scale`, `chart.show_time_scale`, `chart.show_price_line`, `chart.show_countdown`, `chart.show_status_ohlc`, `chart.show_watermark` (`0`/`1`) and `chart.watermark_text`. Unknown keys and malformed values are ignored; an old sidecar without any `chart.*` line keeps the workspace `show_grid`/`show_crosshair` preferences |
+| `workspace\app-prefs.conf` | UI sidecar written atomically (temp file, `sync_all`, rename) by the persistence worker: `theme` (`dark`/`light`/`high_contrast`), reduced motion, alert sound, local webhook opt-in, swarm workers/budget, `study_swarm`, `export_scale_2x`, `export_include_drawings`, watchlist visibility and the chart appearance block `chart.body_up`, `chart.body_down`, `chart.border_up`, `chart.border_down`, `chart.wick_up`, `chart.wick_down`, `chart.background`, `chart.gradient_top`, `chart.gradient_bottom`, `chart.grid`, `chart.crosshair`, `chart.axis_text`, `chart.price_line`, `chart.watermark` (each empty for theme default or `#RRGGBB`/`#RRGGBBAA`), `chart.background_mode` (`solid`/`gradient`), `chart.show_body_up`, `chart.show_body_down`, `chart.show_border_up`, `chart.show_border_down`, `chart.show_wick_up`, `chart.show_wick_down`, `chart.show_grid`, `chart.show_crosshair`, `chart.show_price_scale`, `chart.show_time_scale`, `chart.show_price_line`, `chart.show_countdown`, `chart.show_status_ohlc`, `chart.show_watermark` (`0`/`1`) and `chart.watermark_text`. Unknown keys and malformed values are ignored; an old sidecar without any `chart.*` line keeps the workspace `show_grid`/`show_crosshair` preferences |
 | `workspace\alert-state.json` | Authoritative alert state written atomically by the persistence worker beside the workspace: full rule definitions (including webhook URL and opaque secret id), per-rule baselines, `once_triggered` flags, persisted dedupe keys and the redacted History log (with delivery attempts). Never contains secret values. The workspace document `alerts` array holds a lossy mirror for schema compatibility |
 | `workspace\alert-state.json.corrupt` | Quarantined invalid alert state file; the app starts with no rules and shows a recovery warning |
 | `workspace\symbols-<venue>.cache` | Cached discovered instrument list per live venue (plain text header with fetch time + one symbol per line; written atomically by `ochart-symbols-<venue>` workers, 24 h TTL; not part of the workspace document or export) |

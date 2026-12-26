@@ -234,6 +234,13 @@ pub(crate) enum NodeKind {
     Tabs {
         tabs: Vec<String>,
         selected: usize,
+        /// Vertical tab list when true (rows stacked down the left); horizontal strip otherwise.
+        vertical: bool,
+    },
+    Swatch {
+        color: Color,
+        name: String,
+        selected: bool,
     },
     TextInput {
         placeholder: String,
@@ -308,6 +315,7 @@ impl NodeKind {
                 | Self::Toggle { .. }
                 | Self::RadioGroup { .. }
                 | Self::Tabs { .. }
+                | Self::Swatch { .. }
                 | Self::TextInput { .. }
                 | Self::NumericInput { .. }
                 | Self::Dropdown { .. }
@@ -501,6 +509,11 @@ pub(crate) fn translate_nodes(nodes: &mut [Node], index: usize, dx: f32, dy: f32
     let node = &mut nodes[index];
     node.rect = node.rect.translated(dx, dy);
     node.hit = node.hit.translated(dx, dy);
+    // The slider keeps its absolute track rectangle inside the node kind; layout compaction,
+    // modal centering and modal body scrolling move the node, so the track must follow.
+    if let NodeKind::Slider { track, .. } = &mut node.kind {
+        *track = track.translated(dx, dy);
+    }
     for child in children {
         translate_nodes(nodes, child, dx, dy);
     }

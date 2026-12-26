@@ -1,5 +1,6 @@
-//! Modal dialogs: Settings, About, Import, Alerts placeholder, recovery details, Studies panel,
-//! study settings editor, compute diagnostics, Export/Import and drawing text editor.
+//! Modal dialogs: Settings, About, Import, Alerts, Chart settings with its colour picker,
+//! recovery details, Studies panel, study settings editor, compute diagnostics, Export/Import
+//! and drawing text editor.
 
 use ochart_adapters::{KEYLESS_LOCAL_USE_NOTICE, wave1_adapters};
 use ochart_alerts::AlertEngine;
@@ -9,8 +10,10 @@ use ochart_sdk::{InputSpec, InputValue, PlotPlacement};
 use ochart_ui::painter::paint_icon;
 use ochart_ui::{
     BuiltinIcon, DropdownOptions, EmptyStateOptions, FrameStyle, Insets, ModalOptions,
-    NumericInputOptions, TextInputOptions, TypeToken, UiFrame, id,
+    NumericInputOptions, SliderOptions, TextInputOptions, TypeToken, UiFrame, id,
 };
+
+use crate::chart_settings::{BackgroundMode, ChartDialogState, ChartSettingsTab};
 
 use crate::alerts_ui::{
     ALERT_TABS, TAB_HISTORY, TAB_NOTIFICATIONS, delivery_summary, direction_label, format_log_time,
@@ -26,6 +29,7 @@ use crate::state::{
 mod about;
 mod alerts;
 mod chart_settings;
+mod color_picker;
 mod export;
 mod import;
 mod misc;

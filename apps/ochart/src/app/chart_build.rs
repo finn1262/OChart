@@ -31,8 +31,19 @@ pub(crate) fn chart_theme(kind: ChartThemeKind, dpi: f32, active: bool) -> Chart
 /// (candle colours, gradient background, grid/crosshair/price-line/scale switches, axis text).
 /// Resolved fresh every frame so dialog edits apply instantly without resetting chart state.
 pub(crate) fn resolved_chart_theme(settings: &AppSettings, dpi: f32, active: bool) -> ChartTheme {
+    resolved_chart_theme_with(settings, &settings.chart, dpi, active)
+}
+
+/// Resolves the theme from the active theme kind plus `chart` settings (the committed settings
+/// or the open Chart settings dialog's live preview).
+pub(crate) fn resolved_chart_theme_with(
+    settings: &AppSettings,
+    chart: &ChartSettings,
+    dpi: f32,
+    active: bool,
+) -> ChartTheme {
     let mut theme = chart_theme(settings.theme.chart_kind(), dpi, active);
-    settings.chart.apply_to_theme(&mut theme);
+    chart.apply_to_theme(&mut theme);
     if !active {
         theme.selection = Color::TRANSPARENT;
     }
@@ -101,14 +112,20 @@ impl App {
         }
         let mut lists: Vec<Option<ochart_render::DisplayList>> = vec![None; MAX_PANES];
         let active_index = self.data.active_index();
-        let timezone = self.data.settings.timezone.clone();
+        let timezone = self.data.effective_timezone().to_owned();
         let magnet = self.data.settings.magnet;
         let snap_held = self.modifiers.ctrl;
         let visible = self.data.visible_panes();
-        let active_theme = resolved_chart_theme(&self.data.settings, dpi, true);
-        let inactive_theme = resolved_chart_theme(&self.data.settings, dpi, false);
+        // While the Chart settings dialog is open its live preview drives every pane; OK copies
+        // the preview into the committed settings and Cancel simply drops it. The effective
+        // settings are borrowed for the resolved themes, watermark and countdown before the
+        // mutable pane loop, so no per-frame clone of ChartSettings is needed.
+        let active_theme =
+            resolved_chart_theme_with(&self.data.settings, self.data.effective_chart(), dpi, true);
+        let inactive_theme =
+            resolved_chart_theme_with(&self.data.settings, self.data.effective_chart(), dpi, false);
         let base_theme = chart_theme(self.data.settings.theme.chart_kind(), dpi, true);
-        let watermark = chart_watermark(&self.data.settings.chart, &base_theme);
+        let watermark = chart_watermark(self.data.effective_chart(), &base_theme);
         let countdowns: [Option<i64>; MAX_PANES] = std::array::from_fn(|index| {
             if index < visible {
                 self.countdown_for_pane(index)

@@ -1345,8 +1345,11 @@ pub(crate) struct AppData {
     pub symbol_catalog: crate::symbol_catalog::SymbolCatalogStore,
     /// Recent per-pane feed state transitions (diagnostics and tests; bounded to 256 entries).
     pub feed_transitions: Vec<(usize, PaneFeedState)>,
-    /// Draft hex strings and validation errors for the open chart settings dialog.
+    /// Raw watermark draft for the open Chart settings dialog.
     pub chart_form: crate::chart_settings::ChartSettingsForm,
+    /// Draft, live preview, revert snapshot and colour picker of the open Chart settings
+    /// dialog; `None` when the dialog is closed.
+    pub chart_dialog: Option<crate::chart_settings::ChartDialogState>,
     /// Per-venue source clock offsets sampled from venue server-time endpoints.
     pub source_clock: crate::source_clock::SourceClockState,
     /// Deterministic demo clock: `end_time_ms` plus app-clock time elapsed since start.
@@ -1369,6 +1372,24 @@ pub enum ExportRequestKind {
 }
 
 impl AppData {
+    /// Chart settings that drive rendering: the open Chart settings dialog's live preview while
+    /// the dialog is open, otherwise the committed settings.
+    pub fn effective_chart(&self) -> &crate::chart_settings::ChartSettings {
+        self.chart_dialog
+            .as_ref()
+            .map_or(&self.settings.chart, |dialog| &dialog.preview)
+    }
+
+    /// Display timezone that drives the time axis, status-line clock and hover timestamps: the
+    /// dialog's live preview while Chart settings is open, otherwise the committed timezone.
+    pub fn effective_timezone(&self) -> &str {
+        self.chart_dialog
+            .as_ref()
+            .map_or(self.settings.timezone.as_str(), |dialog| {
+                dialog.preview_timezone.as_str()
+            })
+    }
+
     /// Creates default state for the given dirs before workspace restore runs.
     pub fn new(dirs: AppDirs, demo_bars: usize, end_time_ms: i64, catalog: BuiltinCatalog) -> Self {
         let mut panes = Vec::with_capacity(MAX_PANES);
@@ -1443,6 +1464,7 @@ impl AppData {
             symbol_catalog,
             feed_transitions: Vec::new(),
             chart_form: crate::chart_settings::ChartSettingsForm::new(),
+            chart_dialog: None,
             source_clock: crate::source_clock::SourceClockState::default(),
             demo_now_ms: end_time_ms,
             clock_started_ms: None,

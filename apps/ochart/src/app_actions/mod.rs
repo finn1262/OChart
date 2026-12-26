@@ -14,7 +14,7 @@ use ochart_ui::{StatusKind, UiAction};
 
 use super::*;
 use crate::alerts_ui::AlertEditorState;
-use crate::chart_settings::{BackgroundMode, ChartColorField};
+use crate::chart_settings::{BackgroundMode, ChartColorField, PRESET_COLORS};
 use crate::commands::*;
 use crate::drawings_ui;
 use crate::export::{self, ExportJobState, ExportRequest, WorkspaceImportMode};
@@ -181,6 +181,9 @@ impl App {
                 UiAction::NumericChanged { id: widget, value } => {
                     self.handle_numeric(*widget, *value);
                 }
+                UiAction::SliderChanged { id: widget, value } => {
+                    self.handle_slider(*widget, *value);
+                }
                 UiAction::ListSelected { id: widget, index }
                 | UiAction::ListItemActivated { id: widget, index }
                     if *widget == ids::wl_list() =>
@@ -191,7 +194,13 @@ impl App {
                     self.execute_command(command, now_ms);
                 }
                 UiAction::ModalClosed(modal) => {
-                    if self.data.dialog.map(Dialog::modal_id) == Some(*modal) {
+                    if *modal == ids::dlg_chart_color_picker() {
+                        // Done/Esc/X on the picker keeps the already-previewed colour and
+                        // returns to the Chart settings dialog underneath.
+                        self.close_color_picker();
+                    } else if self.data.dialog.map(Dialog::modal_id) == Some(*modal) {
+                        // Esc, the close button and scrim clicks on Chart settings cancel the
+                        // preview (the snapshot taken on open is restored).
                         self.close_dialog();
                     }
                 }
@@ -206,6 +215,9 @@ impl App {
                 }
                 UiAction::TabSelected { id, index } if *id == ids::alerts_tabs() => {
                     self.set_alert_tab(*index);
+                }
+                UiAction::TabSelected { id, index } if *id == ids::chart_settings_tabs() => {
+                    self.set_chart_settings_tab(*index);
                 }
                 _ => {}
             }
@@ -309,8 +321,24 @@ impl App {
             self.data.recovery_notice = None;
         } else if widget == ids::chart_settings_reset() {
             self.reset_chart_settings();
-        } else if widget == ids::chart_settings_done()
-            || widget == ids::settings_done()
+        } else if widget == ids::chart_settings_ok() {
+            self.commit_chart_settings();
+        } else if widget == ids::chart_settings_cancel() {
+            self.close_dialog();
+        } else if let Some(field) = ChartColorField::ALL
+            .into_iter()
+            .find(|field| widget == ids::chart_color_button(field.key()))
+        {
+            self.open_color_picker(field);
+        } else if widget == ids::chart_picker_done() {
+            self.close_color_picker();
+        } else if widget == ids::chart_picker_default() {
+            self.picker_use_theme_default();
+        } else if let Some(index) =
+            (0..PRESET_COLORS.len()).find(|index| widget == ids::chart_picker_preset(*index))
+        {
+            self.apply_picker_preset(index);
+        } else if widget == ids::settings_done()
             || widget == ids::about_close()
             || widget == ids::alerts_close()
             || widget == ids::recovery_close()
@@ -553,6 +581,12 @@ impl App {
                 ids::chart_settings_watermark_visible(),
                 ChartToggle::Watermark,
             ),
+            (ids::chart_settings_body_up(), ChartToggle::BodyUp),
+            (ids::chart_settings_body_down(), ChartToggle::BodyDown),
+            (ids::chart_settings_border_up(), ChartToggle::BorderUp),
+            (ids::chart_settings_border_down(), ChartToggle::BorderDown),
+            (ids::chart_settings_wick_up(), ChartToggle::WickUp),
+            (ids::chart_settings_wick_down(), ChartToggle::WickDown),
         ] {
             if widget == toggle_id {
                 self.set_chart_toggle(which, value);
@@ -664,11 +698,8 @@ impl App {
             self.data.replay_ui.start_error = None;
         } else if widget == ids::replay_jump_input() {
             self.data.replay_ui.jump_input = text.to_owned();
-        } else if let Some(field) = ChartColorField::ALL
-            .into_iter()
-            .find(|field| widget == ids::chart_color_input(field.key()))
-        {
-            self.apply_chart_color_text(field, text);
+        } else if widget == ids::chart_picker_hex_input() {
+            self.apply_picker_hex(text);
         } else if widget == ids::chart_settings_watermark_text() {
             self.apply_chart_watermark_text(text);
         }
@@ -774,16 +805,17 @@ impl App {
                 let pane_index = self.data.active_index();
                 self.set_pane_timeframe_impl(pane_index, timeframe, "Change timeframe");
             }
-        } else if widget == ids::status_timezone()
-            || widget == ids::settings_timezone()
-            || widget == ids::chart_settings_timezone()
-        {
+        } else if widget == ids::status_timezone() || widget == ids::settings_timezone() {
             if let Some(zone) = TimeZone::available().get(index).copied() {
                 self.set_timezone(zone);
             }
+        } else if widget == ids::chart_settings_timezone() {
+            if let Some(zone) = TimeZone::available().get(index).copied() {
+                self.preview_chart_timezone(zone);
+            }
         } else if widget == ids::chart_settings_bg_mode() {
             if let Some(mode) = BackgroundMode::ALL.get(index).copied() {
-                self.update_chart_settings(|chart| chart.background_mode = mode);
+                self.edit_chart_preview(|chart| chart.background_mode = mode);
             }
         } else if widget == ids::settings_theme() {
             if let Some(kind) = AppThemeKind::ALL.get(index).copied() {
@@ -833,11 +865,22 @@ impl App {
         None
     }
 
+    fn handle_slider(&mut self, widget: Id, value: f32) {
+        if !value.is_finite() {
+            return;
+        }
+        if widget == ids::chart_picker_opacity_slider() {
+            self.set_picker_opacity(value);
+        }
+    }
+
     fn handle_numeric(&mut self, widget: Id, value: f64) {
         if !value.is_finite() {
             return;
         }
-        if widget == ids::settings_swarm_workers() {
+        if widget == ids::chart_picker_opacity_input() {
+            self.set_picker_opacity(value as f32);
+        } else if widget == ids::settings_swarm_workers() {
             let workers = value.round().clamp(1.0, 16.0) as u32;
             if self.data.settings.swarm_workers != workers {
                 self.data.settings.swarm_workers = workers;

@@ -823,16 +823,19 @@ impl App {
                 .set_text(ids::replay_start_input(), &self.data.replay_ui.start_input);
         }
         if self.data.dialog == Some(Dialog::ChartSettings) {
-            for field in crate::chart_settings::ChartColorField::ALL {
-                self.ui.set_text(
-                    ids::chart_color_input(field.key()),
-                    self.data.chart_form.draft(field),
-                );
-            }
             self.ui.set_text(
                 ids::chart_settings_watermark_text(),
                 self.data.chart_form.watermark_draft(),
             );
+            if let Some(picker) = self
+                .data
+                .chart_dialog
+                .as_ref()
+                .and_then(|dialog| dialog.picker.as_ref())
+            {
+                self.ui
+                    .set_text(ids::chart_picker_hex_input(), picker.hex_draft());
+            }
         }
         if self.replay.is_active() {
             self.ui
@@ -940,11 +943,17 @@ impl App {
 
     // ----- dialogs ------------------------------------------------------------------------
 
-    /// Opens a modal dialog.
+    /// Opens a modal dialog. Opening Chart settings snapshots the committed chart settings and
+    /// timezone as the preview baseline (Cancel/Esc reverts to it); switching away from Chart
+    /// settings drops any unconfirmed preview.
     pub fn open_dialog(&mut self, dialog: Dialog) {
         self.data.context_menu = None;
-        if dialog == Dialog::ChartSettings {
+        if self.data.dialog == Some(Dialog::ChartSettings) && dialog != Dialog::ChartSettings {
+            self.data.chart_dialog = None;
             self.data.chart_form.sync_from(&self.data.settings.chart);
+        }
+        if dialog == Dialog::ChartSettings {
+            self.begin_chart_settings_dialog();
         }
         self.data.dialog = Some(dialog);
     }
@@ -977,6 +986,12 @@ impl App {
         }
         if self.data.dialog == Some(Dialog::ReplayStart) {
             self.data.replay_ui.start_error = None;
+        }
+        if self.data.dialog == Some(Dialog::ChartSettings) {
+            // Cancel semantics: drop the preview and any open picker so the committed settings
+            // render again; nothing was persisted while editing.
+            self.data.chart_dialog = None;
+            self.data.chart_form.sync_from(&self.data.settings.chart);
         }
         self.data.dialog = None;
     }

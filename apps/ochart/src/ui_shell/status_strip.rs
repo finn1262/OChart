@@ -9,7 +9,7 @@ fn format_clock(now_ms: i64, timezone: &str) -> String {
 }
 
 fn delay_text(data: &AppData, replay: &ReplayController) -> String {
-    let tz = TimeZone::bundled(&data.settings.timezone).unwrap_or_else(TimeZone::utc);
+    let tz = TimeZone::bundled(data.effective_timezone()).unwrap_or_else(TimeZone::utc);
     let active = data.active_index();
     let pane_bars = &data.panes[active].bars;
     let last_bar = pane_bars.last().map(|bar| bar.time());
@@ -112,10 +112,10 @@ pub(super) fn status_strip(ui: &mut UiFrame<'_>, data: &AppData, replay: &Replay
     let zones = TimeZone::available();
     let zone_index = zones
         .iter()
-        .position(|zone| *zone == data.settings.timezone)
+        .position(|zone| *zone == data.effective_timezone())
         .unwrap_or(0);
     let delay = delay_text(data, replay);
-    let clock = format_clock(data.now_ms, &data.settings.timezone);
+    let clock = format_clock(data.now_ms, data.effective_timezone());
     let autosave = autosave_text(data);
     let active_studies = data.panes[active_index].studies.len();
     let jobs = if data.pending_jobs == 1 {
@@ -139,7 +139,7 @@ pub(super) fn status_strip(ui: &mut UiFrame<'_>, data: &AppData, replay: &Replay
     // every control stay inside the strip without clipping or overlap.
     let logical_w = data.viewport.width_px as f32 / data.viewport.dpi_scale.max(0.5);
     let compact = logical_w < 1180.0;
-    let ohlc = if data.settings.chart.show_status_ohlc {
+    let ohlc = if data.effective_chart().show_status_ohlc {
         status_ohlc_text(&data.panes[active_index])
     } else {
         String::new()

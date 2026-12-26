@@ -378,7 +378,7 @@ Series rendering rules (design tokens in `docs/design/tokens.md`):
 
 | Kind | Rendering |
 |---|---|
-| `Candles` | Body width `0.7 * bar_width` (≥ 1 px). Up (close > open): body fill `candle_body_up` (default `Color::TRANSPARENT`: on a solid background the body is filled with `pane_background` to keep the classic hollow look and cover grid lines; with `pane_gradient` the body is left unfilled so gradient bands show through), border `candle_border_up` (default bullish), wick `wick_up`. Down: fill `candle_body_down`, border `candle_border_down`, wick `wick_down` (defaults bearish). Doji (close == open): neutral wick + 1 px horizontal tick. `Ohlc` bars also use `candle_border_up/down`. High-contrast themes use 2 px candle strokes. |
+| `Candles` | Body width `0.7 * bar_width` (≥ 1 px). Up (close > open): body fill `candle_body_up` (default `Color::TRANSPARENT`: on a solid background the body is filled with `pane_background` to keep the classic hollow look and cover grid lines; with `pane_gradient` the body is left unfilled so gradient bands show through), border `candle_border_up` (default bullish), wick `wick_up`. Down: fill `candle_body_down`, border `candle_border_down`, wick `wick_down` (defaults bearish). `theme.candle_parts` (all flags `true` by default) hides parts per direction: a hidden body removes the body rectangle (fill and outline) and keeps the wick and an outline-only border rect; a hidden border removes only the outline so a filled body rect without border remains (for the default hollow body with no explicit fill colour the solid-background path still emits a pane-background-filled rect without outline to mask grid lines, while a gradient background leaves it empty, matching the hollow look); a hidden wick removes the wick line. Doji (close == open): neutral colour; the neutral wick is drawn when either wick flag is on and the 1 px neutral body tick when either body flag is on (border flags do not apply to doji ticks). `Ohlc` bars also use `candle_border_up/down` and are not affected by candle part visibility. High-contrast themes use 2 px candle strokes. |
 | `Ohlc` | Vertical high-low bar with left open tick and right close tick (length `0.3 * bar_width` clamped to `1.5..=6` px), bullish/bearish/neutral colour. |
 | `Line` | Polyline through closes (and forming close) in `series.color` or `theme.series[0]`, width `theme.stroke_width` (1.5 px, 2 px HC). |
 | `Area` | Same line plus a polygon filled down to the plot bottom with the line colour at alpha `0x30`. |
@@ -405,6 +405,14 @@ exactly):**
 
 - `candle_body_up`, `candle_body_down`, `candle_border_up`, `candle_border_down`: split candle
   colours (defaults: transparent/hollow up body, bearish down body, bullish/bearish borders).
+- `candle_parts: CandlePartVisibility` (issue #70; re-exported at the crate root): six boolean
+  flags `body_up`, `body_down`, `border_up`, `border_down`, `wick_up`, `wick_down`, all
+  `true` in `CandlePartVisibility::ALL` and `Default` (so all four built-in palettes and every
+  existing golden render byte-identically). Helpers `body(up)`, `border(up)` and `wick(up)`
+  read the flag for a candle direction. Hidden body -> no body rectangle (fill/outline omitted,
+  border-only outline rect when the border stays visible); hidden border -> body fill without an
+  outline; hidden wick -> no wick line; doji wick/tick follow the combined up/down switch of
+  their part and ignore border flags; `Ohlc` bars are unaffected.
 - `pane_gradient: Option<(Color, Color)>`: top-to-bottom gradient painted as 32 horizontal
   rectangle bands for the main plot and own-pane sub-plots; `None` keeps solid
   `pane_background`.
@@ -718,12 +726,14 @@ PNG encoder from `ochart-render`, so each file is ~912 KB).
 Additional tests (`themes_are_distinct_and_rendering_is_deterministic`,
 `zoom_levels_and_dpi_scaled_areas_render`) verify all four themes produce distinct deterministic
 frames, the background fill is the first display item, and zoom levels (1 px, 24 px bars) and a
-2x-DPI 1200x760 canvas render safely. `tests/chart_experience.rs` covers the countdown
+2x-DPI 1200x760 canvas render safely. `tests/chart_experience.rs` (12 tests) covers the countdown
 placement/edge flip/tick-label avoidance/short panes, `format_countdown` formatting and the
-`countdown`/`watermark` module unit tests, split candle fills and strokes, gradient bands tiling
-and colour interpolation, watermark sanitization/centering/z-order, grid/crosshair/price-line/
-axis-colour switches, price-line contrast labels, and hidden-scale layout with transforms and
-drawings.
+`countdown`/`watermark` module unit tests, split candle fills and strokes, candle part
+visibility (every body/border/wick up/down flag alone and combined, outline-only and
+borderless-fill rects, untranslated defaults and doji combined-switch rules), gradient bands
+tiling and colour interpolation, watermark sanitization/centering/z-order,
+grid/crosshair/price-line/axis-colour switches, price-line contrast labels, and hidden-scale
+layout with transforms and drawings. The 12 engine golden PNGs are unchanged by #70.
 
 Regenerate after an intentional visual change (then inspect every PNG before committing):
 

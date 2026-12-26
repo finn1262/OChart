@@ -179,6 +179,30 @@ pub fn load_prefs(workspace_dir: &Path) -> StoredPrefs {
                     }
                 } else if let Some(flag) = parse_bool(value) {
                     match key {
+                        "show_body_up" => {
+                            chart.show_body_up = flag;
+                            saw_chart = true;
+                        }
+                        "show_body_down" => {
+                            chart.show_body_down = flag;
+                            saw_chart = true;
+                        }
+                        "show_border_up" => {
+                            chart.show_border_up = flag;
+                            saw_chart = true;
+                        }
+                        "show_border_down" => {
+                            chart.show_border_down = flag;
+                            saw_chart = true;
+                        }
+                        "show_wick_up" => {
+                            chart.show_wick_up = flag;
+                            saw_chart = true;
+                        }
+                        "show_wick_down" => {
+                            chart.show_wick_down = flag;
+                            saw_chart = true;
+                        }
                         "show_grid" => {
                             chart.show_grid = flag;
                             saw_chart = true;
@@ -238,6 +262,12 @@ pub fn format_chart_settings(chart: &ChartSettings) -> String {
     }
     out.push_str(&format!(
         "chart.background_mode={}
+chart.show_body_up={}
+chart.show_body_down={}
+chart.show_border_up={}
+chart.show_border_down={}
+chart.show_wick_up={}
+chart.show_wick_down={}
 chart.show_grid={}
 chart.show_crosshair={}
 chart.show_price_scale={}
@@ -249,6 +279,12 @@ chart.show_watermark={}
 chart.watermark_text={}
 ",
         chart.background_mode.id(),
+        u8::from(chart.show_body_up),
+        u8::from(chart.show_body_down),
+        u8::from(chart.show_border_up),
+        u8::from(chart.show_border_down),
+        u8::from(chart.show_wick_up),
+        u8::from(chart.show_wick_down),
         u8::from(chart.show_grid),
         u8::from(chart.show_crosshair),
         u8::from(chart.show_price_scale),

@@ -541,21 +541,103 @@ fn golden_live_feed_error_state() {
     assert_golden("live_feed_error_state", &t.render());
 }
 
-#[test]
-fn golden_chart_settings_modal() {
-    let root = TestRoot::new();
-    let mut t = TestApp::launch(&root, BARS);
+fn open_chart_settings_tab(t: &mut TestApp, tab: ochart::chart_settings::ChartSettingsTab) {
     t.click_id(ids::top_chart_settings());
     assert_eq!(t.app.dialog(), Some(Dialog::ChartSettings));
+    if tab != ochart::chart_settings::ChartSettingsTab::Symbol {
+        t.click_id(ids::chart_settings_tabs().child(&format!("tab#{}", tab.index())));
+    }
     t.mouse_move(8.0, 880.0);
     t.frame();
     t.frame();
+    assert_eq!(t.app.chart_settings_tab(), Some(tab));
+}
+
+#[test]
+fn golden_chart_settings_modal() {
+    // Default open state: Symbol tab with the six candle colours and part switches.
+    let root = TestRoot::new();
+    let mut t = TestApp::launch(&root, BARS);
+    open_chart_settings_tab(&mut t, ochart::chart_settings::ChartSettingsTab::Symbol);
     let text = t.semantics_text();
     assert!(
-        text.contains("Candles") && text.contains("Watermark"),
+        text.contains("Candles")
+            && text.contains("Candle wick down")
+            && text.contains("Reset defaults"),
         "{text}"
     );
     assert_golden("chart_settings_modal", &t.render());
+}
+
+#[test]
+fn golden_chart_settings_status_line_tab() {
+    let root = TestRoot::new();
+    let mut t = TestApp::launch(&root, BARS);
+    open_chart_settings_tab(&mut t, ochart::chart_settings::ChartSettingsTab::StatusLine);
+    let text = t.semantics_text();
+    assert!(
+        text.contains("Status line")
+            && text.contains("Display timezone")
+            && text.contains("Show status line OHLC and change"),
+        "{text}"
+    );
+    assert_golden("chart_settings_status_line", &t.render());
+}
+
+#[test]
+fn golden_chart_settings_scales_lines_tab() {
+    let root = TestRoot::new();
+    let mut t = TestApp::launch(&root, BARS);
+    open_chart_settings_tab(
+        &mut t,
+        ochart::chart_settings::ChartSettingsTab::ScalesAndLines,
+    );
+    let text = t.semantics_text();
+    assert!(
+        text.contains("Show price scale")
+            && text.contains("Show countdown")
+            && text.contains("Crosshair colour"),
+        "{text}"
+    );
+    assert_golden("chart_settings_scales_lines", &t.render());
+}
+
+#[test]
+fn golden_chart_settings_canvas_tab() {
+    let root = TestRoot::new();
+    let mut t = TestApp::launch(&root, BARS);
+    open_chart_settings_tab(&mut t, ochart::chart_settings::ChartSettingsTab::Canvas);
+    let text = t.semantics_text();
+    assert!(
+        text.contains("Background mode")
+            && text.contains("Show watermark")
+            && text.contains("Watermark text"),
+        "{text}"
+    );
+    assert_golden("chart_settings_canvas", &t.render());
+}
+
+#[test]
+fn golden_chart_settings_colour_picker() {
+    // Colour picker opened from the Canvas tab's Grid row: preset swatch grid, current colour,
+    // validated hex field and opacity control over the dialog.
+    let root = TestRoot::new();
+    let mut t = TestApp::launch(&root, BARS);
+    open_chart_settings_tab(&mut t, ochart::chart_settings::ChartSettingsTab::Canvas);
+    t.click_id(ids::chart_color_button("grid"));
+    t.frame();
+    t.mouse_move(8.0, 880.0);
+    t.frame();
+    t.frame();
+    assert!(t.app.chart_picker().is_some());
+    let text = t.semantics_text();
+    assert!(
+        text.contains("Colour: Grid colour")
+            && text.contains("Presets")
+            && text.contains("Use theme default"),
+        "{text}"
+    );
+    assert_golden("chart_settings_picker", &t.render());
 }
 
 #[test]
@@ -632,6 +714,10 @@ fn goldens_exist_and_are_decodable_png() {
         "replay_active",
         "live_feed_error_state",
         "chart_settings_modal",
+        "chart_settings_status_line",
+        "chart_settings_scales_lines",
+        "chart_settings_canvas",
+        "chart_settings_picker",
         "custom_chart_style",
         "layout_1024x640",
     ] {

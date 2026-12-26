@@ -939,19 +939,26 @@ fn draw_candles(
             continue;
         }
         let center_x = snap_half(x);
+        let parts = theme.candle_parts;
         let is_doji = (bar.close - bar.open).abs() <= f64::EPSILON * bar.close.abs().max(1.0);
         if is_doji {
-            list.line(
-                Point::new(center_x, y_high),
-                Point::new(center_x, y_low),
-                theme.neutral,
-                wick_width,
-            );
-            let half = (body_width * 0.5).max(1.0);
-            list.fill_rect(
-                Rect::new(x - half, (y_close - 0.5).floor(), half * 2.0, 1.0),
-                theme.neutral,
-            );
+            // Doji bars are direction-neutral: the neutral wick and body tick follow the
+            // combined up/down switch of their part (see CandlePartVisibility).
+            if parts.wick_up || parts.wick_down {
+                list.line(
+                    Point::new(center_x, y_high),
+                    Point::new(center_x, y_low),
+                    theme.neutral,
+                    wick_width,
+                );
+            }
+            if parts.body_up || parts.body_down {
+                let half = (body_width * 0.5).max(1.0);
+                list.fill_rect(
+                    Rect::new(x - half, (y_close - 0.5).floor(), half * 2.0, 1.0),
+                    theme.neutral,
+                );
+            }
             continue;
         }
         let up = bar.close > bar.open;
@@ -964,12 +971,19 @@ fn draw_candles(
                 theme.candle_border_down,
             )
         };
-        list.line(
-            Point::new(center_x, y_high.floor()),
-            Point::new(center_x, y_low.ceil()),
-            wick_color,
-            wick_width,
-        );
+        if parts.wick(up) {
+            list.line(
+                Point::new(center_x, y_high.floor()),
+                Point::new(center_x, y_low.ceil()),
+                wick_color,
+                wick_width,
+            );
+        }
+        let show_body = parts.body(up);
+        let show_border = parts.border(up);
+        if !show_body && !show_border {
+            continue;
+        }
         let top = y_open.min(y_close).round();
         let bottom = y_open.max(y_close).round();
         let height = (bottom - top).max(1.0);
@@ -979,6 +993,12 @@ fn draw_candles(
             body_width.max(1.0),
             height,
         );
+        let border = show_border.then(|| Border::new(stroke, border_color));
+        if !show_body {
+            // Border-only candle: outline without any body fill.
+            list.rect(body, None, border);
+            continue;
+        }
         // A transparent body fill keeps hollow candles hollow: on a solid background the body
         // is filled with the plot background (covering grid lines exactly like the classic
         // hollow candle), while a gradient background lets the gradient bands show through.
@@ -989,7 +1009,9 @@ fn draw_candles(
         } else {
             Some(theme.pane_background)
         };
-        list.rect(body, fill, Some(Border::new(stroke, border_color)));
+        if fill.is_some() || border.is_some() {
+            list.rect(body, fill, border);
+        }
     }
 }
 
