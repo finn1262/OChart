@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use common::{TestRequest, TestServer, read_http_request, respond, start_http_server};
 use ochart_adapters::{
     BinanceAdapter, BybitAdapter, CoinbaseAdapter, DeribitAdapter, HyperliquidAdapter,
-    KrakenAdapter, MAX_SYMBOLS_BODY_BYTES, OkxAdapter, VenueAdapter,
+    KrakenAdapter, MAX_SYMBOLS_BODY_BYTES, MarketType, OkxAdapter, VenueAdapter,
 };
 use ochart_core::Timeframe;
 use ochart_net::{CancelToken, HttpClient, HttpMethod, HttpRequest, HttpResponse};
@@ -267,6 +267,79 @@ fn symbol_discovery_lists_expected_symbols_and_contract_holds_for_all_venues() {
         let listed: Vec<&str> = symbols.iter().map(|symbol| symbol.symbol()).collect();
         assert_eq!(listed, case.listed, "{}", case.id);
         assert_discovery_contract(case.id, adapter.as_ref(), &symbols);
+        // Every listed symbol carries a non-empty description and an honest market type.
+        for symbol in &symbols {
+            assert!(
+                !symbol.description().trim().is_empty(),
+                "{}: {} has no description",
+                case.id,
+                symbol.symbol()
+            );
+            let expected_type = match case.id {
+                "hyperliquid" => MarketType::Perpetual,
+                "deribit" if symbol.symbol().ends_with("-PERPETUAL") => MarketType::Perpetual,
+                "deribit" => MarketType::Future,
+                _ => MarketType::Spot,
+            };
+            assert_eq!(
+                symbol.market_type(),
+                expected_type,
+                "{}: {} market type",
+                case.id,
+                symbol.symbol()
+            );
+        }
+        let symbol_named = |name: &str| {
+            symbols
+                .iter()
+                .find(|symbol| symbol.symbol() == name)
+                .unwrap_or_else(|| panic!("{}: missing {name}", case.id))
+        };
+        let (sample, description) = match case.id {
+            "binance" => ("BTCUSDT", "BTC / USDT"),
+            "bybit" => ("BTCUSDT", "BTC / USDT"),
+            "okx" => ("BTC-USDT", "BTC / USDT"),
+            "coinbase" => ("BTC-USD", "BTC / USD"),
+            "kraken" => ("XBTUSD", "BTC / USD"),
+            "hyperliquid" => ("BTC", "BTC Perpetual"),
+            "deribit" => ("BTC-PERPETUAL", "BTC Perpetual"),
+            other => panic!("unexpected venue {other}"),
+        };
+        assert_eq!(
+            symbol_named(sample).description(),
+            description,
+            "{}: {sample} description",
+            case.id
+        );
+        if case.id == "deribit" {
+            let dated = symbol_named("BTC-27MAR26");
+            assert_eq!(dated.description(), "BTC 27MAR26 Future");
+            assert_eq!(dated.market_type(), MarketType::Future);
+            let second = symbol_named("XBBB-25DEC26");
+            assert_eq!(second.description(), "XBBB 25DEC26 Future");
+            assert_eq!(second.market_type(), MarketType::Future);
+        }
+        // Offline defaults carry the same metadata convention as discovery.
+        for default in adapter.default_symbols() {
+            if matches!(case.id, "hyperliquid" | "deribit") {
+                assert_eq!(
+                    default.market_type(),
+                    MarketType::Perpetual,
+                    "{}: default {} must be a perpetual",
+                    case.id,
+                    default.symbol()
+                );
+                assert!(
+                    default.description().ends_with(" Perpetual"),
+                    "{}: default {} description {:?}",
+                    case.id,
+                    default.symbol(),
+                    default.description()
+                );
+            } else {
+                assert_eq!(default.market_type(), MarketType::Spot, "{}", case.id);
+            }
+        }
         let recorded = requests.lock().expect("requests").clone();
         assert_eq!(recorded.len(), case.pages.len(), "{}: page count", case.id);
         for request in &recorded {
