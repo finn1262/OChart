@@ -15,7 +15,7 @@ These keys are handled by the toolkit itself and apply to every app dialog and w
 | Key | Built-in behaviour |
 |---|---|
 | `Ctrl+K` | Open or close the command palette (closes the palette when already open; ignored while another modal is open). |
-| `Esc` | Close the command palette, dropdown, menu, context menu or (dismissible) modal; revert the focused text/numeric field first; in the chart area cancel a pending drawing preview and return the active tool to Select. `Esc` never closes the main window. |
+| `Esc` | Close the command palette, dropdown, menu, context menu or (dismissible) modal; layered popups close one layer at a time (an open dropdown popup first, then its modal); revert the focused text/numeric field first; in the chart area cancel a pending drawing preview and return the active tool to Select. `Esc` never closes the main window. |
 | Menu / dropdown keys | `Space`/`Enter`/`Down` opens a popup; `Up`/`Down`/`Home`/`End` navigate; `Enter`/`Space` activates; `Esc` closes without choosing; `Tab` leaves and closes it. |
 | Text field keys | `Left`/`Right` (with `Ctrl`: by word), `Home`/`End`, `Shift`+arrows or click-drag selects, `Ctrl+A` select all, `Ctrl+C`/`Ctrl+X`/`Ctrl+V` copy/cut/paste, `Backspace`/`Delete` (with `Ctrl`: by word), `Ctrl+Z`/`Ctrl+Y` text undo/redo, `Enter` submits, `Esc` reverts the buffer to its value on focus. |
 | Numeric input keys | `Up`/`Down` step (`Shift`: x10), `+`/`-` buttons step, `Enter` commits (clamped to range), `Esc` reverts. |
@@ -208,7 +208,7 @@ printable character while the chart is focused (the first character seeds the qu
 | `Up` / `Down` | Move the selected row (clamped to the first/last row) and scroll it into view. |
 | `PageUp` / `PageDown` | Move by one viewport of rows, clamped. |
 | `Enter` | Load the selected row's exact venue and ticker into the active pane as one undoable edit (one feed cancellation, one reset, one history request) and close the popup. |
-| `Esc` | Close the popup immediately (even with text typed) and restore focus to the button that opened it. |
+| `Esc` | Close the popup immediately (even with text typed) and restore focus to the button that opened it. When the Source or Market type dropdown is open, the first `Esc` closes that dropdown only and a second `Esc` closes the popup; `Esc` with focus on the results list closes the popup directly. The closing key/click never reaches the chart behind the popup (an armed drawing tool and pending drags are left untouched). |
 | Mouse hover / click | Hovering a row selects it; clicking a row loads that venue + ticker. The mouse wheel scrolls the virtualized list (all cached rows, no 30-row cap). |
 | Typing after clicking a filter or the list | Still appends to the query; click the search field to move the caret. |
 

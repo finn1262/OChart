@@ -747,8 +747,11 @@ fn venue_switch_keeps_valid_catalog_symbol_and_falls_back_to_default() {
             && t.app.pane_bar_count(0) == 3
     });
 
-    // Startup prewarms every configured venue in the background, so Bybit's catalog is
-    // already loaded when switching BINANCE -> BYBIT and the shared ticker XAAAUSDT is kept.
+    // Startup prewarms every configured venue in the background. Wait for Bybit's prewarm
+    // to finish before switching so the shared ticker XAAAUSDT is deterministically kept.
+    t.wait_until(Duration::from_secs(8), |t| {
+        catalog_is(t, "BYBIT", CatalogSource::Live, 8)
+    });
     t.choose_dropdown(ids::top_venue(), 2);
     t.wait_until(Duration::from_secs(8), |t| {
         catalog_is(t, "BYBIT", CatalogSource::Live, 8)

@@ -753,6 +753,8 @@ the check requires at least one closed bar.
     catalogs for every venue with bounded concurrency (3 workers); workers are tracked
     separately from the pane job counter, and DEMO/dataset panes never fetch or appear in the
     live catalog popup. The watchlist stays demo-only.
-14. **Result cap:** the symbol dropdown and search cap results at 30 + 1 status row (31 rows of
-    28 DIP fit the 900 DIP reference window so totals/status stay visible; taller or shorter
-    windows still scroll the popup).
+14. **Result cap:** the top-bar Symbol dropdown caps results at 30 + 1 status row (31 rows
+    of 28 DIP fit the 900 DIP reference window so totals/status stay visible; taller or shorter
+    windows still scroll the dropdown). The centred symbol search popup is uncapped: it is a
+    virtualized list over every cached row of all sources, narrowed only by the query and the
+    source/market filters.

@@ -19,7 +19,7 @@ use std::time::Duration;
 use common::mocks::{MockWsServer, WsStep, find_subslice};
 use common::{START_TIME_MS, TestApp, TestRoot};
 use ochart::app::App;
-use ochart::commands::CMD_SEARCH_SYMBOL;
+use ochart::commands::{CMD_LAYOUT_HORIZONTAL, CMD_SEARCH_SYMBOL};
 use ochart::ids;
 use ochart::live_feed::AdapterProvider;
 use ochart::state::AppOptions;
@@ -28,6 +28,7 @@ use ochart_adapters::{
     BinanceAdapter, BybitAdapter, CoinbaseAdapter, DeribitAdapter, HyperliquidAdapter,
     KrakenAdapter, MarketType, OkxAdapter, VenueAdapter,
 };
+use ochart_engine::DrawingTool;
 use ochart_platform::{InputEvent, Key, Modifiers};
 use ochart_ui::{Role, StateFlags};
 
@@ -592,7 +593,6 @@ fn source_and_market_filters_combine_reset_and_clamp_selection() {
     assert_eq!(t.app.symbol_search_rows().len(), 2);
 
     // For Deribit the market filter now lists only All types, Perp, Future.
-    // For Deribit the market filter now lists only All types, Perp, Future.
     t.choose_dropdown(ids::symbol_search_market(), 1);
     assert_eq!(t.app.symbol_search_market(), Some(MarketType::Perpetual));
     let rows = t.app.symbol_search_rows().to_vec();
@@ -1111,4 +1111,121 @@ fn deribit_symbols_from(
     catalog: &ochart::symbol_catalog::VenueCatalog,
 ) -> Vec<ochart_adapters::CanonicalSymbol> {
     catalog.symbols().to_vec()
+}
+
+#[test]
+fn closing_popup_via_x_scrim_or_esc_never_leaks_raw_input_into_chart() {
+    let root = TestRoot::new();
+    let server = SearchServer::start();
+    let ws = sleep_ws();
+    let mut t = launch(&root, &server, &ws);
+    wait_all_live(&mut t, 8);
+    t.frame();
+
+    // Arm a one-click drawing tool on the demo chart (rail_tool(3) = HorizontalLine).
+    t.click_id(ids::rail_tool(3));
+    assert_eq!(
+        t.app.pane_chart(0).expect("chart").drawing_tool,
+        DrawingTool::HorizontalLine
+    );
+
+    let assert_chart_untouched = |t: &TestApp| {
+        let chart = t.app.pane_chart(0).expect("chart");
+        assert!(
+            chart.drawings.is_empty(),
+            "closing the popup must not place a drawing: {:?}",
+            chart.drawings
+        );
+        assert_eq!(
+            chart.drawing_tool,
+            DrawingTool::HorizontalLine,
+            "closing the popup must not reset the armed drawing tool"
+        );
+        assert_eq!(t.app.undo_depth(), 0, "no undo entry may be recorded");
+    };
+
+    // (a) Scrim click outside the modal over the chart.
+    open_popup(&mut t);
+    assert!(!t.app.symbol_search_rows().is_empty());
+    let modal = t.ensure_node(ids::symbol_search_modal());
+    let scrim_x = (modal.bounds.x * 0.5).max(10.0);
+    let scrim_y = modal.bounds.y + modal.bounds.h * 0.35;
+    assert!(
+        scrim_x < modal.bounds.x && scrim_x > 50.0,
+        "scrim point {scrim_x} lies over the chart left of the modal"
+    );
+    t.click_at(scrim_x, scrim_y);
+    t.frame();
+    assert!(!t.app.symbol_search_open());
+    assert_chart_untouched(&t);
+
+    // (b) Modal close (X) button in the header's top-right corner.
+    open_popup(&mut t);
+    let modal = t.ensure_node(ids::symbol_search_modal());
+    let close_x = modal.bounds.x + modal.bounds.w - 26.0;
+    let close_y = modal.bounds.y + 26.0;
+    t.click_at(close_x, close_y);
+    t.frame();
+    assert!(!t.app.symbol_search_open());
+    assert_chart_untouched(&t);
+
+    // (c) Escape with keyboard focus on the Source dropdown.
+    open_popup(&mut t);
+    t.key(Key::Tab);
+    assert_eq!(t.app.focused_widget(), Some(ids::symbol_search_source()));
+    t.key(Key::Escape);
+    assert!(!t.app.symbol_search_open());
+    assert_chart_untouched(&t);
+
+    // (d) Escape with keyboard focus on the results list
+    // (initial input -> Source dropdown -> Market type dropdown -> list).
+    open_popup(&mut t);
+    t.key(Key::Tab);
+    t.key(Key::Tab);
+    t.key(Key::Tab);
+    assert_eq!(t.app.focused_widget(), Some(ids::symbol_search_list()));
+    t.key(Key::Escape);
+    assert!(!t.app.symbol_search_open());
+    assert_chart_untouched(&t);
+
+    // (e) Two horizontal panes: scrim-clicking over the other pane's chart while the armed
+    // tool belongs to the active pane must not switch panes or draw anywhere.
+    assert!(t.app.run_command(CMD_LAYOUT_HORIZONTAL));
+    t.wait_ready();
+    assert_eq!(t.app.visible_pane_count(), 2);
+    assert_eq!(t.app.active_pane_index(), 0);
+    assert_eq!(
+        t.app.pane_chart(0).expect("chart").drawing_tool,
+        DrawingTool::HorizontalLine
+    );
+    let pane1 = t.app.pane_chart_rect(1).expect("pane 1 rect");
+    let undo_before = t.app.undo_depth();
+    open_popup(&mut t);
+    let modal = t.ensure_node(ids::symbol_search_modal());
+    let far_x = pane1.right() - 12.0;
+    let far_y = pane1.y + pane1.h * 0.5;
+    assert!(
+        far_x > modal.bounds.right() + 10.0,
+        "click point {far_x} lies on the scrim right of the modal (right edge {})",
+        modal.bounds.right()
+    );
+    t.click_at(far_x, far_y);
+    t.frame();
+    assert!(!t.app.symbol_search_open());
+    assert_eq!(
+        t.app.active_pane_index(),
+        0,
+        "scrim click must not activate the pane behind the popup"
+    );
+    assert!(t.app.pane_chart(0).expect("chart 0").drawings.is_empty());
+    assert!(t.app.pane_chart(1).expect("chart 1").drawings.is_empty());
+    assert_eq!(
+        t.app.undo_depth(),
+        undo_before,
+        "scrim click must not add an undo entry"
+    );
+    assert_eq!(
+        t.app.pane_chart(0).expect("chart").drawing_tool,
+        DrawingTool::HorizontalLine
+    );
 }

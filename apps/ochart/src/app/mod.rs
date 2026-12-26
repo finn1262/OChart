@@ -723,8 +723,12 @@ impl App {
             )
         };
         let actions = out.actions.clone();
+        // Snapshot before actions run: a toolkit-initiated close of the symbol search popup
+        // (X, scrim, or Esc with focus on a dropdown/list) clears the open state inside
+        // handle_actions, but the closing raw event must never reach the chart below.
+        let symbol_search_was_open = self.data.symbol_search.open;
         self.handle_actions(&actions, now_ms);
-        self.handle_chart_input(events, &out, dpi);
+        self.handle_chart_input(events, &out, dpi, symbol_search_was_open);
         self.attach_charts(&mut out, dpi);
         self.maybe_request_older_history();
         self.data.now_ms = now_ms;

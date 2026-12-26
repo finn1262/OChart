@@ -83,16 +83,23 @@ impl App {
         None
     }
 
-    pub(crate) fn handle_chart_input(&mut self, events: &[InputEvent], out: &UiOutput, dpi: f32) {
-        // Symbol search was open for this frame's UI pass (it may close from a row click
-        // below); the chart must not also receive those pointer/key events.
-        let search_was_open = self.data.symbol_search.open;
+    pub(crate) fn handle_chart_input(
+        &mut self,
+        events: &[InputEvent],
+        out: &UiOutput,
+        dpi: f32,
+        symbol_search_was_open: bool,
+    ) {
+        // Symbol search was open when this frame started (sampled before handle_actions, so
+        // both toolkit-initiated closes - X/scrim/Esc on a dropdown or list via ModalClosed -
+        // and closes from our own raw handler below keep the chart away from the closing
+        // events).
         self.handle_symbol_search_input(events, out, dpi);
         let overlay_open = out.active_modal.is_some()
             || out.palette_open
             || out.popup_open
             || has_popup_semantics(out)
-            || search_was_open;
+            || symbol_search_was_open;
         // A chart context-menu item click, click-away close or Escape close was handled by the
         // toolkit popup layer this frame; the same pointer/key events must not reach the chart.
         let context_menu_consumed = out.actions.iter().any(|action| match action {

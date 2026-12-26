@@ -2597,7 +2597,7 @@ impl SemCtx<'_, '_> {
             NodeKind::Split(_) => 4,
             NodeKind::ScrollArea(_) => 5,
             NodeKind::Label { .. } => 6,
-            NodeKind::Badge { .. } => 22,
+            NodeKind::Badge { .. } => 23,
             NodeKind::Button { .. } => 7,
             NodeKind::IconButton { .. } => 8,
             NodeKind::Checkbox { .. } => 9,
@@ -3028,7 +3028,7 @@ impl SemCtx<'_, '_> {
                 }
                 Some(list)
             }
-            22 => {
+            23 => {
                 let label = match &self.frame.nodes[idx].kind {
                     NodeKind::Badge { label, .. } => label.clone(),
                     _ => return None,
