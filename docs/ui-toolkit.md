@@ -258,6 +258,7 @@ to flex spacers (and to `Fill`-width children placed as the last child).
 | `page(id, gap, header, body, footer)` | App-shell page: `header` at the top, `footer` pinned to the bottom (measured first and reserved), `body` fills the space between them; children paint in header, body, footer order. |
 | `row(id, build)`, `row_gap(id, gap, build)`, `row_centered(id, gap, build)` | Horizontal, fills width, hugs height; `row_centered` vertically centers children. |
 | `grid(id, columns, gap, build)` | Equal-width columns, row-major, vertical gap 8/`gap`, hugs height. |
+| `floating_row(id, FrameStyle, x, y, width, height, build)` | Absolute base-layer row at logical `(x, y)` with no layout footprint; painted in build order (above earlier shell/chart content) while its interactive children hit-test normally. Used for the draggable favourites toolbar. |
 | `frame_box(id, FrameStyle, build)`, `frame_box_fill(id, FrameStyle, build)` | Generic fill/border/radius/padding/gap column. |
 | `panel(id, build)`, `panel_fill(id, build)` | `bg.panel`, 1 DIP `border.default` (2 DIP in HC), radius 0, 12 DIP padding, 8 DIP gap. |
 | `card(id, build)`, `card_fill(id, build)` | `bg.raised`, `radius.md`, border (2 DIP strong in HC), 12 DIP padding. |

@@ -2,7 +2,8 @@
 
 > Status: matches the merged desktop app at workspace version `0.1.0-beta.1`: M0-M8 plus the
 > merged upgrade run (issues #54-#58, PRs #59-#63) and the issue #64 QA follow-up (micro-price
-> display, Chart settings focus/Esc, packaging target dir, docs truth pass). This file separates what the
+> display, Chart settings focus/Esc, packaging target dir, docs truth pass) plus the full drawing
+> tool set, restyle properties dialog, per-symbol drawings and favourites toolbar (issue #68). This file separates what the
 > `ochart-ui` toolkit implements for every widget from the commands the app registers in the
 > command registry (`ochart::commands::command_specs`), which are the commands shown in the
 > command palette (`Ctrl+K`), and the context-sensitive replay keys handled by the app while
@@ -15,7 +16,7 @@ These keys are handled by the toolkit itself and apply to every app dialog and w
 | Key | Built-in behaviour |
 |---|---|
 | `Ctrl+K` | Open or close the command palette (closes the palette when already open; ignored while another modal is open). |
-| `Esc` | Close the command palette, dropdown, menu, context menu or (dismissible) modal; layered popups close one layer at a time (an open dropdown popup first, then its modal); revert the focused text/numeric field first; in the chart area cancel a pending drawing preview and return the active tool to Select. `Esc` never closes the main window. |
+| `Esc` | Close the command palette, dropdown, menu, context menu or (dismissible) modal; layered popups close one layer at a time (an open dropdown popup first, then its modal); revert the focused text/numeric field first; in the chart area cancel a pending drawing preview (including Path vertices or a Brush stroke) and return the active tool to Select. `Esc` never closes the main window. |
 | Menu / dropdown keys | `Space`/`Enter`/`Down` opens a popup; `Up`/`Down`/`Home`/`End` navigate; `Enter`/`Space` activates; `Esc` closes without choosing; `Tab` leaves and closes it. |
 | Text field keys | `Left`/`Right` (with `Ctrl`: by word), `Home`/`End`, `Shift`+arrows or click-drag selects, `Ctrl+A` select all, `Ctrl+C`/`Ctrl+X`/`Ctrl+V` copy/cut/paste, `Backspace`/`Delete` (with `Ctrl`: by word), `Ctrl+Z`/`Ctrl+Y` text undo/redo, `Enter` submits, `Esc` reverts the buffer to its value on focus. |
 | Numeric input keys | `Up`/`Down` step (`Shift`: x10), `+`/`-` buttons step, `Enter` commits (clamped to range), `Esc` reverts. |
@@ -139,6 +140,8 @@ and its **Run comparison** button.
 | `Ctrl+D` | `drawing.duplicate` | Duplicate the selected drawing(s) one bar later (unlocked, on top). |
 | `Delete` / `Backspace` | `drawing.delete` | Delete the selected drawing(s) when no text/numeric field is focused. |
 | `F2` | `drawing.edit_text` | Edit the text of the selected Text drawing (dialog; `Enter` applies). |
+| `F3` | `drawing.properties` | Open the Drawing properties dialog for the selected drawing (colour hex/presets, opacity, width, line style, per-drawing lock/visible, text; Apply commits one undoable edit). |
+| `F4` | `drawing.toggle_favourite` | Add the currently armed drawing tool to, or remove it from, the floating favourites toolbar (persisted in `app-prefs.conf`). |
 | `Ctrl+L` | `drawing.lock` | Lock or unlock the selected drawing(s). |
 | `Ctrl+Shift+]` | `drawing.bring_front` | Bring the selection to the front (top of z-order). |
 | `Ctrl+Shift+[` | `drawing.send_back` | Send the selection to the back. |
@@ -147,10 +150,24 @@ and its **Run comparison** button.
 | — | `drawing.show_all` | Show every drawing on the active pane again. |
 | - | `drawing.unlock_all` | Unlock every drawing on the active pane. |
 | - | `drawing.delete_all` | Remove all drawings on the active pane (palette **Drawing: remove all on pane**, or the chart context menu); one undoable edit. |
-| — | `tool.select`, `tool.trend_line`, `tool.ray`, `tool.horizontal_line`, `tool.vertical_line`, `tool.rectangle`, `tool.fibonacci`, `tool.text`, `tool.measure` | Select a drawing tool (same as the left drawing toolbar buttons). |
+| - | `tool.select`, `tool.trend_line`, `tool.ray`, `tool.horizontal_line`, `tool.vertical_line`, `tool.rectangle`, `tool.fibonacci`, `tool.text`, `tool.measure`, `tool.circle`, `tool.path`, `tool.brush`, `tool.long_position`, `tool.short_position` | Select a drawing tool (same as the left drawing toolbar / favourites toolbar buttons). |
+
+**Enter finishes a pending Path or Brush creation preview:** when the chart owns the key (no
+text input, dropdown, menu or dialog is consuming Enter), `Enter` completes the Path/Brush with
+its placed anchors and returns the tool to Select. A Path also finishes with a double-click or a
+click near its first/last vertex (once at least two vertices exist); a Brush is created on
+pointer release after a drag (a plain click without a drag discards it). While the focused
+control is a button (for example the Path rail button just clicked), Enter activates that button,
+which for the already-armed Path/Brush tool finishes the pending preview through the same path
+instead of restarting it.
 
 Locked drawings and hidden drawings cannot be hit-tested or edited; use **Unlock all** /
-**Show all** (or the toolbar toggles) to make them editable again.
+**Show all** (or the toolbar toggles) to make them editable again. The rail **HIDE** / **LOCK**
+toggles act on the focused drawing(s) when something is selected and on every drawing in every
+pane when nothing is selected; **HIDE** keeps the selection so clicking it again restores the
+same drawings. Every drawing can also be locked, hidden, restyled or deleted individually from
+the Drawing properties dialog or the context-menu **Lock drawing** / **Hide drawing** /
+**Properties...** items.
 
 **Delete / Backspace / context menu rules:** both `Delete` and `Backspace` are shortcuts of
 `drawing.delete`. They only remove drawings when the command fires at the top level: while any
@@ -161,9 +178,10 @@ the chart clears focus from a previously focused field, so `Delete`/`Backspace` 
 selected drawing(s).
 
 Right-click on a chart pane: right-clicking a visible, unlocked drawing (front-to-back hit-test
-with tolerance) selects it and opens the chart context menu with **Delete drawing** (`Del`) and
-**Remove all drawings**; right-clicking empty chart canvas offers **Remove all drawings** (Delete
-drawing disabled) when the active pane has drawings, and right-clicking a pane with no drawings
+with tolerance) selects it and opens the chart context menu with **Properties...** (`F3`),
+**Lock drawing**/**Unlock drawing**, **Hide drawing**, **Delete drawing** (`Del`) and **Remove
+all drawings**; right-clicking empty chart canvas offers **Remove all drawings** (the per-drawing
+items disabled) when the active pane has drawings, and right-clicking a pane with no drawings
 does nothing. `Esc` or a left click away closes the menu without changing the chart; clicking
 **Remove all drawings** clears every drawing on the active pane (locked/hidden included) as one
 undoable edit and shows a toast with **Undo**.

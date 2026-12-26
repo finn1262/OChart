@@ -578,8 +578,14 @@ snapshots. `delete_drawing` returns the removed `Drawing` as a convenience.
 ## 8. Drawing tools
 
 `DrawingTool`: `Select`, `Trendline`, `Ray`, `HorizontalLine`, `VerticalLine`, `Rectangle`,
-`Fibonacci`, `Text`, `Measure` (`ALL`, `DRAWING_TOOLS`, `is_drawing`, `requires_two_clicks`,
-`is_one_click`, `anchor_count`, `label`).
+`Fibonacci`, `Text`, `Measure`, `Circle`, `Path`, `Brush`, `LongPosition`,
+`ShortPosition` (`ALL` 14 entries keeping the first nine rail indices stable, `DRAWING_TOOLS`
+13 entries, `is_drawing`, `requires_two_clicks`, `is_one_click`, `is_path`, `is_brush`,
+`is_position`, `has_variable_anchors`, `anchor_count` (minimum anchors: 0/1/2),
+`max_anchors` (Path/Brush 64 = `PATH_MAX_ANCHORS`/`BRUSH_MAX_ANCHORS`),
+`valid_anchor_count(count)`, `label`).
+
+`LineStyle`: `Solid` (default), `Dashed`, `Dotted` with `ALL` and `label()`.
 
 | Tool | Clicks | Anchors | Geometry and hit testing |
 |---|---|---|---|
@@ -591,14 +597,41 @@ snapshots. `delete_drawing` returns the removed `Drawing` as a convenience.
 | `Fibonacci` | 2 | 2 | Retracement box between the anchors. Levels `0, 0.236, 0.382, 0.5, 0.618, 0.786, 1` (`FIBONACCI_LEVELS`) at `start + (end - start) * level`; horizontal lines across the anchor x-range (0.5 emphasised), labels `"<level> <price>"` right-aligned inside the box. Body hit inside the box or near the diagonal. `fibonacci_levels`, `fibonacci_price`, `fibonacci_level_price`, `fibonacci_prices`, `fibonacci_level_label`. |
 | `Text` | 1 | 1 | Top-left anchored label. `text_bounds` estimates `(0.72 * font_px * max_chars + 10, font_px * 1.35 * lines + 6)`; empty text renders a muted `"(text)"` placeholder. `set_drawing_text` updates the content. |
 | `Measure` | 2 | 2 | Box between anchors filled with `theme.measure_fill` plus a label with price delta, percent change, bar count and duration (`MeasureStats`, `measure_stats(drawing, bar_step_ms)` or `PlotTransform::measure_stats`). Rising moves use `theme.bullish`, falling moves `theme.bearish`. |
+| `Circle` | 2 | 2 | Ellipse inscribed in the bounding rectangle between opposite-corner anchors. `ellipse_points(a, b, segments)` (`ELLIPSE_SEGMENTS` 48) returns the outline; `ellipse_contains(rect, pixel, tolerance)` expands both radii by `tolerance` for hit-testing. Rendered as a filled polygon plus outline (styled segments when dashed/dotted). Both anchors are editable handles. |
+| `Path` | clicks | 2..=64 | Polyline through every clicked vertex with data-space anchors. Pending vertices live in `PendingCreate.points`; a click near the first/last vertex when two are placed, reaching 64 anchors, or `finish_pending()` (Enter) completes it; double-click works because the first click adds a vertex and the second is near that last vertex. Every vertex exposes a handle. |
+| `Brush` | drag | 2..=64 | Freehand stroke sampled while dragging: `PendingCreate.points` starts with the press anchor and appends `preview_anchor` samples when the pointer is at least `BRUSH_SAMPLE_DISTANCE` (5 px) from the last sample (capped at 64). `pointer_up` adds the final pointer anchor and emits `DrawingCreated` when at least two anchors exist; a plain click discards the pending stroke. `handle_anchor_indices` returns only `[0, last]` for a Brush with more than two anchors (Path exposes all); body hit tolerance adds half the stroke width. |
+| `LongPosition` | 2 | 2 | Anchor 0 = entry, anchor 1 = dragged target/stop price. `position_levels(drawing)` returns `PositionLevels { entry, target, stop, reward, risk, long }`; Long mirrors the target above and stop below the entry, Short the reverse (symmetric 1:1 reward/risk). Renders green reward and red risk fill rectangles (`fill_alpha`), outer/entry/target/stop lines, `REWARD`/`RISK` zone labels and a measure-style stats box; `measure_stats` also accepts position tools. |
+| `ShortPosition` | 2 | 2 | Same geometry as `LongPosition` with target below and stop above the entry. |
 
 Shared drawing behaviour:
 
 - `Drawing` fields: `id`, `tool`, `anchors: Vec<DataAnchor>`, `style: DrawingStyle`,
-  `text: Option<String>`, `locked`, `visible`. `Drawing::is_valid()` requires the tool's anchor
-  count and finite prices. `DrawingStyle`: `color: Option<Color>` (None = theme drawing/text
-  colour), `width` (`0.5..=8.0`, default 1.5; HC forces at least 2), `fill_alpha` (default 46),
-  `font_size_px` (`8..=48`, default 12) and builder methods.
+  `text: Option<String>`, `locked`, `visible`. `Drawing::is_valid()` requires
+  `tool.valid_anchor_count(anchors.len())` (exact count for fixed tools, 2..=64 for Path/Brush)
+  and finite prices. `DrawingStyle`: `color: Option<Color>` (None = theme drawing/text colour),
+  `width` (`0.5..=8.0`, default 1.5; HC forces at least 2), `fill_alpha` (default 46),
+  `font_size_px` (`8..=48`, default 12), `line_style: LineStyle` (default `Solid`),
+  `stroke_alpha: u8` (opacity multiplier, default 255 = opaque) and `show_labels: bool`
+  (default true; controls Fibonacci level labels, measure/position stats/zone labels) with
+  builder methods. `DrawingStyle::scale_alpha(alpha, opacity)`,
+  `apply_opacity(color)`, `stroke_color(base)` and `fill_color(base)` multiply stroke, fill,
+  label, selection and handle alpha by `stroke_alpha`.
+- **Rendering styles:** `render_drawings` draws solid strokes as single `Line`/`Polyline`/
+  `Rect` items (byte-identical to earlier goldens) and dashed/dotted strokes
+  (`draw_styled_segment` / `draw_styled_polyline` / `draw_styled_rect_outline`: dash 8 px/gap
+  5 px or dot 2 px/gap 4 px, bounded segment guard) for lines, rays, horizontal/vertical lines,
+  rectangles, circles, paths, brushes and the selection outline; Fibonacci, measure and position
+  labels are skipped when `show_labels` is false. Selected drawings paint in the opacity-scaled
+  selection colour; handles are drawn only at `handle_anchor_indices(drawing)` (all anchors, or
+  first/last for a Brush) with opacity-scaled handle fill/border.
+- **Pending previews and completion:** `Chart::pointer_down` starts two-click previews as
+  before, Path vertex collection and Brush drag capture; `pointer_move` appends Brush samples and
+  updates the preview; `pointer_up` emits `DrawingCreated` for a Brush with at least two sampled
+  anchors; `finish_pending() -> Option<ChartEvent>` completes a pending Path/Brush with at least
+  two anchors and returns `DrawingCreated`, leaving incomplete previews and other tools
+  untouched; `has_pending()` reports an active preview; `cancel_pending()` / `set_drawing_tool`
+  discard it. `render_pending` previews Circle, Path/Brush polyline and Long/Short reward/risk
+  boxes while placing.
 - `DataAnchor { time, price }` is always in data space; drawings never store pixels. Moving and
   resizing go through the transform, so drawings survive pan, zoom, scale changes, window
   resizes and log scales. `translate_drawing` converts each anchor through the pixel delta so a
@@ -620,7 +653,7 @@ Shared drawing behaviour:
   anchor) or applies the free pixel translation from `press` to `last`.
 - Selection rendering: the selected drawing's stroke (or rectangle/fib outline) uses
   `theme.selection`, and 8x8 handles (fill `theme.handle_fill`, border `theme.selection`) are
-  drawn at its anchors when it is visible and unlocked. Unselected locked drawings render with
+  drawn at `handle_anchor_indices` when it is visible and unlocked. Unselected locked drawings render with
   their own colour. A drawing that is locked while still selected keeps its selection colour
   but loses its handles; locking keeps the selection, and locked drawings cannot be hit-tested
   or modified. Hiding the selected drawing clears the selection. Hidden drawings are skipped
@@ -720,7 +753,7 @@ call `set_available` as pages arrive.
 
 ## 10. Golden snapshots
 
-Twelve CPU snapshots live under `crates/ochart-engine/tests/goldens/*.png` (600x380, RGBA). They are
+Thirteen CPU snapshots live under `crates/ochart-engine/tests/goldens/*.png` (600x380, RGBA). They are
 rendered through `ochart_render::Renderer` and the CPU reference rasterizer using a deterministic
 test-only bitmap `TextRasterizer` (3x5 glyphs at 2x scale, so glyph shapes differ from DirectWrite
 in production). Each image is compared pixel-for-pixel with the committed PNG (stored-deflate
@@ -735,6 +768,7 @@ PNG encoder from `ochart-render`, so each file is ~912 KB).
 | `studies_overlay_own_pane.png` | Candles + SMA overlay + two own-pane groups (RSI with two line plots, MACD histogram), showing sub-plot titles, own scales and tick labels. |
 | `drawings_all_tools.png` | All eight drawing tools in one view: trendline, ray, horizontal line, vertical line, rectangle, selected Fibonacci (handles + seven labelled levels), text label and measure box with statistics label. |
 | `drawing_edit_state.png` | Zoomed-in edit state (12 px bars): selected trendline with handles, measure box with stats, text label and a pending Fibonacci creation preview. |
+| `drawings_full_tool_set.png` | Circle (dotted blue with fill), Path (dashed green, opacity 200), selected Brush (orange with first/last handles), dashed translucent trendline, and Long/Short position boxes with reward/risk zones, labels and stats boxes. |
 | `crosshair.png` | Magnet crosshair snapped to bar 42: 4-3 dashed lines on the bar-slot centre, price tag `107.420` and time tag `2026-03-02 15:12` (unchanged by the #67 slot-snapping work: bar 42 is an existing slot already drawn at its centre). |
 | `own_pane_oscillators.png` | Light theme Line series with a Dots overlay plus RSI and MACD own-pane groups; exercises `Dots`, `Histogram` and line plots. |
 | `empty_chart.png` | Empty candle series: background, axis columns, rules and active-pane outline only, proving empty-state safety. |
@@ -803,13 +837,16 @@ Unit tests (all in-crate, deterministic, no network or OS services):
   the series was fully loaded; 1 doctest.
 - `ochart-engine`: 75 unit tests across themes, model, scales, ticks (including D1 UTC bars in
   New York, hourly bars in Tokyo/Kolkata and session-gapped intraday data), drawing
-  geometry/hit testing for all eight tools, Fibonacci levels, measure statistics, shared
+  geometry/hit testing for all thirteen tools, Fibonacci levels, position levels, measure statistics, shared
   snapping/magnet snapping and Ctrl-held snap modifier re-evaluation (creation, previews, handle
   resize, body drags), angle constraints, layout/splitter math, own-pane collapse when hidden,
   shared time axis with an empty bottom pane, interaction, crosshair slot snapping (existing
   slots, extrapolated empty slots, left clamp, Ctrl price snap/release, axis tags, legend
-  fallback and leave), drawing management and empty/degenerate safety; 12 golden tests, 2
-  performance guard tests (ignored release benchmarks), 3 doctests.
+  fallback and leave), drawing management and empty/degenerate safety; 13 golden tests and the
+  `tests/drawing_tools.rs` suite (6 tests covering new tool metadata, Circle/Path/Brush position
+  geometry, Path finish via Enter/double-click/first-last/Esc and max anchors, Brush sampling,
+  line styles/opacity/labels rendering and brush handle limits); 2 performance guard tests
+  (ignored release benchmarks), 3 doctests.
 
 Documented limitations and deviations:
 
