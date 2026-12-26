@@ -182,6 +182,14 @@ pub enum InputEvent {
         /// Modifiers held at the time of the event.
         modifiers: Modifiers,
     },
+    /// The set of held keyboard modifiers changed because a modifier key (Shift, Ctrl or Alt)
+    /// was pressed or released.
+    ///
+    /// Emitted for modifier-only transitions so views can react immediately (for example a
+    /// drawing tool returning to free movement the moment Ctrl is released) without waiting for
+    /// the next pointer move. Pointer and key events still carry their own `modifiers`
+    /// snapshot of the state at the time of the event.
+    ModifiersChanged(Modifiers),
     /// Committed text input (printable characters only; control characters are never included).
     TextInput(String),
     /// The pointer moved. Coordinates are physical client pixels.

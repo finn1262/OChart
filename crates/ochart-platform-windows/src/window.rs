@@ -12,7 +12,7 @@ use std::rc::Rc;
 
 use ochart_platform::PlatformError;
 use ochart_platform::event::{
-    InputEvent, Key, MouseButton, WHEEL_PIXELS_PER_NOTCH, WHEEL_UNITS_PER_NOTCH,
+    InputEvent, Key, Modifiers, MouseButton, WHEEL_PIXELS_PER_NOTCH, WHEEL_UNITS_PER_NOTCH,
 };
 use ochart_platform::window::{Cursor, PlatformWindow, WindowOptions};
 use windows::Win32::Foundation::{
@@ -620,13 +620,19 @@ unsafe extern "system" fn window_proc(
         }
         WM_KILLFOCUS => {
             shared.push(InputEvent::Focused(false));
+            // The window no longer receives key messages, so held modifiers are treated as
+            // released (a Ctrl key-up would otherwise never arrive).
+            shared.push(InputEvent::ModifiersChanged(Modifiers::NONE));
             LRESULT(0)
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = (wparam.0 & 0xffff) as u16;
             let scan = ((lparam.0 >> 16) & 0xff) as u32;
             let repeat = (lparam.0 & (1 << 30)) != 0;
-            let modifiers = input::modifiers_now();
+            let modifiers = input::modifiers_after_key(vk, true, input::modifiers_now());
+            if input::is_modifier_vk(vk) && !repeat {
+                shared.push(InputEvent::ModifiersChanged(modifiers));
+            }
             if let Some(key) = input::key_for_vk(vk, scan) {
                 shared.push(InputEvent::KeyDown {
                     key,
@@ -645,7 +651,10 @@ unsafe extern "system" fn window_proc(
         WM_KEYUP | WM_SYSKEYUP => {
             let vk = (wparam.0 & 0xffff) as u16;
             let scan = ((lparam.0 >> 16) & 0xff) as u32;
-            let modifiers = input::modifiers_now();
+            let modifiers = input::modifiers_after_key(vk, false, input::modifiers_now());
+            if input::is_modifier_vk(vk) {
+                shared.push(InputEvent::ModifiersChanged(modifiers));
+            }
             if let Some(key) = input::key_for_vk(vk, scan) {
                 shared.push(InputEvent::KeyUp { key, modifiers });
             }

@@ -85,6 +85,9 @@ fn modifiers_and_events_are_plain_values() {
         repeat: false,
     };
     assert_eq!(event.clone(), event);
+    let changed = InputEvent::ModifiersChanged(combo);
+    assert_eq!(changed.clone(), changed);
+    assert_ne!(changed, InputEvent::ModifiersChanged(Modifiers::NONE));
     assert_ne!(
         event,
         InputEvent::TextInput("c".to_owned()),

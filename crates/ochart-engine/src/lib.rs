@@ -61,9 +61,10 @@ pub use countdown::format_countdown;
 pub use drawing::{
     ANGLE_SNAP_STEP_DEGREES, DEFAULT_HIT_TOLERANCE, DataAnchor, Drawing, DrawingHit, DrawingId,
     DrawingStyle, DrawingTool, FIBONACCI_LEVELS, HANDLE_HIT_TOLERANCE, HANDLE_RADIUS, MeasureStats,
-    PlotTransform, constrain_angle, fibonacci_level_label, fibonacci_level_price, fibonacci_levels,
-    fibonacci_price, fibonacci_prices, handle_positions, hit_handle, hit_test, measure_stats,
-    ray_endpoint, resize_drawing_handle, snap_anchor, text_bounds, translate_drawing,
+    PlotTransform, SnapResult, constrain_angle, drag_move_anchors, fibonacci_level_label,
+    fibonacci_level_price, fibonacci_levels, fibonacci_price, fibonacci_prices, handle_positions,
+    hit_handle, hit_test, measure_stats, ray_endpoint, resize_drawing_handle,
+    resize_drawing_handle_to_anchor, snap_anchor, snap_pixel, text_bounds, translate_drawing,
 };
 pub use layout::{ChartLayout, MIN_PANE_HEIGHT, PaneLayout, StudyPaneLayout, compute_layout};
 pub use model::{

@@ -15,7 +15,7 @@ use ochart_engine::{
 use ochart_indicators::{BuiltinCatalog, CancelToken};
 use ochart_platform::uia::{UiaAction, UiaActionRequest, UiaTree};
 use ochart_platform::{Clipboard, InputEvent, Key, Modifiers};
-use ochart_render::{Color, Rect};
+use ochart_render::{Color, Point, Rect};
 use ochart_storage::{
     DrawingAnchor, Layout, Pane as StoredPane, RecoveryReport, SCHEMA_VERSION, SeriesRef,
     StudyInstance as StoredStudy, Theme as StoredTheme, Watchlist as StoredWatchlist,
@@ -121,6 +121,18 @@ pub(crate) struct DrawingDrag {
     pub(crate) multi: bool,
 }
 
+/// A Ctrl press on a drawing in Select mode that may still turn out to be a Ctrl+click
+/// multi-selection toggle. When the pointer stays within the click threshold and releases, the
+/// drawing is toggled in the multi-selection (the legacy Ctrl+click behaviour); once the pointer
+/// moves past the threshold the pending click is dropped and the press acts as a snapped drag.
+pub(crate) struct CtrlClickPending {
+    pub(crate) pane: usize,
+    pub(crate) id: DrawingId,
+    pub(crate) press: Point,
+    pub(crate) was_selected: bool,
+    pub(crate) multi_before: Vec<DrawingId>,
+}
+
 /// OChart application instance. Runs windowed (driven by `gfx_loop`) or headless (tests).
 pub struct App {
     pub(crate) ui: Ui,
@@ -134,6 +146,7 @@ pub struct App {
     pub(crate) interaction_pane: Option<usize>,
     pub(crate) modifiers: Modifiers,
     pub(crate) drawing_drag: Option<DrawingDrag>,
+    pub(crate) pending_ctrl_click: Option<CtrlClickPending>,
     pub(crate) study_tokens: [Option<CancelToken>; MAX_PANES],
     pub(crate) alerts: AlertManager,
     pub(crate) replay: ReplayController,
@@ -276,6 +289,7 @@ impl App {
             interaction_pane: None,
             modifiers: Modifiers::NONE,
             drawing_drag: None,
+            pending_ctrl_click: None,
             study_tokens: std::array::from_fn(|_| None),
             alerts,
             replay: ReplayController::new(),

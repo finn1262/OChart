@@ -14,8 +14,9 @@ use ochart_render::{Color, Point, Rect};
 
 use crate::drawing::{
     ANGLE_SNAP_STEP_DEGREES, DEFAULT_HIT_TOLERANCE, DataAnchor, Drawing, DrawingHit, DrawingId,
-    DrawingStyle, DrawingTool, HANDLE_HIT_TOLERANCE, PlotTransform, constrain_angle, hit_handle,
-    hit_test, resize_drawing_handle, snap_anchor, translate_drawing,
+    DrawingStyle, DrawingTool, HANDLE_HIT_TOLERANCE, PlotTransform, constrain_angle,
+    drag_move_anchors, hit_handle, hit_test, resize_drawing_handle,
+    resize_drawing_handle_to_anchor, snap_pixel, translate_drawing,
 };
 use crate::layout::{ChartLayout, MIN_PANE_HEIGHT, compute_layout, effective_price_scale};
 use crate::model::{BarData, PaneId, PaneModel, PlotKind, PlotPlacement, SeriesData};
@@ -28,7 +29,8 @@ use crate::watermark::Watermark;
 pub struct InputModifiers {
     /// Shift: constrain trendline/ray angles to 45 degrees while creating or resizing.
     pub shift: bool,
-    /// Control: wheel zooms the price axis instead of the time axis.
+    /// Control: while held, drawing points and the crosshair price snap to the nearest OHLC of
+    /// the bar under the cursor, and the wheel zooms the price axis instead of the time axis.
     pub ctrl: bool,
     /// Alt (reserved for future use).
     pub alt: bool,
@@ -135,12 +137,17 @@ pub(crate) struct PendingCreate {
     pub(crate) tool: DrawingTool,
     pub(crate) start: DataAnchor,
     pub(crate) current: DataAnchor,
+    /// Last raw pointer pixel used to recompute `current` when the snap modifier changes.
+    pub(crate) raw: Point,
+    /// Whether Shift was held for the latest preview (45-degree trendline/ray constraint).
+    pub(crate) shift: bool,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct CrosshairState {
     pub(crate) pane: usize,
     pub(crate) x: f32,
+    pub(crate) raw: Point,
     pub(crate) bar_index: Option<usize>,
     pub(crate) price: f64,
     pub(crate) snapped: bool,
@@ -157,12 +164,24 @@ enum DragState {
     },
     MoveDrawing {
         id: DrawingId,
+        /// Raw pointer pixel where the body drag started.
+        press: Point,
+        /// Latest raw pointer pixel.
         last: Point,
+        /// Data-space point under the cursor at `press`; snapping lands this point on OHLC.
+        grab: DataAnchor,
+        /// Anchors of the drawing when the drag started (re-translated on every move and
+        /// whenever the snap modifier changes).
+        start_anchors: Vec<DataAnchor>,
         moved: bool,
     },
     ResizeDrawing {
         id: DrawingId,
         handle: usize,
+        /// Latest raw pointer pixel.
+        last: Point,
+        /// Whether Shift constrained the last resize evaluation.
+        shift: bool,
         moved: bool,
     },
 }
@@ -191,6 +210,11 @@ pub struct Chart {
     pub drawing_tool: DrawingTool,
     /// When true, drawing anchors and the crosshair price snap to bar OHLC values.
     pub magnet: bool,
+    /// When true (the platform snap modifier - Ctrl, or Cmd on macOS - is held), drawing points
+    /// and the crosshair price snap to the nearest OHLC of the bar under the cursor while the
+    /// modifier is held. Change it through [`Chart::set_snap_modifier`] so the active point is
+    /// re-evaluated immediately. Effective snapping is `magnet || snap_modifier`.
+    snap_modifier: bool,
     /// Display timezone name (view-only). Must be a bundled zone; unknown names fall back to UTC.
     pub timezone: String,
     /// When true (default), pan/zoom applies to every pane's time scale and new panes copy the
@@ -249,6 +273,7 @@ impl Chart {
             selection: None,
             drawing_tool: DrawingTool::Select,
             magnet: false,
+            snap_modifier: false,
             timezone: String::from("UTC"),
             sync_time: true,
             watermark: None,
@@ -639,8 +664,14 @@ impl Chart {
         self.panes[splitter + 1].height_weight = (weight_sum - new_upper_weight).max(0.001);
     }
 
-    /// Updates crosshair state for a hover pixel.
-    fn hover_update(&mut self, pixel: Point) {
+    /// Effective snapping for a pointer event: persistent magnet or the held snap modifier
+    /// (either the latched [`Chart::set_snap_modifier`] state or the event's Ctrl flag).
+    fn effective_snap(&self, modifiers: InputModifiers) -> bool {
+        self.magnet || self.snap_modifier || modifiers.ctrl
+    }
+
+    /// Updates crosshair state for a raw hover pixel using the shared [`snap_pixel`] path.
+    fn hover_update(&mut self, pixel: Point, modifiers: InputModifiers) {
         if !pixel.is_finite() || self.panes.is_empty() {
             self.crosshair = None;
             return;
@@ -657,35 +688,17 @@ impl Chart {
         let pane = &self.panes[pane_index];
         let scale = effective_price_scale(pane, plot);
         let tf = PlotTransform::new(plot, pane.time_scale, scale, &pane.series);
-        let total = pane.series.total_slots();
-        let mut bar_index = None;
-        let mut price = tf.y_to_price(pixel.y);
-        let mut snapped = false;
-        if total > 0 && pixel.x.is_finite() {
-            let rounded = tf.x_to_index(pixel.x).round();
-            if rounded.is_finite() && rounded >= 0.0 && (rounded as usize) < total {
-                let index = rounded as usize;
-                bar_index = Some(index);
-                if self.magnet
-                    && let Some(bar) = pane.series.sample_at(index)
-                {
-                    let raw = tf.y_to_price(pixel.y);
-                    if raw.is_finite() {
-                        let nearest = bar.nearest_ohlc(raw);
-                        if nearest.is_finite() {
-                            price = nearest;
-                            snapped = true;
-                        }
-                    }
-                }
-            }
-        }
+        let snap = snap_pixel(&pane.series, &tf, pixel, self.effective_snap(modifiers));
+        let bar_index = snap.bar_index;
+        let mut price = snap.anchor.price;
+        let snapped = snap.snapped_to_ohlc;
         if !price.is_finite() {
             price = tf.y_to_price(plot.y + plot.h * 0.5);
         }
         self.crosshair = Some(CrosshairState {
             pane: pane_index,
             x: pixel.x,
+            raw: pixel,
             bar_index,
             price,
             snapped,
@@ -706,7 +719,8 @@ impl Chart {
     ///   click stores the start anchor, the second click completes the drawing (Shift constrains
     ///   trendline/ray angles). A click with a different tool restarts the pending drawing.
     ///
-    /// With `magnet` enabled, anchors snap to the nearest bar and its nearest OHLC price.
+    /// Effective snapping (`magnet`, the held snap modifier, or Ctrl in `modifiers`) snaps
+    /// anchors to the nearest bar and its nearest OHLC price through [`snap_pixel`].
     pub fn pointer_down(&mut self, pixel: Point, modifiers: InputModifiers) -> Option<ChartEvent> {
         if !pixel.is_finite() || self.panes.is_empty() {
             return None;
@@ -736,7 +750,8 @@ impl Chart {
             let Some(tf) = self.transform(0) else {
                 return event;
             };
-            let anchor = snap_anchor(&self.panes[0].series, &tf, pixel, self.magnet);
+            let snap = self.effective_snap(modifiers);
+            let anchor = snap_pixel(&self.panes[0].series, &tf, pixel, snap).anchor;
             if !anchor.is_finite() {
                 return event;
             }
@@ -748,14 +763,15 @@ impl Chart {
                     .filter(|pending| pending.tool == tool)
                     .map(|pending| pending.start);
                 if let Some(start) = pending_start {
-                    let mut end_anchor = anchor;
-                    if modifiers.shift && matches!(tool, DrawingTool::Trendline | DrawingTool::Ray)
-                    {
-                        let origin = tf.anchor_to_point(&start);
-                        let target = tf.anchor_to_point(&end_anchor);
-                        let constrained = constrain_angle(origin, target, ANGLE_SNAP_STEP_DEGREES);
-                        end_anchor = tf.point_to_anchor(constrained);
-                    }
+                    let end_anchor = preview_anchor(
+                        &self.panes[0].series,
+                        &tf,
+                        tool,
+                        start,
+                        pixel,
+                        modifiers.shift,
+                        snap,
+                    );
                     self.pending = None;
                     if let Some(id) = self.create_drawing(tool, vec![start, end_anchor]) {
                         return Some(ChartEvent::DrawingCreated(id));
@@ -766,6 +782,8 @@ impl Chart {
                     tool,
                     start: anchor,
                     current: anchor,
+                    raw: pixel,
+                    shift: modifiers.shift,
                 });
             } else {
                 self.pending = None;
@@ -785,6 +803,8 @@ impl Chart {
             self.drag = Some(DragState::ResizeDrawing {
                 id: selected,
                 handle,
+                last: pixel,
+                shift: modifiers.shift,
                 moved: false,
             });
             return event;
@@ -804,13 +824,22 @@ impl Chart {
                         self.drag = Some(DragState::ResizeDrawing {
                             id,
                             handle,
+                            last: pixel,
+                            shift: modifiers.shift,
                             moved: false,
                         });
                     }
                     DrawingHit::Body => {
+                        let start_anchors = self
+                            .drawing(id)
+                            .map(|drawing| drawing.anchors.clone())
+                            .unwrap_or_default();
                         self.drag = Some(DragState::MoveDrawing {
                             id,
+                            press: pixel,
                             last: pixel,
+                            grab: tf.point_to_anchor(pixel),
+                            start_anchors,
                             moved: false,
                         });
                     }
@@ -836,8 +865,13 @@ impl Chart {
         event
     }
 
-    /// Processes a pointer move at `pixel`. Returns [`ChartEvent::DrawingModified`],
+    /// Processes a pointer move at raw `pixel`. Returns [`ChartEvent::DrawingModified`],
     /// [`ChartEvent::ViewChanged`] or the active pane change when the move had an effect.
+    ///
+    /// Drawing moves and resizes honor the effective snap state (`magnet || snap modifier ||
+    /// modifiers.ctrl`) through [`snap_pixel`]: a resized handle snaps to the nearest OHLC of
+    /// the bar under the cursor and a dragged body lands its grabbed point on that OHLC while
+    /// preserving the drawing's shape. Free movement is the default.
     pub fn pointer_move(&mut self, pixel: Point, modifiers: InputModifiers) -> Option<ChartEvent> {
         if !pixel.is_finite() {
             return None;
@@ -866,27 +900,39 @@ impl Chart {
                 }
                 DragState::MoveDrawing {
                     id,
-                    last,
+                    press,
+                    last: _,
+                    grab,
+                    start_anchors,
                     mut moved,
                 } => {
-                    let dx = pixel.x - last.x;
-                    let dy = pixel.y - last.y;
-                    if dx == 0.0 && dy == 0.0 {
-                        self.drag = Some(DragState::MoveDrawing { id, last, moved });
-                        return None;
-                    }
+                    let snap = self.effective_snap(modifiers);
                     let mut changed = false;
                     if let Some(tf) = self.transform(0)
                         && let Some(drawing) = self.drawings.iter_mut().find(|d| d.id == id)
                         && !drawing.locked
                     {
-                        translate_drawing(drawing, &tf, dx, dy);
-                        changed = true;
+                        let next = drag_move_anchors(
+                            &start_anchors,
+                            &tf,
+                            &self.panes[0].series,
+                            press,
+                            pixel,
+                            grab,
+                            snap,
+                        );
+                        if next != drawing.anchors {
+                            drawing.anchors = next;
+                            changed = true;
+                        }
                     }
                     moved |= changed;
                     self.drag = Some(DragState::MoveDrawing {
                         id,
+                        press,
                         last: pixel,
+                        grab,
+                        start_anchors,
                         moved,
                     });
                     if changed {
@@ -898,30 +944,44 @@ impl Chart {
                 DragState::ResizeDrawing {
                     id,
                     handle,
+                    last: _,
+                    shift: _,
                     mut moved,
                 } => {
+                    let snap = self.effective_snap(modifiers);
                     let mut changed = false;
                     if let Some(tf) = self.transform(0) {
-                        let target = if self.magnet {
-                            let anchor = snap_anchor(&self.panes[0].series, &tf, pixel, true);
-                            tf.anchor_to_point(&anchor)
-                        } else {
-                            pixel
-                        };
+                        let snapped = snap
+                            .then(|| snap_pixel(&self.panes[0].series, &tf, pixel, true).anchor);
                         if let Some(drawing) = self.drawings.iter_mut().find(|d| d.id == id)
                             && !drawing.locked
                         {
-                            changed = resize_drawing_handle(
-                                drawing,
-                                &tf,
-                                handle,
-                                target,
-                                modifiers.shift,
-                            );
+                            changed = match snapped {
+                                Some(anchor) => resize_drawing_handle_to_anchor(
+                                    drawing,
+                                    &tf,
+                                    handle,
+                                    anchor,
+                                    modifiers.shift,
+                                ),
+                                None => resize_drawing_handle(
+                                    drawing,
+                                    &tf,
+                                    handle,
+                                    pixel,
+                                    modifiers.shift,
+                                ),
+                            };
                         }
                     }
                     moved |= changed;
-                    self.drag = Some(DragState::ResizeDrawing { id, handle, moved });
+                    self.drag = Some(DragState::ResizeDrawing {
+                        id,
+                        handle,
+                        last: pixel,
+                        shift: modifiers.shift,
+                        moved,
+                    });
                     if changed {
                         Some(ChartEvent::DrawingModified(id))
                     } else {
@@ -929,30 +989,29 @@ impl Chart {
                     }
                 }
             }
-        } else if self.pending.is_some() {
+        } else if let Some((tool, start, snap)) = self
+            .pending
+            .as_ref()
+            .map(|pending| (pending.tool, pending.start, self.effective_snap(modifiers)))
+        {
             let tf = self.transform(0)?;
-            let pending_snapshot = self
-                .pending
-                .as_ref()
-                .map(|pending| (pending.tool, pending.start));
-            if let Some((tool, start)) = pending_snapshot {
-                let mut anchor = snap_anchor(&self.panes[0].series, &tf, pixel, self.magnet);
-                if modifiers.shift && matches!(tool, DrawingTool::Trendline | DrawingTool::Ray) {
-                    let origin = tf.anchor_to_point(&start);
-                    let target = tf.anchor_to_point(&anchor);
-                    anchor = tf.point_to_anchor(constrain_angle(
-                        origin,
-                        target,
-                        ANGLE_SNAP_STEP_DEGREES,
-                    ));
-                }
-                if let Some(pending) = self.pending.as_mut() {
-                    pending.current = anchor;
-                }
+            let current = preview_anchor(
+                &self.panes[0].series,
+                &tf,
+                tool,
+                start,
+                pixel,
+                modifiers.shift,
+                snap,
+            );
+            if let Some(pending) = self.pending.as_mut() {
+                pending.raw = pixel;
+                pending.shift = modifiers.shift;
+                pending.current = current;
             }
             None
         } else {
-            self.hover_update(pixel);
+            self.hover_update(pixel, modifiers);
             None
         }
     }
@@ -961,7 +1020,6 @@ impl Chart {
     ///
     /// Returns [`ChartEvent::DrawingModified`] when a drawing was actually moved or resized.
     pub fn pointer_up(&mut self, pixel: Point, modifiers: InputModifiers) -> Option<ChartEvent> {
-        let _ = modifiers;
         let drag = self.drag.take();
         let event = match drag {
             Some(DragState::MoveDrawing { id, moved, .. }) if moved => {
@@ -973,7 +1031,7 @@ impl Chart {
             _ => None,
         };
         if pixel.is_finite() {
-            self.hover_update(pixel);
+            self.hover_update(pixel, modifiers);
         }
         event
     }
@@ -1003,9 +1061,136 @@ impl Chart {
         self.drag = None;
     }
 
-    /// Enables or disables OHLC magnet snapping.
+    /// Enables or disables the persistent OHLC magnet mode.
+    ///
+    /// Changing the flag re-evaluates the active point (pending preview, active drawing drag or
+    /// hover crosshair) from the last raw pointer pixel so snapping turns on or off immediately.
     pub fn set_magnet(&mut self, magnet: bool) {
+        if self.magnet == magnet {
+            return;
+        }
         self.magnet = magnet;
+        self.reevaluate_snap();
+    }
+
+    /// Sets whether the platform snap modifier (Ctrl, or Cmd on macOS) is currently held.
+    ///
+    /// Effective snapping is `magnet || snap_modifier`. When the state changes, the active point
+    /// is re-evaluated immediately from the last raw pointer pixel - a pending preview anchor,
+    /// an active handle resize or body drag, or the hover crosshair - so releasing the modifier
+    /// returns to free movement without waiting for another pointer move, and pressing it
+    /// mid-gesture snaps the active point. Returns `true` when the modifier state changed.
+    pub fn set_snap_modifier(&mut self, held: bool) -> bool {
+        if self.snap_modifier == held {
+            return false;
+        }
+        self.snap_modifier = held;
+        self.reevaluate_snap();
+        true
+    }
+
+    /// True while the explicit snap modifier is held (latched by [`Chart::set_snap_modifier`]).
+    pub fn snap_modifier(&self) -> bool {
+        self.snap_modifier
+    }
+
+    /// Re-evaluates the active point from its last raw pointer pixel with the current effective
+    /// snap state. Used when the snap modifier or magnet flag changes between pointer events.
+    fn reevaluate_snap(&mut self) {
+        let snap = self.magnet || self.snap_modifier;
+        if let Some(drag) = self.drag.take() {
+            match drag {
+                DragState::MoveDrawing {
+                    id,
+                    press,
+                    last,
+                    grab,
+                    start_anchors,
+                    mut moved,
+                } => {
+                    if let Some(tf) = self.transform(0) {
+                        let next = drag_move_anchors(
+                            &start_anchors,
+                            &tf,
+                            &self.panes[0].series,
+                            press,
+                            last,
+                            grab,
+                            snap,
+                        );
+                        if let Some(drawing) = self.drawings.iter_mut().find(|d| d.id == id)
+                            && !drawing.locked
+                            && drawing.anchors != next
+                        {
+                            drawing.anchors = next;
+                            moved = true;
+                        }
+                    }
+                    self.drag = Some(DragState::MoveDrawing {
+                        id,
+                        press,
+                        last,
+                        grab,
+                        start_anchors,
+                        moved,
+                    });
+                }
+                DragState::ResizeDrawing {
+                    id,
+                    handle,
+                    last,
+                    shift,
+                    mut moved,
+                } => {
+                    if let Some(tf) = self.transform(0) {
+                        let snapped =
+                            snap.then(|| snap_pixel(&self.panes[0].series, &tf, last, true).anchor);
+                        let changed = if let Some(drawing) =
+                            self.drawings.iter_mut().find(|d| d.id == id)
+                            && !drawing.locked
+                        {
+                            match snapped {
+                                Some(anchor) => resize_drawing_handle_to_anchor(
+                                    drawing, &tf, handle, anchor, shift,
+                                ),
+                                None => resize_drawing_handle(drawing, &tf, handle, last, shift),
+                            }
+                        } else {
+                            false
+                        };
+                        if changed {
+                            moved = true;
+                        }
+                    }
+                    self.drag = Some(DragState::ResizeDrawing {
+                        id,
+                        handle,
+                        last,
+                        shift,
+                        moved,
+                    });
+                }
+                other => self.drag = Some(other),
+            }
+            return;
+        }
+        if let Some((tool, start, raw, shift)) = self
+            .pending
+            .as_ref()
+            .map(|pending| (pending.tool, pending.start, pending.raw, pending.shift))
+        {
+            if let Some(tf) = self.transform(0) {
+                let current =
+                    preview_anchor(&self.panes[0].series, &tf, tool, start, raw, shift, snap);
+                if let Some(pending) = self.pending.as_mut() {
+                    pending.current = current;
+                }
+            }
+            return;
+        }
+        if let Some(raw) = self.crosshair.as_ref().map(|crosshair| crosshair.raw) {
+            self.hover_update(raw, InputModifiers::NONE);
+        }
     }
 
     /// Crosshair readout for the current hover position.
@@ -1363,6 +1548,28 @@ fn sanitize_weight(weight: f32) -> f32 {
     } else {
         1.0
     }
+}
+
+/// Snapped-or-free anchor for the active creation point at raw `pixel`.
+///
+/// Snapping goes through [`snap_pixel`]; when `shift` is held, trendline and ray points are then
+/// constrained to 45-degree steps around `start` (the first anchor).
+fn preview_anchor(
+    series: &SeriesData,
+    tf: &PlotTransform,
+    tool: DrawingTool,
+    start: DataAnchor,
+    pixel: Point,
+    shift: bool,
+    snap_enabled: bool,
+) -> DataAnchor {
+    let mut anchor = snap_pixel(series, tf, pixel, snap_enabled).anchor;
+    if shift && matches!(tool, DrawingTool::Trendline | DrawingTool::Ray) {
+        let origin = tf.anchor_to_point(&start);
+        let target = tf.anchor_to_point(&anchor);
+        anchor = tf.point_to_anchor(constrain_angle(origin, target, ANGLE_SNAP_STEP_DEGREES));
+    }
+    anchor
 }
 
 #[cfg(test)]
@@ -2482,5 +2689,390 @@ mod tests {
         chart.panes[1].price_scale = manual.clone();
         manual.pan_pixels(10.0, 0.0, 100.0);
         assert!(manual.min > 100.0);
+    }
+
+    fn free_drawing_translation(
+        start: &[DataAnchor],
+        tf: &PlotTransform,
+        press: Point,
+        last: Point,
+    ) -> Vec<DataAnchor> {
+        let mut drawing = Drawing::new(DrawingId(999), DrawingTool::Trendline, start.to_vec());
+        translate_drawing(&mut drawing, tf, last.x - press.x, last.y - press.y);
+        drawing.anchors
+    }
+
+    #[test]
+    fn ctrl_snap_creation_all_tools_and_pending_release_reverts_immediately() {
+        // Every drawing tool snaps its created points to the nearest OHLC while the snap
+        // modifier is held, through the single shared helper.
+        for tool in DrawingTool::DRAWING_TOOLS {
+            let mut chart = chart();
+            let tf = chart.transform(0).expect("transform");
+            let bar5 = chart.panes[0].series.sample_at(5).expect("bar 5");
+            let bar12 = chart.panes[0].series.sample_at(12).expect("bar 12");
+            let first = pointer(tf.index_to_x(5.0) + 2.5, tf.price_to_y(bar5.high - 0.4));
+            let second = pointer(tf.index_to_x(12.0) - 2.5, tf.price_to_y(bar12.low + 0.4));
+            let expected_first = snap_pixel(&chart.panes[0].series, &tf, first, true).anchor;
+            let expected_second = snap_pixel(&chart.panes[0].series, &tf, second, true).anchor;
+            assert_eq!(expected_first.time, bar5.time);
+            assert_eq!(expected_first.price, bar5.high);
+            assert_eq!(expected_second.time, bar12.time);
+            assert_eq!(expected_second.price, bar12.low);
+            chart.set_drawing_tool(tool);
+            // Ctrl from the event modifiers alone (no latched snap modifier yet).
+            let id = match chart.pointer_down(first, InputModifiers::ctrl()) {
+                Some(ChartEvent::DrawingCreated(id)) => id,
+                None if tool.requires_two_clicks() => {
+                    match chart.pointer_down(second, InputModifiers::ctrl()) {
+                        Some(ChartEvent::DrawingCreated(id)) => id,
+                        other => panic!("{tool:?}: expected DrawingCreated, got {other:?}"),
+                    }
+                }
+                other => panic!("{tool:?}: unexpected {other:?}"),
+            };
+            let drawing = chart.drawing(id).expect("drawing");
+            assert_eq!(drawing.anchors[0], expected_first, "{tool:?} first anchor");
+            if tool.requires_two_clicks() {
+                assert_eq!(
+                    drawing.anchors[1], expected_second,
+                    "{tool:?} second anchor"
+                );
+            } else {
+                assert_eq!(drawing.anchors.len(), 1);
+            }
+        }
+
+        // Two-click pending preview: Ctrl snaps the placed start and the live preview;
+        // releasing the latched snap modifier at the same raw pixel returns the preview to its
+        // free anchor immediately, without another pointer move, while the start stays placed.
+        let mut chart = chart();
+        let tf = chart.transform(0).expect("transform");
+        let bar5 = chart.panes[0].series.sample_at(5).expect("bar 5");
+        let bar12 = chart.panes[0].series.sample_at(12).expect("bar 12");
+        let first = pointer(tf.index_to_x(5.0) + 2.0, tf.price_to_y(bar5.high - 0.4));
+        let second = pointer(tf.index_to_x(12.0) - 2.0, tf.price_to_y(bar12.low + 0.4));
+        let free_second = snap_pixel(&chart.panes[0].series, &tf, second, false).anchor;
+        assert_ne!(free_second.price, bar12.low);
+        chart.set_drawing_tool(DrawingTool::Trendline);
+        assert!(chart.set_snap_modifier(true));
+        assert!(chart.snap_modifier());
+        assert_eq!(chart.pointer_down(first, InputModifiers::NONE), None);
+        assert_eq!(
+            chart.pending.as_ref().expect("pending").start.price,
+            bar5.high
+        );
+        assert_eq!(chart.pointer_move(second, InputModifiers::NONE), None);
+        let pending = chart.pending.as_ref().expect("pending");
+        assert_eq!(pending.current.time, bar12.time);
+        assert_eq!(pending.current.price, bar12.low);
+        // Release Ctrl at the same pixel: preview becomes free immediately.
+        assert!(chart.set_snap_modifier(false));
+        assert!(!chart.snap_modifier());
+        let pending = chart.pending.as_ref().expect("pending survives release");
+        assert_eq!(pending.current.time, free_second.time);
+        assert!((pending.current.price - free_second.price).abs() < 1e-9);
+        assert_ne!(pending.current.price, bar12.low);
+        assert_eq!(pending.start.price, bar5.high, "placed start stays snapped");
+        // Press Ctrl again mid-preview: the live preview snaps without a pointer move.
+        assert!(chart.set_snap_modifier(true));
+        assert_eq!(
+            chart.pending.as_ref().expect("pending").current.price,
+            bar12.low
+        );
+        assert!(chart.set_snap_modifier(false));
+        // A second click while released commits the free anchor.
+        let Some(ChartEvent::DrawingCreated(id)) = chart.pointer_down(second, InputModifiers::NONE)
+        else {
+            panic!("trendline created");
+        };
+        let drawing = chart.drawing(id).expect("trendline");
+        assert_eq!(drawing.anchors[0].price, bar5.high);
+        assert_eq!(drawing.anchors[1].time, free_second.time);
+        assert!((drawing.anchors[1].price - free_second.price).abs() < 1e-9);
+        assert_ne!(drawing.anchors[1].price, bar12.low);
+    }
+
+    #[test]
+    fn ctrl_resize_handle_snaps_release_reverts_and_drag_survives() {
+        let mut chart = chart();
+        let tf = chart.transform(0).expect("transform");
+        let id = chart
+            .create_drawing(
+                DrawingTool::Trendline,
+                vec![
+                    DataAnchor::new(10 * 60_000, 110.0),
+                    DataAnchor::new(30 * 60_000, 130.0),
+                ],
+            )
+            .expect("created");
+        chart.select_drawing(Some(id));
+        let p1 = tf.anchor_to_point(&chart.drawing(id).expect("drawing").anchors[1]);
+        let bar20 = chart.panes[0].series.sample_at(20).expect("bar 20");
+        let target = pointer(tf.index_to_x(20.0) + 2.5, tf.price_to_y(bar20.high - 0.1));
+        let snapped_anchor = snap_pixel(&chart.panes[0].series, &tf, target, true).anchor;
+        assert_eq!(snapped_anchor.time, bar20.time);
+        assert_eq!(snapped_anchor.price, bar20.high);
+        let free_target = snap_pixel(&chart.panes[0].series, &tf, target, false).anchor;
+        assert_ne!(free_target.price, bar20.high);
+
+        chart.set_snap_modifier(true);
+        assert_eq!(chart.pointer_down(p1, InputModifiers::NONE), None);
+        assert_eq!(
+            chart.pointer_move(target, InputModifiers::NONE),
+            Some(ChartEvent::DrawingModified(id))
+        );
+        let resized = chart.drawing(id).expect("drawing").anchors[1];
+        assert_eq!(resized, snapped_anchor);
+
+        // Release Ctrl at the same raw pixel: the handle returns to its free target at once,
+        // and the drag is still active.
+        assert!(chart.set_snap_modifier(false));
+        let released = chart.drawing(id).expect("drawing").anchors[1];
+        assert_eq!(released.time, free_target.time);
+        assert!((released.price - free_target.price).abs() < 1e-6);
+        assert_ne!(released.price, bar20.high);
+
+        // Pressing Ctrl mid-drag snaps the active handle again.
+        assert!(chart.set_snap_modifier(true));
+        assert_eq!(
+            chart.drawing(id).expect("drawing").anchors[1],
+            snapped_anchor
+        );
+        assert!(chart.set_snap_modifier(false));
+
+        // The drag was not committed or lost: a later move still resizes, and pointer-up
+        // reports the modification.
+        let target2 = pointer(tf.index_to_x(22.0) + 1.0, tf.price_to_y(130.5));
+        let free22 = snap_pixel(&chart.panes[0].series, &tf, target2, false).anchor;
+        assert_eq!(
+            chart.pointer_move(target2, InputModifiers::NONE),
+            Some(ChartEvent::DrawingModified(id))
+        );
+        let moved = chart.drawing(id).expect("drawing").anchors[1];
+        assert_eq!(moved.time, free22.time);
+        assert!((moved.price - free22.price).abs() < 1e-6);
+        assert_eq!(
+            chart.pointer_up(target2, InputModifiers::NONE),
+            Some(ChartEvent::DrawingModified(id))
+        );
+        assert_eq!(
+            chart.drawing(id).expect("drawing").anchors[1].time,
+            free22.time
+        );
+
+        // Event-level Ctrl works without the latched modifier too (and Shift still constrains
+        // the angle while snapping).
+        let p1 = tf.anchor_to_point(&chart.drawing(id).expect("drawing").anchors[1]);
+        chart.pointer_down(p1, InputModifiers::NONE);
+        let target3 = pointer(tf.index_to_x(18.0), tf.price_to_y(bar20.low + 0.3));
+        let snapped3 = snap_pixel(&chart.panes[0].series, &tf, target3, true).anchor;
+        assert_eq!(
+            chart.pointer_move(target3, InputModifiers::ctrl()),
+            Some(ChartEvent::DrawingModified(id))
+        );
+        assert_eq!(chart.drawing(id).expect("drawing").anchors[1], snapped3);
+        // Without Ctrl on the next move the handle is free again.
+        assert_eq!(
+            chart.pointer_move(target3, InputModifiers::NONE),
+            Some(ChartEvent::DrawingModified(id))
+        );
+        assert_ne!(chart.drawing(id).expect("drawing").anchors[1], snapped3);
+        chart.pointer_up(target3, InputModifiers::NONE);
+    }
+
+    #[test]
+    fn ctrl_body_drag_snaps_grab_point_release_reverts_and_drag_survives() {
+        let mut chart = chart();
+        let tf = chart.transform(0).expect("transform");
+        let id = chart
+            .create_drawing(
+                DrawingTool::Trendline,
+                vec![
+                    DataAnchor::new(10 * 60_000, 110.0),
+                    DataAnchor::new(30 * 60_000, 130.0),
+                ],
+            )
+            .expect("created");
+        chart.select_drawing(Some(id));
+        let start = chart.drawing(id).expect("drawing").anchors.clone();
+        let p0 = tf.anchor_to_point(&start[0]);
+        let p1 = tf.anchor_to_point(&start[1]);
+        let press = pointer((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
+        let grab = tf.point_to_anchor(press);
+        let bar20 = chart.panes[0].series.sample_at(20).expect("bar 20");
+        let last = pointer(tf.index_to_x(20.0) + 2.0, tf.price_to_y(bar20.low + 0.4));
+        let target = snap_pixel(&chart.panes[0].series, &tf, last, true).anchor;
+        assert_eq!(target.time, bar20.time);
+        assert_eq!(target.price, bar20.low);
+        let free_expected = free_drawing_translation(&start, &tf, press, last);
+
+        chart.set_snap_modifier(true);
+        assert_eq!(chart.pointer_down(press, InputModifiers::NONE), None);
+        assert_eq!(
+            chart.pointer_move(last, InputModifiers::NONE),
+            Some(ChartEvent::DrawingModified(id))
+        );
+        let snapped_anchors = chart.drawing(id).expect("drawing").anchors.clone();
+        let time_delta = target.time - grab.time;
+        let price_delta = target.price - grab.price;
+        for (before, after) in start.iter().zip(snapped_anchors.iter()) {
+            assert_eq!(after.time, before.time + time_delta);
+            assert!((after.price - (before.price + price_delta)).abs() < 1e-9);
+        }
+        // Shape preserved: both anchors moved by the same data-space delta.
+        assert_eq!(
+            snapped_anchors[1].time - snapped_anchors[0].time,
+            start[1].time - start[0].time
+        );
+        assert!(
+            (snapped_anchors[1].price
+                - snapped_anchors[0].price
+                - (start[1].price - start[0].price))
+                .abs()
+                < 1e-9
+        );
+
+        // Release Ctrl at the same raw pixel: free translation from the raw pointer delta from
+        // the press pixel is restored immediately and the drag stays active.
+        assert!(chart.set_snap_modifier(false));
+        let released = chart.drawing(id).expect("drawing").anchors.clone();
+        assert_eq!(released.len(), free_expected.len());
+        for (actual, expected) in released.iter().zip(free_expected.iter()) {
+            assert_eq!(actual.time, expected.time);
+            assert!((actual.price - expected.price).abs() < 1e-6);
+        }
+        assert_ne!(released, snapped_anchors);
+
+        // Pressing Ctrl mid-drag snaps the active point again.
+        assert!(chart.set_snap_modifier(true));
+        assert_eq!(chart.drawing(id).expect("drawing").anchors, snapped_anchors);
+        assert!(chart.set_snap_modifier(false));
+
+        // Continue the drag to a new pixel: free translation still applies and pointer-up
+        // commits the modified drawing.
+        let last2 = pointer(tf.index_to_x(24.0) - 3.0, tf.price_to_y(128.0));
+        let free2 = free_drawing_translation(&start, &tf, press, last2);
+        assert_eq!(
+            chart.pointer_move(last2, InputModifiers::NONE),
+            Some(ChartEvent::DrawingModified(id))
+        );
+        let moved = chart.drawing(id).expect("drawing").anchors.clone();
+        for (actual, expected) in moved.iter().zip(free2.iter()) {
+            assert_eq!(actual.time, expected.time);
+            assert!((actual.price - expected.price).abs() < 1e-6);
+        }
+        assert_eq!(
+            chart.pointer_up(last2, InputModifiers::NONE),
+            Some(ChartEvent::DrawingModified(id))
+        );
+        assert_eq!(chart.drawing(id).expect("drawing").anchors, moved);
+
+        // The persistent magnet also snaps body drags; releasing Ctrl keeps magnet snapping.
+        chart.set_magnet(true);
+        let before_magnet = chart.drawing(id).expect("drawing").anchors.clone();
+        let p0 = tf.anchor_to_point(&before_magnet[0]);
+        let p1 = tf.anchor_to_point(&before_magnet[1]);
+        let press2 = pointer((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
+        chart.pointer_down(press2, InputModifiers::NONE);
+        assert_eq!(
+            chart.pointer_move(last, InputModifiers::NONE),
+            Some(ChartEvent::DrawingModified(id))
+        );
+        let magnet_anchors = chart.drawing(id).expect("drawing").anchors.clone();
+        assert_ne!(magnet_anchors, before_magnet);
+        chart.set_snap_modifier(true);
+        chart.set_snap_modifier(false);
+        assert_eq!(
+            chart.drawing(id).expect("drawing").anchors,
+            magnet_anchors,
+            "magnet keeps snapping when the modifier is released"
+        );
+        chart.pointer_up(last, InputModifiers::NONE);
+        chart.set_magnet(false);
+    }
+
+    #[test]
+    fn crosshair_ctrl_snap_and_release_reverts_from_last_raw_pixel() {
+        let mut chart = chart();
+        let tf = chart.transform(0).expect("transform");
+        let bar20 = chart.panes[0].series.sample_at(20).expect("bar 20");
+        let x = tf.index_to_x(20.0) + 2.0;
+        let y = tf.price_to_y(bar20.high - 0.1);
+        let raw_price = tf.y_to_price(y);
+        let hover = pointer(x, y);
+        chart.pointer_move(hover, InputModifiers::NONE);
+        let info = chart.crosshair_info().expect("crosshair");
+        assert!(!info.snapped_to_ohlc);
+        assert_eq!(info.bar_index, Some(20));
+        assert!((info.price - raw_price).abs() < 1e-6);
+
+        // Pressing Ctrl without another pointer move snaps the crosshair price immediately.
+        assert!(chart.set_snap_modifier(true));
+        let info = chart.crosshair_info().expect("crosshair");
+        assert!(info.snapped_to_ohlc);
+        assert_eq!(info.price, bar20.high);
+        assert_eq!(info.bar_index, Some(20));
+        // Releasing Ctrl reverts to the free price at the same raw pixel.
+        assert!(chart.set_snap_modifier(false));
+        let info = chart.crosshair_info().expect("crosshair");
+        assert!(!info.snapped_to_ohlc);
+        assert!((info.price - raw_price).abs() < 1e-6);
+
+        // Modifiers on pointer events route through the same helper.
+        chart.pointer_move(hover, InputModifiers::ctrl());
+        let info = chart.crosshair_info().expect("crosshair");
+        assert!(info.snapped_to_ohlc);
+        assert_eq!(info.price, bar20.high);
+        chart.pointer_move(hover, InputModifiers::NONE);
+        let info = chart.crosshair_info().expect("crosshair");
+        assert!(!info.snapped_to_ohlc);
+
+        // Magnet persists; releasing Ctrl keeps magnet snapping, turning magnet off reverts.
+        chart.set_magnet(true);
+        chart.pointer_move(hover, InputModifiers::NONE);
+        let info = chart.crosshair_info().expect("crosshair");
+        assert!(info.snapped_to_ohlc);
+        assert_eq!(info.price, bar20.high);
+        chart.set_magnet(false);
+        let info = chart.crosshair_info().expect("crosshair");
+        assert!(!info.snapped_to_ohlc);
+        assert!((info.price - raw_price).abs() < 1e-6);
+
+        // Inside the plot but before the first bar slot no bar exists, so Ctrl does not snap.
+        chart.pointer_move(pointer(tf.plot.x + 5.0, y), InputModifiers::ctrl());
+        let info = chart.crosshair_info().expect("crosshair");
+        assert!(!info.snapped_to_ohlc);
+        assert_eq!(info.bar_index, None);
+    }
+
+    #[test]
+    fn shift_angle_constraint_applies_with_ctrl_snap() {
+        let mut chart = chart();
+        let tf = chart.transform(0).expect("transform");
+        let bar5 = chart.panes[0].series.sample_at(5).expect("bar 5");
+        let start = pointer(tf.index_to_x(5.0) + 2.0, tf.price_to_y(bar5.high - 0.4));
+        let end = pointer(tf.index_to_x(12.0) - 2.0, tf.price_to_y(bar5.high - 0.5));
+        chart.set_drawing_tool(DrawingTool::Trendline);
+        chart.set_snap_modifier(true);
+        assert_eq!(chart.pointer_down(start, InputModifiers::NONE), None);
+        let start_px = tf.anchor_to_point(&chart.pending.as_ref().expect("pending").start);
+        assert_eq!(chart.pointer_move(end, InputModifiers::shift()), None);
+        let preview = chart.pending.as_ref().expect("pending").current;
+        let Some(ChartEvent::DrawingCreated(id)) = chart.pointer_down(end, InputModifiers::shift())
+        else {
+            panic!("trendline created");
+        };
+        let drawing = chart.drawing(id).expect("drawing");
+        assert_eq!(
+            drawing.anchors[1], preview,
+            "preview and commit agree with Ctrl+Shift"
+        );
+        let a = tf.anchor_to_point(&drawing.anchors[0]);
+        assert!((a.x - start_px.x).abs() < 1e-3 && (a.y - start_px.y).abs() < 1e-3);
+        let b = tf.anchor_to_point(&drawing.anchors[1]);
+        let angle = (b.y - a.y).atan2(b.x - a.x).to_degrees();
+        let off = (angle % 45.0).min(45.0 - (angle % 45.0));
+        assert!(off < 0.05, "angle {angle} must be a 45 degree step");
     }
 }

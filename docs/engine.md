@@ -435,7 +435,11 @@ exactly):**
 `Chart` public fields: `panes`, `active_pane`, `area`, `theme`, `drawings`, `selection`
 (`Option<DrawingId>`), `drawing_tool`, `magnet`, `timezone`, `sync_time`, `watermark`
 (`Option<Watermark>`) and `countdown` (`Option<i64>` remaining ms to the candle close, set by
-the app every frame). Input methods return `Option<ChartEvent>`:
+the app every frame). The snap modifier is private: `set_snap_modifier(bool) -> bool` latches
+whether the platform snap modifier (Ctrl, or Cmd on macOS) is held and immediately re-evaluates
+the active point from its last raw pointer pixel; `snap_modifier()` reads it. Effective snapping
+is `magnet || snap_modifier || modifiers.ctrl` on pointer events. Input methods return
+`Option<ChartEvent>`:
 
 | Event | When |
 |---|---|
@@ -449,7 +453,18 @@ the app every frame). Input methods return `Option<ChartEvent>`:
 
 - `pointer_move(pixel, modifiers)`: while dragging, applies the drag (pan, splitter, move or
   resize a drawing). While a two-click tool has a pending start, updates the preview anchor
-  (Shift constrains trendline/ray to 45°). Otherwise updates the hover crosshair.
+  (Shift constrains trendline/ray to 45°). Otherwise updates the hover crosshair. All drawing
+  snapping goes through the single shared `snap_pixel(series, tf, pixel, enabled) ->
+  SnapResult` path (`anchor`, `bar_index`, `snapped_to_ohlc`): when the effective snap
+  (`magnet || snap_modifier || modifiers.ctrl`) is on and a bar slot lies under the cursor, the
+  anchor uses the bar open time and the nearest open/high/low/close. Creation points, pending
+  preview anchors (including the Shift 45° constraint) and the crosshair use it directly; handle
+  resizes pass the snapped anchor to `resize_drawing_handle_to_anchor` (falling back to the raw
+  pixel with `resize_drawing_handle` when free) so a snapped handle lands exactly on OHLC/bar
+  time. Body drags compute anchors with `drag_move_anchors` from the press-time snapshot: free
+  movement is the raw pixel delta from the press pixel (`translate_drawing` semantics), snapping
+  lands the data-space grabbed point (`tf.point_to_anchor(press)`) on the nearest OHLC under the
+  cursor and translates every anchor by the same data-space delta, preserving shape.
 - `pointer_down(pixel, modifiers)`:
   1. Splitter hit (3 px tolerance) starts a splitter drag.
   2. Otherwise the pane under the pixel becomes active (`ActivePaneChanged` if it changed).
@@ -462,10 +477,19 @@ the app every frame). Input methods return `Option<ChartEvent>`:
      be drawn; switch to `Select` explicitly (or let the app do so on `DrawingCreated`).
   4. `Select`: first checks the selected drawing's anchor handles (radius 7 px), then hit-tests
      drawings from front to back (handle radius 7 px, body tolerance 6 px). A hit selects the
-     drawing and starts a resize (handle) or move (body) drag. A miss clears the selection and
-     starts a pan drag when the pixel is in the main plot or an own-pane sub-plot.
+     drawing and starts a resize (handle) or move (body) drag. A body drag stores the raw press
+     pixel, the grabbed data point and the drawing's anchors at press; each subsequent move and
+     each snap-modifier change recomputes the anchors from that snapshot. A miss clears the
+     selection and starts a pan drag when the pixel is in the main plot or an own-pane sub-plot.
 - `pointer_up(pixel, modifiers)`: ends the drag, returns `DrawingModified` if a drawing actually
   moved/resized, and refreshes the hover crosshair at the release pixel.
+- `set_snap_modifier(held)`: when the latched value changes, `reevaluate_snap` recomputes the
+  active state from its last raw pointer pixel: a pending preview anchor (with its stored Shift
+  flag), an active handle resize (with its stored Shift flag), an active body drag (from the
+  press-time anchor snapshot) or the hover crosshair. Releasing the modifier therefore returns to
+  free movement immediately without waiting for another pointer move, and pressing it mid-gesture
+  snaps the active point; the drag or preview stays active and is neither committed nor lost.
+  `set_magnet` uses the same re-evaluation when the flag changes.
 - `pointer_leave()`: clears the crosshair; active drags and pending previews survive so pointer
   capture outside the widget keeps working. `cancel_pending()` discards a pending two-click
   preview (Escape); `cancel_interaction()` also cancels drags and the crosshair.
@@ -493,9 +517,12 @@ snapshots. `delete_drawing` returns the removed `Drawing` as a convenience.
 
 ### 7.2 Crosshair and legends
 
-- The crosshair is active while the pointer is inside a pane's **main plot**. X snaps to the
-  nearest bar slot; when `magnet` is on and a bar exists, the price snaps to the nearest of its
-  open/high/low/close (otherwise the price at the cursor y).
+- The crosshair is active while the pointer is inside a pane's **main plot**. X reports the
+  nearest bar slot (existing bar-index behaviour, unchanged); when effective snapping
+  (`magnet || snap_modifier || modifiers.ctrl`) is on and a bar exists, the price snaps to the
+  nearest of its open/high/low/close through the shared `snap_pixel` helper (otherwise the price
+  at the cursor y). The last raw pointer pixel is stored, so `set_snap_modifier` re-snaps or
+  releases the crosshair price immediately without another pointer move.
 - `Chart::crosshair_info() -> Option<CrosshairInfo>` returns `pane`, `bar_index`, `time` (bar
   time, or the time at the cursor x when no bar is under it), `price`, `bar: Option<BarData>`
   and `snapped_to_ohlc`.
@@ -539,8 +566,14 @@ Shared drawing behaviour:
   nearest handle within a radius. The chart checks the selected drawing's handles before
   front-to-back body testing so overlapping drawings remain editable.
 - Editing helpers: `resize_drawing_handle(drawing, tf, handle, pixel, constrain_angle)`,
-  `handle_positions`, `snap_anchor(series, tf, pixel, magnet)` (nearest bar time + nearest OHLC
-  when magnet is on; free conversion otherwise), `constrain_angle(origin, target, 45.0)`.
+  `resize_drawing_handle_to_anchor(drawing, tf, handle, anchor, constrain_angle)` (exact snapped
+  target used while snapping is active), `handle_positions`, `constrain_angle(origin, target,
+  45.0)`. Snapping uses the single shared `snap_pixel(series, tf, pixel, enabled) -> SnapResult`
+  helper (nearest bar time + nearest OHLC when enabled; free conversion otherwise; `bar_index`
+  always reported); `snap_anchor(series, tf, pixel, magnet)` is a thin wrapper returning only the
+  anchor. Whole-drawing body drags use `drag_move_anchors(start_anchors, tf, series, press, last,
+  grab, snap_enabled)`, which snaps the grabbed point to OHLC (same data-space delta for every
+  anchor) or applies the free pixel translation from `press` to `last`.
 - Selection rendering: the selected drawing's stroke (or rectangle/fib outline) uses
   `theme.selection`, and 8x8 handles (fill `theme.handle_fill`, border `theme.selection`) are
   drawn at its anchors when it is visible and unlocked. Unselected locked drawings render with

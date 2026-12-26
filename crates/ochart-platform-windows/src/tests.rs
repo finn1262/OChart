@@ -3,7 +3,7 @@
 use std::ffi::c_void;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ochart_platform::event::{InputEvent, Key, MouseButton};
+use ochart_platform::event::{InputEvent, Key, Modifiers, MouseButton};
 use ochart_platform::{
     Clipboard, Clock, Cursor, ImageCodec, ImageData, PlatformWindow, WindowOptions,
 };
@@ -313,7 +313,8 @@ fn windows_window_pumps_translated_input_events() {
     send(hwnd, WM_CHAR, 0xD83D, 0);
     send(hwnd, WM_CHAR, 0xDE00, 0);
 
-    // Keys: named keys, printable keys lowercased, auto-repeat and key-up, modifier keys skipped.
+    // Keys: named keys, printable keys lowercased, auto-repeat and key-up. Modifier keys emit
+    // ModifiersChanged (press, auto-repeat suppressed, release) instead of KeyDown/KeyUp.
     // The printable expectation is derived from the active layout so the test also passes on
     // non-QWERTY layouts (VK 0x41 is 'a' on QWERTY but 'q' on AZERTY).
     // SAFETY: MapVirtualKeyW maps a virtual-key code to a scan code and takes no pointers.
@@ -327,7 +328,14 @@ fn windows_window_pumps_translated_input_events() {
     send(hwnd, WM_KEYDOWN, 0x41, letter_lparam | (1 << 30));
     send(hwnd, WM_KEYUP, 0x41, letter_lparam | (3 << 30));
     send(hwnd, WM_KEYDOWN, 0x70, 1);
+    // VK_CONTROL down, auto-repeat (suppressed), up; VK_SHIFT and VK_MENU down/up.
+    send(hwnd, WM_KEYDOWN, 0x11, 1);
+    send(hwnd, WM_KEYDOWN, 0x11, 1 | (1 << 30));
+    send(hwnd, WM_KEYUP, 0x11, 1 | (3 << 30));
     send(hwnd, WM_KEYDOWN, 0x10, 1);
+    send(hwnd, WM_KEYUP, 0x10, 1 | (3 << 30));
+    send(hwnd, WM_KEYDOWN, 0x12, 1);
+    send(hwnd, WM_KEYUP, 0x12, 1 | (3 << 30));
 
     // Focus, pointer motion and all three mouse buttons.
     send(hwnd, WM_SETFOCUS, 0, 0);
@@ -348,7 +356,7 @@ fn windows_window_pumps_translated_input_events() {
     send(hwnd, WM_MOUSEHWHEEL, wheel_wparam(120), wheel_position);
 
     let events = window.pump_events();
-    assert_eq!(events.len(), 19, "events: {events:?}");
+    assert_eq!(events.len(), 26, "events: {events:?}");
 
     assert_eq!(events[0], InputEvent::TextInput("ab\u{1F600}".to_owned()));
     assert!(matches!(
@@ -387,11 +395,37 @@ fn windows_window_pumps_translated_input_events() {
             ..
         }
     ));
-    assert_eq!(events[6], InputEvent::Focused(true));
-    assert_eq!(events[7], InputEvent::Focused(false));
-    assert_eq!(events[8], InputEvent::MouseMove { x: 11.0, y: 22.0 });
+    // Modifier keys: Ctrl down/up (repeat suppressed), Shift down/up, Alt down/up.
+    assert!(matches!(
+        events[6],
+        InputEvent::ModifiersChanged(modifiers) if modifiers.ctrl
+    ));
+    assert!(matches!(
+        events[7],
+        InputEvent::ModifiersChanged(modifiers) if !modifiers.ctrl
+    ));
+    assert!(matches!(
+        events[8],
+        InputEvent::ModifiersChanged(modifiers) if modifiers.shift
+    ));
     assert!(matches!(
         events[9],
+        InputEvent::ModifiersChanged(modifiers) if !modifiers.shift
+    ));
+    assert!(matches!(
+        events[10],
+        InputEvent::ModifiersChanged(modifiers) if modifiers.alt
+    ));
+    assert!(matches!(
+        events[11],
+        InputEvent::ModifiersChanged(modifiers) if !modifiers.alt
+    ));
+    assert_eq!(events[12], InputEvent::Focused(true));
+    assert_eq!(events[13], InputEvent::Focused(false));
+    assert_eq!(events[14], InputEvent::ModifiersChanged(Modifiers::NONE));
+    assert_eq!(events[15], InputEvent::MouseMove { x: 11.0, y: 22.0 });
+    assert!(matches!(
+        events[16],
         InputEvent::MouseDown {
             button: MouseButton::Left,
             x: 10.0,
@@ -399,9 +433,9 @@ fn windows_window_pumps_translated_input_events() {
             ..
         }
     ));
-    assert_eq!(events[10], InputEvent::MouseMove { x: 15.0, y: 25.0 });
+    assert_eq!(events[17], InputEvent::MouseMove { x: 15.0, y: 25.0 });
     assert!(matches!(
-        events[11],
+        events[18],
         InputEvent::MouseUp {
             button: MouseButton::Left,
             x: 16.0,
@@ -410,7 +444,7 @@ fn windows_window_pumps_translated_input_events() {
         }
     ));
     assert!(matches!(
-        events[12],
+        events[19],
         InputEvent::MouseDown {
             button: MouseButton::Right,
             x: 30.0,
@@ -419,14 +453,14 @@ fn windows_window_pumps_translated_input_events() {
         }
     ));
     assert!(matches!(
-        events[13],
+        events[20],
         InputEvent::MouseUp {
             button: MouseButton::Right,
             ..
         }
     ));
     assert!(matches!(
-        events[14],
+        events[21],
         InputEvent::MouseDown {
             button: MouseButton::Middle,
             x: 50.0,
@@ -435,7 +469,7 @@ fn windows_window_pumps_translated_input_events() {
         }
     ));
     assert!(matches!(
-        events[15],
+        events[22],
         InputEvent::MouseUp {
             button: MouseButton::Middle,
             ..
@@ -456,9 +490,9 @@ fn windows_window_pumps_translated_input_events() {
         }
         ref other => panic!("expected wheel event, got {other:?}"),
     };
-    assert_eq!(wheel(&events[16]), (0.0, 60.0));
-    assert_eq!(wheel(&events[17]), (0.0, -60.0));
-    assert_eq!(wheel(&events[18]), (60.0, 0.0));
+    assert_eq!(wheel(&events[23]), (0.0, 60.0));
+    assert_eq!(wheel(&events[24]), (0.0, -60.0));
+    assert_eq!(wheel(&events[25]), (60.0, 0.0));
 
     // DPI change: event carries the new scale and the window applies the suggested rectangle.
     let suggested = RECT {

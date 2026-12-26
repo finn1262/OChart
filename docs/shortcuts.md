@@ -221,18 +221,18 @@ reverts; changing a study input revalidates the draft immediately.
 
 | Input | Action |
 |---|---|
-| Mouse move over the plot | Crosshair with snapped bar time/price; the pane header OHLC readout and the crosshair-aware study legend follow the hovered bar (values before warmup show `--`). |
+| Mouse move over the plot | Crosshair with snapped bar time/price; the pane header OHLC readout and the crosshair-aware study legend follow the hovered bar (values before warmup show `--`). Hold `Ctrl` to snap the crosshair price to the nearest OHLC of the bar under the pointer; releasing `Ctrl` returns to the free price at the same pixel immediately (no mouse move needed). |
 | Mouse wheel | Zoom time around the pointer. |
 | `Ctrl` + wheel | Zoom the price axis of the pane (switches it to a manual scale). |
 | Left drag on empty plot (Select tool) | Pan the visible bars. |
 | Click a pane body or header | Activate that pane. |
-| Tool + clicks/drag | Trend line, Ray, Horizontal line, Vertical line, Rectangle, Fibonacci, Text and Measure create data-space drawings on the primary pane (two-click tools arm a preview; `Shift` constrains trend line/ray angles to 45 degrees; the Text tool opens the text dialog; the tool returns to Select after placing). `Esc` cancels a pending preview and returns to Select. |
+| Tool + clicks/drag | Trend line, Ray, Horizontal line, Vertical line, Rectangle, Fibonacci, Text and Measure create data-space drawings on the primary pane (two-click tools arm a preview; `Shift` constrains trend line/ray angles to 45 degrees; the Text tool opens the text dialog; the tool returns to Select after placing). Hold `Ctrl` while placing points to snap each point (and the live preview) to the nearest OHLC of the bar under the pointer; releasing `Ctrl` restores free preview movement immediately at the same pixel. `Esc` cancels a pending preview and returns to Select. |
 | Click a drawing (Select tool) | Select it; its anchor handles (8x8 squares) appear. Clicking the chart also clears keyboard focus from any text/numeric field. |
 | Right-click a drawing | Select it and open the context menu: **Delete drawing**, **Remove all drawings**. Right-click empty canvas offers **Remove all drawings** when the drawing set is non-empty. `Esc` or a left click away closes the menu; the right-click never starts a drag or creates a drawing. |
-| `Ctrl` + click a drawing | Toggle it in the multi-selection without starting a drag. |
-| Drag a drawing body | Move the drawing (or the whole multi-selection by the same data-space delta); one undo step per drag. |
-| Drag an anchor handle | Resize that anchor (`Shift` keeps the 45-degree constraint for lines/rays). |
-| `MAG` / Settings magnet | Snap drawing anchors and crosshair price to the nearest OHLC value of the bar under the pointer. |
+| `Ctrl` + click a drawing | Toggle it in the multi-selection when the press releases without moving past the 3 px click threshold. A `Ctrl` press that moves past the threshold is a snapped drag instead, and `Ctrl`+drag on a selected drawing's anchor handle resizes that handle with snapping. |
+| Drag a drawing body | Move the drawing (or the whole multi-selection by the same data-space delta); one undo step per drag. Hold `Ctrl` while dragging to land the grabbed point on the nearest OHLC of the bar under the pointer, translating every selected drawing by the same data-space delta; releasing `Ctrl` mid-drag returns all of them to free movement immediately without committing. |
+| Drag an anchor handle | Resize that anchor (`Shift` keeps the 45-degree constraint for lines/rays; hold `Ctrl` to snap the handle exactly to the nearest OHLC/bar time of the bar under the pointer, release to return to the free target immediately). |
+| `MAG` / Settings magnet | Persistent always-snap mode: snap drawing anchors (create, resize, body move) and the crosshair price to the nearest OHLC of the bar under the pointer with or without `Ctrl`. Default off: free movement, hold `Ctrl` to snap. Losing window focus counts as releasing `Ctrl`. |
 | Chart settings dialog | Opens from the top-bar **Chart settings** button, the **Chart settings...** button in Settings or the palette command `app.chart_settings`. Every control applies to all panes immediately; hex inputs validate as you type (empty = theme default, `Esc` in a focused field reverts it, `Esc` elsewhere closes the dialog); **Reset defaults** restores theme colours and UTC timezone. |
 | Bottom status strip | Shows the active pane's hovered/latest bar as `O … H … L … C … +change (+%)%` while **Show status line OHLC** is on (default); the countdown under the last-price tag follows **Show countdown** and **Show last-price line**. |
 
