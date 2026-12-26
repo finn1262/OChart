@@ -33,6 +33,7 @@ Every row below is a `CommandSpec` registered by the app and appears in the pale
 
 | Shortcut | Command id | Behaviour |
 |---|---|---|
+| `Ctrl+Shift+S` | `app.search_symbol` | Open the centred multi-source symbol search popup (same as clicking a pane-header symbol or typing a printable character with the chart focused). Esc closes it and restores focus. |
 | `Ctrl+O` | `app.import` | Open the Import data dialog. |
 | `Ctrl+Shift+E` | `app.export` | Open the Export and import dialog (PNG, CSV, workspace export/import). |
 | `Ctrl+Shift+A` | `app.alerts` | Open the Alerts dialog on the Rules tab (rule list, enable/edit/delete, re-arm). |
@@ -194,9 +195,30 @@ app.
 | `Esc` | Close and restore focus. |
 | Printable characters | Case-insensitive subsequence filter (for example `hc` finds Theme: High contrast, `fib` finds Tool: Fibonacci). |
 
+## Symbol search popup
+
+Open with the `Ctrl+Shift+S` shortcut, the palette command **Search symbol...**
+(`app.search_symbol`), a click on the active pane header's symbol button, or by typing a
+printable character while the chart is focused (the first character seeds the query).
+
+| Input | Action |
+|---|---|
+| Typing | Filters rows live across all seven cached live sources by default: exact ticker first, then prefix, then substring over the ticker, description, display pair and base asset (separators ignored; `/`, `-`, `_` and space ignored, case-insensitive). The same ticker from different venues stays as separate rows. An empty query lists the full combined catalog without a 30-row cap. |
+| Source / Market type dropdowns | Filter rows by source (`All sources` or one venue) and market type (`All types` or each type present: `Spot`, `Perp`, `Future`). A market filter that a newly chosen source does not offer clamps back to `All types`. A query or filter change resets the selection to the first row and scrolls to the top. |
+| `Up` / `Down` | Move the selected row (clamped to the first/last row) and scroll it into view. |
+| `PageUp` / `PageDown` | Move by one viewport of rows, clamped. |
+| `Enter` | Load the selected row's exact venue and ticker into the active pane as one undoable edit (one feed cancellation, one reset, one history request) and close the popup. |
+| `Esc` | Close the popup immediately (even with text typed) and restore focus to the button that opened it. |
+| Mouse hover / click | Hovering a row selects it; clicking a row loads that venue + ticker. The mouse wheel scrolls the virtualized list (all cached rows, no 30-row cap). |
+| Typing after clicking a filter or the list | Still appends to the query; click the search field to move the caret. |
+
+When opened from the focused chart or the command, the search field is the modal's initial
+focus; the top-bar **Symbol** dropdown remains the quick single-venue picker (`30` rows plus
+its status/retry row). DEMO and imported datasets are not part of the popup.
+
 ## Text fields
 
-Text fields appear in: top-bar symbol search, Import dialog (file path, dataset name, six
+Text fields appear in: the symbol search popup query, top-bar symbol search, Import dialog (file path, dataset name, six
 optional column-mapping fields), Export and import dialog (PNG/CSV/workspace paths), the
 drawing text dialog, the alert rule editor (trigger level, webhook URL, webhook signing
 secret), the replay start dialog (date/bar input) and the replay bar (jump input). Their
@@ -254,11 +276,14 @@ saved drawing or study records are skipped with a visible recovery notice and De
 - `Tab` / `Shift+Tab` traverse the shell in build order: top bar (search, Venue, Symbol,
   Timeframe, Indicator menu, Layout menu, Replay, Alerts, Notification center, Studies, Export
   and import, Chart settings, command palette, Settings); the left drawing toolbar (9 tool
-  buttons, MAG/HIDE/LOCK toggles, Undo, Redo, Delete); the chart column (pane headers, plus the
+  buttons, MAG/HIDE/LOCK toggles, Undo, Redo, Delete); the chart column (each visible pane
+  header starts with a focusable symbol button that opens the symbol search popup, plus the
   replay bar controls when replay is active: play/pause, step back, step forward, speed, jump
   input, Jump, Exit replay); the right watchlist when shown (candidate dropdown, Add, Remove,
   virtual list); the status strip (timezone dropdown, Recovered button when present); and the
-  open modal (focus is trapped inside the modal and restored when it closes).
+  open modal (focus is trapped inside the modal and restored when it closes; the symbol search
+  popup starts on its query field, then the source and market dropdowns, then the results
+  list).
 - Keyboard focus draws the toolkit's dual focus ring; pointer focus shows the caret/selection in
   text fields. All core flows (import, export, workspace transfer, studies, drawings, layouts,
   themes, snapshots, alerts, replay, venue/symbol selection) are reachable from the keyboard.
@@ -266,7 +291,12 @@ saved drawing or study records are skipped with a visible recovery notice and De
   and **Chart settings** are icon buttons with tooltips and accessible names. `Ctrl+K` is shown in the palette tooltip
   instead of a permanent text hint.
 - Live venue selection is keyboard operable through the Venue dropdown (options: `DEMO` and the
-  seven wave-1 venue codes) and the Symbol dropdown filtered by the top-bar search field.
+  seven wave-1 venue codes), the Symbol dropdown filtered by the top-bar search field, and the
+  centred symbol search popup across all seven sources (filters, source badges, descriptions
+  and market-type badges exposed as semantics; `Enter` in the popup loads that exact venue and
+  ticker).
+- The symbol search popup's `Enter` loads the active pane only; opening the row in a new split
+  pane (`Ctrl+Enter` in the design target) is not implemented.
 
 ## Not yet implemented
 

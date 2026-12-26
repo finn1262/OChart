@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
-use ochart_adapters::CanonicalSymbol;
+use ochart_adapters::{CanonicalSymbol, MarketType};
 use ochart_net::{CancelToken, HttpClient};
 
 use crate::live_feed::AdapterProvider;
@@ -32,14 +32,19 @@ pub const SYMBOL_CATALOG_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 /// 30 keeps the symbol list plus the status/retry row (31 rows of 28 DIP) inside the 900 DIP
 /// reference window so the totals and error/retry state are visible without scrolling.
 pub const SYMBOL_RESULT_LIMIT: usize = 30;
+/// Maximum simultaneous background instrument-list workers (bounded concurrency; extra
+/// venues wait for the next tick as slots free).
+pub const MAX_SYMBOL_REFRESH_CONCURRENCY: usize = 3;
 /// Maximum symbols accepted from one cache file.
 const MAX_CACHED_SYMBOLS: usize = 20_000;
 /// Maximum accepted cache file size before parsing (bytes); a full 20,000-symbol list is
 /// about 2 MiB, so anything larger is treated as corrupt rather than read into memory.
 const MAX_CACHE_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const CACHE_HEADER_TAG: &str = "ochart-symbol-cache";
-const CACHE_FORMAT_VERSION: &str = "v1";
-const CACHE_FIELD_COUNT: usize = 5;
+const CACHE_FORMAT_VERSION: &str = "v2";
+const CACHE_FORMAT_VERSION_V1: &str = "v1";
+const CACHE_FIELD_COUNT_V1: usize = 5;
+const CACHE_FIELD_COUNT_V2: usize = 7;
 
 /// Where the symbol list currently held for a venue came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -219,10 +224,52 @@ pub struct LoadedCatalogs {
     pub warnings: Vec<String>,
 }
 
+/// One ranked row of the combined multi-source symbol search.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogRow {
+    venue: String,
+    symbol: CanonicalSymbol,
+}
+
+impl CatalogRow {
+    fn new(venue: &str, symbol: &CanonicalSymbol) -> Self {
+        Self {
+            venue: venue.to_owned(),
+            symbol: symbol.clone(),
+        }
+    }
+
+    /// Venue code the row belongs to (for example `BINANCE`).
+    pub fn venue(&self) -> &str {
+        &self.venue
+    }
+
+    /// Canonical symbol metadata (ticker, description, market type, ...).
+    pub fn symbol(&self) -> &CanonicalSymbol {
+        &self.symbol
+    }
+
+    /// Ticker shown in bold at the start of the row.
+    pub fn ticker(&self) -> &str {
+        self.symbol.symbol()
+    }
+
+    /// Human-readable description shown under the ticker.
+    pub fn description(&self) -> &str {
+        self.symbol.description()
+    }
+
+    /// Market type badge shown next to the description.
+    pub fn market_type(&self) -> MarketType {
+        self.symbol.market_type()
+    }
+}
+
 /// UI-thread store of per-venue catalogs plus ranked search and status text.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SymbolCatalogStore {
     venues: BTreeMap<String, VenueCatalog>,
+    revision: u64,
 }
 
 impl SymbolCatalogStore {
@@ -287,6 +334,7 @@ impl SymbolCatalogStore {
             entry.status = CatalogStatus::Ready;
             entry.fetched_at_ms = Some(fetched_at_ms);
             entry.warning = None;
+            self.revision = self.revision.wrapping_add(1);
         }
     }
 
@@ -294,6 +342,7 @@ impl SymbolCatalogStore {
     pub fn begin_refresh(&mut self, venue: &str) {
         if let Some(entry) = self.venues.get_mut(&Self::key(venue)) {
             entry.status = CatalogStatus::Loading;
+            self.revision = self.revision.wrapping_add(1);
         }
     }
 
@@ -313,6 +362,7 @@ impl SymbolCatalogStore {
             entry.status = CatalogStatus::Ready;
             entry.fetched_at_ms = Some(fetched_at_ms);
             entry.warning = warning;
+            self.revision = self.revision.wrapping_add(1);
         }
     }
 
@@ -320,7 +370,154 @@ impl SymbolCatalogStore {
     pub fn apply_failed(&mut self, venue: &str, message: String) {
         if let Some(entry) = self.venues.get_mut(&Self::key(venue)) {
             entry.status = CatalogStatus::Failed(message);
+            self.revision = self.revision.wrapping_add(1);
         }
+    }
+
+    /// Monotonic counter bumped whenever a catalog list or status changes.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Venue codes in catalog order (alphabetical by code).
+    pub fn venues(&self) -> Vec<String> {
+        self.venues.keys().cloned().collect()
+    }
+
+    /// Total symbols held across every venue (all sources).
+    pub fn total_symbols(&self) -> usize {
+        self.venues.values().map(VenueCatalog::symbol_count).sum()
+    }
+
+    /// Market types present across all venues (or one source), in fixed display order
+    /// (Spot, Perp, Future).
+    pub fn market_types_present(&self, source: Option<&str>) -> Vec<MarketType> {
+        let mut present = [false; 3];
+        for (venue, entry) in &self.venues {
+            if source.is_some_and(|filter| !venue.eq_ignore_ascii_case(filter.trim())) {
+                continue;
+            }
+            for symbol in &entry.symbols {
+                present[match symbol.market_type() {
+                    MarketType::Spot => 0,
+                    MarketType::Perpetual => 1,
+                    MarketType::Future => 2,
+                }] = true;
+            }
+        }
+        [MarketType::Spot, MarketType::Perpetual, MarketType::Future]
+            .into_iter()
+            .zip(present)
+            .filter_map(|(kind, seen)| seen.then_some(kind))
+            .collect()
+    }
+
+    /// Combined multi-source search across every venue catalog.
+    ///
+    /// Rows from the same ticker on different venues stay separate. Exact ticker matches
+    /// (symbol, display pair, base asset or description, separators ignored) rank first
+    /// across all sources, then prefix matches, then substring matches over the symbol,
+    /// display pair, base asset and description. Within a tier rows order by ticker length,
+    /// ticker alphabetically and then venue code, so the output is deterministic. An empty
+    /// or whitespace-only query lists every row allowed by the filters in venue-code then
+    /// ticker order (sorted catalog order) without any result cap.
+    pub fn search_all(
+        &self,
+        query: &str,
+        source: Option<&str>,
+        market_type: Option<MarketType>,
+    ) -> Vec<CatalogRow> {
+        let venue_allowed = |venue: &str| {
+            source.is_none_or(|filter| {
+                let filter = filter.trim();
+                filter.is_empty() || venue.eq_ignore_ascii_case(filter)
+            })
+        };
+        let symbol_allowed =
+            |symbol: &CanonicalSymbol| market_type.is_none_or(|kind| symbol.market_type() == kind);
+        let needle = query.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            let mut rows = Vec::new();
+            for (venue, entry) in &self.venues {
+                if !venue_allowed(venue) {
+                    continue;
+                }
+                for symbol in &entry.symbols {
+                    if symbol_allowed(symbol) {
+                        rows.push(CatalogRow::new(venue, symbol));
+                    }
+                }
+            }
+            return rows;
+        }
+        let needle_compact = compact(&needle);
+        if needle_compact.is_empty() {
+            return Vec::new();
+        }
+        let mut ranked: Vec<(u8, usize, &str, &str, &CanonicalSymbol)> = Vec::new();
+        for (venue, entry) in &self.venues {
+            if !venue_allowed(venue) {
+                continue;
+            }
+            for symbol in &entry.symbols {
+                if !symbol_allowed(symbol) {
+                    continue;
+                }
+                let sym = symbol.symbol().to_ascii_lowercase();
+                let display = symbol.display_name().to_ascii_lowercase();
+                let base = symbol.base().to_ascii_lowercase();
+                let description = symbol.description().to_ascii_lowercase();
+                let sym_compact = compact(&sym);
+                let display_compact = compact(&display);
+                let base_compact = compact(&base);
+                let description_compact = compact(&description);
+                let exact = sym == needle
+                    || sym_compact == needle_compact
+                    || display == needle
+                    || display_compact == needle_compact
+                    || description == needle
+                    || description_compact == needle_compact
+                    || (!base.is_empty() && (base == needle || base_compact == needle_compact));
+                let prefix = sym.starts_with(&needle)
+                    || sym_compact.starts_with(&needle_compact)
+                    || display.starts_with(&needle)
+                    || display_compact.starts_with(&needle_compact)
+                    || description.starts_with(&needle)
+                    || description_compact.starts_with(&needle_compact)
+                    || (!base.is_empty()
+                        && (base.starts_with(&needle)
+                            || base_compact.starts_with(&needle_compact)));
+                let contains = sym.contains(&needle)
+                    || sym_compact.contains(&needle_compact)
+                    || display.contains(&needle)
+                    || display_compact.contains(&needle_compact)
+                    || description.contains(&needle)
+                    || description_compact.contains(&needle_compact)
+                    || (!base.is_empty()
+                        && (base.contains(&needle) || base_compact.contains(&needle_compact)));
+                let tier = if exact {
+                    0
+                } else if prefix {
+                    1
+                } else if contains {
+                    2
+                } else {
+                    continue;
+                };
+                ranked.push((tier, symbol.symbol().len(), venue, symbol.symbol(), symbol));
+            }
+        }
+        ranked.sort_by(|left, right| {
+            left.0
+                .cmp(&right.0)
+                .then_with(|| left.1.cmp(&right.1))
+                .then_with(|| left.3.cmp(right.3))
+                .then_with(|| left.2.cmp(right.2))
+        });
+        ranked
+            .into_iter()
+            .map(|(_, _, venue, _, symbol)| CatalogRow::new(venue, symbol))
+            .collect()
     }
 
     /// Ranked, capped matches for `venue` and `query`.
@@ -484,36 +681,50 @@ pub fn cache_file_path(workspace_dir: &Path, venue: &str) -> PathBuf {
     workspace_dir.join(format!("symbols-{}.cache", venue.to_ascii_lowercase()))
 }
 
-/// Serializes a venue catalog cache (plain text with a versioned header).
+/// Serializes a venue catalog cache (plain text, header + one line per symbol).
+///
+/// Format v2 keeps the v1 header shape (`ochart-symbol-cache\tv2\tVENUE\tfetched_at_ms`)
+/// and adds two tab-separated fields per line: the market type id (`spot`, `perp`,
+/// `future`) and the description. Old v1 files (five fields per line) remain readable.
 pub fn format_cache(venue: &str, symbols: &[CanonicalSymbol], fetched_at_ms: i64) -> String {
     let mut text =
         format!("{CACHE_HEADER_TAG}\t{CACHE_FORMAT_VERSION}\t{venue}\t{fetched_at_ms}\n");
     for symbol in symbols {
         text.push_str(&format!(
-            "{}\t{}\t{}\t{}\t{}\n",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             symbol.symbol(),
             symbol.venue_symbol(),
             symbol.display_name(),
             symbol.base(),
-            symbol.quote()
+            symbol.quote(),
+            symbol.market_type().id(),
+            symbol.description()
         ));
     }
     text
 }
 
-/// Parses and validates a venue catalog cache file.
+/// Parses and validates a venue catalog cache file (v2, or a legacy v1 file).
 ///
-/// Returns a plain-language error for any malformed header, line, field count, timestamp or
-/// symbol so callers can ignore and quarantine the file with a visible warning.
+/// v1 lines carry symbol, venue symbol, display name, base and quote; they load with the
+/// derived spot metadata and the caller upgrades market types/descriptions from the adapter
+/// when available. v2 lines add market type and description. Returns a plain-language error
+/// for any malformed header, line, field count, timestamp or symbol so callers can ignore
+/// and quarantine the file with a visible warning.
 pub fn parse_cache(venue: &str, text: &str) -> Result<(Vec<CanonicalSymbol>, i64), String> {
     let mut lines = text.lines();
     let header = lines
         .next()
         .ok_or_else(|| String::from("cache file is empty"))?;
     let fields: Vec<&str> = header.split('\t').collect();
-    if fields.len() != 4 || fields[0] != CACHE_HEADER_TAG || fields[1] != CACHE_FORMAT_VERSION {
+    if fields.len() != 4 || fields[0] != CACHE_HEADER_TAG {
         return Err(String::from("unrecognised cache header"));
     }
+    let legacy_v1 = match fields[1] {
+        CACHE_FORMAT_VERSION => false,
+        CACHE_FORMAT_VERSION_V1 => true,
+        _ => return Err(String::from("unrecognised cache header")),
+    };
     if !fields[2].eq_ignore_ascii_case(venue) {
         return Err(format!(
             "cache belongs to venue '{}', expected '{venue}'",
@@ -526,6 +737,11 @@ pub fn parse_cache(venue: &str, text: &str) -> Result<(Vec<CanonicalSymbol>, i64
     if fetched_at_ms <= 0 {
         return Err(String::from("cache header timestamp must be positive"));
     }
+    let field_count = if legacy_v1 {
+        CACHE_FIELD_COUNT_V1
+    } else {
+        CACHE_FIELD_COUNT_V2
+    };
     let mut symbols = Vec::new();
     for (index, line) in lines.enumerate() {
         if line.is_empty() {
@@ -537,15 +753,36 @@ pub fn parse_cache(venue: &str, text: &str) -> Result<(Vec<CanonicalSymbol>, i64
             ));
         }
         let parts: Vec<&str> = line.split('\t').collect();
-        if parts.len() != CACHE_FIELD_COUNT {
+        if parts.len() != field_count {
             return Err(format!(
-                "cache line {} has {} fields, expected {CACHE_FIELD_COUNT}",
+                "cache line {} has {} fields, expected {field_count}",
                 index + 2,
                 parts.len()
             ));
         }
-        let symbol = CanonicalSymbol::new(venue, parts[0], parts[1], parts[2], parts[3], parts[4])
-            .map_err(|error| format!("cache line {}: {}", index + 2, error.message()))?;
+        let symbol = if legacy_v1 {
+            CanonicalSymbol::new(venue, parts[0], parts[1], parts[2], parts[3], parts[4])
+                .map_err(|error| format!("cache line {}: {}", index + 2, error.message()))?
+        } else {
+            let market_type = MarketType::from_id(parts[5]).ok_or_else(|| {
+                format!(
+                    "cache line {}: unknown market type '{}'",
+                    index + 2,
+                    parts[5]
+                )
+            })?;
+            CanonicalSymbol::new_with_metadata(
+                venue,
+                parts[0],
+                parts[1],
+                parts[2],
+                parts[3],
+                parts[4],
+                parts[6],
+                market_type,
+            )
+            .map_err(|error| format!("cache line {}: {}", index + 2, error.message()))?
+        };
         symbols.push(symbol);
     }
     if symbols.is_empty() {
@@ -666,10 +903,21 @@ pub fn load_cached_catalogs(
                 continue;
             }
         };
+        // Validate against the adapter's canonical mapping (core identity fields must match)
+        // and take the adapter-derived metadata so legacy v1 files (which stored no market
+        // type or description) expose the same honest metadata as freshly fetched catalogs.
         let symbols = match provider.adapter(venue) {
             Some(adapter) => symbols
                 .into_iter()
-                .filter(|symbol| adapter.canonical_symbol(symbol.symbol()).as_ref() == Some(symbol))
+                .filter_map(|symbol| {
+                    let canonical = adapter.canonical_symbol(symbol.symbol())?;
+                    (canonical.symbol() == symbol.symbol()
+                        && canonical.venue_symbol() == symbol.venue_symbol()
+                        && canonical.display_name() == symbol.display_name()
+                        && canonical.base() == symbol.base()
+                        && canonical.quote() == symbol.quote())
+                    .then_some(canonical)
+                })
                 .collect::<Vec<_>>(),
             None => symbols,
         };
@@ -788,6 +1036,12 @@ impl SymbolCatalogManager {
     /// Number of refresh workers currently in flight.
     pub fn pending_jobs(&self) -> usize {
         self.in_flight.len()
+    }
+
+    /// True when another background refresh worker may start without exceeding
+    /// [`MAX_SYMBOL_REFRESH_CONCURRENCY`].
+    pub fn has_capacity(&self) -> bool {
+        self.in_flight.len() < MAX_SYMBOL_REFRESH_CONCURRENCY
     }
 
     /// Spawns one discovery worker for `venue` unless a refresh is already in flight.
@@ -984,14 +1238,21 @@ mod tests {
         assert_eq!(parsed, symbols);
         assert_eq!(fetched_at, 1_767_277_925_000);
 
+        assert!(
+            text.starts_with("ochart-symbol-cache\tv2\tBINANCE\t1767277925000\n"),
+            "v2 header: {text}"
+        );
+        assert!(text.contains("\tspot\tBTC / USDT\n"));
         let cases = [
             String::new(),
             String::from("garbage"),
-            text.replace("v1", "v2"),
+            text.replace("v2", "v3"),
+            text.replace("v2", "v1"),
             text.replace("BINANCE\t1767", "BYBIT\t1767"),
             text.replace("1767277925000", "not-a-number"),
             text.replace("1767277925000", "0"),
             text.replacen("PEPEUSDT", "PEPE USDT", 1),
+            text.replace("\tspot\t", "\toption\t"),
             format!("{text}broken\tline\n"),
             format!("{text}ONLYONE\n"),
         ];
@@ -1002,6 +1263,309 @@ mod tests {
         let header_only =
             format!("{CACHE_HEADER_TAG}\t{CACHE_FORMAT_VERSION}\tBINANCE\t1767277925000\n");
         assert!(parse_cache("BINANCE", &header_only).is_err());
+    }
+
+    #[test]
+    fn cache_v1_files_load_legacy_and_v2_round_trips_metadata() {
+        let symbols = catalog();
+        // A legacy v1 cache carries five fields per line: symbol, venue symbol, display,
+        // base and quote. It loads with derived spot metadata.
+        let mut v1 = String::from("ochart-symbol-cache\tv1\tBINANCE\t1767277925000\n");
+        for symbol in &symbols {
+            v1.push_str(&format!(
+                "{}\t{}\t{}\t{}\t{}\n",
+                symbol.symbol(),
+                symbol.venue_symbol(),
+                symbol.display_name(),
+                symbol.base(),
+                symbol.quote()
+            ));
+        }
+        let (parsed_v1, fetched_v1) = parse_cache("BINANCE", &v1).expect("v1 cache parses");
+        assert_eq!(parsed_v1, symbols);
+        assert_eq!(fetched_v1, 1_767_277_925_000);
+        assert!(
+            parsed_v1
+                .iter()
+                .all(|symbol| symbol.market_type() == MarketType::Spot)
+        );
+        // A v1 header with v2 lines (or the reverse) is corrupt.
+        let v2_lines = format_cache("BINANCE", &symbols, 1_767_277_925_000);
+        let mixed = v2_lines.replacen("\tv2\t", "\tv1\t", 1);
+        assert!(parse_cache("BINANCE", &mixed).is_err());
+
+        let perp = CanonicalSymbol::new_with_metadata(
+            "DERIBIT",
+            "BTC-PERPETUAL",
+            "BTC-PERPETUAL",
+            "BTC-PERPETUAL",
+            "BTC",
+            "USD",
+            "BTC Perpetual",
+            MarketType::Perpetual,
+        )
+        .expect("perp");
+        let future = CanonicalSymbol::new_with_metadata(
+            "DERIBIT",
+            "BTC-27MAR26",
+            "BTC-27MAR26",
+            "BTC-27MAR26",
+            "BTC",
+            "",
+            "BTC 27MAR26 Future",
+            MarketType::Future,
+        )
+        .expect("future");
+        let text = format_cache("DERIBIT", &[perp.clone(), future.clone()], 42);
+        let (parsed, fetched) = parse_cache("DERIBIT", &text).expect("v2 parses");
+        assert_eq!(fetched, 42);
+        assert_eq!(parsed, vec![future, perp]);
+        assert_eq!(parsed[0].market_type(), MarketType::Future);
+        assert_eq!(parsed[0].description(), "BTC 27MAR26 Future");
+        assert_eq!(parsed[1].market_type(), MarketType::Perpetual);
+        assert_eq!(parsed[1].description(), "BTC Perpetual");
+    }
+
+    fn venue_info(code: &str) -> VenueInfo {
+        VenueInfo {
+            code: code.to_owned(),
+            display_name: code.to_owned(),
+            attribution: String::new(),
+            terms_class: String::new(),
+            terms_snapshot: String::new(),
+            docs_url: String::new(),
+            local_use_notice: String::new(),
+            history_note: String::new(),
+            rate_limit: String::new(),
+            symbols: Vec::new(),
+            supports_history: true,
+            supports_live: true,
+        }
+    }
+
+    fn typed_symbol(
+        venue: &str,
+        symbol: &str,
+        display: &str,
+        base: &str,
+        quote: &str,
+        description: &str,
+        market_type: MarketType,
+    ) -> CanonicalSymbol {
+        CanonicalSymbol::new_with_metadata(
+            venue,
+            symbol,
+            symbol,
+            display,
+            base,
+            quote,
+            description,
+            market_type,
+        )
+        .expect("typed symbol")
+    }
+
+    fn multi_source_store() -> SymbolCatalogStore {
+        let mut store = SymbolCatalogStore::from_venue_info(&[
+            venue_info("BINANCE"),
+            venue_info("BYBIT"),
+            venue_info("DERIBIT"),
+            venue_info("HYPERLIQUID"),
+        ]);
+        store.apply_cache(
+            "BINANCE",
+            vec![
+                symbol("BINANCE", "BTCUSDT", "BTC/USDT", "BTC", "USDT"),
+                symbol("BINANCE", "XAAAUSDT", "XAAA/USDT", "XAAA", "USDT"),
+                symbol("BINANCE", "XDDDBTC", "XDDD/BTC", "XDDD", "BTC"),
+                symbol("BINANCE", "WXAAAZUSDT", "WXAAAZ/USDT", "WXAAAZ", "USDT"),
+            ],
+            1_000,
+        );
+        store.apply_cache(
+            "BYBIT",
+            vec![
+                symbol("BYBIT", "BTCUSDT", "BTC/USDT", "BTC", "USDT"),
+                symbol("BYBIT", "XAAAUSDT", "XAAA/USDT", "XAAA", "USDT"),
+            ],
+            1_000,
+        );
+        store.apply_cache(
+            "HYPERLIQUID",
+            vec![
+                typed_symbol(
+                    "HYPERLIQUID",
+                    "BTC",
+                    "BTC",
+                    "BTC",
+                    "USD",
+                    "BTC Perpetual",
+                    MarketType::Perpetual,
+                ),
+                typed_symbol(
+                    "HYPERLIQUID",
+                    "ETH",
+                    "ETH",
+                    "ETH",
+                    "USD",
+                    "ETH Perpetual",
+                    MarketType::Perpetual,
+                ),
+            ],
+            1_000,
+        );
+        store.apply_cache(
+            "DERIBIT",
+            vec![
+                typed_symbol(
+                    "DERIBIT",
+                    "BTC-PERPETUAL",
+                    "BTC-PERPETUAL",
+                    "BTC",
+                    "USD",
+                    "BTC Perpetual",
+                    MarketType::Perpetual,
+                ),
+                typed_symbol(
+                    "DERIBIT",
+                    "BTC-27MAR26",
+                    "BTC-27MAR26",
+                    "BTC",
+                    "",
+                    "BTC 27MAR26 Future",
+                    MarketType::Future,
+                ),
+            ],
+            1_000,
+        );
+        store
+    }
+
+    #[test]
+    fn search_all_ranks_exact_first_and_keeps_same_ticker_sources_separate() {
+        let store = multi_source_store();
+        assert_eq!(store.total_symbols(), 10);
+        let rows = store.search_all("btcusdt", None, None);
+        let labelled: Vec<(&str, &str)> =
+            rows.iter().map(|row| (row.venue(), row.ticker())).collect();
+        assert_eq!(labelled, vec![("BINANCE", "BTCUSDT"), ("BYBIT", "BTCUSDT")]);
+        assert_eq!(rows[0].description(), "BTC / USDT");
+        assert_eq!(rows[0].market_type(), MarketType::Spot);
+        // Separators are ignored the same way as the single-venue ranking.
+        for query in ["btc/usdt", "btc-usdt", " BTCUSDT "] {
+            let rows = store.search_all(query, None, None);
+            assert_eq!(rows[0].venue(), "BINANCE", "query {query}");
+            assert_eq!(rows[0].ticker(), "BTCUSDT", "query {query}");
+        }
+        // Exact ticker rows rank before prefix rows, which rank before contains rows.
+        let rows = store.search_all("xaaa", None, None);
+        let tickers: Vec<&str> = rows.iter().map(CatalogRow::ticker).collect();
+        assert_eq!(
+            tickers,
+            vec!["XAAAUSDT", "XAAAUSDT", "WXAAAZUSDT"],
+            "exact base matches first, then contains"
+        );
+        assert_eq!(rows[0].venue(), "BINANCE");
+        assert_eq!(rows[1].venue(), "BYBIT");
+        let rows = store.search_all("xdddb", None, None);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].ticker(), "XDDDBTC");
+        // Empty query lists the full filtered catalog in venue then ticker order.
+        let all = store.search_all("", None, None);
+        assert_eq!(all.len(), 10);
+        assert_eq!(
+            all.iter()
+                .map(|row| (row.venue(), row.ticker()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("BINANCE", "BTCUSDT"),
+                ("BINANCE", "WXAAAZUSDT"),
+                ("BINANCE", "XAAAUSDT"),
+                ("BINANCE", "XDDDBTC"),
+                ("BYBIT", "BTCUSDT"),
+                ("BYBIT", "XAAAUSDT"),
+                ("DERIBIT", "BTC-27MAR26"),
+                ("DERIBIT", "BTC-PERPETUAL"),
+                ("HYPERLIQUID", "BTC"),
+                ("HYPERLIQUID", "ETH"),
+            ]
+        );
+        // A separator-only query returns nothing.
+        assert!(store.search_all("///", None, None).is_empty());
+    }
+
+    #[test]
+    fn search_all_matches_descriptions_and_applies_source_and_market_filters() {
+        let store = multi_source_store();
+        let perpetual_rows = store.search_all("perpetual", None, None);
+        assert_eq!(perpetual_rows.len(), 3);
+        assert!(
+            perpetual_rows
+                .iter()
+                .all(|row| row.market_type() == MarketType::Perpetual)
+        );
+        assert!(perpetual_rows.iter().any(|row| row.ticker() == "BTC"));
+        assert!(
+            perpetual_rows
+                .iter()
+                .any(|row| row.ticker() == "BTC-PERPETUAL")
+        );
+        assert_eq!(
+            store.market_types_present(None),
+            vec![MarketType::Spot, MarketType::Perpetual, MarketType::Future]
+        );
+        assert_eq!(
+            store.market_types_present(Some("BINANCE")),
+            vec![MarketType::Spot]
+        );
+        assert_eq!(
+            store.market_types_present(Some("DERIBIT")),
+            vec![MarketType::Perpetual, MarketType::Future]
+        );
+        // Source filter.
+        let bybit = store.search_all("", Some("bybit"), None);
+        assert_eq!(bybit.len(), 2);
+        assert!(bybit.iter().all(|row| row.venue() == "BYBIT"));
+        // Market filter.
+        let futures = store.search_all("", None, Some(MarketType::Future));
+        assert_eq!(futures.len(), 1);
+        assert_eq!(futures[0].ticker(), "BTC-27MAR26");
+        // Filters combine with a query.
+        let combined = store.search_all("btc", Some("DERIBIT"), None);
+        assert_eq!(
+            combined.iter().map(|row| row.ticker()).collect::<Vec<_>>(),
+            vec!["BTC-27MAR26", "BTC-PERPETUAL"]
+        );
+        let combined = store.search_all("btc", Some("DERIBIT"), Some(MarketType::Perpetual));
+        assert_eq!(combined.len(), 1);
+        assert_eq!(combined[0].ticker(), "BTC-PERPETUAL");
+        // Empty-query filters.
+        assert_eq!(
+            store
+                .search_all("", Some("HYPERLIQUID"), Some(MarketType::Perpetual))
+                .len(),
+            2
+        );
+        assert!(
+            store
+                .search_all("", Some("BINANCE"), Some(MarketType::Perpetual))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn revision_tracks_catalog_mutations() {
+        let mut store = multi_source_store();
+        let revision = store.revision();
+        assert!(revision >= 4);
+        store.begin_refresh("BINANCE");
+        assert_ne!(store.revision(), revision);
+        let revision = store.revision();
+        store.apply_failed("BINANCE", String::from("HTTP status 503"));
+        assert_ne!(store.revision(), revision);
+        let revision = store.revision();
+        store.apply_fetched("BINANCE", catalog(), 2_000, None);
+        assert_ne!(store.revision(), revision);
     }
 
     #[test]

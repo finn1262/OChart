@@ -29,6 +29,7 @@ mod overlays;
 mod status_strip;
 mod tool_rail;
 mod top_bar;
+pub(crate) mod venue_logo;
 mod watchlist;
 
 use chart_column::chart_column;
@@ -192,9 +193,9 @@ pub(crate) fn build(
             |ui| body(ui, data, replay),
             |ui| status_strip(ui, data, replay),
         );
-        // Toasts float above the shell; while a modal dialog is open they are suppressed so
-        // their overlay can never cover or intercept modal footer buttons.
-        if data.dialog.is_none() {
+        // Toasts float above the shell; while a modal dialog or the symbol search popup is
+        // open they are suppressed so their overlay can never cover modal controls.
+        if data.dialog.is_none() && !data.symbol_search.open {
             toasts(ui, data);
         }
         crate::dialogs::build(ui, data, alerts, replay);

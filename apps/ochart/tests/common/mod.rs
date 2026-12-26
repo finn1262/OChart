@@ -5,18 +5,39 @@
 pub mod mocks;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ochart::app::App;
+use ochart::live_feed::AdapterProvider;
 use ochart::state::{AppOptions, DEMO_END_TIME_MS};
 use ochart::testkit::render_output_cpu;
+use ochart_adapters::VenueAdapter;
 use ochart_platform::{InputEvent, Key, Modifiers, MouseButton};
 use ochart_render::RgbaImage;
 use ochart_text::BitmapTextRasterizer;
 use ochart_ui::{Id, SemanticsNode, UiOutput, id};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Adapter provider without any live venue: demo-only tests stay hermetic now that app
+/// startup prewarms live symbol catalogs in the background (no real network in tests).
+struct NoVenueAdapters;
+
+impl AdapterProvider for NoVenueAdapters {
+    fn adapter(&self, _venue: &str) -> Option<Arc<dyn VenueAdapter>> {
+        None
+    }
+}
+
+/// Installs the no-live-venues provider unless the test supplied its own provider.
+pub fn no_live_venues(mut options: AppOptions) -> AppOptions {
+    if options.adapter_provider.is_none() {
+        options.adapter_provider = Some(Arc::new(NoVenueAdapters));
+    }
+    options
+}
 
 /// Fixed deterministic clock: 2026-01-01 14:32:05 UTC.
 pub const START_TIME_MS: i64 = DEMO_END_TIME_MS + 14 * 3_600_000 + 32 * 60_000 + 5_000;
@@ -77,7 +98,7 @@ pub struct TestApp {
 impl TestApp {
     /// Launches a fresh app at 1440x900 with the given demo bar count and waits until ready.
     pub fn launch(root: &TestRoot, bars: usize) -> Self {
-        let options = AppOptions::headless(root.path()).with_demo_bars(bars);
+        let options = no_live_venues(AppOptions::headless(root.path()).with_demo_bars(bars));
         let app = App::open(options).expect("open headless app");
         let mut harness = Self::from_app(app, 1440, 900, 1.0);
         harness.wait_ready();
@@ -86,7 +107,7 @@ impl TestApp {
 
     /// Launches with explicit options (hook/platform/clipboard) built from `root`.
     pub fn launch_with(_root: &TestRoot, options: AppOptions) -> Self {
-        let app = App::open(options).expect("open headless app");
+        let app = App::open(no_live_venues(options)).expect("open headless app");
         let mut harness = Self::from_app(app, 1440, 900, 1.0);
         harness.wait_ready();
         harness

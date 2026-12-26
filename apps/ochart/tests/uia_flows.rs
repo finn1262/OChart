@@ -7,7 +7,7 @@ mod common;
 use std::time::Duration;
 
 use common::mocks::RecordingNotifier;
-use common::{TestApp, TestRoot};
+use common::{TestApp, TestRoot, no_live_venues};
 use ochart::commands::{CMD_ALERTS, CMD_SETTINGS};
 use ochart::ids;
 use ochart::state::{AppOptions, Dialog};
@@ -16,11 +16,11 @@ use ochart_ui::Role;
 
 fn launch(root: &TestRoot) -> TestApp {
     let notifier = RecordingNotifier::new();
-    let app = ochart::app::App::open(
+    let app = ochart::app::App::open(no_live_venues(
         AppOptions::headless(root.path())
             .with_demo_bars(40)
             .with_notifier(Box::new(notifier)),
-    )
+    ))
     .expect("open app");
     let mut t = TestApp::from_app(app, 1440, 900, 1.0);
     t.wait_ready();

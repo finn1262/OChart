@@ -1273,6 +1273,37 @@ pub enum SwarmCompareState {
     },
 }
 
+/// Fixed row height of the symbol search result list, in logical DIPs.
+pub const SYMBOL_SEARCH_ROW_HEIGHT: f32 = 40.0;
+
+/// Height of the symbol search result list for a window of `logical_h` DIPs.
+pub fn symbol_search_list_height(logical_h: f32) -> f32 {
+    (logical_h * 0.5).clamp(200.0, 520.0)
+}
+
+/// Centred multi-source symbol search popup state.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SymbolSearchState {
+    /// Whether the popup modal is open.
+    pub open: bool,
+    /// Current query (seeded by the first typed character when opened from the chart).
+    pub query: String,
+    /// Source filter: `None` = all sources, otherwise a canonical venue code.
+    pub source: Option<String>,
+    /// Market-type filter: `None` = all types.
+    pub market: Option<ochart_adapters::MarketType>,
+    /// Selected row index into `rows` (clamped to the last row, 0 when empty).
+    pub selected: usize,
+    /// Ranked rows for `query`/`source`/`market` at `catalog_revision`.
+    pub rows: Vec<crate::symbol_catalog::CatalogRow>,
+    /// Market types offered by the market filter for the active source.
+    pub market_types: Vec<ochart_adapters::MarketType>,
+    /// Footer summary text cached when the rows were last recomputed.
+    pub summary: String,
+    /// Catalog revision the rows were computed at.
+    pub catalog_revision: u64,
+}
+
 /// Complete mutable app state shared by the shell renderer, dialogs and event handlers.
 pub(crate) struct AppData {
     pub dirs: AppDirs,
@@ -1343,6 +1374,8 @@ pub(crate) struct AppData {
     pub venue_catalog: Vec<VenueInfo>,
     /// Per-venue symbol catalogs (background discovery, persistent cache, ranked search).
     pub symbol_catalog: crate::symbol_catalog::SymbolCatalogStore,
+    /// Centred multi-source symbol search popup state.
+    pub symbol_search: SymbolSearchState,
     /// Recent per-pane feed state transitions (diagnostics and tests; bounded to 256 entries).
     pub feed_transitions: Vec<(usize, PaneFeedState)>,
     /// Raw watermark draft for the open Chart settings dialog.
@@ -1462,6 +1495,7 @@ impl AppData {
             replay_ui: crate::replay_ui::ReplayUiState::default(),
             venue_catalog,
             symbol_catalog,
+            symbol_search: SymbolSearchState::default(),
             feed_transitions: Vec::new(),
             chart_form: crate::chart_settings::ChartSettingsForm::new(),
             chart_dialog: None,

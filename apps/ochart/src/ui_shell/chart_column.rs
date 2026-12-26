@@ -352,12 +352,11 @@ fn pane_header(
                 } else {
                     ui.space(3.0, 16.0);
                 }
-                let symbol_color = if active {
-                    theme.text.primary
-                } else {
-                    theme.text.secondary
-                };
-                ui.styled_text(&pane.config.symbol, TypeToken::BodyStrong, symbol_color);
+                // Clicking the pane header symbol opens the centred multi-source symbol
+                // search (same flat text metrics as a label, focusable button semantics).
+                ui.tooltip("Search symbols (Ctrl+Shift+S)", |ui| {
+                    ui.link_button(ids::pane_symbol(index), &pane.config.symbol);
+                });
                 ui.caption(&format!(
                     "{} {}",
                     pane.config.venue,

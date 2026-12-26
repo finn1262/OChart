@@ -14,7 +14,7 @@ use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use common::mocks::{RecordingNotifier, WebhookServer};
-use common::{START_TIME_MS, TestApp, TestRoot};
+use common::{START_TIME_MS, TestApp, TestRoot, no_live_venues};
 use ochart::alerts_ui::{
     AlertEditorState, AlertSecretStore, AlertWebhookOptions, DpapiSecretStore, TAB_HISTORY,
     TAB_NOTIFICATIONS, TAB_RULES, WebhookValidationState, WebhookValidator, delivery_summary,
@@ -46,7 +46,7 @@ fn options_with(root: &TestRoot, notifier: &RecordingNotifier) -> AppOptions {
 }
 
 fn launch(root: &TestRoot, notifier: &RecordingNotifier) -> TestApp {
-    let app = App::open(options_with(root, notifier)).expect("open app");
+    let app = App::open(no_live_venues(options_with(root, notifier))).expect("open app");
     let mut t = TestApp::from_app(app, 1440, 900, 1.0);
     t.wait_ready();
     t
@@ -776,7 +776,7 @@ fn webhook_delivery_worker_keeps_ui_thread_clear_and_probe_stays_green() {
             max_attempts: 3,
             timeout_ms: 5_000,
         });
-    let app = App::open(options).expect("open");
+    let app = App::open(no_live_venues(options)).expect("open");
     let mut t = TestApp::from_app(app, 1440, 900, 1.0);
     t.wait_ready();
     t.app.set_local_webhook_opt_in(true);
@@ -1292,7 +1292,7 @@ fn alert_webhook_save_is_async_and_never_blocks_ui_thread() {
         .with_work_hook(probe.clone())
         .with_webhook_validator(Arc::clone(&validator) as Arc<dyn WebhookValidator>)
         .with_alert_secret_store(Arc::clone(&secret_store) as Arc<dyn AlertSecretStore>);
-    let app = App::open(options).expect("open");
+    let app = App::open(no_live_venues(options)).expect("open");
     let mut t = TestApp::from_app(app, 1440, 900, 1.0);
     t.wait_ready();
     t.app.set_local_webhook_opt_in(true);
@@ -1604,7 +1604,7 @@ fn stale_webhook_save_result_from_earlier_save_is_ignored() {
     let options = options_with(&root, &notifier)
         .with_webhook_validator(Arc::clone(&validator) as Arc<dyn WebhookValidator>)
         .with_alert_secret_store(Arc::clone(&secret_store) as Arc<dyn AlertSecretStore>);
-    let app = App::open(options).expect("open");
+    let app = App::open(no_live_venues(options)).expect("open");
     let mut t = TestApp::from_app(app, 1440, 900, 1.0);
     t.wait_ready();
     t.app.set_local_webhook_opt_in(true);
@@ -1708,7 +1708,7 @@ fn stale_webhook_save_result_for_deleted_rule_is_ignored() {
     let options = options_with(&root, &notifier)
         .with_webhook_validator(Arc::clone(&validator) as Arc<dyn WebhookValidator>)
         .with_alert_secret_store(Arc::clone(&secret_store) as Arc<dyn AlertSecretStore>);
-    let app = App::open(options).expect("open");
+    let app = App::open(no_live_venues(options)).expect("open");
     let mut t = TestApp::from_app(app, 1440, 900, 1.0);
     t.wait_ready();
     t.app.set_local_webhook_opt_in(true);
@@ -1785,7 +1785,7 @@ fn alert_save_shutdown_is_bounded_while_validator_blocked() {
     let options = options_with(&root, &notifier)
         .with_webhook_validator(Arc::clone(&validator) as Arc<dyn WebhookValidator>)
         .with_alert_secret_store(Arc::clone(&secret_store) as Arc<dyn AlertSecretStore>);
-    let app = App::open(options).expect("open");
+    let app = App::open(no_live_venues(options)).expect("open");
     let mut t = TestApp::from_app(app, 1440, 900, 1.0);
     t.wait_ready();
     t.app.set_local_webhook_opt_in(true);

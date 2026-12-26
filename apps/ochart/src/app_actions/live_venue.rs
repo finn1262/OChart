@@ -36,8 +36,29 @@ impl App {
         if !should_refresh {
             return;
         }
+        // Explicit gestures (venue selection, the picker status row, refresh_symbol_catalog)
+        // may always start a worker; background prewarm/visible-venue/stale-typing refreshes
+        // respect the manager's bounded concurrency and retry on a later tick.
+        let priority = allow_retry || force;
+        if !priority && !self.symbol_catalog.has_capacity() {
+            return;
+        }
         self.data.symbol_catalog.begin_refresh(&key);
         let _ = self.symbol_catalog.request_refresh(&key, now);
+    }
+
+    /// Prewarms every live venue catalog in the background: missing caches (Idle/default),
+    /// stale caches past the 24 h TTL and idle venues are refreshed without waiting for the
+    /// venue to become visible; fresh caches are left alone and failed venues are not
+    /// hammered (explicit refresh or venue/search selection retries them). Bounded by
+    /// [`crate::symbol_catalog::MAX_SYMBOL_REFRESH_CONCURRENCY`].
+    pub(crate) fn prewarm_symbol_catalogs(&mut self) {
+        for venue in self.data.symbol_catalog.venues() {
+            if self.adapter_provider.adapter(&venue).is_none() {
+                continue;
+            }
+            self.ensure_symbol_catalog(&venue, false, false);
+        }
     }
 
     /// Ensures the symbol catalog of every visible live pane is loaded or fresh.

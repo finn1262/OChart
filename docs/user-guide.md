@@ -348,6 +348,28 @@ to the next candle's duration.
   (stale-while-revalidate: stale symbols stay searchable while a refresh runs in the
   background). If discovery fails, the cached/default symbols remain usable and the error text
   appears in the status row and Symbol tooltip; the pane's live feed is unaffected.
+- **Centred symbol search popup:** click a pane header's **symbol button** (the ticker is now
+  a focusable button, visually a flat label), press `Ctrl+Shift+S`, choose the palette command
+  **Search symbol...**, or simply type a printable character while the chart is focused (the
+  first character seeds the query). A large centred modal opens with the query field focused at
+  the top, followed by **Source** (`All sources` or any of the seven live venues) and
+  **Market type** (`All types`, `Spot`, `Perp`, `Future`) dropdowns. Rows come from every
+  cached source combined: each row shows the ticker in bold, its description (for example
+  `BTC / USDT` or `BTC Perpetual`), a market-type badge, and the source name with OChart's own
+  vector source badge on the right. The same ticker from different sources is a separate row
+  (`BINANCE:BTCUSDT` and `BYBIT:BTCUSDT`), and the result list is virtualized with no 30-row
+  cap. Exact ticker matches (separators ignored) rank first across all sources, then prefix
+  matches, then substring matches over ticker, description, display pair and base asset; ties
+  order by ticker length, ticker alphabetically and venue code. An empty query lists the full
+  catalog allowed by the filters. `Up`/`Down`/`PageUp`/`PageDown` move the selection
+  (clamped), hovering a row selects it, clicking loads it, and the mouse wheel scrolls the list.
+  `Enter` or a click loads the selected row's exact venue and ticker into the active pane as
+  one undoable edit (one reset, one history request); `Esc` closes the popup immediately
+  (even after typing) and restores focus. DEMO and imported datasets are not listed.
+  On startup the app prewarms every live venue catalog in the background (at most three
+  workers at a time); fresh caches are reused without contacting the venue, stale caches are
+  refreshed stale-while-revalidate, and failed venues wait for an explicit retry (selecting the
+  venue, opening the picker status row, or picking a symbol from search).
 - **Timeframes:** `1m`, `5m`, `15m`, `30m`, `1h`, `4h`, `1d`, `1w` from the top-bar
   dropdown. Stored timestamps are UTC epoch milliseconds. The demo feed serves closed history
   only; live venue panes also render the venue's provisional forming bar until the closed bar
@@ -804,14 +826,19 @@ pane from `DEMO` to that venue:
   WebSocket thread (cooperative cancel token checked during connect/read/backoff) and ignores
   any late messages from the previous connection. Choosing `DEMO` cancels all live threads for
   the pane and restores deterministic synthetic data.
-- **Symbol catalog:** selecting a live venue starts a background instrument-list refresh
-  (`ochart-symbols-<venue>`) from the venue's public instrument endpoint (for example Binance
-  `/api/v3/exchangeInfo`, Coinbase products with cursor paging, Kraken asset pairs, Deribit
-  futures) when the venue's list is missing or its cache is older than 24 hours; a fresh
-  (<24 h) cache is reused without contacting the venue on selection. The list is cached in the
-  workspace for 24 hours; a failed refresh never blocks the pane and keeps the previous list
-  (or the default symbols) searchable. See sections 4 and 15 and
-  [docs/adapters.md](adapters.md) for each venue's scope and exclusions.
+- **Symbol catalog:** startup prewarms every live venue's background instrument-list refresh
+  (`ochart-symbols-<venue>`, at most three workers at a time) and selecting a live venue also
+  ensures its list is current; discovery uses the venue's public instrument endpoint (for
+  example Binance `/api/v3/exchangeInfo`, Coinbase products with cursor paging, Kraken asset
+  pairs, Hyperliquid meta, Deribit futures) when the venue's list is missing or its cache is
+  older than 24 hours, while a fresh (<24 h) cache is reused without contacting the venue.
+  Every symbol carries a description and an honest market type (`Spot` for the six spot
+  venues, `Perp` for Hyperliquid and Deribit perpetuals, `Future` for Deribit dated futures);
+  cache files are format v2 with those fields and old v1 files still load (their metadata is
+  upgraded from the adapter). A failed refresh never blocks the pane and keeps the previous
+  list (or the default symbols) searchable; failed venues are not retried automatically until
+  an explicit gesture. See sections 4 and 15 and [docs/adapters.md](adapters.md) for each
+  venue's scope and exclusions.
 - **Terms and attribution:** live data comes directly from the venue's public keyless endpoints
   with no API key and no OChart server. It is for your private local instance only; venue terms,
   attribution and rate limits apply (About shows the attribution, terms class, terms snapshot
@@ -1036,7 +1063,7 @@ equivalent is described in [docs/accessibility.md](accessibility.md).
 | `workspace\app-prefs.conf` | UI sidecar written atomically (temp file, `sync_all`, rename) by the persistence worker: `theme` (`dark`/`light`/`high_contrast`), reduced motion, alert sound, local webhook opt-in, swarm workers/budget, `study_swarm`, `export_scale_2x`, `export_include_drawings`, watchlist visibility and the chart appearance block `chart.body_up`, `chart.body_down`, `chart.border_up`, `chart.border_down`, `chart.wick_up`, `chart.wick_down`, `chart.background`, `chart.gradient_top`, `chart.gradient_bottom`, `chart.grid`, `chart.crosshair`, `chart.axis_text`, `chart.price_line`, `chart.watermark` (each empty for theme default or `#RRGGBB`/`#RRGGBBAA`), `chart.background_mode` (`solid`/`gradient`), `chart.show_body_up`, `chart.show_body_down`, `chart.show_border_up`, `chart.show_border_down`, `chart.show_wick_up`, `chart.show_wick_down`, `chart.show_grid`, `chart.show_crosshair`, `chart.show_price_scale`, `chart.show_time_scale`, `chart.show_price_line`, `chart.show_countdown`, `chart.show_status_ohlc`, `chart.show_watermark` (`0`/`1`) and `chart.watermark_text`. Unknown keys and malformed values are ignored; an old sidecar without any `chart.*` line keeps the workspace `show_grid`/`show_crosshair` preferences |
 | `workspace\alert-state.json` | Authoritative alert state written atomically by the persistence worker beside the workspace: full rule definitions (including webhook URL and opaque secret id), per-rule baselines, `once_triggered` flags, persisted dedupe keys and the redacted History log (with delivery attempts). Never contains secret values. The workspace document `alerts` array holds a lossy mirror for schema compatibility |
 | `workspace\alert-state.json.corrupt` | Quarantined invalid alert state file; the app starts with no rules and shows a recovery warning |
-| `workspace\symbols-<venue>.cache` | Cached discovered instrument list per live venue (plain text header with fetch time + one symbol per line; written atomically by `ochart-symbols-<venue>` workers, 24 h TTL; not part of the workspace document or export) |
+| `workspace\symbols-<venue>.cache` | Cached discovered instrument list per live venue in format **v2** (plain text header `ochart-symbol-cache\tv2\tVENUE\tfetched_at_ms` + one symbol per line with symbol, venue symbol, display name, base, quote, market type `spot`/`perp`/`future` and description; written atomically by `ochart-symbols-<venue>` workers, 24 h TTL; legacy v1 five-field files still load and their metadata is upgraded from the adapter; not part of the workspace document or export) |
 | `workspace\symbols-<venue>.cache.corrupt` | Quarantined corrupt symbol cache; ignored with a visible recovery warning and the default symbols are used until the next successful refresh |
 | `workspace\live-cache\live-<hash>.cache` | Cached closed history per live venue/symbol/timeframe (validated tab-separated text header + bars; written atomically by the `ochart-live-cache` writer thread; 24 h TTL, max 48 files / 2,000 bars per series / 1 MiB per file / 12 MiB total; not part of the workspace document or export) |
 | `workspace\live-cache\live-<hash>.cache.corrupt` | Quarantined corrupt/oversized/misnamed history cache file; ignored with a visible recovery warning and re-fetched on the next live load |

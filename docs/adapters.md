@@ -51,14 +51,18 @@ ochart-sdk DataAdapter):
   local mock HTTP/WebSocket servers (including keepalive, outage gap-heal, slow older-page
   pagination, cached previews/offline behavior, restart/TTL and latency budgets); the manual
   1-hour real-endpoint soak per venue remains an open release check.
-- **Symbol discovery and source clock (issue #55):** every adapter implements
+- **Symbol discovery, metadata and source clock (issues #55, #69):** every adapter implements
   `fetch_symbols` (`symbols_request` + `parse_symbols`, overridden for Bybit/Coinbase cursor
-  pagination) and the server-clock helper (`server_time_request` +
-  `parse_server_time_response` + `fetch_server_time`). `apps/ochart/src/symbol_catalog.rs`
-  runs discovery on background `ochart-symbols-<venue>` worker threads, caches each venue's
-  list in `workspace/symbols-<venue>.cache` (atomic temp + `sync_all` + rename, 24 h TTL,
-  stale-while-revalidate), ranks top-bar symbol search (exact > prefix > contains, separators
-  ignored) and caps results at 30 symbols plus a status/retry row; see section 3 and
+  pagination), exposes a description (spot pair label, Hyperliquid/Deribit perpetual or
+  Deribit dated future) and `MarketType` per `CanonicalSymbol`, and provides the server-clock
+  helper (`server_time_request` + `parse_server_time_response` + `fetch_server_time`).
+  `apps/ochart/src/symbol_catalog.rs` runs discovery on background
+  `ochart-symbols-<venue>` worker threads (startup prewarm of every venue, at most 3 at once),
+  caches each venue's list in `workspace/symbols-<venue>.cache` format v2 with v1 fallback
+  (atomic temp + `sync_all` + rename, 24 h TTL, stale-while-revalidate), serves the centred
+  multi-source popup search (exact > prefix > contains across symbol/description/display/base,
+  source and market filters, no result cap) and keeps the top-bar venue search (exact > prefix >
+  contains, separators ignored, capped at 30 symbols plus a status/retry row); see section 3 and
   [docs/user-guide.md](user-guide.md) section 4.
 
 ## 2. Public API
@@ -309,22 +313,59 @@ fetch_history.
 
 **App symbol catalog and search** (`apps/ochart/src/symbol_catalog.rs`):
 
-- Startup loads `symbols-<venue>.cache` per venue from the workspace directory (small plain-text
-  files; corrupt files are ignored, renamed to `.corrupt` and reported in the load
-  warnings/recovery banner). Hidden `.symbols-<venue>.cache.tmp.*` leftovers from an
-  interrupted atomic write are removed on startup and before the next save for that venue. A
-  missing cache or one older than 24 h on the app clock triggers a background refresh on the
-  next tick, on venue selection or on a search edit.
-- Visible live panes trigger discovery on background `ochart-symbols-<venue>` worker threads (not
-  on the UI thread; verified with the work-hook probe). Results are applied only for the current
-  request generation; the worker writes the cache atomically on success. Failures keep the
+- `CanonicalSymbol` carries, besides venue/symbol/venue_symbol/display_name/base/quote, a
+  human-readable **description** and a **market type** (`MarketType::{Spot, Perpetual, Future}`,
+  short labels `Spot`, `Perp`, `Future`). Six wave-1 venues list only spot pairs (description
+  `BASE / QUOTE`, e.g. `BTC / USDT` for Binance/Bybit/OKX, `BTC / USD` for Coinbase/Kraken);
+  Hyperliquid universe names are perpetuals (`BTC Perpetual`); Deribit instrument names ending
+  in `-PERPETUAL` are perpetuals and dated names such as `BTC-27MAR26` are futures
+  (`BTC 27MAR26 Future`, `MarketType::Future`). Offline default tables carry the same
+  metadata convention, and discovery still round-trips every listed symbol through
+  `canonical_symbol`.
+- Cache files are plain text **format v2**: header `ochart-symbol-cache\tv2\tVENUE\tfetched_at_ms`
+  and one tab-separated line per symbol with symbol, venue symbol, display name, base, quote,
+  market type id (`spot`/`perp`/`future`) and description. Legacy **v1** files (five fields:
+  symbol, venue symbol, display, base, quote) still load; core identity fields are validated
+  against the adapter's canonical mapping and metadata is taken from the adapter, so old files
+  expose the same honest market types/descriptions. Unknown format versions, wrong field
+  counts, bad market type ids, control characters, oversized files (>4 MiB) or >20,000 lines
+  are corrupt: ignored, renamed to `.corrupt` and reported in the load warnings/recovery
+  banner. Hidden `.symbols-<venue>.cache.tmp.*` leftovers from an interrupted atomic write are
+  removed on startup and before the next save for that venue.
+- **Startup prewarm:** the background pump ensures every live venue catalog on every tick:
+  missing caches, idle catalogs and caches older than 24 h are refreshed without waiting for a
+  venue to become visible, bounded to `MAX_SYMBOL_REFRESH_CONCURRENCY` = 3 simultaneous
+  `ochart-symbols-<venue>` workers (remaining venues start as slots free). Fresh caches are
+  never re-fetched on startup and failed venues are not hammered automatically; selecting the
+  venue, the picker status row, search selection of that venue or `refresh_symbol_catalog`
+  retries them. Visible live panes also ensure their own catalogs (`ensure_visible_symbol_catalogs`).
+- Discovery runs on background `ochart-symbols-<venue>` worker threads (not on the UI thread;
+  verified with the work-hook probe). Results are applied only for the current request
+  generation; the worker writes the cache atomically on success. Failures keep the
   cached/default symbols searchable and show the error text plus a retry action in the symbol
-  dropdown's status row and tooltip; the pane's live feed continues with defaults.
-- Search ranking: exact match (symbol, display or base; separators ignored) > prefix > contains;
-  deterministic order by symbol length then alphabetically; results are capped at
-  `SYMBOL_RESULT_LIMIT` = 30 plus one non-selectable status row showing the source
-  (live/cached/default), symbol count, match total ("showing 30 of N matches") or
-  loading/error/retry state. Selecting the status row retries a failed catalog or forces a
+  dropdown's status row and tooltip; the pane's live feed continues with defaults. Every venue's
+  discovery scope/count is unchanged by the metadata cache: Binance exchangeInfo (24 MiB body
+  cap, spot TRADING only), Bybit spot instruments with cursor paging (1,000/page, up to 32
+  pages), OKX SPOT instruments (single response, 4 MiB cap), Coinbase products with cursor
+  paging (250/page, up to 32 pages), Kraken AssetPairs (single response), Hyperliquid meta
+  (POST, single response) and Deribit get_instruments kind=future (single response).
+- Combined multi-source search (`SymbolCatalogStore::search_all`, consumed by the centred
+  symbol search popup): rows from every venue (optionally filtered by source venue code and/or
+  `MarketType`) are ranked together with exact matches first (symbol, display pair, base asset
+  or description exact; separators `/`, `-`, `_` and spaces ignored, case-insensitive), then
+  prefix matches, then substring matches over symbol, display pair, base asset and
+  description. Within a tier rows order by ticker length, ticker alphabetically and venue
+  code, so identical tickers from different venues stay adjacent but separate rows. An empty
+  or whitespace-only query lists the full filtered catalog in venue-code then ticker order.
+  There is no result cap in the popup; `CatalogRow` exposes venue, canonical symbol, ticker,
+  description and market type. The store's `revision()` counter bumps on every applied
+  cache/fetch or status change so the popup recomputes rows when catalogs update in the
+  background.
+- Top-bar dropdown ranking (unchanged `matches`): exact match (symbol, display or base;
+  separators ignored) > prefix > contains; deterministic order by symbol length then
+  alphabetically; results are capped at `SYMBOL_RESULT_LIMIT` = 30 plus one non-selectable
+  status row showing the source (live/cached/default), symbol count, match total ("showing 30
+  of N matches") or loading/error/retry state. Selecting the status row retries a failed catalog or forces a
   refresh. With an empty search the Symbol dropdown keeps the active pane symbol visible and
   selected even when it falls outside the first 30 ranked catalog entries (or is not in the
   catalog), trimming one ranked row so the status row stays visible. `Enter` in Symbol search
@@ -701,12 +742,17 @@ the check requires at least one closed bar.
     live clock source; other non-2xx statuses and malformed/unusable 2xx bodies return adapter
     errors even when a Date header is present. The countdown should treat Hyperliquid time as
     ±1 s.
-13. **Symbol catalog cache:** the app writes `symbols-<venue>.cache` plain-text files into the
-    workspace directory (not part of the workspace document or export). Corrupt files are
-    renamed `.corrupt` and reported in the recovery notice. Hidden
-    `.symbols-<venue>.cache.tmp.*` leftovers from interrupted writes are cleaned on startup
-    and before the next save for that venue. Workers are tracked separately from the pane job
-    counter, and DEMO/dataset panes never fetch a live catalog. The watchlist stays demo-only.
+13. **Symbol catalog cache (v2, 24 h TTL):** the app writes `symbols-<venue>.cache` plain-text
+    files into the workspace directory (not part of the workspace document or export) with a
+    `ochart-symbol-cache\tv2\tVENUE\tfetched_at_ms` header and seven tab-separated fields per
+    line (symbol, venue symbol, display name, base, quote, market type id, description). Legacy
+    v1 five-field files load and get metadata from the adapter; any malformed, unknown-version
+    or oversized (>4 MiB) cache is renamed `.corrupt` and reported in the recovery notice.
+    Hidden `.symbols-<venue>.cache.tmp.*` leftovers from interrupted writes are cleaned on
+    startup and before the next save for that venue. Startup prewarm fetches missing/stale
+    catalogs for every venue with bounded concurrency (3 workers); workers are tracked
+    separately from the pane job counter, and DEMO/dataset panes never fetch or appear in the
+    live catalog popup. The watchlist stays demo-only.
 14. **Result cap:** the symbol dropdown and search cap results at 30 + 1 status row (31 rows of
     28 DIP fit the 900 DIP reference window so totals/status stay visible; taller or shorter
     windows still scroll the popup).

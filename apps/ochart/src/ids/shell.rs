@@ -107,6 +107,11 @@ pub fn pane_header(index: usize) -> Id {
     pane(index).child("header")
 }
 
+/// Pane header symbol button id for slot `index`: clicking opens the symbol search popup.
+pub fn pane_symbol(index: usize) -> Id {
+    pane(index).child("symbol")
+}
+
 /// Pane body custom marker id for slot `index`.
 pub fn pane_body(index: usize) -> Id {
     pane(index).child("body")
