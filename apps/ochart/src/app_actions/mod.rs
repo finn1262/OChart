@@ -655,6 +655,11 @@ impl App {
 
     fn handle_text_submitted(&mut self, widget: Id, _text: &str, now_ms: i64) {
         if widget == ids::top_search() {
+            // An empty/whitespace search has nothing to select: keep the active symbol
+            // instead of jumping to the first ranked catalog entry.
+            if self.data.search_text.trim().is_empty() {
+                return;
+            }
             let venue = self.data.panes[self.data.active_index()]
                 .config
                 .venue

@@ -842,6 +842,18 @@ fn dropdown_caps_results_and_shows_total_and_status_in_status_row() {
     t.wait_until(Duration::from_secs(8), |t| {
         catalog_is(t, "BINANCE", CatalogSource::Live, 120)
     });
+    // Active BTCUSDT is not in the discovered catalog at all; with an empty search the closed
+    // dropdown still reports the active pane symbol rather than the first alphabetical match.
+    t.frame();
+    let dropdown = t
+        .output()
+        .find(ids::top_symbol())
+        .expect("symbol dropdown semantics");
+    assert_eq!(
+        dropdown.value.as_deref(),
+        Some("BTCUSDT"),
+        "active symbol missing from the catalog must still display"
+    );
     t.set_text_input(ids::top_search(), "sym");
     let matches = t.app.symbol_matches("BINANCE", "sym");
     assert_eq!(matches.len(), SYMBOL_RESULT_LIMIT);
@@ -859,6 +871,95 @@ fn dropdown_caps_results_and_shows_total_and_status_in_status_row() {
     t.frame();
     assert_eq!(t.app.pane_symbol(0), Some("SYM000USDT"));
     assert_eq!(t.app.search_text(), "");
+    assert_eq!(
+        t.output()
+            .find(ids::top_symbol())
+            .and_then(|node| node.value.as_deref()),
+        Some("SYM000USDT"),
+        "dropdown value follows the selected symbol"
+    );
+}
+
+#[test]
+fn dropdown_shows_active_symbol_past_cap_and_enter_empty_keeps_symbol() {
+    let root = TestRoot::new();
+    let server = CatalogServer::start(history_rows(floor_minute(START_TIME_MS) - 3 * MINUTE, 3));
+    // Alphabetically the 60 AAA* symbols precede the active default BTCUSDT, pushing it past
+    // the 30-row result cap once discovery stores the list sorted.
+    let mut entries: Vec<(String, String)> = (0..60)
+        .map(|index| (format!("AAA{index:03}USDT"), format!("AAA{index:03}")))
+        .collect();
+    entries.push((String::from("BTCUSDT"), String::from("BTC")));
+    let refs: Vec<(&str, &str, &str)> = entries
+        .iter()
+        .map(|(symbol, base)| (symbol.as_str(), base.as_str(), "USDT"))
+        .collect();
+    server.set_binance(vec![Scripted::ok(&binance_payload(&refs))]);
+    let ws = ws_sleep();
+    let provider = TestProvider {
+        binance: Some((server.base_url.clone(), ws.url.clone())),
+        ..TestProvider::default()
+    };
+    let (mut t, _notifier) = launch(&root, provider, None);
+    t.choose_dropdown(ids::top_venue(), 1);
+    t.wait_until(Duration::from_secs(8), |t| {
+        catalog_is(t, "BINANCE", CatalogSource::Live, 61)
+    });
+    assert_eq!(t.app.pane_symbol(0), Some("BTCUSDT"));
+    assert_eq!(
+        t.app
+            .symbol_matches("BINANCE", "")
+            .first()
+            .map(String::as_str),
+        Some("AAA000USDT"),
+        "empty-search catalog order starts with the AAA* symbols, not BTCUSDT"
+    );
+    t.frame();
+    let dropdown = t
+        .output()
+        .find(ids::top_symbol())
+        .expect("symbol dropdown semantics");
+    assert_eq!(dropdown.name, "Symbol");
+    assert_eq!(
+        dropdown.value.as_deref(),
+        Some("BTCUSDT"),
+        "dropdown value must show the active pane symbol, not the first alphabetical match"
+    );
+    assert!(
+        t.semantics_text().contains("BTCUSDT"),
+        "semantics text exposes the active symbol: {}",
+        t.semantics_text()
+    );
+    let tree = t.app.uia_tree().expect("uia tree").clone();
+    let combo = tree.node(ids::top_symbol().raw()).expect("symbol combo");
+    assert_eq!(combo.name, "Symbol");
+    assert_eq!(combo.value.as_deref(), Some("BTCUSDT"));
+    // Opening the dropdown keeps the active symbol selected and the status row visible with
+    // the capped total.
+    t.click_id(ids::top_symbol());
+    let text = t.semantics_text();
+    assert!(
+        text.contains("showing 30 of 61 matches"),
+        "status row reports the capped match total: {text}"
+    );
+    assert!(text.contains("select to refresh"), "{text}");
+    t.click_id(ids::top_symbol());
+    t.frame();
+    // Enter with an empty search must keep the active symbol instead of switching to the
+    // first ranked catalog entry.
+    t.click_id(ids::top_search());
+    t.frame();
+    t.key(Key::Enter);
+    t.frame();
+    assert_eq!(t.app.pane_symbol(0), Some("BTCUSDT"));
+    assert_eq!(t.app.search_text(), "");
+    // Whitespace-only search behaves the same way.
+    t.set_text_input(ids::top_search(), "   ");
+    t.frame();
+    t.key(Key::Enter);
+    t.frame();
+    assert_eq!(t.app.pane_symbol(0), Some("BTCUSDT"));
+    assert_eq!(t.app.search_text(), "   ");
 }
 
 #[test]

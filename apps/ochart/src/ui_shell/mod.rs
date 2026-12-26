@@ -65,7 +65,8 @@ pub(crate) fn filtered_symbols(query: &str) -> Vec<&'static str> {
 
 /// Options for the top-bar symbol dropdown (selectable symbols plus an optional status row).
 pub(crate) struct TopSymbolOptions {
-    /// Selectable canonical symbol names in rank order (capped).
+    /// Selectable canonical symbol names in rank order (capped). With an empty search the
+    /// active pane symbol is always included so the closed dropdown and its UIA value show it.
     pub symbols: Vec<String>,
     /// Dropdown option labels: symbols, or `No matches`, followed by the optional status row.
     pub options: Vec<String>,
@@ -78,9 +79,15 @@ pub(crate) struct TopSymbolOptions {
 /// Live venues use the background symbol catalog (ranked exact > prefix > contains, capped at
 /// `SYMBOL_RESULT_LIMIT`) and append one non-selectable status row showing the catalog source,
 /// symbol/match totals and loading/error/retry state. Selecting that row retries a failed
-/// catalog or forces a refresh. DEMO/dataset venues keep the fixed demo symbol list.
+/// catalog or forces a refresh. With an empty search the active pane symbol is offered first
+/// when it falls outside the capped ranked list (or is missing from the held catalog), trimming
+/// one ranked row so the status row stays visible; a non-empty query previews the top match.
+/// DEMO/dataset venues keep the fixed demo symbol list.
 pub(crate) fn top_symbol_options(data: &AppData, query: &str) -> TopSymbolOptions {
-    let venue = &data.panes[data.active_index()].config.venue;
+    let pane = &data.panes[data.active_index()];
+    let venue = &pane.config.venue;
+    let active_symbol = pane.config.symbol.as_str();
+    let query_empty = query.trim().is_empty();
     if venue.eq_ignore_ascii_case(DEMO_VENUE)
         || venue.eq_ignore_ascii_case(crate::state::DATASET_VENUE)
     {
@@ -102,11 +109,26 @@ pub(crate) fn top_symbol_options(data: &AppData, query: &str) -> TopSymbolOption
     let matches =
         data.symbol_catalog
             .matches(venue, query, crate::symbol_catalog::SYMBOL_RESULT_LIMIT);
-    let symbols: Vec<String> = matches
+    let mut symbols: Vec<String> = matches
         .symbols
         .iter()
         .map(|symbol| symbol.symbol().to_owned())
         .collect();
+    let mut shown_matches = symbols.len();
+    if query_empty && !symbols.iter().any(|symbol| symbol == active_symbol) {
+        // Keep the active pane symbol selectable and selected when it falls outside the
+        // capped alphabetical list (or is missing from the held catalog), trimming one ranked
+        // row so the symbol list plus the trailing status row still fit the popup.
+        let active_is_match = data.symbol_catalog.contains_symbol(venue, active_symbol);
+        if symbols.len() >= crate::symbol_catalog::SYMBOL_RESULT_LIMIT {
+            symbols.truncate(crate::symbol_catalog::SYMBOL_RESULT_LIMIT - 1);
+            shown_matches = symbols.len();
+        }
+        symbols.insert(0, active_symbol.to_owned());
+        if active_is_match {
+            shown_matches += 1;
+        }
+    }
     let mut options = if symbols.is_empty() {
         vec![String::from("No matches")]
     } else {
@@ -114,13 +136,12 @@ pub(crate) fn top_symbol_options(data: &AppData, query: &str) -> TopSymbolOption
     };
     let status_row = if data.symbol_catalog.contains_venue(venue) {
         let mut status = format!("Symbols: {}", data.symbol_catalog.status_text(venue));
-        if matches.total_matches > symbols.len() {
+        if matches.total_matches > shown_matches {
             status.push_str(&format!(
                 " | showing {} of {} matches",
-                symbols.len(),
-                matches.total_matches
+                shown_matches, matches.total_matches
             ));
-        } else if !query.trim().is_empty() {
+        } else if !query_empty {
             status.push_str(&format!(" | {} matches", matches.total_matches));
         }
         status.push_str(if data.symbol_catalog.is_failed(venue) {
