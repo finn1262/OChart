@@ -1678,6 +1678,43 @@ impl<'a> UiFrame<'a> {
         self.label_impl(text, token, color, true)
     }
 
+    /// Small rounded badge/pill (caption typography) that hugs its label, for example a
+    /// market-type tag in a list row. Non-interactive; exposes its label as read-only text
+    /// semantics.
+    pub fn badge(
+        &mut self,
+        id: impl Into<Id>,
+        label: &str,
+        fg: Color,
+        bg: Color,
+        border: Color,
+    ) -> Id {
+        let id = self.scoped(id.into());
+        let (text_w, _) = self.measure(label, TypeToken::Caption);
+        let line_h = self
+            .theme
+            .line_height(TypeToken::Caption, self.tree.text_scale);
+        let pad_x = self.theme.spacing.xs + 2.0;
+        let pad_y = self.theme.spacing.xxs;
+        let width = text_w + 2.0 * pad_x;
+        let height = line_h + 2.0 * pad_y;
+        let rect = self.alloc_leaf(SizeReq::Auto, SizeReq::Auto, width, |_| height);
+        let mut node = Node::new(
+            id,
+            NodeKind::Badge {
+                label: label.to_owned(),
+                fg,
+                bg,
+                border,
+            },
+            rect,
+        );
+        node.interactive = false;
+        node.focusable = false;
+        self.attach_leaf(node);
+        id
+    }
+
     // ----- buttons ----------------------------------------------------------------------
 
     fn button_impl(
@@ -1737,6 +1774,30 @@ impl<'a> UiFrame<'a> {
     /// Default button with a leading built-in icon.
     pub fn button_with_icon(&mut self, id: impl Into<Id>, icon: BuiltinIcon, label: &str) -> Id {
         self.button_impl(id.into(), label, ButtonVariant::Default, Some(icon))
+    }
+
+    /// Flat inline text button with the exact metrics of a semibold body label and no chrome
+    /// at rest (a subtle hover/press fill and the keyboard focus ring appear on interaction).
+    /// Emits [`UiAction::Clicked`](crate::UiAction::Clicked) like any other button; used for
+    /// clickable inline labels such as the pane header symbol.
+    pub fn link_button(&mut self, id: impl Into<Id>, label: &str) -> Id {
+        let id = self.scoped(id.into());
+        let natural = self.natural_line_width(label, TypeToken::BodyStrong);
+        let target_w = self.auto_width(natural);
+        let height = self.block_height(label, TypeToken::BodyStrong, target_w, true, false);
+        let rect = self.alloc_leaf(SizeReq::Auto, SizeReq::Auto, natural, |_| height);
+        let mut node = Node::new(
+            id,
+            NodeKind::Button {
+                label: label.to_owned(),
+                variant: ButtonVariant::Ghost,
+                icon: None,
+            },
+            rect,
+        );
+        node.disabled = self.is_disabled();
+        self.attach_leaf(node);
+        id
     }
 
     /// Square 28x28 icon-only button; `name` is the accessible name and tooltip text.

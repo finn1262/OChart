@@ -6,7 +6,10 @@ mod common;
 
 use common::{Harness, ctrl, ctrl_shift, shift};
 use ochart_platform::{Key, Modifiers};
-use ochart_ui::{CommandSpec, ModalOptions, Role, StateFlags, UiAction, UiFrame, id};
+use ochart_render::Color;
+use ochart_ui::{
+    CommandSpec, ModalOptions, Role, StateFlags, UiAction, UiFrame, VirtualListConfig, id,
+};
 
 fn modal_scene(open: bool, ui: &mut UiFrame<'_>) {
     ui.panel(id("app"), |ui| {
@@ -602,4 +605,121 @@ fn command_palette_paging_long_lists_and_window() {
     h.key(Key::Enter, Modifiers::NONE);
     let out = h.frame(palette_scene);
     assert_eq!(out.actions, vec![UiAction::Command(String::from("cmd1"))]);
+}
+
+#[test]
+fn ghost_link_button_and_badge_semantics_click_and_keyboard() {
+    fn scene(ui: &mut UiFrame<'_>) {
+        ui.column(id("stack"), |ui| {
+            ui.link_button(id("link"), "BTCUSDT");
+            ui.badge(
+                id("badge"),
+                "Perp",
+                Color::WHITE,
+                Color::rgba(30, 30, 30, 255),
+                Color::WHITE,
+            );
+            ui.button(id("other"), "Other");
+        });
+    }
+    let mut h = Harness::new(400.0, 240.0);
+    let out = h.frame(scene);
+    let link = out.find(id("link")).expect("link semantics");
+    assert_eq!(link.role, Role::Button);
+    assert_eq!(link.name, "BTCUSDT");
+    assert!(link.state.contains(StateFlags::FOCUSABLE));
+    let badge = out.find(id("badge")).expect("badge semantics");
+    assert_eq!(badge.role, Role::Text);
+    assert_eq!(badge.name, "Perp");
+    assert!(!badge.state.contains(StateFlags::FOCUSABLE));
+    assert!(badge.bounds.w > 0.0 && badge.bounds.h > 0.0);
+
+    // Pointer click activates like a button.
+    h.click_at(
+        link.bounds.x + link.bounds.w * 0.5,
+        link.bounds.y + link.bounds.h * 0.5,
+    );
+    let out = h.frame(scene);
+    assert_eq!(out.actions, vec![UiAction::Clicked(id("link"))]);
+
+    // Keyboard: Tab focuses the link first and Enter activates it.
+    let mut keys = Harness::new(400.0, 240.0);
+    let _ = keys.frame(scene);
+    keys.key(Key::Tab, Modifiers::NONE);
+    let out = keys.frame(scene);
+    assert_eq!(out.focused, Some(id("link")));
+    keys.key(Key::Enter, Modifiers::NONE);
+    let out = keys.frame(scene);
+    assert_eq!(out.actions, vec![UiAction::Clicked(id("link"))]);
+}
+
+#[test]
+fn modal_virtual_list_scrolls_with_wheel_and_keeps_rows_clickable() {
+    fn scene(open: bool, ui: &mut UiFrame<'_>) {
+        ui.panel(id("app"), |ui| {
+            ui.label("Behind");
+            ui.text_input(id("behind.input"), "Behind input");
+        });
+        if open {
+            ui.modal(id("search"), "Search", |ui| {
+                ui.text_input(id("dialog.input"), "Query");
+                let config = VirtualListConfig::new(40.0, 30).overscan(3).height(160.0);
+                ui.virtual_list(id("list"), config, |ui, index| {
+                    ui.label_strong(&format!("Row {index:02}"));
+                    ui.spacer();
+                    ui.label_secondary("right");
+                });
+            });
+        }
+    }
+    let mut h = Harness::new(800.0, 600.0);
+    let out = h.frame(|ui| scene(true, ui));
+    let list = out.find(id("list")).expect("list semantics");
+    assert_eq!(list.role, Role::List);
+    // 160 DIP viewport / 40 DIP rows = 4 visible rows published to semantics.
+    assert_eq!(list.children.len(), 4);
+    assert_eq!(list.children[0].name, "Row 00 right");
+    assert!(list.children.iter().all(|child| child.bounds.h > 0.0));
+    let list_rect = list.bounds;
+    assert!(
+        list_rect.y + list_rect.h < 600.0,
+        "list stays inside the centred modal: {list_rect:?}"
+    );
+
+    // Wheel over the list scrolls the inner virtual list, not the dialog body. The wheel
+    // frame translates the already-realized rows; the next frame rebuilds the window.
+    h.wheel(list_rect.x + 60.0, list_rect.y + 40.0, -120.0);
+    let _ = h.frame(|ui| scene(true, ui));
+    let out = h.frame(|ui| scene(true, ui));
+    assert_eq!(h.ui.scroll_offset(id("list")), Some(120.0));
+    let list = out.find(id("list")).expect("list after scroll");
+    // Rows 0..6 are realized; only the four visible rows (3..6) are published.
+    assert_eq!(list.children.len(), 4);
+    let names: Vec<&str> = list.children.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "Row 03 right",
+            "Row 04 right",
+            "Row 05 right",
+            "Row 06 right"
+        ]
+    );
+    assert!(
+        list.children.iter().all(|child| child.bounds.h > 0.0),
+        "scrolled rows keep their translated clip: {:?}",
+        list.children
+    );
+
+    // Clicking a visible row selects it through the modal (row 4 = second visible row).
+    let row4 = list.children[1].bounds;
+    h.click_at(row4.x + row4.w * 0.5, row4.y + row4.h * 0.5);
+    let out = h.frame(|ui| scene(true, ui));
+    assert_eq!(
+        out.actions,
+        vec![UiAction::ListSelected {
+            id: id("list"),
+            index: 4
+        }]
+    );
 }

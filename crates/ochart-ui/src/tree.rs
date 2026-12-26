@@ -36,6 +36,8 @@ pub(crate) enum ButtonVariant {
     Primary,
     /// Destructive danger button.
     Danger,
+    /// Flat inline text button: transparent at rest, subtle fill on hover/press.
+    Ghost,
 }
 
 /// Layout phase a node belongs to.
@@ -209,6 +211,12 @@ pub(crate) enum NodeKind {
         color: Color,
         wrap: bool,
         center: bool,
+    },
+    Badge {
+        label: String,
+        fg: Color,
+        bg: Color,
+        border: Color,
     },
     Button {
         label: String,
@@ -513,6 +521,11 @@ pub(crate) fn translate_nodes(nodes: &mut [Node], index: usize, dx: f32, dy: f32
     // modal centering and modal body scrolling move the node, so the track must follow.
     if let NodeKind::Slider { track, .. } = &mut node.kind {
         *track = track.translated(dx, dy);
+    }
+    // Clips move with the node too (clipped lists/scroll areas inside centred modals or
+    // scrolled modal bodies).
+    if let Some(clip) = node.clip {
+        node.clip = Some(clip.translated(dx, dy));
     }
     for child in children {
         translate_nodes(nodes, child, dx, dy);

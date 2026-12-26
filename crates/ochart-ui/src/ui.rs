@@ -76,6 +76,9 @@ pub struct UiOutput {
     pub focused: Option<Id>,
     /// Whether the command palette is open after routing.
     pub palette_open: bool,
+    /// Whether a dropdown or menu popup was open for this frame's input routing. The popup
+    /// may have closed while handling the frame's events (option click, Escape, click-away).
+    pub popup_open: bool,
     /// Id of the active modal dialog after routing, if any.
     pub active_modal: Option<Id>,
 }
@@ -296,6 +299,7 @@ impl Ui {
         }
 
         let mut actions: Vec<UiAction> = Vec::new();
+        let popup_open = state.popup.is_some();
         route(
             &mut tree,
             &mut *state,
@@ -340,6 +344,7 @@ impl Ui {
             ),
             focused: state.focus,
             palette_open: state.palette_open,
+            popup_open,
             active_modal,
         }
     }

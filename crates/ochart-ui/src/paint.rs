@@ -621,6 +621,34 @@ impl<'a, 't> PaintCtx<'a, 't> {
                 self.canvas
                     .text_in(rect, text, token, color, align, *wrap, !*wrap);
             }
+            NodeKind::Badge {
+                label,
+                fg,
+                bg,
+                border,
+            } => {
+                self.canvas.rounded(
+                    rect,
+                    theme.radii.sm,
+                    Some(if disabled { theme.surfaces.input } else { *bg }),
+                    Some((
+                        1.0,
+                        if disabled {
+                            theme.borders.subtle
+                        } else {
+                            *border
+                        },
+                    )),
+                );
+                self.canvas.text_v(
+                    rect,
+                    label,
+                    TypeToken::Caption,
+                    if disabled { theme.text.disabled } else { *fg },
+                    TextAlign::Center,
+                    true,
+                );
+            }
             NodeKind::Button {
                 label,
                 variant,
@@ -628,76 +656,106 @@ impl<'a, 't> PaintCtx<'a, 't> {
             } => {
                 let variant = *variant;
                 let icon = *icon;
-                let (bg, border_color, fg) = match (variant, disabled) {
-                    (_, true) => (
-                        theme.surfaces.input,
-                        theme.borders.subtle,
-                        theme.text.disabled,
-                    ),
-                    (ButtonVariant::Primary, false) => {
-                        let fill = theme.accent_fill(hovered, pressed);
-                        (fill, fill, theme.text.on_accent)
-                    }
-                    (ButtonVariant::Danger, false) => {
-                        let base = theme.status.danger;
-                        let fill = if pressed {
-                            base.lerp(Color::BLACK, 0.12)
-                        } else if hovered {
-                            base.lerp(Color::WHITE, 0.12)
-                        } else {
-                            base
-                        };
-                        (fill, fill, theme.text_on_status(StatusKind::Error))
-                    }
-                    (ButtonVariant::Default, false) => {
+                if variant == ButtonVariant::Ghost {
+                    let fg = if disabled {
+                        theme.text.disabled
+                    } else {
+                        theme.text.primary
+                    };
+                    if !disabled && (hovered || pressed) {
                         let fill = if pressed {
                             theme.surfaces.active
-                        } else if hovered {
-                            theme.surfaces.hover
                         } else {
-                            theme.surfaces.input
+                            theme.surfaces.hover
                         };
-                        (fill, theme.borders.strong, theme.text.primary)
+                        self.canvas.rounded(rect, theme.radii.sm, Some(fill), None);
                     }
-                };
-                self.canvas
-                    .rounded(rect, theme.radii.sm, Some(bg), Some((1.0, border_color)));
-                let pad_x = theme.spacing.md;
-                if let Some(icon) = icon {
-                    let icon_rect = LRect::new(rect.x + pad_x, rect.y, 16.0, rect.h);
-                    self.canvas.icon(icon, icon_rect, 16.0, fg);
-                    let label_rect = LRect::new(
-                        rect.x + pad_x + 16.0 + 6.0,
-                        rect.y,
-                        (rect.w - 2.0 * pad_x - 16.0 - 6.0).max(4.0),
-                        rect.h,
-                    );
-                    self.canvas.text_v(
-                        label_rect,
+                    // Same text layout call as a semibold label so a link button is visually
+                    // identical to plain text at rest.
+                    self.canvas.text_in(
+                        rect,
                         label,
                         TypeToken::BodyStrong,
                         fg,
                         TextAlign::Left,
                         true,
+                        false,
                     );
+                    if focused {
+                        self.canvas.focus_ring(rect, theme.radii.sm);
+                    }
                 } else {
-                    let label_rect = LRect::new(
-                        rect.x + theme.spacing.sm,
-                        rect.y,
-                        (rect.w - 2.0 * theme.spacing.sm).max(4.0),
-                        rect.h,
-                    );
-                    self.canvas.text_v(
-                        label_rect,
-                        label,
-                        TypeToken::BodyStrong,
-                        fg,
-                        TextAlign::Center,
-                        true,
-                    );
-                }
-                if focused {
-                    self.canvas.focus_ring(rect, theme.radii.sm);
+                    let (bg, border_color, fg) = match (variant, disabled) {
+                        (_, true) => (
+                            theme.surfaces.input,
+                            theme.borders.subtle,
+                            theme.text.disabled,
+                        ),
+                        (ButtonVariant::Primary, false) => {
+                            let fill = theme.accent_fill(hovered, pressed);
+                            (fill, fill, theme.text.on_accent)
+                        }
+                        (ButtonVariant::Danger, false) => {
+                            let base = theme.status.danger;
+                            let fill = if pressed {
+                                base.lerp(Color::BLACK, 0.12)
+                            } else if hovered {
+                                base.lerp(Color::WHITE, 0.12)
+                            } else {
+                                base
+                            };
+                            (fill, fill, theme.text_on_status(StatusKind::Error))
+                        }
+                        (ButtonVariant::Default, false) | (ButtonVariant::Ghost, false) => {
+                            let fill = if pressed {
+                                theme.surfaces.active
+                            } else if hovered {
+                                theme.surfaces.hover
+                            } else {
+                                theme.surfaces.input
+                            };
+                            (fill, theme.borders.strong, theme.text.primary)
+                        }
+                    };
+                    self.canvas
+                        .rounded(rect, theme.radii.sm, Some(bg), Some((1.0, border_color)));
+                    let pad_x = theme.spacing.md;
+                    if let Some(icon) = icon {
+                        let icon_rect = LRect::new(rect.x + pad_x, rect.y, 16.0, rect.h);
+                        self.canvas.icon(icon, icon_rect, 16.0, fg);
+                        let label_rect = LRect::new(
+                            rect.x + pad_x + 16.0 + 6.0,
+                            rect.y,
+                            (rect.w - 2.0 * pad_x - 16.0 - 6.0).max(4.0),
+                            rect.h,
+                        );
+                        self.canvas.text_v(
+                            label_rect,
+                            label,
+                            TypeToken::BodyStrong,
+                            fg,
+                            TextAlign::Left,
+                            true,
+                        );
+                    } else {
+                        let label_rect = LRect::new(
+                            rect.x + theme.spacing.sm,
+                            rect.y,
+                            (rect.w - 2.0 * theme.spacing.sm).max(4.0),
+                            rect.h,
+                        );
+                        self.canvas.text_v(
+                            label_rect,
+                            label,
+                            TypeToken::BodyStrong,
+                            fg,
+                            TextAlign::Center,
+                            true,
+                        );
+                    }
+                    if focused {
+                        self.canvas.focus_ring(rect, theme.radii.sm);
+                    }
                 }
             }
             NodeKind::IconButton { icon, .. } => {
@@ -2511,8 +2569,10 @@ impl SemCtx<'_, '_> {
     }
 
     fn collect_text(&self, idx: usize, out: &mut Vec<String>) {
-        if let NodeKind::Label { text, .. } = &self.frame.nodes[idx].kind {
-            out.push(text.clone());
+        match &self.frame.nodes[idx].kind {
+            NodeKind::Label { text, .. } => out.push(text.clone()),
+            NodeKind::Badge { label, .. } => out.push(label.clone()),
+            _ => {}
         }
         for &child in &self.frame.nodes[idx].children {
             self.collect_text(child, out);
@@ -2537,6 +2597,7 @@ impl SemCtx<'_, '_> {
             NodeKind::Split(_) => 4,
             NodeKind::ScrollArea(_) => 5,
             NodeKind::Label { .. } => 6,
+            NodeKind::Badge { .. } => 22,
             NodeKind::Button { .. } => 7,
             NodeKind::IconButton { .. } => 8,
             NodeKind::Checkbox { .. } => 9,
@@ -2966,6 +3027,13 @@ impl SemCtx<'_, '_> {
                     list.children.push(item);
                 }
                 Some(list)
+            }
+            22 => {
+                let label = match &self.frame.nodes[idx].kind {
+                    NodeKind::Badge { label, .. } => label.clone(),
+                    _ => return None,
+                };
+                Some(SemanticsNode::new(id, Role::Text, label, bounds).with_state(base))
             }
             19 => None,
             _ => None,
