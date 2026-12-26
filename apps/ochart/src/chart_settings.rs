@@ -706,11 +706,14 @@ impl ChartSettings {
 
 /// Draft state of the open colour picker for one chart colour field.
 ///
-/// Opening snapshots the field's current resolved colour (override or active theme default).
-/// Presets, valid hex input and opacity edits write the preview settings immediately (an
-/// explicit override); invalid hex input records a visible error and leaves the previous
+/// Opening snapshots the field's current resolved colour (its own override, otherwise the
+/// effective unset colour of the current settings: the active theme default, or for fields that
+/// derive from other settings - `Candle body up` from the current background/gradient top and
+/// `Gradient top` from the current background - the colour the dialog row shows with the field
+/// cleared). Presets, valid hex input and opacity edits write the preview settings immediately
+/// (an explicit override); invalid hex input records a visible error and leaves the previous
 /// preview colour untouched. "Use theme default" clears the override (`None`) so the field
-/// follows the active theme again.
+/// follows that effective unset colour again.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ColorPickerState {
     field: ChartColorField,
@@ -723,8 +726,14 @@ pub struct ColorPickerState {
 
 impl ColorPickerState {
     /// Opens the picker for `field` from the current `settings` and `base_theme`.
+    ///
+    /// The unset colour is resolved from the current settings with the field's own override
+    /// cleared, so it always equals what the dialog row displays when the field is unset
+    /// (for example `Candle body up` follows a custom `Background (solid)` colour).
     pub fn open(field: ChartColorField, settings: &ChartSettings, base_theme: &ChartTheme) -> Self {
-        let theme_default = ChartSettings::default().resolved_color(field, base_theme);
+        let mut probe = settings.clone();
+        probe.set_color(field, None);
+        let theme_default = probe.resolved_color(field, base_theme);
         let current = settings.color(field).unwrap_or(theme_default);
         Self {
             field,
@@ -741,7 +750,8 @@ impl ColorPickerState {
         self.field
     }
 
-    /// Active theme's default colour for the field (used by "Use theme default").
+    /// Effective unset colour for the field under the settings the picker was opened from
+    /// (the field's own override cleared; used by "Use theme default").
     pub fn theme_default(&self) -> Color {
         self.theme_default
     }
@@ -1341,6 +1351,64 @@ mod tests {
             base.text_muted.with_alpha(0x59)
         );
         assert_eq!(watermark_picker.opacity(), 35.0);
+    }
+
+    #[test]
+    fn picker_effective_default_follows_current_background_and_gradient_top() {
+        let base = ChartTheme::dark();
+        let mut settings = ChartSettings {
+            background: Some(Color::rgb(0x2F, 0xBF, 0x8F)),
+            ..ChartSettings::default()
+        };
+        // Candle body up falls back to the current background: the dialog row, picker current
+        // value, hex draft, preset highlight and "Use theme default" all agree on #2FBF8F.
+        let row = settings.resolved_color(ChartColorField::BodyUp, &base);
+        assert_eq!(row, Color::rgb(0x2F, 0xBF, 0x8F));
+        let mut picker = ColorPickerState::open(ChartColorField::BodyUp, &settings, &base);
+        assert!(picker.using_default());
+        assert_eq!(picker.theme_default(), row);
+        assert_eq!(picker.current(&settings), row);
+        assert_eq!(picker.hex_draft(), "#2FBF8F");
+        assert_eq!(picker.opacity(), 100.0);
+        assert_eq!(picker.selected_preset(&settings), Some(12));
+        picker.apply_preset(PRESET_COLORS[0], &mut settings);
+        assert_eq!(settings.candle_body_up, Some(PRESET_COLORS[0]));
+        picker.use_theme_default(&mut settings);
+        assert_eq!(settings.candle_body_up, None);
+        assert!(picker.using_default());
+        assert_eq!(picker.hex_draft(), "#2FBF8F");
+        assert_eq!(settings.resolved_color(ChartColorField::BodyUp, &base), row);
+
+        // Gradient top falls back to the current Background override, and Candle body up
+        // follows Gradient top once it is set; explicit overrides on the field itself win.
+        settings.background_mode = BackgroundMode::Gradient;
+        let top = ColorPickerState::open(ChartColorField::GradientTop, &settings, &base);
+        assert!(top.using_default());
+        assert_eq!(top.theme_default(), row);
+        assert_eq!(top.current(&settings), row);
+        assert_eq!(top.hex_draft(), "#2FBF8F");
+        assert_eq!(top.selected_preset(&settings), Some(12));
+        settings.gradient_top = Some(Color::rgb(0x11, 0x22, 0x33));
+        let body = ColorPickerState::open(ChartColorField::BodyUp, &settings, &base);
+        assert!(body.using_default());
+        assert_eq!(body.theme_default(), Color::rgb(0x11, 0x22, 0x33));
+        assert_eq!(body.current(&settings), Color::rgb(0x11, 0x22, 0x33));
+        assert_eq!(body.hex_draft(), "#112233");
+        let top = ColorPickerState::open(ChartColorField::GradientTop, &settings, &base);
+        assert!(!top.using_default());
+        assert_eq!(top.current(&settings), Color::rgb(0x11, 0x22, 0x33));
+        settings.candle_body_up = Some(Color::rgb(0xAA, 0xBB, 0xCC));
+        let body = ColorPickerState::open(ChartColorField::BodyUp, &settings, &base);
+        assert!(!body.using_default());
+        assert_eq!(body.current(&settings), Color::rgb(0xAA, 0xBB, 0xCC));
+        assert_eq!(body.theme_default(), Color::rgb(0x11, 0x22, 0x33));
+        // An explicit body override ignores the background/gradient top entirely.
+        let mut explicit = settings.clone();
+        explicit.background_mode = BackgroundMode::Solid;
+        explicit.gradient_top = None;
+        explicit.candle_body_up = Some(Color::rgb(0xAA, 0xBB, 0xCC));
+        let body = ColorPickerState::open(ChartColorField::BodyUp, &explicit, &base);
+        assert_eq!(body.current(&explicit), Color::rgb(0xAA, 0xBB, 0xCC));
     }
 
     #[test]

@@ -92,7 +92,7 @@ fn symbol_tab(ui: &mut UiFrame<'_>, base_theme: &ChartTheme, chart: &ChartSettin
     );
 }
 
-fn status_line_tab(ui: &mut UiFrame<'_>, data: &AppData, dialog: &ChartDialogState) {
+fn status_line_tab(ui: &mut UiFrame<'_>, dialog: &ChartDialogState) {
     let chart = &dialog.preview;
     ui.label_secondary("Status line");
     ui.caption("Controls the bottom status strip and the display timezone.");
@@ -126,7 +126,6 @@ fn status_line_tab(ui: &mut UiFrame<'_>, data: &AppData, dialog: &ChartDialogSta
     ui.caption(
         "The display timezone previews live on the time axis, status clock and hover timestamps; OK stores it with the chart settings. Stored timestamps stay UTC.",
     );
-    let _ = data;
 }
 
 fn scales_tab(ui: &mut UiFrame<'_>, base_theme: &ChartTheme, chart: &ChartSettings) {
@@ -251,7 +250,7 @@ pub(super) fn chart_settings_dialog(ui: &mut UiFrame<'_>, data: &AppData) {
                 ui.tabs_vertical(ids::chart_settings_tabs(), &tab_labels, dialog.tab.index());
                 ui.column_gap(id("chart_settings.content"), 6.0, |ui| match dialog.tab {
                     ChartSettingsTab::Symbol => symbol_tab(ui, &base_theme, &dialog.preview),
-                    ChartSettingsTab::StatusLine => status_line_tab(ui, data, dialog),
+                    ChartSettingsTab::StatusLine => status_line_tab(ui, dialog),
                     ChartSettingsTab::ScalesAndLines => {
                         scales_tab(ui, &base_theme, &dialog.preview);
                     }

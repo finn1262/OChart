@@ -117,12 +117,15 @@ impl App {
         let snap_held = self.modifiers.ctrl;
         let visible = self.data.visible_panes();
         // While the Chart settings dialog is open its live preview drives every pane; OK copies
-        // the preview into the committed settings and Cancel simply drops it.
-        let chart = self.data.effective_chart().clone();
-        let active_theme = resolved_chart_theme_with(&self.data.settings, &chart, dpi, true);
-        let inactive_theme = resolved_chart_theme_with(&self.data.settings, &chart, dpi, false);
+        // the preview into the committed settings and Cancel simply drops it. The effective
+        // settings are borrowed for the resolved themes, watermark and countdown before the
+        // mutable pane loop, so no per-frame clone of ChartSettings is needed.
+        let active_theme =
+            resolved_chart_theme_with(&self.data.settings, self.data.effective_chart(), dpi, true);
+        let inactive_theme =
+            resolved_chart_theme_with(&self.data.settings, self.data.effective_chart(), dpi, false);
         let base_theme = chart_theme(self.data.settings.theme.chart_kind(), dpi, true);
-        let watermark = chart_watermark(&chart, &base_theme);
+        let watermark = chart_watermark(self.data.effective_chart(), &base_theme);
         let countdowns: [Option<i64>; MAX_PANES] = std::array::from_fn(|index| {
             if index < visible {
                 self.countdown_for_pane(index)

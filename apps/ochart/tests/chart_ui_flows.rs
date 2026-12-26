@@ -645,6 +645,15 @@ fn chart_settings_dialog_covers_tabs_controls_and_entries() {
     for tab in ChartSettingsTab::ALL {
         select_chart_tab(&mut t, tab);
         let modal = t.ensure_node(ids::dlg_chart_settings());
+        // Zero body scroll: the tab list starts at the body top (modal top + 52 DIP header).
+        // Any positive modal scroll offset would shift the whole body up under the header.
+        let tabs = t.ensure_node(ids::chart_settings_tabs());
+        assert!(
+            tabs.bounds.y >= modal.bounds.y + 52.0 - 0.5,
+            "{tab:?}: modal body scrolled (tabs y {} < body top {})",
+            tabs.bounds.y,
+            modal.bounds.y + 52.0
+        );
         assert!(modal.bounds.x >= 0.0, "{tab:?}: modal x {}", modal.bounds.x);
         assert!(
             modal.bounds.right() <= 1024.5,
@@ -1428,6 +1437,110 @@ fn chart_settings_colour_picker_presets_hex_opacity_theme_default_and_keyboard()
     assert_eq!(t.app.dialog(), None);
     assert_eq!(*t.app.chart_settings(), ChartSettings::default());
     assert_eq!(t.app.pane_chart(0).unwrap().theme.grid_color, None);
+}
+
+#[test]
+fn chart_settings_picker_effective_default_follows_background_and_gradient_top() {
+    let root = TestRoot::new();
+    let mut t = TestApp::launch(&root, 200);
+    t.click_id(ids::top_chart_settings());
+    t.frame();
+
+    // Canvas -> Background (solid) #2FBF8F through the picker.
+    set_color_via_picker(&mut t, ChartColorField::Background, "#2FBF8F");
+    // The Symbol row Candle body up shows the resolved background, and its picker agrees:
+    // Current #2FBF8F (theme default), hex #2FBF8F, preset 12 highlighted (not preset 0).
+    select_chart_tab(&mut t, ChartSettingsTab::Symbol);
+    assert_eq!(
+        t.ensure_node(ids::chart_color_button("body_up")).name,
+        "#2FBF8F"
+    );
+    open_color_picker(&mut t, ChartColorField::BodyUp);
+    assert!(t.app.chart_picker().unwrap().using_default());
+    assert_eq!(t.app.chart_picker_hex_draft(), Some("#2FBF8F"));
+    assert_eq!(t.app.chart_picker_opacity(), Some(100.0));
+    assert!(t.semantics_text().contains("#2FBF8F (theme default)"));
+    assert!(
+        t.ensure_node(ids::chart_picker_preset(12))
+            .state
+            .contains(ochart_ui::StateFlags::SELECTED),
+        "the effective background colour highlights its preset"
+    );
+    assert!(
+        !t.ensure_node(ids::chart_picker_preset(0))
+            .state
+            .contains(ochart_ui::StateFlags::SELECTED)
+    );
+    // Use theme default keeps the effective default (#2FBF8F) in the picker and the row.
+    t.click_id(ids::chart_picker_default());
+    t.frame();
+    assert_eq!(t.app.chart_picker_hex_draft(), Some("#2FBF8F"));
+    assert!(t.app.chart_picker().unwrap().using_default());
+    assert_eq!(
+        t.app
+            .effective_chart_settings()
+            .resolved_color(ChartColorField::BodyUp, &ChartTheme::dark()),
+        Color::rgb(0x2F, 0xBF, 0x8F)
+    );
+    close_color_picker(&mut t);
+    assert_eq!(
+        t.ensure_node(ids::chart_color_button("body_up")).name,
+        "#2FBF8F"
+    );
+
+    // Gradient mode: Gradient top falls back to the Background override too.
+    select_chart_tab(&mut t, ChartSettingsTab::Canvas);
+    t.choose_dropdown(ids::chart_settings_bg_mode(), 1);
+    t.frame();
+    assert_eq!(
+        t.ensure_node(ids::chart_color_button("gradient_top")).name,
+        "#2FBF8F"
+    );
+    open_color_picker(&mut t, ChartColorField::GradientTop);
+    assert!(t.app.chart_picker().unwrap().using_default());
+    assert_eq!(t.app.chart_picker_hex_draft(), Some("#2FBF8F"));
+    assert!(t.semantics_text().contains("#2FBF8F (theme default)"));
+    assert!(
+        t.ensure_node(ids::chart_picker_preset(12))
+            .state
+            .contains(ochart_ui::StateFlags::SELECTED)
+    );
+    close_color_picker(&mut t);
+
+    // Set Gradient top explicitly (#A1B2C3): the Gradient top row shows it and Candle body up
+    // resolves to it as well; its picker Current/hex follow the new effective default.
+    set_color_via_picker(&mut t, ChartColorField::GradientTop, "#A1B2C3");
+    select_chart_tab(&mut t, ChartSettingsTab::Canvas);
+    assert_eq!(
+        t.ensure_node(ids::chart_color_button("gradient_top")).name,
+        "#A1B2C3"
+    );
+    select_chart_tab(&mut t, ChartSettingsTab::Symbol);
+    assert_eq!(
+        t.ensure_node(ids::chart_color_button("body_up")).name,
+        "#A1B2C3"
+    );
+    open_color_picker(&mut t, ChartColorField::BodyUp);
+    assert!(t.app.chart_picker().unwrap().using_default());
+    assert_eq!(t.app.chart_picker_hex_draft(), Some("#A1B2C3"));
+    assert!(t.semantics_text().contains("#A1B2C3 (theme default)"));
+    assert!(
+        !t.ensure_node(ids::chart_picker_preset(12))
+            .state
+            .contains(ochart_ui::StateFlags::SELECTED)
+    );
+    close_color_picker(&mut t);
+
+    // Cancel discards every preview edit (background and gradient top overrides included).
+    t.click_id(ids::chart_settings_cancel());
+    t.frame();
+    assert_eq!(*t.app.chart_settings(), ChartSettings::default());
+    assert_eq!(
+        t.app
+            .effective_chart_settings()
+            .resolved_color(ChartColorField::BodyUp, &ChartTheme::dark()),
+        ChartTheme::dark().pane_background
+    );
 }
 
 #[test]

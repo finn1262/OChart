@@ -967,7 +967,8 @@ impl<'a, 't> PaintCtx<'a, 't> {
                                 theme.accent.default,
                             );
                         }
-                        let text_rect = tab_rect.shrink(crate::geom::Insets::symmetric(12.0, 0.0));
+                        let inset = if vertical { 12.0 } else { 8.0 };
+                        let text_rect = tab_rect.shrink(crate::geom::Insets::symmetric(inset, 0.0));
                         self.canvas.text_v(
                             text_rect,
                             tab,
@@ -985,7 +986,8 @@ impl<'a, 't> PaintCtx<'a, 't> {
                             true,
                         );
                     } else {
-                        let text_rect = tab_rect.shrink(crate::geom::Insets::symmetric(12.0, 0.0));
+                        let inset = if vertical { 12.0 } else { 8.0 };
+                        let text_rect = tab_rect.shrink(crate::geom::Insets::symmetric(inset, 0.0));
                         self.canvas.text_v(
                             text_rect,
                             tab,
