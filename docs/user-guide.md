@@ -215,25 +215,35 @@ expands into the freed width (the drawing toolbar stays on the left).
 Each pane renders the engine display list: candles, volume lane, grid, price and time axes,
 last-price line and tag, study overlays/own-pane sub-plots, drawings, alert level lines,
 crosshair and selection handles. The pane header shows symbol, venue + timeframe, the OHLC +
-percent readout for the hovered bar (or last bar), and the feed state chip: live-venue panes
+percent readout for the hovered bar (or the latest bar over extrapolated empty slots and when
+the pointer leaves the chart or window), and the feed state chip: live-venue panes
 always show their own chip (`CONNECTING`, `LIVE`, `RECONNECTING`, `STALE`, `DELAYED`,
 `OFFLINE` or `ERROR`), demo/dataset panes show the status-strip state when it is not `LIVE`
 (for example `OFFLINE` for a dataset or `REPLAY` on the replayed pane). The chart body also shows
 a crosshair-aware **study legend** (top-left): one line per study with its plot values at the
-hovered bar, `--` during warmup/NaN, `calculating...` while computing and `error` if a study
-failed - stale values are never shown.
+hovered bar (or the latest bar over extrapolated empty slots and when the pointer leaves the
+chart or window), `--` during warmup/NaN, `calculating...` while computing and `error` if a
+study failed - stale values are never shown.
 
 Pane states are explicit: **Loading** ("Loading history..." or "Loading dataset 'name'..."),
 **Loaded**, **Error** ("Couldn't load <symbol>" + reason + **Retry**) and **Empty** ("No bars
 for this range" + **Retry**). A dataset pane shows its source as `DATASET <name>` and the
 status strip chip shows `OFFLINE` (local cached bars, never live).
 
-Interactions: pointer move for the crosshair; wheel zooms time; `Ctrl`+wheel zooms the price
-axis; left-drag on empty plot pans with the Select tool; clicking a pane header or body
-activates it. Hold `Ctrl` while hovering, placing drawing points or dragging a drawing to snap
-the active point to the nearest OHLC of the bar under the pointer; releasing `Ctrl` returns to
-free movement immediately at the same pixel. `Ctrl+=` / `Ctrl+-` zoom and `Ctrl+0` resets the
-active pane. The chart canvas
+Interactions: pointer move shows the crosshair; its vertical dashed line and time-axis tag
+snap to the centre of the nearest bar slot - including the empty slots to the right of the
+last candle, whose time label is extrapolated from the bar spacing and whose left-edge clamp
+is slot 0 - while the horizontal line follows the cursor freely. Hold `Ctrl` while hovering to
+snap the crosshair price (and price-axis tag) to the nearest OHLC of the bar under the pointer;
+empty slots have no candle and stay free even with `Ctrl`; releasing `Ctrl` returns to the free
+price immediately at the same pixel. The pane header OHLC readout, bottom status OHLC/change
+and study legend follow the hovered bar while over existing bars and return to the latest bar
+while over empty slots or when the pointer leaves the chart, leaves the window or the window
+loses focus. Wheel zooms time; `Ctrl`+wheel zooms the price axis; left-drag on empty plot pans
+with the Select tool; clicking a pane header or body activates it. Hold `Ctrl` while placing
+drawing points or dragging a drawing to snap the active point to the nearest OHLC of the bar
+under the pointer; releasing `Ctrl` returns to free movement immediately at the same pixel.
+`Ctrl+=` / `Ctrl+-` zoom and `Ctrl+0` resets the active pane. The chart canvas
 itself is not a UI Automation element in this build; the shell semantics tree (top bar, venue
 and symbol dropdowns, watchlist rows, left drawing toolbar, status strip, dialogs, alerts tabs
 and rule controls) is projected to Windows UI Automation by the app window loop (see
@@ -266,8 +276,10 @@ watchlist).
   `Saving...` / `Failed`), background job count and the `Recovered` button when a notice is
   active.
 - **OHLC + change** (on by default; toggle in Chart settings): shows the active pane's hovered
-  crosshair bar, or its latest bar (including the forming bar) when the pointer is away, as
-  `O 100.00 H 101.00 L 99.00 C 100.50 +0.50 (+0.50%)` using the pane's display decimals. The
+  crosshair bar, or its latest bar (including the forming bar) when the pointer is over an
+  extrapolated empty slot, away from the chart, outside the window or when the window loses
+  focus, as `O 100.00 H 101.00 L 99.00 C 100.50 +0.50 (+0.50%)` using the pane's display
+  decimals. The
   absolute change and percent always carry an explicit `+` or `-` sign so direction never relies
   on colour alone. During replay it reads the cursor bar instead of the latest bar.
 - On windows narrower than 1180 logical pixels the strip hides the delay text, studies count
@@ -352,10 +364,16 @@ to the next candle's duration.
 
 ## 5. Navigating charts
 
-- **Mouse:** pointer move shows the crosshair and updates the pane OHLC readout and study legend;
-  hold `Ctrl` to snap the crosshair price to the nearest OHLC of the bar under the pointer
-  (releasing `Ctrl` reverts immediately without moving the mouse); wheel zooms time;
-  `Ctrl`+wheel zooms the price axis; left-drag on empty plot pans with the Select tool.
+- **Mouse:** pointer move shows the crosshair, axis tags and updates the pane header OHLC
+  readout, bottom status OHLC/change and study legend. The vertical line and time-axis label
+  snap to the nearest bar centre (clamped to slot 0 on the left, and extrapolated across the
+  empty slots to the right of the last candle using the bar spacing); the horizontal line and
+  price-axis tag follow the cursor freely. Hold `Ctrl` to snap the price to the nearest OHLC of
+  the bar under the pointer (empty slots stay free; releasing `Ctrl` reverts immediately
+  without moving the mouse). Over empty slots the header/status readouts and study legend return
+  to the latest bar; after the pointer leaves the chart or window, or the window loses focus,
+  the crosshair and its axis tags clear and the readouts return to the latest bar. Wheel zooms
+  time; `Ctrl`+wheel zooms the price axis; left-drag on empty plot pans with the Select tool.
 - **Keyboard:** `Ctrl+=` zoom in, `Ctrl+-` zoom out, `Ctrl+0` reset view, `Esc` cancels a
   pending drawing preview / interaction and returns to Select. Keyboard chart crosshair
   navigation is still a follow-up ([docs/accessibility.md](accessibility.md)).

@@ -221,7 +221,7 @@ reverts; changing a study input revalidates the draft immediately.
 
 | Input | Action |
 |---|---|
-| Mouse move over the plot | Crosshair with snapped bar time/price; the pane header OHLC readout and the crosshair-aware study legend follow the hovered bar (values before warmup show `--`). Hold `Ctrl` to snap the crosshair price to the nearest OHLC of the bar under the pointer; releasing `Ctrl` returns to the free price at the same pixel immediately (no mouse move needed). |
+| Mouse move over the plot | Crosshair whose vertical line and time-axis tag snap to the nearest bar-slot centre, including extrapolated empty slots to the right of the last candle (left of the data clamps to slot 0); the horizontal line and price-axis tag follow the cursor freely. The pane header OHLC readout, bottom status OHLC/change and crosshair-aware study legend follow the hovered bar (values before warmup show `--`) while over existing bars, and return to the latest bar over empty slots, after the pointer leaves the chart, on the window mouse-leave event, or on focus loss. Hold `Ctrl` to snap the crosshair price to the nearest OHLC of the bar under the pointer (empty slots have no candle and stay free); releasing `Ctrl` returns to the free price and tag at the same pixel immediately (no mouse move needed). |
 | Mouse wheel | Zoom time around the pointer. |
 | `Ctrl` + wheel | Zoom the price axis of the pane (switches it to a manual scale). |
 | Left drag on empty plot (Select tool) | Pan the visible bars. |

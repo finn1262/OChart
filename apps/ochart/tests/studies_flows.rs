@@ -442,6 +442,45 @@ fn legend_follows_crosshair_and_shows_dash_during_warmup() {
         "legend should change with the crosshair"
     );
 
+    // Hovering an empty extrapolated slot to the right of the last candle returns the study
+    // legend to the latest bar; leaving the chart keeps the latest-bar legend.
+    let tf = t
+        .app
+        .pane_chart(0)
+        .unwrap()
+        .transform(0)
+        .expect("transform");
+    let total = t.app.pane_chart(0).unwrap().panes[0].series.total_slots();
+    let empty_slot = total + 2;
+    let empty_x = tf.index_to_x(empty_slot as f32) + 1.0;
+    let empty_y = plot.y + plot.h * 0.4;
+    assert!(
+        plot.contains(empty_x, empty_y),
+        "empty slot centre must be inside the plot"
+    );
+    t.mouse_move(empty_x, empty_y);
+    t.frame();
+    t.frame();
+    let empty_info = t
+        .app
+        .pane_chart(0)
+        .unwrap()
+        .crosshair_info()
+        .expect("crosshair over empty slot");
+    assert_eq!(empty_info.bar_index, Some(empty_slot));
+    assert!(empty_info.bar.is_none());
+    assert_eq!(empty_info.time, Some(tf.index_to_time(empty_slot as f32)));
+    assert_eq!(
+        t.app.legend_lines(0),
+        legend_last,
+        "empty slot legend must return to the latest bar"
+    );
+    t.mouse_move(4.0, 4.0);
+    t.frame();
+    t.frame();
+    assert!(t.app.pane_chart(0).unwrap().crosshair_info().is_none());
+    assert_eq!(t.app.legend_lines(0), legend_last);
+
     // A long-period study is in warmup at the hovered bar: NaN renders as a dash.
     add_study(&mut t, "sma");
     let index = t.app.pane_studies(0).len() - 1;

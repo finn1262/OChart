@@ -81,13 +81,19 @@ pub enum ChartEvent {
 pub struct CrosshairInfo {
     /// Pane index the crosshair is over.
     pub pane: usize,
-    /// Snapped bar slot index under the cursor, if any.
+    /// Snapped bar slot index under the cursor: the nearest slot to the cursor x, clamped to
+    /// `>= 0`. Slots at or beyond the series slot count are extrapolated empty slots to the
+    /// right of the last candle and have no `bar`. `None` only when the pane's series has no
+    /// slots.
     pub bar_index: Option<usize>,
-    /// Time of the hovered bar, or the time at the cursor x when no bar is under it.
+    /// Prompt open time of the hovered slot: the bar's time for an existing slot, or the
+    /// extrapolated slot time for an empty slot to the right of the last candle. Falls back to
+    /// the time at the cursor x for a series with no slots.
     pub time: Option<i64>,
-    /// Price at the crosshair y (nearest OHLC when magnet is enabled over a bar).
+    /// Price at the crosshair y (nearest OHLC when effective snapping is active and the cursor
+    /// slot holds an existing bar).
     pub price: f64,
-    /// Bar sample under the crosshair, if any.
+    /// Bar sample for the hovered slot, if any (`None` for extrapolated empty slots).
     pub bar: Option<BarData>,
     /// True when `price` was snapped to one of the bar's open/high/low/close values.
     pub snapped_to_ohlc: bool,
@@ -122,7 +128,8 @@ pub struct LegendInfo {
     pub title: String,
     /// Series key.
     pub key: String,
-    /// Bar shown in the legend (crosshair bar when hovering this pane, otherwise last bar).
+    /// Bar shown in the legend (the hovered bar when an existing slot is under the crosshair on
+    /// this pane; the last bar for an extrapolated empty slot or when not hovering this pane).
     pub bar: Option<BarData>,
     /// `close - open` of the legend bar.
     pub change: Option<f64>,
@@ -146,9 +153,13 @@ pub(crate) struct PendingCreate {
 #[derive(Debug, Clone)]
 pub(crate) struct CrosshairState {
     pub(crate) pane: usize,
+    /// Raw cursor x, used only when no slot exists (an empty series).
     pub(crate) x: f32,
     pub(crate) raw: Point,
+    /// Nearest bar slot (may be an extrapolated empty slot to the right of the last candle).
     pub(crate) bar_index: Option<usize>,
+    /// Prompt slot time (bar time for existing slots, extrapolated slot time for empty slots).
+    pub(crate) time: i64,
     pub(crate) price: f64,
     pub(crate) snapped: bool,
 }
@@ -688,18 +699,38 @@ impl Chart {
         let pane = &self.panes[pane_index];
         let scale = effective_price_scale(pane, plot);
         let tf = PlotTransform::new(plot, pane.time_scale, scale, &pane.series);
+        // Price snapping uses the shared helper with the raw cursor pixel: it only snaps when an
+        // existing bar slot lies under the cursor (empty extrapolated slots stay free).
         let snap = snap_pixel(&pane.series, &tf, pixel, self.effective_snap(modifiers));
-        let bar_index = snap.bar_index;
         let mut price = snap.anchor.price;
         let snapped = snap.snapped_to_ohlc;
         if !price.is_finite() {
             price = tf.y_to_price(plot.y + plot.h * 0.5);
         }
+        // The vertical crosshair snaps to the centre of the nearest bar slot, clamped to >= 0.
+        // Slots beyond the series slot count are extrapolated empty slots to the right.
+        let (bar_index, time) = if pane.series.total_slots() == 0 {
+            (None, tf.x_to_time(pixel.x))
+        } else {
+            let raw_index = tf.x_to_index(pixel.x);
+            let slot = if raw_index.is_finite() {
+                raw_index.round().clamp(0.0, 1_000_000_000.0) as usize
+            } else {
+                0
+            };
+            let time = pane
+                .series
+                .sample_at(slot)
+                .map(|bar| bar.time)
+                .unwrap_or_else(|| tf.index_to_time(slot as f32));
+            (Some(slot), time)
+        };
         self.crosshair = Some(CrosshairState {
             pane: pane_index,
             x: pixel.x,
             raw: pixel,
             bar_index,
+            time,
             price,
             snapped,
         });
@@ -1197,17 +1228,13 @@ impl Chart {
     pub fn crosshair_info(&self) -> Option<CrosshairInfo> {
         let crosshair = self.crosshair.as_ref()?;
         let pane = self.panes.get(crosshair.pane)?;
-        let tf = self.transform(crosshair.pane)?;
         let bar = crosshair
             .bar_index
             .and_then(|index| pane.series.sample_at(index));
-        let time = bar
-            .map(|sample| sample.time)
-            .or_else(|| Some(tf.x_to_time(crosshair.x)));
         Some(CrosshairInfo {
             pane: crosshair.pane,
             bar_index: crosshair.bar_index,
-            time,
+            time: Some(crosshair.time),
             price: crosshair.price,
             bar,
             snapped_to_ohlc: crosshair.snapped,
@@ -1215,6 +1242,9 @@ impl Chart {
     }
 
     /// Legend data for a pane: the hovered bar (or last bar) plus study values.
+    ///
+    /// Hovering an existing slot shows that bar; hovering an extrapolated empty slot to the
+    /// right of the last candle, or not hovering this pane at all, shows the latest bar.
     pub fn legend_info(&self, pane_index: usize) -> Option<LegendInfo> {
         let pane = self.panes.get(pane_index)?;
         let hovered_index = self
@@ -1222,11 +1252,17 @@ impl Chart {
             .as_ref()
             .filter(|crosshair| crosshair.pane == pane_index)
             .and_then(|crosshair| crosshair.bar_index);
-        let bar = match hovered_index {
-            Some(index) => pane.series.sample_at(index),
-            None => pane.series.last_sample(),
-        };
-        let index = hovered_index.or_else(|| pane.series.total_slots().checked_sub(1));
+        let hovered_bar = hovered_index.and_then(|index| {
+            pane.series
+                .sample_at(index)
+                .map(|sample| (Some(index), Some(sample)))
+        });
+        let (index, bar) = hovered_bar.unwrap_or_else(|| {
+            (
+                pane.series.total_slots().checked_sub(1),
+                pane.series.last_sample(),
+            )
+        });
         let change = bar.map(|sample| sample.close - sample.open);
         let change_percent = match (bar, change) {
             (Some(sample), Some(change)) if sample.open != 0.0 => {
@@ -1580,6 +1616,7 @@ mod tests {
     use crate::scale::{PriceScale, TimeScale};
     use crate::ticks::time_ticks;
     use ochart_core::ClosedBar;
+    use ochart_core::format::{decimals_for_range, format_price};
     use ochart_render::DisplayItem;
 
     fn bar(time: i64, open: f64, high: f64, low: f64, close: f64, volume: f64) -> ClosedBar {
@@ -2072,12 +2109,23 @@ mod tests {
         assert!(chart.crosshair_info().is_none());
         chart.pointer_move(pointer(100.0, 495.0), InputModifiers::NONE);
         assert!(chart.crosshair_info().is_none());
-        // Hovering empty space to the right of the data keeps a free crosshair.
-        chart.pointer_move(pointer(730.0, 200.0), InputModifiers::NONE);
-        let info = chart.crosshair_info().expect("free crosshair");
-        assert_eq!(info.bar_index, None);
-        assert!(info.time.is_some());
-        // Legend without crosshair falls back to the last bar.
+        // Hovering an extrapolated empty slot to the right of the data snaps the vertical line to
+        // that slot, reports the extrapolated slot time, has no bar, and keeps the legend and
+        // study values on the latest bar.
+        let total = chart.panes[0].series.total_slots();
+        let right = pointer(730.0, 200.0);
+        let expected_slot = tf.x_to_index(right.x).round() as usize;
+        assert!(
+            expected_slot >= total,
+            "expected an empty extrapolated slot, got {expected_slot}"
+        );
+        chart.pointer_move(right, InputModifiers::NONE);
+        let info = chart.crosshair_info().expect("extrapolated crosshair");
+        assert_eq!(info.bar_index, Some(expected_slot));
+        assert!(info.bar.is_none());
+        assert_eq!(info.time, Some(tf.index_to_time(expected_slot as f32)));
+        assert_eq!(info.time, Some(expected_slot as i64 * 60_000));
+        assert!(!info.snapped_to_ohlc);
         let legend = chart.legend_info(0).expect("legend");
         assert_eq!(legend.bar.map(|sample| sample.time), Some(59 * 60_000));
         assert_eq!(legend.plots[0].value, Some(59.0));
@@ -3039,11 +3087,15 @@ mod tests {
         assert!(!info.snapped_to_ohlc);
         assert!((info.price - raw_price).abs() < 1e-6);
 
-        // Inside the plot but before the first bar slot no bar exists, so Ctrl does not snap.
+        // Left of the first bar the vertical crosshair clamps to slot 0 (bar 0 centre and time),
+        // but Ctrl does not snap the price because the raw cursor is not over an existing slot.
         chart.pointer_move(pointer(tf.plot.x + 5.0, y), InputModifiers::ctrl());
         let info = chart.crosshair_info().expect("crosshair");
         assert!(!info.snapped_to_ohlc);
-        assert_eq!(info.bar_index, None);
+        assert_eq!(info.bar_index, Some(0));
+        assert_eq!(info.time, Some(0));
+        assert_eq!(info.bar.map(|bar| bar.time), Some(0));
+        assert!((info.price - raw_price).abs() < 1e-6);
     }
 
     #[test]
@@ -3074,5 +3126,290 @@ mod tests {
         let angle = (b.y - a.y).atan2(b.x - a.x).to_degrees();
         let off = (angle % 45.0).min(45.0 - (angle % 45.0));
         assert!(off < 0.05, "angle {angle} must be a 45 degree step");
+    }
+
+    fn display_texts(chart: &Chart) -> Vec<String> {
+        chart
+            .build_display_list()
+            .items
+            .into_iter()
+            .filter_map(|item| match item {
+                DisplayItem::Text { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn crosshair_vertical_xs(chart: &Chart) -> Vec<f32> {
+        let crosshair = chart.theme.crosshair;
+        chart
+            .build_display_list()
+            .items
+            .into_iter()
+            .filter_map(|item| match item {
+                DisplayItem::Line {
+                    from, to, color, ..
+                } if color == crosshair
+                    && (from.x - to.x).abs() < 0.01
+                    && (to.y - from.y).abs() > 0.5 =>
+                {
+                    Some(from.x)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn half_pixel(value: f32) -> f32 {
+        value.floor() + 0.5
+    }
+
+    #[test]
+    fn crosshair_snaps_to_slot_centre_updates_axis_tags_and_extrapolates_empty_slots() {
+        let mut chart = chart();
+        chart.panes[0].add_study(StudyPlot::overlay(
+            "sma",
+            "sma",
+            "SMA",
+            PlotKind::Line,
+            chart.theme.series[0],
+            (0..60).map(|index| index as f64).collect(),
+        ));
+        let tf = chart.transform(0).expect("transform");
+        let plot = tf.plot;
+        let bar20 = chart.panes[0].series.sample_at(20).expect("bar 20");
+        let decimals = decimals_for_range(tf.price.min, tf.price.max);
+
+        // Existing slot: hovering off-centre inside the slot places the vertical line and the
+        // time tag on the slot centre, keeps the price free, and shows the hovered bar in the
+        // legend and study values.
+        let off_centre = pointer(tf.index_to_x(20.0) + 3.0, tf.price_to_y(bar20.close) + 1.0);
+        chart.pointer_move(off_centre, InputModifiers::NONE);
+        let info = chart.crosshair_info().expect("crosshair");
+        assert_eq!(info.bar_index, Some(20));
+        assert_eq!(info.time, Some(20 * 60_000));
+        assert_eq!(info.bar, Some(bar20));
+        assert!(!info.snapped_to_ohlc);
+        assert!((info.price - tf.y_to_price(off_centre.y)).abs() < 1e-6);
+        let legend = chart.legend_info(0).expect("legend");
+        assert_eq!(legend.bar, Some(bar20));
+        assert_eq!(legend.plots[0].value, Some(20.0));
+        let expected_x = half_pixel(tf.index_to_x(20.0));
+        let xs = crosshair_vertical_xs(&chart);
+        assert!(!xs.is_empty());
+        assert!(
+            xs.iter().all(|x| (*x - expected_x).abs() < 1e-4),
+            "{xs:?} vs {expected_x}"
+        );
+        let texts = display_texts(&chart);
+        assert!(
+            texts.iter().any(|text| *text
+                == chart
+                    .resolved_timezone()
+                    .format(20 * 60_000, "%Y-%m-%d %H:%M")),
+            "{texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| *text == format_price(info.price, decimals)),
+            "{texts:?}"
+        );
+
+        // Empty extrapolated slot to the right of the last candle: its own slot index/centre and
+        // extrapolated slot time, no bar, free price (even with Ctrl), latest-bar legend/studies.
+        let total = chart.panes[0].series.total_slots();
+        let empty_slot = total + 2;
+        let empty_x = tf.index_to_x(empty_slot as f32);
+        assert!(
+            plot.contains(empty_x, plot.y + plot.h * 0.5),
+            "empty slot centre {empty_x} inside {plot:?}"
+        );
+        let empty_pixel = pointer(empty_x + 1.5, plot.y + plot.h * 0.45);
+        let empty_time = tf.index_to_time(empty_slot as f32);
+        assert_eq!(empty_time, (empty_slot as i64) * 60_000);
+        chart.pointer_move(empty_pixel, InputModifiers::NONE);
+        let info = chart.crosshair_info().expect("extrapolated crosshair");
+        assert_eq!(info.bar_index, Some(empty_slot));
+        assert_eq!(info.time, Some(empty_time));
+        assert!(info.bar.is_none());
+        assert!(!info.snapped_to_ohlc);
+        let free_price = tf.y_to_price(empty_pixel.y);
+        assert!((info.price - free_price).abs() < 1e-6);
+        let legend = chart.legend_info(0).expect("legend");
+        assert_eq!(legend.bar.map(|bar| bar.time), Some(59 * 60_000));
+        assert_eq!(legend.plots[0].value, Some(59.0));
+        let expected_empty_x = half_pixel(tf.index_to_x(empty_slot as f32));
+        let xs = crosshair_vertical_xs(&chart);
+        assert!(!xs.is_empty());
+        assert!(
+            xs.iter().all(|x| (*x - expected_empty_x).abs() < 1e-4),
+            "{xs:?} vs {expected_empty_x}"
+        );
+        let texts = display_texts(&chart);
+        assert!(
+            texts.iter().any(|text| {
+                *text
+                    == chart
+                        .resolved_timezone()
+                        .format(empty_time, "%Y-%m-%d %H:%M")
+            }),
+            "{texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| *text == format_price(free_price, decimals)),
+            "{texts:?}"
+        );
+
+        // Ctrl snap on the empty slot: no candle, so the price stays free and no OHLC snap is
+        // reported while the slot and extrapolated time stay the same.
+        chart.set_snap_modifier(true);
+        let info = chart
+            .crosshair_info()
+            .expect("extrapolated crosshair with Ctrl");
+        assert_eq!(info.bar_index, Some(empty_slot));
+        assert_eq!(info.time, Some(empty_time));
+        assert!(info.bar.is_none());
+        assert!(!info.snapped_to_ohlc);
+        assert!((info.price - free_price).abs() < 1e-6);
+        chart.set_snap_modifier(false);
+
+        // Ctrl on an existing slot: the price snaps through the shared helper, the snapped price
+        // is the price-axis tag, and releasing immediately restores the free price/tag at the
+        // same raw pixel without another pointer move.
+        let near_low = pointer(tf.index_to_x(20.0) - 2.0, tf.price_to_y(bar20.low + 0.25));
+        let raw_low_price = tf.y_to_price(near_low.y);
+        assert_ne!(
+            format_price(raw_low_price, decimals),
+            format_price(bar20.low, decimals),
+            "raw price must differ visibly from the snapped low"
+        );
+        chart.pointer_move(near_low, InputModifiers::NONE);
+        let free_info = chart.crosshair_info().expect("free crosshair");
+        assert!(!free_info.snapped_to_ohlc);
+        assert!((free_info.price - raw_low_price).abs() < 1e-6);
+        assert!(
+            display_texts(&chart)
+                .iter()
+                .any(|text| *text == format_price(raw_low_price, decimals))
+        );
+
+        chart.set_snap_modifier(true);
+        let snapped_info = chart.crosshair_info().expect("snapped crosshair");
+        assert!(snapped_info.snapped_to_ohlc);
+        assert_eq!(snapped_info.price, bar20.low);
+        assert_eq!(snapped_info.bar_index, Some(20));
+        assert_eq!(snapped_info.time, Some(20 * 60_000));
+        let xs = crosshair_vertical_xs(&chart);
+        assert!(xs.iter().all(|x| (*x - expected_x).abs() < 1e-4));
+        let texts = display_texts(&chart);
+        assert!(
+            texts
+                .iter()
+                .any(|text| *text == format_price(bar20.low, decimals)),
+            "{texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|text| *text == format_price(raw_low_price, decimals)),
+            "{texts:?}"
+        );
+
+        chart.set_snap_modifier(false);
+        let released = chart.crosshair_info().expect("released crosshair");
+        assert!(!released.snapped_to_ohlc);
+        assert!((released.price - raw_low_price).abs() < 1e-6);
+        let texts = display_texts(&chart);
+        assert!(
+            texts
+                .iter()
+                .any(|text| *text == format_price(raw_low_price, decimals)),
+            "{texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|text| *text == format_price(bar20.low, decimals)),
+            "{texts:?}"
+        );
+
+        // Leaving clears the crosshair (no crosshair lines remain) and restores latest-bar data.
+        chart.pointer_leave();
+        assert!(chart.crosshair_info().is_none());
+        assert!(crosshair_vertical_xs(&chart).is_empty());
+        let legend = chart.legend_info(0).expect("legend after leave");
+        assert_eq!(legend.bar.map(|bar| bar.time), Some(59 * 60_000));
+        assert_eq!(legend.plots[0].value, Some(59.0));
+    }
+
+    #[test]
+    fn crosshair_legend_follows_existing_slots_and_falls_back_for_empty_slots_and_leave() {
+        let mut chart = chart();
+        chart.panes[0].add_study(StudyPlot::overlay(
+            "sma",
+            "sma",
+            "SMA",
+            PlotKind::Line,
+            chart.theme.series[0],
+            (0..60).map(|index| index as f64).collect(),
+        ));
+        let tf = chart.transform(0).expect("transform");
+        let mid_y = tf.plot.y + tf.plot.h * 0.5;
+        let hover = |chart: &mut Chart, slot: usize| {
+            let x = tf.index_to_x(slot as f32) + 1.0;
+            chart.pointer_move(pointer(x, mid_y), InputModifiers::NONE);
+        };
+
+        hover(&mut chart, 12);
+        let legend = chart.legend_info(0).expect("legend");
+        assert_eq!(legend.bar.map(|bar| bar.time), Some(12 * 60_000));
+        assert_eq!(legend.plots[0].value, Some(12.0));
+
+        let total = chart.panes[0].series.total_slots();
+        hover(&mut chart, total + 3);
+        let info = chart.crosshair_info().expect("extrapolated crosshair");
+        assert_eq!(info.bar_index, Some(total + 3));
+        assert!(info.bar.is_none());
+        assert_eq!(info.time, Some(tf.index_to_time((total + 3) as f32)));
+        let legend = chart.legend_info(0).expect("empty-slot legend");
+        assert_eq!(legend.bar.map(|bar| bar.time), Some(59 * 60_000));
+        assert_eq!(legend.plots[0].value, Some(59.0));
+
+        hover(&mut chart, 5);
+        let legend = chart.legend_info(0).expect("legend");
+        assert_eq!(legend.bar.map(|bar| bar.time), Some(5 * 60_000));
+        assert_eq!(legend.plots[0].value, Some(5.0));
+
+        chart.pointer_leave();
+        assert!(chart.crosshair_info().is_none());
+        let legend = chart.legend_info(0).expect("legend after leave");
+        assert_eq!(legend.bar.map(|bar| bar.time), Some(59 * 60_000));
+        assert_eq!(legend.plots[0].value, Some(59.0));
+
+        // Multi-pane: the crosshair only affects the legend of the pane it is over; the other
+        // pane keeps its latest bar.
+        let mut multi = Chart::new(Rect::new(0.0, 0.0, 800.0, 600.0), series(30));
+        multi.add_pane(PaneModel::new(PaneId(2), "SECOND", series(30)));
+        multi.refresh_scales();
+        let layout = multi.layout();
+        let plot1 = layout.plots[1].main_plot;
+        let tf1 = multi.transform(1).expect("transform pane 1");
+        let x1 = tf1.index_to_x(7.0) + 1.0;
+        let y1 = plot1.y + plot1.h * 0.5;
+        multi.pointer_move(pointer(x1, y1), InputModifiers::NONE);
+        let info = multi.crosshair_info().expect("crosshair pane 1");
+        assert_eq!(info.pane, 1);
+        assert_eq!(info.bar_index, Some(7));
+        assert_eq!(info.time, Some(7 * 60_000));
+        let legend0 = multi.legend_info(0).expect("pane 0 legend");
+        assert_eq!(legend0.bar.map(|bar| bar.time), Some(29 * 60_000));
+        let legend1 = multi.legend_info(1).expect("pane 1 legend");
+        assert_eq!(legend1.bar.map(|bar| bar.time), Some(7 * 60_000));
+        multi.pointer_leave();
+        let legend1 = multi.legend_info(1).expect("pane 1 legend after leave");
+        assert_eq!(legend1.bar.map(|bar| bar.time), Some(29 * 60_000));
     }
 }

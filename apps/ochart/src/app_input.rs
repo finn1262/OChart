@@ -164,6 +164,14 @@ impl App {
                     self.interaction_pane = None;
                     self.drawing_drag = None;
                 }
+                InputEvent::MouseLeave => {
+                    // The pointer left the window client area: clear every pane's crosshair so
+                    // the header/status/study readouts return to the latest bar. Active drags and
+                    // pending previews survive (the window captures the mouse while dragging).
+                    for pane in &mut self.data.panes {
+                        pane.chart.pointer_leave();
+                    }
+                }
                 InputEvent::MouseDown {
                     button: MouseButton::Right,
                     x,

@@ -1606,6 +1606,8 @@ fn render_crosshair(
         return;
     }
     let total = pane.series.total_slots();
+    // The vertical line sits on the snapped bar-slot centre (including extrapolated empty slots
+    // to the right of the last candle); a series with no slots falls back to the raw cursor x.
     let raw_x = match crosshair.bar_index {
         Some(index) => pane
             .time_scale
@@ -1658,11 +1660,9 @@ fn render_crosshair(
     let axis = layout.time_axis;
     if axis.is_finite_non_empty() && x >= axis.x - 0.5 && x <= axis.right() + 0.5 {
         let tf = PlotTransform::new(plot, pane.time_scale, scale.clone(), &pane.series);
-        let time_ms = crosshair
-            .bar_index
-            .and_then(|index| pane.series.sample_at(index))
-            .map(|bar| bar.time)
-            .unwrap_or_else(|| tf.x_to_time(crosshair.x));
+        // Slot time stored by hover_update: bar open time for existing slots, extrapolated slot
+        // time for empty slots to the right of the last candle.
+        let time_ms = crosshair.time;
         let label = if tf.bar_step_ms < 86_400_000 {
             tz.format(time_ms, "%Y-%m-%d %H:%M")
         } else {

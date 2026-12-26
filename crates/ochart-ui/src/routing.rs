@@ -498,7 +498,7 @@ impl Route<'_, '_> {
                 self.text_input(text);
                 self.refresh_hover();
             }
-            InputEvent::Focused(false) => {
+            InputEvent::Focused(false) | InputEvent::MouseLeave => {
                 self.state.pointer_inside = false;
                 self.state.hover = None;
                 self.state.pressed = None;

@@ -365,9 +365,12 @@ Paint order:
 6. Drawings of the primary pane (bodies clipped to the main plot) and the selected drawing's
    8x8 handles (drawn unclipped when within 8 px of the plot), then the pending creation preview
    on top of existing drawings.
-7. Crosshair (skipped entirely when `show_crosshair` is false): 4-3 dashed vertical/horizontal
-   lines snapped to the bar centre and price, a price tag on the pane's axis column and a time
-   tag (`YYYY-MM-DD HH:MM` for intraday bars, `YYYY-MM-DD` otherwise) on the shared time axis.
+7. Crosshair (skipped entirely when `show_crosshair` is false): 4-3 dashed vertical line on the
+   snapped bar-slot centre (including extrapolated empty slots to the right of the last candle,
+   clamped to the plot and to slot 0 on the left) and horizontal line at the (free or OHLC
+   snapped) price, a price tag on the pane's axis column and a time tag (`YYYY-MM-DD HH:MM` for
+   intraday bars, `YYYY-MM-DD` otherwise) on the shared time axis showing the slot time (bar
+   open time for existing slots, extrapolated slot time for empty slots).
 8. Pane splitter grips (24x4 rounded) and the active pane outline (`theme.selection`, 1 px inset
    rect).
 
@@ -517,19 +520,34 @@ snapshots. `delete_drawing` returns the removed `Drawing` as a convenience.
 
 ### 7.2 Crosshair and legends
 
-- The crosshair is active while the pointer is inside a pane's **main plot**. X reports the
-  nearest bar slot (existing bar-index behaviour, unchanged); when effective snapping
-  (`magnet || snap_modifier || modifiers.ctrl`) is on and a bar exists, the price snaps to the
-  nearest of its open/high/low/close through the shared `snap_pixel` helper (otherwise the price
-  at the cursor y). The last raw pointer pixel is stored, so `set_snap_modifier` re-snaps or
-  releases the crosshair price immediately without another pointer move.
-- `Chart::crosshair_info() -> Option<CrosshairInfo>` returns `pane`, `bar_index`, `time` (bar
-  time, or the time at the cursor x when no bar is under it), `price`, `bar: Option<BarData>`
-  and `snapped_to_ohlc`.
+- The crosshair is active while the pointer is inside a pane's **main plot** (axis columns,
+  gutters and own-pane sub-plots clear it). The vertical line snaps to the centre of the
+  nearest bar slot: `slot = round(x_to_index(x)).max(0)` for any series with at least one
+  slot, so the left of the data clamps to slot 0 and slots `>= total_slots` are extrapolated
+  empty slots to the right of the last candle. `CrosshairState` stores that slot, the prompt
+  slot time (bar open time for an existing slot, `tf.index_to_time(slot)` for an empty slot),
+  the raw pixel and the resolved price; `render_crosshair` draws the vertical line at
+  `index_to_x(slot)` (clamped to the plot) and the time tag from the stored slot time. A series
+  with no slots falls back to the raw cursor x and `x_to_time`. The horizontal line follows
+  the cursor freely; when effective snapping (`magnet || snap_modifier || modifiers.ctrl`) is on
+  and an existing bar slot lies under the raw cursor, the price snaps to the nearest of its
+  open/high/low/close through the shared `snap_pixel` helper. Empty extrapolated slots have no
+  candle and therefore stay free even with Ctrl. The last raw pointer pixel is stored, so
+  `set_snap_modifier` re-snaps or releases the crosshair price immediately without another
+  pointer move.
+- `Chart::crosshair_info() -> Option<CrosshairInfo>` returns `pane`, `bar_index` (the snapped
+  slot, which may be `>= total_slots` for an extrapolated empty slot; `None` only for a series
+  with no slots), `time` (bar time for an existing slot, extrapolated slot time for an empty
+  slot), `price`, `bar: Option<BarData>` (`None` for an empty slot) and `snapped_to_ohlc`.
 - `Chart::legend_info(pane_index) -> Option<LegendInfo>` returns the pane title/key, the hovered
-  bar when the crosshair is over that pane or the last bar otherwise, `change = close - open`,
-  `change_percent` and every visible study plot with its value at that bar index
-  (`LegendPlot`: study/plot ids, label, value, colour, placement, kind).
+  bar when the crosshair is over an existing slot of that pane, or the last bar otherwise
+  (extrapolated empty slot, another pane or no crosshair), `change = close - open`,
+  `change_percent` and every visible study plot with its value at that bar index (the latest
+  bar index for empty slots/away, so the header, status strip and study legend return to the
+  latest bar). `LegendPlot`: study/plot ids, label, value, colour, placement, kind.
+- `pointer_leave()` (called by the app for pointer moves outside the chart, `Focused(false)`
+  and the platform `MouseLeave` event) clears the crosshair so `crosshair_info` returns `None`
+  and `legend_info` falls back to the latest bar.
 
 ## 8. Drawing tools
 
@@ -691,7 +709,7 @@ PNG encoder from `ochart-render`, so each file is ~912 KB).
 | `studies_overlay_own_pane.png` | Candles + SMA overlay + two own-pane groups (RSI with two line plots, MACD histogram), showing sub-plot titles, own scales and tick labels. |
 | `drawings_all_tools.png` | All eight drawing tools in one view: trendline, ray, horizontal line, vertical line, rectangle, selected Fibonacci (handles + seven labelled levels), text label and measure box with statistics label. |
 | `drawing_edit_state.png` | Zoomed-in edit state (12 px bars): selected trendline with handles, measure box with stats, text label and a pending Fibonacci creation preview. |
-| `crosshair.png` | Magnet crosshair snapped to bar 42: 4-3 dashed lines, price tag `107.420` and time tag `2026-03-02 15:12`. |
+| `crosshair.png` | Magnet crosshair snapped to bar 42: 4-3 dashed lines on the bar-slot centre, price tag `107.420` and time tag `2026-03-02 15:12` (unchanged by the #67 slot-snapping work: bar 42 is an existing slot already drawn at its centre). |
 | `own_pane_oscillators.png` | Light theme Line series with a Dots overlay plus RSI and MACD own-pane groups; exercises `Dots`, `Histogram` and line plots. |
 | `empty_chart.png` | Empty candle series: background, axis columns, rules and active-pane outline only, proving empty-state safety. |
 | `custom_style_watermark_countdown.png` | Custom candle body/border/wick colours, 32-band gradient background, custom grid/axis/price-line colours, translucent "OCHART DEMO" watermark, yellow last-price tag with countdown `01:15` beneath it and an SMA overlay. |
@@ -755,13 +773,15 @@ Unit tests (all in-crate, deterministic, no network or OS services):
   no-lookahead canary, empty/degenerate inputs, `play` called while already playing/at end/while
   buffering, seeking to the loaded edge while playing, and `set_total` growing `available` when
   the series was fully loaded; 1 doctest.
-- `ochart-engine`: 59 unit tests across themes, model, scales, ticks (including D1 UTC bars in
+- `ochart-engine`: 75 unit tests across themes, model, scales, ticks (including D1 UTC bars in
   New York, hourly bars in Tokyo/Kolkata and session-gapped intraday data), drawing
-  geometry/hit testing for all eight tools, Fibonacci levels, measure statistics, magnet
-  snapping, angle constraints, layout/splitter math, own-pane collapse when hidden, shared time
-  axis with an empty bottom pane, interaction, crosshair/legend, drawing management and
-  empty/degenerate safety; 12 golden tests, 2 performance guard tests (ignored release
-  benchmarks), 1 doctest.
+  geometry/hit testing for all eight tools, Fibonacci levels, measure statistics, shared
+  snapping/magnet snapping and Ctrl-held snap modifier re-evaluation (creation, previews, handle
+  resize, body drags), angle constraints, layout/splitter math, own-pane collapse when hidden,
+  shared time axis with an empty bottom pane, interaction, crosshair slot snapping (existing
+  slots, extrapolated empty slots, left clamp, Ctrl price snap/release, axis tags, legend
+  fallback and leave), drawing management and empty/degenerate safety; 12 golden tests, 2
+  performance guard tests (ignored release benchmarks), 3 doctests.
 
 Documented limitations and deviations:
 
