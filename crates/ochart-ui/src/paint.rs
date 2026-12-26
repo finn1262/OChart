@@ -1714,7 +1714,7 @@ impl PaintCtx<'_, '_> {
                     _ => return,
                 };
                 for item in &info.items {
-                    if highlight == Some(item.index) {
+                    if highlight == Some(item.index) && item.enabled {
                         self.canvas.rounded(
                             item.rect,
                             theme.radii.sm,
@@ -1733,7 +1733,11 @@ impl PaintCtx<'_, '_> {
                             BuiltinIcon::Check,
                             LRect::new(item.rect.x + 6.0, item.rect.y, 16.0, item.rect.h),
                             12.0,
-                            theme.accent.text,
+                            if item.enabled {
+                                theme.accent.text
+                            } else {
+                                theme.text.disabled
+                            },
                         );
                         text_rect.x += 16.0;
                         text_rect.w = (text_rect.w - 16.0).max(4.0);
@@ -1743,7 +1747,9 @@ impl PaintCtx<'_, '_> {
                         text_rect,
                         label,
                         TypeToken::Body,
-                        if item.index == selected {
+                        if !item.enabled {
+                            theme.text.disabled
+                        } else if item.index == selected {
                             theme.text.primary
                         } else {
                             theme.text.secondary
@@ -3062,19 +3068,27 @@ impl SemCtx<'_, '_> {
                 let mut list =
                     SemanticsNode::new(owner_id.child("popup"), Role::List, "Options", bounds);
                 for item in &info.items {
-                    let mut state = StateFlags::FOCUSABLE;
+                    let mut state = StateFlags::default();
+                    if item.enabled {
+                        state.insert(StateFlags::FOCUSABLE);
+                    } else {
+                        state.insert(StateFlags::DISABLED);
+                    }
                     if item.index == selected {
                         state.insert(StateFlags::SELECTED);
                     }
                     let label = options.get(item.index).cloned().unwrap_or_default();
-                    let child = SemanticsNode::new(
+                    let mut child = SemanticsNode::new(
                         owner_id.child(&format!("option#{}", item.index)),
                         Role::ListItem,
                         label,
                         phys(self.dpi, item.rect),
                     )
-                    .with_state(state)
-                    .with_actions(&[SemanticsAction::Select, SemanticsAction::Invoke]);
+                    .with_state(state);
+                    if item.enabled {
+                        child =
+                            child.with_actions(&[SemanticsAction::Select, SemanticsAction::Invoke]);
+                    }
                     list.children.push(child);
                 }
                 Some(list)

@@ -2027,7 +2027,7 @@ fn countdown_demo_all_timeframes_and_toggles() {
     for (tf, _label) in expected {
         assert_eq!(
             countdown_remaining_ms(tf, DEMO_END_TIME_MS, None),
-            Some(tf.duration_ms()),
+            Some(tf.duration_ms().expect("time timeframe")),
             "{tf}: remaining at bucket start"
         );
     }

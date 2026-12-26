@@ -175,7 +175,9 @@ impl App {
         let old_count = old_revealed.min(total);
         let display_key = pane.config.display_key();
         let slice: Vec<ClosedBar> = pane.bars[..new_count].to_vec();
-        let series = SeriesData::new(display_key, SeriesKind::Candles, slice).with_volume(true);
+        let series = SeriesData::new(display_key, SeriesKind::Candles, slice)
+            .with_volume(true)
+            .with_irregular_time(pane.config.timeframe.is_tick());
         let Some(pane) = self.data.panes.get_mut(pane_index) else {
             return;
         };
@@ -376,12 +378,18 @@ impl App {
             self.live_feed
                 .resync_series(pane_index, series.clone(), &pane.bars, pane.forming);
         }
-        let (display_key, bars, forming_now) = {
+        let (display_key, bars, forming_now, irregular_time) = {
             let pane = &self.data.panes[pane_index];
-            (pane.config.display_key(), pane.bars.clone(), pane.forming)
+            (
+                pane.config.display_key(),
+                pane.bars.clone(),
+                pane.forming,
+                pane.config.timeframe.is_tick(),
+            )
         };
         let series = SeriesData::new(display_key, SeriesKind::Candles, bars)
             .with_volume(true)
+            .with_irregular_time(irregular_time)
             .with_forming(forming_now);
         if let Some(pane) = self.data.panes.get_mut(pane_index) {
             if let Some(model) = pane.chart.panes.first_mut() {

@@ -7,8 +7,8 @@ mod common;
 use common::{Harness, ctrl, shift};
 use ochart_platform::{Key, Modifiers};
 use ochart_ui::{
-    BuiltinIcon, CommandSpec, EmptyStateOptions, FrameStyle, MenuItemOptions, Role,
-    SemanticsAction, SliderOptions, StateFlags, StatusKind, Theme, ThemeKind, ToastOptions,
+    BuiltinIcon, CommandSpec, DropdownOptions, EmptyStateOptions, FrameStyle, MenuItemOptions,
+    Role, SemanticsAction, SliderOptions, StateFlags, StatusKind, Theme, ThemeKind, ToastOptions,
     UiAction, UiFrame, VirtualListConfig, id,
 };
 
@@ -602,6 +602,95 @@ fn dropdown_mouse_keyboard_outside_click_and_disabled() {
             .expect("tf")
             .state
             .contains(StateFlags::EXPANDED)
+    );
+}
+
+#[test]
+fn dropdown_disabled_options_are_skipped_by_pointer_keyboard_and_semantics() {
+    fn scene(selected: usize, ui: &mut UiFrame<'_>) {
+        let options = ["1m", "10T", "100T", "Custom..."];
+        ui.panel(id("p"), |ui| {
+            ui.dropdown_with(
+                id("tf"),
+                &options,
+                selected,
+                DropdownOptions::new().label("Timeframe").disabled([1, 99]),
+            );
+        });
+    }
+    let mut h = Harness::new(480.0, 300.0);
+    let out = h.frame(|ui| scene(0, ui));
+    let rect = out.find(id("tf")).expect("tf").bounds;
+    h.click_at(rect.x + 12.0, rect.y + rect.h * 0.5);
+    let out = h.frame(|ui| scene(0, ui));
+    let list = out.find(id("tf").child("popup")).expect("popup");
+    assert_eq!(list.children.len(), 4);
+    assert!(list.children[1].state.contains(StateFlags::DISABLED));
+    assert!(!list.children[1].state.contains(StateFlags::FOCUSABLE));
+    assert!(list.children[1].actions.is_empty());
+    assert!(list.children[0].state.contains(StateFlags::FOCUSABLE));
+    assert!(list.children[2].state.contains(StateFlags::FOCUSABLE));
+    // Clicking the disabled option does not select or close the popup.
+    let disabled_rect = list.children[1].bounds;
+    h.click_at(
+        disabled_rect.x + 8.0,
+        disabled_rect.y + disabled_rect.h * 0.5,
+    );
+    let out = h.frame(|ui| scene(0, ui));
+    assert!(out.actions.is_empty());
+    assert!(
+        out.find(id("tf"))
+            .expect("tf")
+            .state
+            .contains(StateFlags::EXPANDED)
+    );
+    // Keyboard navigation skips the disabled option: Down from 0 highlights 2.
+    h.key(Key::Down, Modifiers::NONE);
+    let out = h.frame(|ui| scene(0, ui));
+    assert!(out.actions.is_empty());
+    h.key(Key::Enter, Modifiers::NONE);
+    let out = h.frame(|ui| scene(0, ui));
+    assert_eq!(
+        out.actions,
+        vec![UiAction::DropdownSelected {
+            id: id("tf"),
+            index: 2
+        }]
+    );
+    // Home/End land on enabled extremes; a disabled selected value opens on the first enabled.
+    let rect = out.find(id("tf")).expect("tf").bounds;
+    h.click_at(rect.x + 12.0, rect.y + rect.h * 0.5);
+    let out = h.frame(|ui| scene(1, ui));
+    assert!(
+        out.find(id("tf"))
+            .expect("tf")
+            .state
+            .contains(StateFlags::EXPANDED)
+    );
+    h.key(Key::End, Modifiers::NONE);
+    let _ = h.frame(|ui| scene(1, ui));
+    h.key(Key::Enter, Modifiers::NONE);
+    let out = h.frame(|ui| scene(1, ui));
+    assert_eq!(
+        out.actions,
+        vec![UiAction::DropdownSelected {
+            id: id("tf"),
+            index: 3
+        }]
+    );
+    let rect = out.find(id("tf")).expect("tf").bounds;
+    h.click_at(rect.x + 12.0, rect.y + rect.h * 0.5);
+    let _ = h.frame(|ui| scene(1, ui));
+    h.key(Key::Home, Modifiers::NONE);
+    let _ = h.frame(|ui| scene(1, ui));
+    h.key(Key::Enter, Modifiers::NONE);
+    let out = h.frame(|ui| scene(1, ui));
+    assert_eq!(
+        out.actions,
+        vec![UiAction::DropdownSelected {
+            id: id("tf"),
+            index: 0
+        }]
     );
 }
 

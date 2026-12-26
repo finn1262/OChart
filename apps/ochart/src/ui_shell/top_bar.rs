@@ -2,6 +2,11 @@
 
 use super::*;
 
+/// True when the active pane's timeframe is a tick interval (wider selector label needed).
+fn timeframe_is_tick(data: &AppData) -> bool {
+    data.panes[data.active_index()].config.timeframe.is_tick()
+}
+
 /// Tooltip text summarizing venue attribution, terms and rate limits for the picker.
 fn venue_tooltip(catalog: &[VenueInfo], venue: &str) -> String {
     if venue.eq_ignore_ascii_case(DEMO_VENUE) {
@@ -35,7 +40,13 @@ pub(super) fn top_bar(
     let search_w = if compact { 88.0 } else { 158.0 };
     let venue_w = if compact { 84.0 } else { 104.0 };
     let symbol_w = if compact { 92.0 } else { 112.0 };
-    let timeframe_w = if compact { 56.0 } else { 62.0 };
+    let timeframe_w = if timeframe_is_tick(data) {
+        if compact { 72.0 } else { 88.0 }
+    } else if compact {
+        56.0
+    } else {
+        62.0
+    };
     let active = &data.panes[data.active_index()].config;
     // While the active pane is replaying its source pickers are disabled; the replayed pane's
     // series must stay intact until replay exits (App methods refuse those resets as well).
@@ -109,18 +120,28 @@ pub(super) fn top_bar(
                 );
             });
         });
-        let tf_labels: Vec<&str> = Timeframe::ALL.iter().map(|tf| tf.code()).collect();
-        let tf_selected = Timeframe::ALL
-            .iter()
-            .position(|tf| *tf == active.timeframe)
-            .unwrap_or(0);
+        let tf_labels = timeframe_dropdown_labels();
+        let tf_selected = timeframe_dropdown_selection(active.timeframe);
+        let tf_disabled = timeframe_dropdown_disabled(active, &data.venue_catalog);
+        let tf_tip = if tf_disabled.is_empty() {
+            String::from(
+                "Timeframe of the active pane (tick bars 1T/10T/100T/1000T/Custom build bars from venue trades)",
+            )
+        } else {
+            String::from(
+                "Timeframe of the active pane; tick bars need a live venue trade feed",
+            )
+        };
         ui.with_enabled(!source_locked, |ui| {
-            ui.tooltip("Timeframe of the active pane", |ui| {
+            ui.tooltip(&tf_tip, |ui| {
                 ui.dropdown_with(
                     ids::top_timeframe(),
                     &tf_labels,
                     tf_selected,
-                    DropdownOptions::new().width(timeframe_w).label("Timeframe"),
+                    DropdownOptions::new()
+                        .width(timeframe_w)
+                        .label("Timeframe")
+                        .disabled(tf_disabled),
                 );
             });
         });

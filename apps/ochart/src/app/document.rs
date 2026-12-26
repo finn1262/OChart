@@ -385,7 +385,7 @@ pub(super) fn hydrate_document(
         }
         for (index, pane) in layout.panes.iter().take(MAX_PANES).enumerate() {
             if let Some(series) = &pane.series {
-                let timeframe = series
+                let parsed = series
                     .timeframe
                     .parse::<Timeframe>()
                     .unwrap_or(Timeframe::M1);
@@ -395,6 +395,12 @@ pub(super) fn hydrate_document(
                     .map(str::trim)
                     .filter(|name| !name.is_empty())
                 {
+                    // Datasets are frozen local bars with no trade feed: tick panes fall back.
+                    let timeframe = if parsed.is_tick() {
+                        Timeframe::M1
+                    } else {
+                        parsed
+                    };
                     data.panes[index].config = PaneConfig::dataset(dataset, timeframe);
                 } else if !series.symbol.trim().is_empty() {
                     let venue = series
@@ -402,6 +408,16 @@ pub(super) fn hydrate_document(
                         .clone()
                         .filter(|venue| !venue.trim().is_empty())
                         .unwrap_or_else(|| String::from(DEMO_VENUE));
+                    let supports_trades = data
+                        .venue_catalog
+                        .iter()
+                        .find(|info| info.code.eq_ignore_ascii_case(&venue))
+                        .is_some_and(|info| info.supports_trades);
+                    let timeframe = if parsed.is_tick() && !supports_trades {
+                        Timeframe::M1
+                    } else {
+                        parsed
+                    };
                     data.panes[index].config = PaneConfig {
                         symbol: series.symbol.trim().to_owned(),
                         venue,

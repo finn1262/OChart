@@ -10,13 +10,13 @@ use std::time::Duration;
 
 use std::sync::Arc;
 
-use common::mocks::{RecordingNotifier, WebhookServer};
+use common::mocks::{DynamicHttpServer, MockWsServer, RecordingNotifier, WebhookServer, WsStep};
 use common::{TestApp, TestRoot, no_live_venues};
 use ochart::chart_settings::BackgroundMode;
 use ochart::commands::{CMD_ALERTS, CMD_EXPORT, CMD_STUDIES_PANEL, study_add_command};
 use ochart::ids;
 use ochart::live_feed::AdapterProvider;
-use ochart::state::{AppOptions, AppThemeKind, Dialog, LayoutMode};
+use ochart::state::{AppOptions, AppThemeKind, Dialog, LayoutMode, PaneFeedState, PaneLoadState};
 use ochart::studies::StudyStatus;
 use ochart_adapters::{
     BinanceAdapter, BybitAdapter, CoinbaseAdapter, DeribitAdapter, HyperliquidAdapter,
@@ -895,6 +895,140 @@ fn golden_symbol_search_popup() {
     assert_golden("symbol_search_popup", &t.render());
 }
 
+struct GoldenTickProvider {
+    rest: String,
+    ws: String,
+}
+
+impl AdapterProvider for GoldenTickProvider {
+    fn adapter(&self, venue: &str) -> Option<Arc<dyn VenueAdapter>> {
+        if venue.eq_ignore_ascii_case("BINANCE") {
+            BinanceAdapter::with_endpoints(&self.rest, &self.ws)
+                .ok()
+                .map(|adapter| Arc::new(adapter) as Arc<dyn VenueAdapter>)
+        } else {
+            None
+        }
+    }
+}
+
+/// Launches an app whose active pane is a live BINANCE 10T tick pane backfilled with 25
+/// synthetic trades (two closed 10-trade bars and a 5-trade forming bar).
+fn launch_tick_golden(root: &TestRoot) -> (TestApp, DynamicHttpServer, MockWsServer) {
+    const BASE: i64 = 1_767_225_600_000;
+    let server = DynamicHttpServer::start(move |path| {
+        if path.starts_with("/api/v3/aggTrades") {
+            if path.contains("endTime=") {
+                return (200, Vec::new(), String::from("[]"));
+            }
+            let rows: Vec<String> = (16u64..=40)
+                .map(|id| {
+                    let time = BASE + (id as i64 - 1) * 1_000;
+                    let price = 100.0 + id as f64 * 0.25;
+                    format!(
+                        r#"{{"a":{id},"p":"{price:.2}","q":"1.00","f":{id},"l":{id},"T":{time},"m":{}}}"#,
+                        id % 2 == 0
+                    )
+                })
+                .collect();
+            return (200, Vec::new(), format!("[{}]", rows.join(",")));
+        }
+        if path.starts_with("/api/v3/exchangeInfo") {
+            return (
+                200,
+                Vec::new(),
+                String::from(
+                    r#"{"symbols":[{"symbol":"BTCUSDT","status":"TRADING","baseAsset":"BTC","quoteAsset":"USDT","isSpotTradingAllowed":true}]}"#,
+                ),
+            );
+        }
+        if path.starts_with("/api/v3/time") {
+            return (200, Vec::new(), format!(r#"{{"serverTime":{BASE}}}"#));
+        }
+        (200, Vec::new(), String::from("{}"))
+    });
+    let ws = MockWsServer::start(vec![vec![WsStep::Sleep(3000)]]);
+    let notifier = RecordingNotifier::new();
+    let options =
+        golden_options(root, &notifier).with_adapter_provider(Arc::new(GoldenTickProvider {
+            rest: server.base_url.clone(),
+            ws: ws.url.clone(),
+        }));
+    let mut t = launch_with_options(options);
+    t.choose_dropdown(ids::top_venue(), 1);
+    t.frame();
+    t.choose_dropdown(ids::top_timeframe(), 9);
+    t.frame();
+    t.wait_until(Duration::from_secs(8), |t| {
+        t.app.pane_load_state(0) == Some(&PaneLoadState::Loaded)
+            && t.app.pane_tick_history_start_ms(0) == Some(BASE + 15_000)
+            && t.app.pane_tick_forming_trades(0) == 5
+            && t.app.pane_feed_state(0) == Some(&PaneFeedState::Live)
+    });
+    t.frame();
+    t.frame();
+    (t, server, ws)
+}
+
+#[test]
+fn golden_tick_pane_history_start_marker() {
+    let root = TestRoot::new();
+    let (mut t, _server, _ws) = launch_tick_golden(&root);
+    let text = t.semantics_text();
+    assert!(text.contains("Tick 5/10"), "{text}");
+    assert!(text.contains("2026-01-01 00:00 UTC"), "{text}");
+    let marker = t.app.pane_history_start(0).expect("marker");
+    assert_eq!(marker.label, "History begins");
+    assert!(t.app.pane_forming(0).is_some());
+    t.mouse_move(8.0, 880.0);
+    t.frame();
+    t.frame();
+    finish(&mut t);
+    assert_golden("tick_pane_history_start_marker", &t.render());
+}
+
+#[test]
+fn golden_timeframe_menu_tick_entries() {
+    let root = TestRoot::new();
+    let mut t = TestApp::launch(&root, BARS);
+    t.click_id(ids::top_timeframe());
+    t.frame();
+    let text = t.semantics_text();
+    for label in ["1T", "10T", "100T", "1000T", "Custom..."] {
+        assert!(text.contains(label), "missing {label}: {text}");
+    }
+    let option = t.ensure_node(ids::top_timeframe().child("option#8"));
+    assert!(option.state.contains(ochart_ui::StateFlags::DISABLED));
+    t.mouse_move(8.0, 880.0);
+    t.frame();
+    t.frame();
+    finish(&mut t);
+    assert_golden("timeframe_menu_tick_entries", &t.render());
+}
+
+#[test]
+fn golden_custom_tick_dialog() {
+    let root = TestRoot::new();
+    let (mut t, _server, _ws) = launch_tick_golden(&root);
+    t.click_id(ids::top_timeframe());
+    t.frame();
+    t.click_id(ids::top_timeframe().child("option#12"));
+    t.frame();
+    assert_eq!(t.app.dialog(), Some(Dialog::TickCount));
+    assert_eq!(t.app.tick_count_dialog_draft(), "10");
+    t.set_text_input(ids::tick_count_input(), "7");
+    t.frame();
+    t.frame();
+    assert_eq!(t.app.tick_count_dialog_draft(), "7");
+    let text = t.semantics_text();
+    assert!(text.contains("Custom tick bar size"), "{text}");
+    t.mouse_move(8.0, 880.0);
+    t.frame();
+    t.frame();
+    finish(&mut t);
+    assert_golden("custom_tick_dialog", &t.render());
+}
+
 #[test]
 fn goldens_exist_and_are_decodable_png() {
     // Non-bless runs must still see every committed golden on disk.
@@ -925,6 +1059,9 @@ fn goldens_exist_and_are_decodable_png() {
         "chart_settings_picker",
         "custom_chart_style",
         "layout_1024x640",
+        "tick_pane_history_start_marker",
+        "timeframe_menu_tick_entries",
+        "custom_tick_dialog",
     ] {
         let path = golden_path(name);
         if std::env::var("OCHART_BLESS_GOLDENS").as_deref() == Ok("1") {

@@ -50,7 +50,7 @@ pub fn countdown_remaining_ms(
     source_now_ms: i64,
     forming_open_ms: Option<i64>,
 ) -> Option<i64> {
-    let duration = timeframe.duration_ms();
+    let duration = timeframe.duration_ms()?;
     let bucket_end = |time: i64| -> Option<i64> {
         timeframe
             .bucket_start(time)

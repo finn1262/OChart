@@ -85,10 +85,7 @@ fn cache_file_name(key_text: &str) -> String {
 }
 
 fn parse_timeframe_code(code: &str) -> Option<Timeframe> {
-    Timeframe::ALL
-        .iter()
-        .copied()
-        .find(|timeframe| timeframe.code() == code)
+    code.parse::<Timeframe>().ok()
 }
 
 /// Serializes one series' closed history (versioned tab-separated text header plus rows).
@@ -133,7 +130,7 @@ fn parse_row(fields: &[&str], index: usize, timeframe: Timeframe) -> Result<Clos
     }
     let bar = ClosedBar::new(time, values[0], values[1], values[2], values[3], values[4])
         .map_err(|error| format!("bar {index}: {error}"))?;
-    if timeframe.bucket_start(bar.time()) != Some(bar.time()) {
+    if !timeframe.is_tick() && timeframe.bucket_start(bar.time()) != Some(bar.time()) {
         return Err(format!(
             "bar {index}: time is not aligned to {}",
             timeframe.code()
@@ -1022,6 +1019,32 @@ mod tests {
                 .join(cache_file_name(&cache_key_text(&old)))
                 .exists()
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn tick_timeframe_cache_roundtrips_without_bucket_alignment() {
+        let dir = temp_dir("tick-roundtrip");
+        let (mut cache, warnings) = HistoryCache::load(&dir);
+        assert!(warnings.is_empty());
+        let series = SeriesKey::new("BINANCE", "BTCUSDT", Timeframe::Ticks(10)).expect("tick key");
+        let tick_bars = vec![
+            ClosedBar::new(T0 + 15_000, 100.0, 101.0, 99.0, 100.5, 10.0).expect("bar"),
+            ClosedBar::new(T0 + 25_003, 100.5, 102.0, 100.0, 101.5, 12.0).expect("bar"),
+            ClosedBar::new(T0 + 25_004, 101.5, 101.5, 100.0, 100.2, 3.0).expect("bar"),
+        ];
+        cache.store(&series, &tick_bars, 10_000, true);
+        assert_eq!(
+            cache.get(&series, 10_000).as_deref(),
+            Some(tick_bars.as_slice())
+        );
+        cache.flush_and_join();
+        drop(cache);
+        let (mut reloaded, warnings) = HistoryCache::load(&dir);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let loaded = reloaded.get(&series, 10_000).expect("cached tick bars");
+        assert_eq!(loaded.as_slice(), tick_bars.as_slice());
+        // Tick cache entries never collide with the same symbol's time-frame cache.
+        assert!(reloaded.get(&key("BTCUSDT"), 10_000).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 }

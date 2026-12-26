@@ -38,7 +38,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ochart_adapters::{AdapterRegistry, VenueAdapter};
-use ochart_core::{BarUpdate, ClosedBar, FormingBar, SeriesKey};
+use ochart_core::{BarUpdate, ClosedBar, FormingBar, SeriesKey, Trade};
 use ochart_data::{ApplyOutcome, MergePolicy, RejectReason, SeriesStore, merge_history};
 use ochart_net::{CancelToken, HttpClient, NetError, NetErrorKind, WsMessage};
 
@@ -54,6 +54,11 @@ use crate::state::{MAX_PANES, PaneFeedState, VenueInfo};
 pub const LIVE_INITIAL_HISTORY_BARS: usize = 299;
 /// Number of older closed bars requested per scroll-left pagination page.
 pub const LIVE_OLDER_HISTORY_BARS: usize = 500;
+/// Maximum trades requested for the initial tick-history snapshot (clamped to each venue's
+/// per-request trade cap).
+pub const LIVE_INITIAL_TICK_TRADES: usize = 1_000;
+/// Maximum trades requested per older tick-history page (clamped to each venue's trade cap).
+pub const LIVE_OLDER_TICK_TRADES: usize = 1_000;
 /// Extra bars requested on reconnect beyond the count of bars that should have closed.
 pub(crate) const GAP_REFETCH_MARGIN_BARS: usize = 3;
 /// Cooldown after a failed older-history page fetch before the same pane retries, in
@@ -210,6 +215,8 @@ pub fn venue_catalog() -> Vec<VenueInfo> {
                     .collect(),
                 supports_history: descriptor.supports_history(),
                 supports_live: descriptor.supports_live(),
+                supports_trades: descriptor.supports_trades(),
+                trade_history_note: descriptor.trade_history_note().to_owned(),
             }
         })
         .collect()
@@ -315,6 +322,73 @@ pub enum LiveMessage {
         before_time: i64,
         /// Bar updates returned by `fetch_history`.
         result: Result<Vec<BarUpdate>, String>,
+        /// Worker elapsed milliseconds.
+        elapsed_ms: u128,
+    },
+    /// Raw trades decoded from a WebSocket trade subscription (tick timeframes).
+    Trades {
+        /// Connection identifier; stale ids are ignored.
+        conn_id: u64,
+        /// Target pane slot.
+        pane: usize,
+        /// Raw trades in venue payload order.
+        trades: Vec<Trade>,
+        /// Instant the socket worker finished reading the venue text frame.
+        received_at: Instant,
+    },
+    /// Initial trade-history backfill finished on the history worker for a tick pane.
+    TickHistory {
+        /// Connection identifier.
+        conn_id: u64,
+        /// Target pane slot.
+        pane: usize,
+        /// Pane request id the fetch was issued for.
+        job_id: u64,
+        /// Series that was fetched.
+        series: SeriesKey,
+        /// Venue code.
+        venue: String,
+        /// Raw trades (oldest history venues) or an error. Stream-only venues report Ok(empty).
+        result: Result<Vec<Trade>, String>,
+        /// Worker elapsed milliseconds.
+        elapsed_ms: u128,
+    },
+    /// Trade-history gap refetch result after a tick socket (re)connect.
+    TickGap {
+        /// Connection identifier.
+        conn_id: u64,
+        /// Target pane slot.
+        pane: usize,
+        /// Raw trades fetched at or after the reconnect (overlap is deduplicated).
+        trades: Vec<Trade>,
+        /// Fetch failure text when the refetch failed (the live socket continues regardless).
+        error: Option<String>,
+        /// Worker elapsed milliseconds.
+        elapsed_ms: u128,
+    },
+    /// Tick reconnect gap refetch is unavailable because the venue streams trades only.
+    TickGapUnavailable {
+        /// Connection identifier.
+        conn_id: u64,
+        /// Target pane slot.
+        pane: usize,
+        /// Honest description of the trade-feed coverage limitation.
+        detail: String,
+    },
+    /// Older tick trades fetched for scroll-left pagination (time-ranged venues).
+    OlderTickTrades {
+        /// Connection identifier.
+        conn_id: u64,
+        /// Target pane slot.
+        pane: usize,
+        /// Pane request id the pagination was issued for.
+        job_id: u64,
+        /// Series that was fetched.
+        series: SeriesKey,
+        /// Oldest closed bar time before this page was requested.
+        before_time: i64,
+        /// Raw trades returned by `fetch_trade_history` at or before `before_time - 1`.
+        result: Result<Vec<Trade>, String>,
         /// Worker elapsed milliseconds.
         elapsed_ms: u128,
     },
@@ -559,14 +633,25 @@ impl LiveFeedManager {
         let Some(adapter) = self.adapter_for(series.venue()) else {
             return;
         };
-        let Some(limit) = gap_refetch_limit(
-            adapter.as_ref(),
-            &series,
-            false,
-            &self.last_closed[pane],
-            &self.clock_ms,
-        ) else {
-            return;
+        let tick = series.timeframe().is_tick();
+        let limit = if tick {
+            let support = adapter.descriptor().trade_history();
+            if !support.supports_history() {
+                // Stream-only venues have no REST trade history to overlap-backfill with.
+                return;
+            }
+            tick_history_limit(adapter.as_ref(), LIVE_INITIAL_TICK_TRADES)
+        } else {
+            let Some(limit) = gap_refetch_limit(
+                adapter.as_ref(),
+                &series,
+                false,
+                &self.last_closed[pane],
+                &self.clock_ms,
+            ) else {
+                return;
+            };
+            limit
         };
         spawn_gap_refetch(GapRefetchWorker {
             sender: self.sender.clone(),
@@ -581,6 +666,7 @@ impl LiveFeedManager {
             retry_base_ms: self.options.backoff_base_ms,
             retry_max_ms: self.options.backoff_max_ms,
             limit,
+            tick,
         });
     }
 
@@ -680,8 +766,25 @@ impl LiveFeedManager {
         let adapter = self
             .adapter_for(venue)
             .ok_or_else(|| format!("Venue {venue} adapter is not available."))?;
-        let cap = adapter.max_history_bars(series.timeframe()).max(1);
-        let limit = requested_bars.min(cap).max(1);
+        let tick = series.timeframe().is_tick();
+        let (limit, tick_history, tick_limit) = if tick {
+            adapter
+                .validate_series(&series)
+                .map_err(|error| error.message().to_owned())?;
+            let support = adapter.descriptor().trade_history();
+            if !support.is_supported() {
+                return Err(format!(
+                    "{venue} {} does not publish a trade feed for tick bars: {}",
+                    series.symbol(),
+                    adapter.descriptor().trade_history_note()
+                ));
+            }
+            let tick_limit = tick_history_limit(adapter.as_ref(), LIVE_INITIAL_TICK_TRADES);
+            (tick_limit.max(1), support.supports_history(), tick_limit)
+        } else {
+            let cap = adapter.max_history_bars(series.timeframe()).max(1);
+            (requested_bars.min(cap).max(1), false, 0)
+        };
         let conn_id = self.conn_seq;
         self.conn_seq = self.conn_seq.wrapping_add(1).max(1);
         let token = CancelToken::new();
@@ -699,31 +802,72 @@ impl LiveFeedManager {
         let worker_series = series.clone();
         let history_adapter = Arc::clone(&adapter);
         let history_token = token.clone();
-        let handle = thread::Builder::new()
-            .name(format!("ochart-live-hist-{pane}"))
-            .spawn(move || {
-                hook.on_work(WorkKind::LiveHistory);
-                let started = Instant::now();
-                let result = history_adapter
-                    .fetch_history(&client, &worker_series, limit, None, &history_token)
-                    .map_err(|error| error.message().to_owned());
-                let _ = sender.send(LiveMessage::History {
-                    conn_id,
-                    pane,
-                    job_id,
-                    series: worker_series,
-                    venue: venue_owned,
-                    result,
-                    elapsed_ms: started.elapsed().as_millis(),
-                });
-            })
-            .map_err(|error| format!("failed to spawn live history worker: {error}"))?;
-        self.threads.push(handle);
-        self.pending_history += 1;
+        if tick && !tick_history {
+            // Stream-only trade feed: there is no REST history to fetch, so seed an empty
+            // tick snapshot immediately and let live trades build bars from zero.
+            let _ = self.sender.send(LiveMessage::TickHistory {
+                conn_id,
+                pane,
+                job_id,
+                series: series.clone(),
+                venue: venue.to_owned(),
+                result: Ok(Vec::new()),
+                elapsed_ms: 0,
+            });
+            self.pending_history += 1;
+        } else {
+            let handle = thread::Builder::new()
+                .name(format!("ochart-live-hist-{pane}"))
+                .spawn(move || {
+                    hook.on_work(WorkKind::LiveHistory);
+                    let started = Instant::now();
+                    if tick {
+                        let result = history_adapter
+                            .fetch_trade_history(
+                                &client,
+                                &worker_series,
+                                tick_limit,
+                                None,
+                                &history_token,
+                            )
+                            .map_err(|error| error.message().to_owned());
+                        let _ = sender.send(LiveMessage::TickHistory {
+                            conn_id,
+                            pane,
+                            job_id,
+                            series: worker_series,
+                            venue: venue_owned,
+                            result,
+                            elapsed_ms: started.elapsed().as_millis(),
+                        });
+                    } else {
+                        let result = history_adapter
+                            .fetch_history(&client, &worker_series, limit, None, &history_token)
+                            .map_err(|error| error.message().to_owned());
+                        let _ = sender.send(LiveMessage::History {
+                            conn_id,
+                            pane,
+                            job_id,
+                            series: worker_series,
+                            venue: venue_owned,
+                            result,
+                            elapsed_ms: started.elapsed().as_millis(),
+                        });
+                    }
+                })
+                .map_err(|error| format!("failed to spawn live history worker: {error}"))?;
+            self.threads.push(handle);
+            self.pending_history += 1;
+        }
         // Start the live socket immediately, in parallel with the REST history fetch. The
         // subscription is pure request configuration; a failure is reported as an explicit
         // per-pane error state once the history result is applied.
-        match adapter.live_subscription(&series) {
+        let subscription = if tick {
+            adapter.trade_subscription(&series)
+        } else {
+            adapter.live_subscription(&series)
+        };
+        match subscription {
             Ok(subscription) => {
                 let worker = SocketWorker {
                     sender: self.sender.clone(),
@@ -741,6 +885,7 @@ impl LiveFeedManager {
                     hook: Arc::clone(&self.hook),
                     extra_threads: Arc::clone(&self.extra_threads),
                     queued_updates: Arc::clone(&self.queued_updates),
+                    tick,
                 };
                 match thread::Builder::new()
                     .name(format!("ochart-live-ws-{pane}"))
@@ -818,6 +963,48 @@ impl LiveFeedManager {
         self.set_last_closed(pane, last);
         // If the socket already connected while this history was in flight, the initial-open
         // gap check can now run with a known last closed bar.
+        self.try_initial_gap_refetch(pane);
+        Ok(history)
+    }
+
+    /// Registers a tick pane's history snapshot (closed tick bars plus optional forming bar)
+    /// in its `SeriesStore`. An empty snapshot is accepted for venues whose trade feed is
+    /// live-stream only; live trades then seed the store through `apply_batch`.
+    pub fn insert_tick_history(
+        &mut self,
+        pane: usize,
+        series: SeriesKey,
+        closed: Vec<ClosedBar>,
+        forming: Option<FormingBar>,
+    ) -> Result<LiveHistory, String> {
+        if pane >= MAX_PANES {
+            return Err(String::from("pane index out of range"));
+        }
+        let mut store = SeriesStore::new();
+        let _ = store.insert_history(series.clone(), closed);
+        if let Some(bar) = forming {
+            let _ = store.apply_update(&BarUpdate::Forming(series.clone(), bar));
+        }
+        let history = match store.snapshot(&series) {
+            Some(snapshot) => LiveHistory {
+                bars: snapshot.bars,
+                forming: snapshot.forming,
+            },
+            None => LiveHistory {
+                bars: Vec::new(),
+                forming: None,
+            },
+        };
+        // Tick panes mark the initial-open handshake as ready even with zero closed bars so
+        // the socket-open gap overlap check can run once the history snapshot is applied.
+        let last = history
+            .bars
+            .last()
+            .map(ClosedBar::time)
+            .or_else(|| history.forming.map(|bar| bar.time()))
+            .or(Some(0));
+        self.stores[pane] = Some(PaneSeries { series, store });
+        self.set_last_closed(pane, last);
         self.try_initial_gap_refetch(pane);
         Ok(history)
     }
@@ -1054,8 +1241,21 @@ impl LiveFeedManager {
         let adapter = self
             .adapter_for(venue)
             .ok_or_else(|| format!("Venue {venue} adapter is not available."))?;
-        let cap = adapter.max_history_bars(series.timeframe()).max(1);
-        let limit = limit.clamp(1, cap);
+        let tick = series.timeframe().is_tick();
+        let limit = if tick {
+            let support = adapter.descriptor().trade_history();
+            if !support.paginates() {
+                return Err(format!(
+                    "older tick history is unavailable for {venue}: {}",
+                    adapter.descriptor().trade_history_note()
+                ));
+            }
+            let max = support.max_trades().unwrap_or(1).max(1) as usize;
+            limit.clamp(1, max.clamp(1, LIVE_OLDER_TICK_TRADES))
+        } else {
+            let cap = adapter.max_history_bars(series.timeframe()).max(1);
+            limit.clamp(1, cap)
+        };
         self.older_pending[pane] = Some(job_id);
         let sender = self.sender.clone();
         let hook = Arc::clone(&self.hook);
@@ -1066,18 +1266,42 @@ impl LiveFeedManager {
             .spawn(move || {
                 hook.on_work(WorkKind::LiveHistory);
                 let started = Instant::now();
-                let result = adapter
-                    .fetch_history(&client, &worker_series, limit, Some(before_time), &token)
-                    .map_err(|error| error.message().to_owned());
-                let _ = sender.send(LiveMessage::OlderHistory {
-                    conn_id,
-                    pane,
-                    job_id,
-                    series: worker_series,
-                    before_time,
-                    result,
-                    elapsed_ms: started.elapsed().as_millis(),
-                });
+                if tick {
+                    let result = match before_time.checked_sub(1) {
+                        Some(end_time) => adapter
+                            .fetch_trade_history(
+                                &client,
+                                &worker_series,
+                                limit,
+                                Some(end_time),
+                                &token,
+                            )
+                            .map_err(|error| error.message().to_owned()),
+                        None => Ok(Vec::new()),
+                    };
+                    let _ = sender.send(LiveMessage::OlderTickTrades {
+                        conn_id,
+                        pane,
+                        job_id,
+                        series: worker_series,
+                        before_time,
+                        result,
+                        elapsed_ms: started.elapsed().as_millis(),
+                    });
+                } else {
+                    let result = adapter
+                        .fetch_history(&client, &worker_series, limit, Some(before_time), &token)
+                        .map_err(|error| error.message().to_owned());
+                    let _ = sender.send(LiveMessage::OlderHistory {
+                        conn_id,
+                        pane,
+                        job_id,
+                        series: worker_series,
+                        before_time,
+                        result,
+                        elapsed_ms: started.elapsed().as_millis(),
+                    });
+                }
             })
             .map_err(|error| format!("failed to spawn older-history worker: {error}"))?;
         self.threads.push(handle);
@@ -1094,7 +1318,7 @@ impl LiveFeedManager {
         let messages: Vec<LiveMessage> = self.receiver.try_iter().collect();
         for message in &messages {
             match message {
-                LiveMessage::History { .. } => {
+                LiveMessage::History { .. } | LiveMessage::TickHistory { .. } => {
                     self.pending_history = self.pending_history.saturating_sub(1);
                 }
                 LiveMessage::OlderHistory {
@@ -1104,6 +1328,13 @@ impl LiveFeedManager {
                     ..
                 } => {
                     let _ = before_time;
+                    if let Some(slot) = self.older_pending.get_mut(*pane)
+                        && *slot == Some(*job_id)
+                    {
+                        *slot = None;
+                    }
+                }
+                LiveMessage::OlderTickTrades { pane, job_id, .. } => {
                     if let Some(slot) = self.older_pending.get_mut(*pane)
                         && *slot == Some(*job_id)
                     {
@@ -1201,6 +1432,8 @@ struct SocketWorker {
     hook: Arc<dyn WorkHook>,
     extra_threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
     queued_updates: Arc<AtomicU64>,
+    /// True when the socket reads raw trades (tick timeframes) instead of candle updates.
+    tick: bool,
 }
 
 struct GapRefetchWorker {
@@ -1216,6 +1449,18 @@ struct GapRefetchWorker {
     retry_base_ms: u64,
     retry_max_ms: u64,
     limit: usize,
+    /// True for tick panes: fetch raw trades and report `TickGap` instead of `GapHistory`.
+    tick: bool,
+}
+
+/// Per-request trade limit for a tick-pane history or gap fetch, clamped to the venue cap.
+fn tick_history_limit(adapter: &dyn VenueAdapter, wanted: usize) -> usize {
+    adapter
+        .descriptor()
+        .trade_history()
+        .max_trades()
+        .map(|max| (max as usize).min(wanted).max(1))
+        .unwrap_or(0)
 }
 
 fn live_socket_loop(worker: SocketWorker) {
@@ -1235,6 +1480,7 @@ fn live_socket_loop(worker: SocketWorker) {
         hook,
         extra_threads,
         queued_updates,
+        tick,
     } = worker;
     let mut failures: u32 = 0;
     let mut ever_connected = false;
@@ -1286,7 +1532,32 @@ fn live_socket_loop(worker: SocketWorker) {
                     if last_closed.load(Ordering::SeqCst) != i64::MIN {
                         initial_gap.claimed.store(true, Ordering::SeqCst);
                     }
-                    if let Some(limit) =
+                    if tick && !adapter.descriptor().trade_history().supports_history() {
+                        let _ = sender.send(LiveMessage::TickGapUnavailable {
+                            conn_id,
+                            pane,
+                            detail: adapter.descriptor().trade_history_note().to_owned(),
+                        });
+                    } else if tick {
+                        let limit = tick_history_limit(adapter.as_ref(), LIVE_INITIAL_TICK_TRADES);
+                        if limit > 0 {
+                            spawn_gap_refetch(GapRefetchWorker {
+                                sender: sender.clone(),
+                                adapter: Arc::clone(&adapter),
+                                series: series.clone(),
+                                pane,
+                                conn_id,
+                                token: token.clone(),
+                                client: Arc::clone(&client),
+                                hook: Arc::clone(&hook),
+                                extra_threads: Arc::clone(&extra_threads),
+                                retry_base_ms: options.backoff_base_ms,
+                                retry_max_ms: options.backoff_max_ms,
+                                limit,
+                                tick: true,
+                            });
+                        }
+                    } else if let Some(limit) =
                         gap_refetch_limit(adapter.as_ref(), &series, true, &last_closed, &clock_ms)
                     {
                         spawn_gap_refetch(GapRefetchWorker {
@@ -1302,6 +1573,7 @@ fn live_socket_loop(worker: SocketWorker) {
                             retry_base_ms: options.backoff_base_ms,
                             retry_max_ms: options.backoff_max_ms,
                             limit,
+                            tick: false,
                         });
                     }
                 } else {
@@ -1356,35 +1628,70 @@ fn live_socket_loop(worker: SocketWorker) {
                             if let Some((_, interval)) = keepalive {
                                 next_keepalive = Instant::now() + interval;
                             }
-                            match adapter.handle_ws_message(&series, &text) {
-                                Ok(updates) => {
-                                    if !updates.is_empty() {
-                                        let count = updates.len() as u64;
+                            if tick {
+                                match adapter.parse_ws_trades(&series, &text) {
+                                    Ok(trades) => {
+                                        if !trades.is_empty() {
+                                            let count = trades.len() as u64;
+                                            if sender
+                                                .send(LiveMessage::Trades {
+                                                    conn_id,
+                                                    pane,
+                                                    trades,
+                                                    received_at,
+                                                })
+                                                .is_err()
+                                            {
+                                                return;
+                                            }
+                                            queued_updates.fetch_add(count, Ordering::SeqCst);
+                                        }
+                                    }
+                                    Err(error) => {
+                                        let detail = truncate_detail(error.message());
                                         if sender
-                                            .send(LiveMessage::Updates {
+                                            .send(LiveMessage::ProtocolIssue {
                                                 conn_id,
                                                 pane,
-                                                updates,
-                                                received_at,
+                                                detail,
                                             })
                                             .is_err()
                                         {
                                             return;
                                         }
-                                        queued_updates.fetch_add(count, Ordering::SeqCst);
                                     }
                                 }
-                                Err(error) => {
-                                    let detail = truncate_detail(error.message());
-                                    if sender
-                                        .send(LiveMessage::ProtocolIssue {
-                                            conn_id,
-                                            pane,
-                                            detail,
-                                        })
-                                        .is_err()
-                                    {
-                                        return;
+                            } else {
+                                match adapter.handle_ws_message(&series, &text) {
+                                    Ok(updates) => {
+                                        if !updates.is_empty() {
+                                            let count = updates.len() as u64;
+                                            if sender
+                                                .send(LiveMessage::Updates {
+                                                    conn_id,
+                                                    pane,
+                                                    updates,
+                                                    received_at,
+                                                })
+                                                .is_err()
+                                            {
+                                                return;
+                                            }
+                                            queued_updates.fetch_add(count, Ordering::SeqCst);
+                                        }
+                                    }
+                                    Err(error) => {
+                                        let detail = truncate_detail(error.message());
+                                        if sender
+                                            .send(LiveMessage::ProtocolIssue {
+                                                conn_id,
+                                                pane,
+                                                detail,
+                                            })
+                                            .is_err()
+                                        {
+                                            return;
+                                        }
                                     }
                                 }
                             }
@@ -1476,6 +1783,7 @@ fn spawn_gap_refetch(worker: GapRefetchWorker) {
         retry_base_ms,
         retry_max_ms,
         limit,
+        tick,
     } = worker;
     let spawned = thread::Builder::new()
         .name(format!("ochart-live-gap-{pane}"))
@@ -1487,38 +1795,69 @@ fn spawn_gap_refetch(worker: GapRefetchWorker) {
                     return;
                 }
                 let started = Instant::now();
-                let result = adapter
-                    .fetch_history(&client, &series, limit, None, &token)
-                    .map_err(|error| error.message().to_owned());
-                if token.is_cancelled() {
-                    return;
-                }
-                let elapsed_ms = started.elapsed().as_millis();
-                match result {
-                    Ok(updates) => {
-                        let _ = sender.send(LiveMessage::GapHistory {
-                            conn_id,
-                            pane,
-                            updates,
-                            error: None,
-                            elapsed_ms,
-                        });
+                if tick {
+                    let result = adapter
+                        .fetch_trade_history(&client, &series, limit, None, &token)
+                        .map_err(|error| error.message().to_owned());
+                    if token.is_cancelled() {
                         return;
                     }
-                    Err(error) => {
-                        let _ = sender.send(LiveMessage::GapHistory {
-                            conn_id,
-                            pane,
-                            updates: Vec::new(),
-                            error: Some(truncate_detail(&error)),
-                            elapsed_ms,
-                        });
-                        failures = failures.saturating_add(1);
-                        let delay = backoff_delay_ms(failures, retry_base_ms, retry_max_ms);
-                        if !sleep_cancellable(&token, delay) {
+                    let elapsed_ms = started.elapsed().as_millis();
+                    match result {
+                        Ok(trades) => {
+                            let _ = sender.send(LiveMessage::TickGap {
+                                conn_id,
+                                pane,
+                                trades,
+                                error: None,
+                                elapsed_ms,
+                            });
                             return;
                         }
+                        Err(error) => {
+                            let _ = sender.send(LiveMessage::TickGap {
+                                conn_id,
+                                pane,
+                                trades: Vec::new(),
+                                error: Some(truncate_detail(&error)),
+                                elapsed_ms,
+                            });
+                        }
                     }
+                } else {
+                    let result = adapter
+                        .fetch_history(&client, &series, limit, None, &token)
+                        .map_err(|error| error.message().to_owned());
+                    if token.is_cancelled() {
+                        return;
+                    }
+                    let elapsed_ms = started.elapsed().as_millis();
+                    match result {
+                        Ok(updates) => {
+                            let _ = sender.send(LiveMessage::GapHistory {
+                                conn_id,
+                                pane,
+                                updates,
+                                error: None,
+                                elapsed_ms,
+                            });
+                            return;
+                        }
+                        Err(error) => {
+                            let _ = sender.send(LiveMessage::GapHistory {
+                                conn_id,
+                                pane,
+                                updates: Vec::new(),
+                                error: Some(truncate_detail(&error)),
+                                elapsed_ms,
+                            });
+                        }
+                    }
+                }
+                failures = failures.saturating_add(1);
+                let delay = backoff_delay_ms(failures, retry_base_ms, retry_max_ms);
+                if !sleep_cancellable(&token, delay) {
+                    return;
                 }
             }
         });
@@ -1545,7 +1884,8 @@ fn gap_refetch_limit(
     clock_ms: &AtomicI64,
 ) -> Option<usize> {
     let timeframe = series.timeframe();
-    let duration = timeframe.duration_ms().max(1);
+    let duration_ms = timeframe.duration_ms()?;
+    let duration = duration_ms.max(1);
     let now = clock_ms.load(Ordering::Relaxed);
     let last = last_closed.load(Ordering::Relaxed);
     let has_last = last != i64::MIN;

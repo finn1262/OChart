@@ -170,6 +170,8 @@ pub struct DropdownOptions<'a> {
     pub width: f32,
     /// Accessible name.
     pub label: Option<&'a str>,
+    /// Option indices rendered dimmed that cannot be highlighted, selected or activated.
+    pub disabled: Vec<usize>,
 }
 
 impl<'a> DropdownOptions<'a> {
@@ -178,6 +180,7 @@ impl<'a> DropdownOptions<'a> {
         Self {
             width: 120.0,
             label: None,
+            disabled: Vec::new(),
         }
     }
 
@@ -190,6 +193,14 @@ impl<'a> DropdownOptions<'a> {
     /// Sets the accessible label.
     pub fn label(mut self, label: &'a str) -> Self {
         self.label = Some(label);
+        self
+    }
+
+    /// Marks option indices as disabled (dimmed, skipped by keyboard navigation, hover and
+    /// click activation, and exposed with the disabled semantics state). Out-of-range indices
+    /// are ignored.
+    pub fn disabled(mut self, indices: impl IntoIterator<Item = usize>) -> Self {
+        self.disabled = indices.into_iter().collect();
         self
     }
 }

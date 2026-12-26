@@ -165,12 +165,22 @@ impl App {
                 }
             }
         };
+        let target_supports_trades = target != DEMO_VENUE
+            && self
+                .adapter_provider
+                .adapter(&target)
+                .is_some_and(|adapter| adapter.descriptor().supports_trades());
+
         self.stash_pane_drawings(index);
+
         self.live_feed.cancel_pane(index);
         if let Some(pane) = self.data.panes.get_mut(index) {
             pane.config.venue = target.clone();
             pane.config.symbol = symbol;
             pane.config.dataset = None;
+            if pane.config.timeframe.is_tick() && !target_supports_trades {
+                pane.config.timeframe = Timeframe::M1;
+            }
         }
         self.reset_pane_runtime(index);
         self.load_pane_series_drawings(index);
