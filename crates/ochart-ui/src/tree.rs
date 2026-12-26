@@ -226,6 +226,8 @@ pub(crate) enum NodeKind {
     IconButton {
         icon: BuiltinIcon,
         name: String,
+        /// Painted with the accent tint and icon colour (for toggled-on toolbar buttons).
+        active: bool,
     },
     Checkbox {
         label: String,
