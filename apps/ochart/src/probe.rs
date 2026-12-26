@@ -31,6 +31,8 @@ pub enum WorkKind {
     Export,
     /// Venue history fetch on a live-feed history worker thread.
     LiveHistory,
+    /// Venue instrument-list discovery and cache write on a symbol-catalog worker thread.
+    SymbolCatalog,
     /// Signed webhook delivery attempt on the alert delivery worker thread.
     AlertDelivery,
     /// Webhook URL validation (DNS) or DPAPI secret write/remove on the alert save worker.
@@ -50,6 +52,7 @@ impl WorkKind {
             Self::Studies => "studies",
             Self::Export => "export",
             Self::LiveHistory => "live_history",
+            Self::SymbolCatalog => "symbol_catalog",
             Self::AlertDelivery => "alert_delivery",
             Self::AlertSave => "alert_save",
         }
@@ -91,6 +94,7 @@ pub struct BlockingProbe {
     studies: AtomicUsize,
     export: AtomicUsize,
     live_history: AtomicUsize,
+    symbol_catalog: AtomicUsize,
     alert_delivery: AtomicUsize,
     alert_save: AtomicUsize,
 }
@@ -111,6 +115,7 @@ impl BlockingProbe {
             studies: AtomicUsize::new(0),
             export: AtomicUsize::new(0),
             live_history: AtomicUsize::new(0),
+            symbol_catalog: AtomicUsize::new(0),
             alert_delivery: AtomicUsize::new(0),
             alert_save: AtomicUsize::new(0),
         }
@@ -171,6 +176,11 @@ impl BlockingProbe {
         self.live_history.load(Ordering::SeqCst)
     }
 
+    /// Number of live venue instrument-list discovery jobs observed on worker threads.
+    pub fn symbol_catalog_calls(&self) -> usize {
+        self.symbol_catalog.load(Ordering::SeqCst)
+    }
+
     /// Number of webhook delivery attempts observed on worker threads.
     pub fn alert_delivery_calls(&self) -> usize {
         self.alert_delivery.load(Ordering::SeqCst)
@@ -205,6 +215,7 @@ impl WorkHook for BlockingProbe {
             WorkKind::Studies => &self.studies,
             WorkKind::Export => &self.export,
             WorkKind::LiveHistory => &self.live_history,
+            WorkKind::SymbolCatalog => &self.symbol_catalog,
             WorkKind::AlertDelivery => &self.alert_delivery,
             WorkKind::AlertSave => &self.alert_save,
         }

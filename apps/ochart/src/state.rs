@@ -1310,6 +1310,8 @@ pub(crate) struct AppData {
     pub replay_ui: crate::replay_ui::ReplayUiState,
     /// Venue metadata catalog (wave-1 adapters) for the picker and About dialog.
     pub venue_catalog: Vec<VenueInfo>,
+    /// Per-venue symbol catalogs (background discovery, persistent cache, ranked search).
+    pub symbol_catalog: crate::symbol_catalog::SymbolCatalogStore,
     /// Recent per-pane feed state transitions (diagnostics and tests; bounded to 256 entries).
     pub feed_transitions: Vec<(usize, PaneFeedState)>,
 }
@@ -1334,6 +1336,9 @@ impl AppData {
         for symbol in PANE_DEFAULT_SYMBOLS {
             panes.push(PaneRuntime::new(PaneConfig::demo(symbol, Timeframe::M1)));
         }
+        let venue_catalog = crate::live_feed::venue_catalog();
+        let symbol_catalog =
+            crate::symbol_catalog::SymbolCatalogStore::from_venue_info(&venue_catalog);
         Self {
             dirs,
             settings: AppSettings::default(),
@@ -1395,7 +1400,8 @@ impl AppData {
             notifications: Vec::new(),
             next_notification_id: 1,
             replay_ui: crate::replay_ui::ReplayUiState::default(),
-            venue_catalog: crate::live_feed::venue_catalog(),
+            venue_catalog,
+            symbol_catalog,
             feed_transitions: Vec::new(),
         }
     }

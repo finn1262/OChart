@@ -27,6 +27,7 @@ pub mod replay_ui;
 pub mod spike_a;
 pub mod state;
 pub mod studies;
+pub mod symbol_catalog;
 pub mod testkit;
 mod ui_shell;
 pub mod uia_app;
