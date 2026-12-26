@@ -39,11 +39,13 @@ ochart-sdk DataAdapter):
   history, older-page, gap-refetch and socket workers share one long-lived keep-alive
   `HttpClient` and one cached adapter instance per venue. The socket worker starts in parallel
   with the history fetch (early updates/states buffered and applied in order once history
-  lands), sends `adapter.keepalive_message()` at `subscription.keepalive_interval_ms`
-  whenever the socket is idle (via `ochart_net::WebSocket::read_message_timeout`), and on
-  every reconnect (plus the first open when a bar should already have closed since the initial
-  history fetch) refetches recent REST history covering the gap on a separate worker so socket
-  reads are never blocked, merging it with `ochart_data::merge_history(KeepExisting)`. Closed
+  lands, with the latest socket state always winning), sends `adapter.keepalive_message()` at
+  `subscription.keepalive_interval_ms` whenever the socket is idle (via
+  `ochart_net::WebSocket::read_message_timeout`), and on every reconnect (plus once on the
+  first connection when a bar should already have closed since the initial history fetch,
+  evaluated once the socket has opened and the REST history and app clock are known) refetches
+  recent REST history covering the gap on a separate worker so socket reads are never blocked,
+  merging it with `ochart_data::merge_history(KeepExisting)`. Closed
   history is cached per series under `workspace\live-cache` for instant cached revisits
   (see [docs/benchmarks.md](benchmarks.md) 5.2 for before/after latency). Automated tests use
   local mock HTTP/WebSocket servers (including keepalive, outage gap-heal, slow older-page

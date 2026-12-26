@@ -652,7 +652,9 @@ pane from `DEMO` to that venue:
   pools and the venue rate-limiter bucket survive across history, older-history, gap and live
   requests. Forming and closed updates that arrive before the history result are buffered per
   pane (bounded; oldest forming updates are dropped first if the bound is ever reached) and
-  applied in arrival order once history lands. Venue pings are answered automatically, and for
+  applied in arrival order once history lands; the latest socket state is tracked so a stale
+  pending `LIVE` can never override a later `RECONNECTING`/`CONNECTING` during the refresh.
+  Venue pings are answered automatically, and for
   venues that need client keepalive text (Bybit, OKX, Kraken, Hyperliquid, Deribit) the worker
   sends the adapter's keepalive message at the subscription interval whenever the socket has
   been idle; any received traffic resets the timer. Forming updates render as a provisional bar
@@ -663,9 +665,10 @@ pane from `DEMO` to that venue:
   header tooltip) without breaking the stream.
 - **Reconnect, gap healing and Retry:** when the socket drops or the venue closes it, the pane
   switches to `RECONNECTING` and the thread reconnects with exponential backoff (base 250 ms,
-  cap 5 s), re-sending the subscription each time. On every reconnect - and on the first socket
-  open when at least one bar should already have closed since the initial history fetch - a
-  separate gap-refetch worker (`ochart-live-gap-<pane>`) refetches recent REST history
+  cap 5 s), re-sending the subscription each time. On every reconnect - and once on the first
+  socket connection when at least one bar should already have closed since the initial history
+  fetch (evaluated as soon as the socket has opened and the REST history and app clock are
+  known) - a separate gap-refetch worker (`ochart-live-gap-<pane>`) refetches recent REST history
   covering the bars that closed while disconnected (limit = bars expected since the last closed
   bar plus a small margin, capped by venue depth) while the socket resumes immediately: the
   REST call never blocks `State::Live` or incoming frames. The app merges the result into the
