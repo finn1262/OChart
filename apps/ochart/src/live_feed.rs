@@ -1,11 +1,16 @@
-//! Live venue feeds: history fetch on a worker thread and WebSocket streaming on a dedicated
-//! I/O thread per pane, with cooperative cancellation on pane changes, bounded reconnect with
-//! exponential backoff and resubscribe, SeriesStore validation, explicit per-pane feed states
-//! and an injectable adapter provider so tests can point adapters at local mock servers.
+//! Live venue feeds: history fetch and WebSocket streaming start in parallel on dedicated
+//! worker threads per pane, sharing one long-lived keep-alive `HttpClient` and one adapter
+//! instance per venue (connection pool and rate-limiter state survive across fetches). Pane
+//! changes cancel both workers cooperatively; reconnects use bounded exponential backoff and
+//! resubscribe; REST gap healing after a reconnect runs on its own worker so socket reads are
+//! never blocked; updates are validated through `SeriesStore`; feed states are explicit per
+//! pane and the adapter provider is injectable so tests can point adapters at local mock
+//! servers.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -19,7 +24,11 @@ use crate::state::{MAX_PANES, PaneFeedState, VenueInfo};
 
 /// Number of closed bars requested for the first live history batch so the pane paints
 /// quickly (time-to-first-candle budget); older bars load on demand when panned left.
-pub const LIVE_INITIAL_HISTORY_BARS: usize = 500;
+///
+/// 299 closed bars plus the venue's forming bucket fit one 300-candle OKX page (and inside
+/// Coinbase's 350-candle page), so every wave-1 venue paints the uncached first batch from a
+/// single REST request instead of two paginated pages.
+pub const LIVE_INITIAL_HISTORY_BARS: usize = 299;
 /// Number of older closed bars requested per scroll-left pagination page.
 pub const LIVE_OLDER_HISTORY_BARS: usize = 500;
 /// Extra bars requested on reconnect beyond the count of bars that should have closed.
@@ -294,6 +303,25 @@ struct PaneSeries {
     store: SeriesStore,
 }
 
+/// Handshake for the initial-open gap check between the socket worker (which may open its
+/// first connection before the REST history result lands) and the UI thread applying that
+/// history. `socket_opened` is set once the first connection is open; `claimed` makes the
+/// initial check run at most once, from whichever of history insertion or the app clock tick
+/// first observes both the open socket and a known last closed bar.
+struct InitialGapGate {
+    socket_opened: AtomicBool,
+    claimed: AtomicBool,
+}
+
+impl InitialGapGate {
+    fn new() -> Self {
+        Self {
+            socket_opened: AtomicBool::new(false),
+            claimed: AtomicBool::new(false),
+        }
+    }
+}
+
 fn reject_text(reason: &RejectReason) -> String {
     match reason {
         RejectReason::OutOfOrderClosed => String::from("out-of-order closed bar"),
@@ -319,10 +347,20 @@ pub struct LiveFeedManager {
     stores: [Option<PaneSeries>; MAX_PANES],
     /// Last closed bar open time per pane, shared with the socket worker for gap sizing.
     last_closed: [Arc<AtomicI64>; MAX_PANES],
+    /// Per-pane initial-open gap check handshake shared with the socket worker.
+    initial_gaps: [Arc<InitialGapGate>; MAX_PANES],
     /// Latest app tick timestamp, shared with socket workers to size reconnect gap refetches.
     clock_ms: Arc<AtomicI64>,
     /// In-flight older-history pagination request id per pane.
     older_pending: [Option<u64>; MAX_PANES],
+    /// Long-lived keep-alive HTTP client shared by every history, older-page and gap worker of
+    /// this manager so TLS sessions and pooled connections are reused across fetches.
+    client: Arc<HttpClient>,
+    /// Adapter instances resolved from the provider, cached per venue code so each venue keeps
+    /// one connection configuration and one rate-limiter bucket across fetches.
+    adapters: HashMap<String, Arc<dyn VenueAdapter>>,
+    /// Gap-refetch workers spawned from socket worker threads (joined at shutdown).
+    extra_threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -346,15 +384,107 @@ impl LiveFeedManager {
             cancels: std::array::from_fn(|_| None),
             stores: std::array::from_fn(|_| None),
             last_closed: std::array::from_fn(|_| Arc::new(AtomicI64::new(i64::MIN))),
+            initial_gaps: std::array::from_fn(|_| Arc::new(InitialGapGate::new())),
             clock_ms: Arc::new(AtomicI64::new(0)),
             older_pending: [None; MAX_PANES],
+            client: Arc::new(HttpClient::new()),
+            adapters: HashMap::new(),
+            extra_threads: Arc::new(Mutex::new(Vec::new())),
             threads: Vec::new(),
         }
     }
 
-    /// Publishes the app tick clock used to size reconnect gap refetches.
-    pub fn set_clock_ms(&self, now_ms: i64) {
-        self.clock_ms.store(now_ms, Ordering::Relaxed);
+    /// Returns (and caches) the adapter for `venue`, reusing one instance per venue code.
+    ///
+    /// Sharing the adapter keeps its rate limiter state and endpoint configuration across the
+    /// initial history fetch, older-history pages, gap refetches and the WebSocket worker. The
+    /// production provider creates a fresh keyless adapter per call, so caching is what makes
+    /// those workers share one instance.
+    pub fn adapter_for(&mut self, venue: &str) -> Option<Arc<dyn VenueAdapter>> {
+        let key = venue.trim().to_ascii_uppercase();
+        if let Some(adapter) = self.adapters.get(&key) {
+            return Some(Arc::clone(adapter));
+        }
+        let adapter = self.provider.adapter(venue)?;
+        self.adapters.insert(key, Arc::clone(&adapter));
+        Some(adapter)
+    }
+
+    /// Publishes the app tick clock used to size reconnect and initial-open gap refetches,
+    /// and retries any initial-open gap check that was waiting for the clock to be known.
+    pub fn set_clock_ms(&mut self, now_ms: i64) {
+        self.clock_ms.store(now_ms, Ordering::SeqCst);
+        self.retry_initial_gap_refetches();
+    }
+
+    /// Runs the initial-open gap check for every pane that is waiting on it. Called after the
+    /// clock is published so a history result applied before the first tick still heals.
+    fn retry_initial_gap_refetches(&mut self) {
+        for pane in 0..MAX_PANES {
+            self.try_initial_gap_refetch(pane);
+        }
+    }
+
+    /// Evaluates the initial-open gap refetch once the socket worker opened its first
+    /// connection and both the REST history (`last_closed`) and the app clock are known.
+    ///
+    /// With parallel socket start the socket normally connects before `insert_history` sets
+    /// `last_closed`, so the connect-time check saw no history and skipped the heal, missing
+    /// bars that closed between the REST snapshot and the socket subscription. The gate runs
+    /// the check exactly once from whichever of `insert_history` or `set_clock_ms` first sees
+    /// all three conditions; reconnects keep running their own gap refetch on every open.
+    fn try_initial_gap_refetch(&mut self, pane: usize) {
+        let Some(gate) = self.initial_gaps.get(pane).map(Arc::clone) else {
+            return;
+        };
+        if gate.claimed.load(Ordering::SeqCst)
+            || !gate.socket_opened.load(Ordering::SeqCst)
+            || self.clock_ms.load(Ordering::SeqCst) <= 0
+            || self.last_closed[pane].load(Ordering::SeqCst) == i64::MIN
+        {
+            return;
+        }
+        let Some(conn_id) = self.active_conns[pane] else {
+            return;
+        };
+        let Some(series) = self
+            .stores
+            .get(pane)
+            .and_then(|slot| slot.as_ref())
+            .map(|entry| entry.series.clone())
+        else {
+            return;
+        };
+        let Some(token) = self.cancels.get(pane).and_then(|slot| slot.clone()) else {
+            return;
+        };
+        if gate.claimed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Some(adapter) = self.adapter_for(series.venue()) else {
+            return;
+        };
+        let Some(limit) = gap_refetch_limit(
+            adapter.as_ref(),
+            &series,
+            false,
+            &self.last_closed[pane],
+            &self.clock_ms,
+        ) else {
+            return;
+        };
+        spawn_gap_refetch(GapRefetchWorker {
+            sender: self.sender.clone(),
+            adapter,
+            series,
+            pane,
+            conn_id,
+            token,
+            client: Arc::clone(&self.client),
+            hook: Arc::clone(&self.hook),
+            extra_threads: Arc::clone(&self.extra_threads),
+            limit,
+        });
     }
 
     /// Last closed bar open time known for `pane` (shared with the socket worker).
@@ -418,10 +548,19 @@ impl LiveFeedManager {
 
     fn prune_threads(&mut self) {
         self.threads.retain(|handle| !handle.is_finished());
+        if let Ok(mut extras) = self.extra_threads.lock() {
+            extras.retain(|handle| !handle.is_finished());
+        }
     }
 
-    /// Starts a history fetch for `pane` on a named worker thread. Cancels any previous feed
-    /// for the pane first. Returns the new connection id or a plain-language error.
+    /// Starts the first history fetch and the WebSocket stream for `pane` in parallel on
+    /// named worker threads. Cancels any previous feed for the pane first. Returns the new
+    /// connection id or a plain-language error.
+    ///
+    /// Both workers share the manager's keep-alive [`HttpClient`] and cached venue adapter, and
+    /// both use the pane's cancellation token: changing the pane source cancels the history
+    /// fetch and closes the socket together. Early socket messages that arrive before the
+    /// history result are buffered by the app until its series store is ready.
     pub fn request_history(
         &mut self,
         pane: usize,
@@ -435,8 +574,7 @@ impl LiveFeedManager {
         }
         self.cancel_pane(pane);
         let adapter = self
-            .provider
-            .adapter(venue)
+            .adapter_for(venue)
             .ok_or_else(|| format!("Venue {venue} adapter is not available."))?;
         let cap = adapter.max_history_bars(series.timeframe()).max(1);
         let limit = requested_bars.min(cap).max(1);
@@ -448,18 +586,22 @@ impl LiveFeedManager {
         self.stores[pane] = None;
         self.set_last_closed(pane, None);
         self.older_pending[pane] = None;
+        let initial_gap = Arc::new(InitialGapGate::new());
+        self.initial_gaps[pane] = Arc::clone(&initial_gap);
         let sender = self.sender.clone();
         let hook = Arc::clone(&self.hook);
+        let client = Arc::clone(&self.client);
         let venue_owned = venue.to_owned();
         let worker_series = series.clone();
+        let history_adapter = Arc::clone(&adapter);
+        let history_token = token.clone();
         let handle = thread::Builder::new()
             .name(format!("ochart-live-hist-{pane}"))
             .spawn(move || {
                 hook.on_work(WorkKind::LiveHistory);
                 let started = Instant::now();
-                let client = HttpClient::new();
-                let result = adapter
-                    .fetch_history(&client, &worker_series, limit, None, &token)
+                let result = history_adapter
+                    .fetch_history(&client, &worker_series, limit, None, &history_token)
                     .map_err(|error| error.message().to_owned());
                 let _ = sender.send(LiveMessage::History {
                     conn_id,
@@ -474,53 +616,52 @@ impl LiveFeedManager {
             .map_err(|error| format!("failed to spawn live history worker: {error}"))?;
         self.threads.push(handle);
         self.pending_history += 1;
-        Ok(conn_id)
-    }
-
-    /// Starts WebSocket streaming for an already-requested connection after its history loaded.
-    pub fn start_live(
-        &mut self,
-        pane: usize,
-        conn_id: u64,
-        series: SeriesKey,
-        venue: &str,
-    ) -> Result<(), String> {
-        if pane >= MAX_PANES || self.active_conns[pane] != Some(conn_id) {
-            return Err(String::from("live feed connection is no longer current"));
-        }
-        let Some(token) = self.cancels[pane].clone() else {
-            return Err(String::from("live feed was cancelled"));
-        };
-        let adapter = self
-            .provider
-            .adapter(venue)
-            .ok_or_else(|| format!("Venue {venue} adapter is not available."))?;
-        let subscription = adapter
-            .live_subscription(&series)
-            .map_err(|error| error.message().to_owned())?;
-        let sender = self.sender.clone();
-        let options = self.options;
-        let last_closed = Arc::clone(&self.last_closed[pane]);
-        let clock_ms = Arc::clone(&self.clock_ms);
-        let handle = thread::Builder::new()
-            .name(format!("ochart-live-ws-{pane}"))
-            .spawn(move || {
-                live_socket_loop(
-                    sender,
+        // Start the live socket immediately, in parallel with the REST history fetch. The
+        // subscription is pure request configuration; a failure is reported as an explicit
+        // per-pane error state once the history result is applied.
+        match adapter.live_subscription(&series) {
+            Ok(subscription) => {
+                let worker = SocketWorker {
+                    sender: self.sender.clone(),
                     adapter,
                     subscription,
                     series,
                     pane,
                     conn_id,
-                    options,
+                    options: self.options,
                     token,
-                    last_closed,
-                    clock_ms,
-                );
-            })
-            .map_err(|error| format!("failed to spawn live socket worker: {error}"))?;
-        self.threads.push(handle);
-        Ok(())
+                    last_closed: Arc::clone(&self.last_closed[pane]),
+                    initial_gap,
+                    clock_ms: Arc::clone(&self.clock_ms),
+                    client: Arc::clone(&self.client),
+                    hook: Arc::clone(&self.hook),
+                    extra_threads: Arc::clone(&self.extra_threads),
+                };
+                match thread::Builder::new()
+                    .name(format!("ochart-live-ws-{pane}"))
+                    .spawn(move || live_socket_loop(worker))
+                {
+                    Ok(handle) => self.threads.push(handle),
+                    Err(error) => {
+                        let _ = self.sender.send(LiveMessage::State {
+                            conn_id,
+                            pane,
+                            state: PaneFeedState::Error(format!(
+                                "failed to spawn live socket worker: {error}"
+                            )),
+                        });
+                    }
+                }
+            }
+            Err(error) => {
+                let _ = self.sender.send(LiveMessage::State {
+                    conn_id,
+                    pane,
+                    state: PaneFeedState::Error(error.message().to_owned()),
+                });
+            }
+        }
+        Ok(conn_id)
     }
 
     /// Normalizes fetched history through a fresh `SeriesStore` for `pane`.
@@ -570,49 +711,55 @@ impl LiveFeedManager {
         let last = snapshot.bars.last().map(ClosedBar::time);
         self.stores[pane] = Some(PaneSeries { series, store });
         self.set_last_closed(pane, last);
+        // If the socket already connected while this history was in flight, the initial-open
+        // gap check can now run with a known last closed bar.
+        self.try_initial_gap_refetch(pane);
         Ok(history)
     }
 
     /// Applies one live update through the pane's `SeriesStore` (validating ordering, duplicates
     /// and forming/closed replacement in the data layer).
     pub fn apply_update(&mut self, pane: usize, update: &BarUpdate) -> LiveApply {
-        let Some(slot) = self.stores.get_mut(pane) else {
-            return LiveApply::NoSeries;
-        };
-        let Some(entry) = slot.as_mut() else {
+        let Some(entry) = self.stores.get_mut(pane).and_then(|slot| slot.as_mut()) else {
             return LiveApply::NoSeries;
         };
         if update.series() != &entry.series {
             return LiveApply::Rejected(String::from("update belongs to another series"));
         }
-        let before = entry.store.snapshot(&entry.series);
-        let old_last_time = before
-            .as_ref()
-            .and_then(|snapshot| snapshot.last_closed().map(|bar| bar.time()));
-        let is_forming = update.is_forming();
+        if update.is_forming() {
+            // Forming updates only replace the provisional candle: no closed-history snapshot
+            // or clone is needed, so high-rate ticks stay O(1) in the history length.
+            return match entry.store.apply_update(update) {
+                ApplyOutcome::Applied(_) => match entry.store.forming(&entry.series) {
+                    Some(bar) => LiveApply::Forming(bar),
+                    None => LiveApply::Duplicate,
+                },
+                ApplyOutcome::Duplicate => LiveApply::Duplicate,
+                ApplyOutcome::Rejected(reason) => LiveApply::Rejected(reject_text(&reason)),
+            };
+        }
+        let old_last_time = self
+            .last_closed
+            .get(pane)
+            .map(|slot| slot.load(Ordering::Relaxed))
+            .filter(|value| *value != i64::MIN);
         match entry.store.apply_update(update) {
             ApplyOutcome::Applied(_) => {
                 let Some(snapshot) = entry.store.snapshot(&entry.series) else {
                     return LiveApply::NoSeries;
                 };
-                self.set_last_closed(pane, snapshot.last_closed().map(|bar| bar.time()));
-                if is_forming {
-                    match snapshot.forming {
-                        Some(bar) => LiveApply::Forming(bar),
-                        None => LiveApply::Duplicate,
-                    }
-                } else {
-                    let newly_closed: Vec<ClosedBar> = snapshot
-                        .bars
-                        .iter()
-                        .filter(|bar| old_last_time.is_none_or(|last| bar.time() > last))
-                        .cloned()
-                        .collect();
-                    LiveApply::Closed {
-                        bars: snapshot.bars.clone(),
-                        forming: snapshot.forming,
-                        newly_closed,
-                    }
+                let last = snapshot.last_closed().map(ClosedBar::time);
+                let newly_closed: Vec<ClosedBar> = snapshot
+                    .bars
+                    .iter()
+                    .filter(|bar| old_last_time.is_none_or(|last| bar.time() > last))
+                    .cloned()
+                    .collect();
+                self.set_last_closed(pane, last);
+                LiveApply::Closed {
+                    bars: snapshot.bars,
+                    forming: snapshot.forming,
+                    newly_closed,
                 }
             }
             ApplyOutcome::Duplicate => LiveApply::Duplicate,
@@ -687,7 +834,9 @@ impl LiveFeedManager {
         let merged = merge_history(&existing.bars, &fetched_closed, MergePolicy::KeepExisting);
         let forming = match (existing.forming, fetched_forming) {
             (Some(old), Some(fetched)) => {
-                if fetched.time() >= old.time() {
+                // On equal open times keep the existing forming bar: it may already carry a
+                // newer live WebSocket tick than the REST snapshot.
+                if fetched.time() > old.time() {
                     Some(fetched)
                 } else {
                     Some(old)
@@ -795,21 +944,20 @@ impl LiveFeedManager {
             return Err(String::from("live feed was cancelled"));
         };
         let adapter = self
-            .provider
-            .adapter(venue)
+            .adapter_for(venue)
             .ok_or_else(|| format!("Venue {venue} adapter is not available."))?;
         let cap = adapter.max_history_bars(series.timeframe()).max(1);
         let limit = limit.clamp(1, cap);
         self.older_pending[pane] = Some(job_id);
         let sender = self.sender.clone();
         let hook = Arc::clone(&self.hook);
+        let client = Arc::clone(&self.client);
         let worker_series = series.clone();
         let handle = thread::Builder::new()
             .name(format!("ochart-live-older-{pane}"))
             .spawn(move || {
                 hook.on_work(WorkKind::LiveHistory);
                 let started = Instant::now();
-                let client = HttpClient::new();
                 let result = adapter
                     .fetch_history(&client, &worker_series, limit, Some(before_time), &token)
                     .map_err(|error| error.message().to_owned());
@@ -867,6 +1015,14 @@ impl LiveFeedManager {
         for handle in self.threads.drain(..) {
             let _ = handle.join();
         }
+        let extras: Vec<JoinHandle<()>> = self
+            .extra_threads
+            .lock()
+            .map(|mut handles| handles.drain(..).collect())
+            .unwrap_or_default();
+        for handle in extras {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -874,6 +1030,9 @@ impl Drop for LiveFeedManager {
     fn drop(&mut self) {
         self.cancel_all();
         let _ = self.threads.drain(..);
+        if let Ok(mut extras) = self.extra_threads.lock() {
+            extras.clear();
+        }
     }
 }
 
@@ -885,8 +1044,7 @@ fn truncate_detail(text: &str) -> String {
     out
 }
 
-#[allow(clippy::too_many_arguments)]
-fn live_socket_loop(
+struct SocketWorker {
     sender: Sender<LiveMessage>,
     adapter: Arc<dyn VenueAdapter>,
     subscription: ochart_adapters::LiveSubscription,
@@ -896,8 +1054,43 @@ fn live_socket_loop(
     options: LiveFeedOptions,
     token: CancelToken,
     last_closed: Arc<AtomicI64>,
+    initial_gap: Arc<InitialGapGate>,
     clock_ms: Arc<AtomicI64>,
-) {
+    client: Arc<HttpClient>,
+    hook: Arc<dyn WorkHook>,
+    extra_threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
+}
+
+struct GapRefetchWorker {
+    sender: Sender<LiveMessage>,
+    adapter: Arc<dyn VenueAdapter>,
+    series: SeriesKey,
+    pane: usize,
+    conn_id: u64,
+    token: CancelToken,
+    client: Arc<HttpClient>,
+    hook: Arc<dyn WorkHook>,
+    extra_threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    limit: usize,
+}
+
+fn live_socket_loop(worker: SocketWorker) {
+    let SocketWorker {
+        sender,
+        adapter,
+        subscription,
+        series,
+        pane,
+        conn_id,
+        options,
+        token,
+        last_closed,
+        initial_gap,
+        clock_ms,
+        client,
+        hook,
+        extra_threads,
+    } = worker;
     let mut failures: u32 = 0;
     let mut ever_connected = false;
     #[allow(unused_assignments)]
@@ -940,38 +1133,37 @@ fn live_socket_loop(
                 failures = 0;
                 let reconnected = ever_connected;
                 ever_connected = true;
-                // Heal bars closed while disconnected (or between the initial history fetch and
-                // the first live frame) before resuming the stream: the REST refetch runs on
-                // this worker thread and its result is queued ahead of any WebSocket update
-                // read from the reconnected socket.
-                if let Some((result, elapsed_ms)) = refetch_gap_history(
-                    adapter.as_ref(),
-                    &series,
-                    reconnected,
-                    &last_closed,
-                    &clock_ms,
-                    &token,
-                ) {
-                    if token.is_cancelled() {
-                        let _ = socket.close();
-                        return;
+                // Heal bars closed while disconnected on a separate worker so the socket starts
+                // streaming immediately: the REST refetch must never block State::Live or the
+                // read loop. Its GapHistory message is merged on the UI thread without
+                // rewriting existing closed bars.
+                if reconnected {
+                    // A reconnect refetch supersedes the initial-open check when the history is
+                    // already known; when history is still pending the manager keeps its
+                    // pending initial check so it can heal once `last_closed` lands.
+                    if last_closed.load(Ordering::SeqCst) != i64::MIN {
+                        initial_gap.claimed.store(true, Ordering::SeqCst);
                     }
-                    let (updates, error) = match result {
-                        Ok(updates) => (updates, None),
-                        Err(error) => (Vec::new(), Some(truncate_detail(&error))),
-                    };
-                    if sender
-                        .send(LiveMessage::GapHistory {
-                            conn_id,
-                            pane,
-                            updates,
-                            error,
-                            elapsed_ms,
-                        })
-                        .is_err()
+                    if let Some(limit) =
+                        gap_refetch_limit(adapter.as_ref(), &series, true, &last_closed, &clock_ms)
                     {
-                        return;
+                        spawn_gap_refetch(GapRefetchWorker {
+                            sender: sender.clone(),
+                            adapter: Arc::clone(&adapter),
+                            series: series.clone(),
+                            pane,
+                            conn_id,
+                            token: token.clone(),
+                            client: Arc::clone(&client),
+                            hook: Arc::clone(&hook),
+                            extra_threads: Arc::clone(&extra_threads),
+                            limit,
+                        });
                     }
+                } else {
+                    // First connection: the initial-open gap check runs on the manager once
+                    // both this open socket and the REST history (`last_closed`) are known.
+                    initial_gap.socket_opened.store(true, Ordering::SeqCst);
                 }
                 if token.is_cancelled() {
                     let _ = socket.close();
@@ -1113,24 +1305,67 @@ fn live_socket_loop(
     }
 }
 
-/// Fetches recent REST history when a live socket (re)connects and may have missed bars.
+/// Spawns a detached-from-socket gap-refetch worker that shares the manager's HTTP client,
+/// venue adapter and cancellation token. The worker reports back through `LiveMessage::GapHistory`.
+fn spawn_gap_refetch(worker: GapRefetchWorker) {
+    let GapRefetchWorker {
+        sender,
+        adapter,
+        series,
+        pane,
+        conn_id,
+        token,
+        client,
+        hook,
+        extra_threads,
+        limit,
+    } = worker;
+    let spawned = thread::Builder::new()
+        .name(format!("ochart-live-gap-{pane}"))
+        .spawn(move || {
+            hook.on_work(WorkKind::LiveHistory);
+            let started = Instant::now();
+            let result = adapter
+                .fetch_history(&client, &series, limit, None, &token)
+                .map_err(|error| error.message().to_owned());
+            if token.is_cancelled() {
+                return;
+            }
+            let elapsed_ms = started.elapsed().as_millis();
+            let (updates, error) = match result {
+                Ok(updates) => (updates, None),
+                Err(error) => (Vec::new(), Some(truncate_detail(&error))),
+            };
+            let _ = sender.send(LiveMessage::GapHistory {
+                conn_id,
+                pane,
+                updates,
+                error,
+                elapsed_ms,
+            });
+        });
+    if let Ok(handle) = spawned
+        && let Ok(mut handles) = extra_threads.lock()
+    {
+        handles.push(handle);
+    }
+}
+
+/// Sizes the REST gap refetch when a live socket (re)connects and may have missed bars.
 ///
-/// Runs on the WebSocket worker thread. On a reconnect the fetch always runs; on the first
-/// connection it runs only when at least one bar should already have closed since the last
-/// known closed bar (gap between the initial history fetch and the first live frame). The
-/// requested limit covers the bars that should have closed since the last closed bar plus a
-/// small margin, clamped to the adapter's history depth.
-///
-/// Returns `None` when no refetch is needed or the fetch was cancelled, otherwise the fetch
-/// result (updates or error text) and elapsed milliseconds.
-fn refetch_gap_history(
+/// On a reconnect the fetch always runs; on the first connection (evaluated by the manager
+/// once the socket has opened and the REST history and app clock are known) it runs only when
+/// at least one bar should already have closed since the last known closed bar (gap between the
+/// initial history fetch and the first live frame). The requested limit covers the bars that
+/// should have closed since the last closed bar plus a small margin, clamped to the adapter's
+/// history depth. Returns `None` when no refetch is needed.
+fn gap_refetch_limit(
     adapter: &dyn VenueAdapter,
     series: &SeriesKey,
     reconnected: bool,
     last_closed: &AtomicI64,
     clock_ms: &AtomicI64,
-    token: &CancelToken,
-) -> Option<(Result<Vec<BarUpdate>, String>, u128)> {
+) -> Option<usize> {
     let timeframe = series.timeframe();
     let duration = timeframe.duration_ms().max(1);
     let now = clock_ms.load(Ordering::Relaxed);
@@ -1151,13 +1386,5 @@ fn refetch_gap_history(
     } else {
         GAP_REFETCH_MARGIN_BARS.max(2).min(cap)
     };
-    let started = Instant::now();
-    let client = HttpClient::new();
-    let result = adapter
-        .fetch_history(&client, series, limit, None, token)
-        .map_err(|error| error.message().to_owned());
-    if token.is_cancelled() {
-        return None;
-    }
-    Some((result, started.elapsed().as_millis()))
+    Some(limit)
 }

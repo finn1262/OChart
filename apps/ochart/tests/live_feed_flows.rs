@@ -19,7 +19,9 @@ use common::{START_TIME_MS, TestApp, TestRoot};
 use ochart::app::App;
 use ochart::commands::{CMD_ABOUT, study_add_command};
 use ochart::ids;
-use ochart::live_feed::{AdapterProvider, LIVE_INITIAL_HISTORY_BARS, LiveFeedOptions};
+use ochart::live_feed::{
+    AdapterProvider, LIVE_INITIAL_HISTORY_BARS, LIVE_OLDER_HISTORY_BARS, LiveFeedOptions,
+};
 use ochart::probe::BlockingProbe;
 use ochart::state::{AppOptions, FeedState, LayoutMode, PaneFeedState, PaneLoadState};
 use ochart::studies::StudyStatus;
@@ -740,7 +742,9 @@ fn offline_after_reconnect_exhaustion_exposes_retry_and_heals() {
             WsStep::Text(binance_ws_kline(
                 "BTCUSDT", "1m", t3, 151.0, 153.0, 150.5, 152.0, 2.0, false,
             )),
-            WsStep::Sleep(800),
+            // Keep the fresh socket open so the assertion on the connection count cannot race
+            // an unrelated reconnect after the scripted updates.
+            WsStep::Sleep(5_000),
         ],
     );
     let mut options = live_options();
@@ -855,7 +859,9 @@ fn reselecting_same_venue_after_offline_retries_the_feed() {
             WsStep::Text(binance_ws_kline(
                 "BTCUSDT", "1m", t2, 139.0, 142.0, 138.0, 141.0, 3.0, true,
             )),
-            WsStep::Sleep(800),
+            // Keep the fresh socket open so the connection-count assertion cannot race a
+            // scripted disconnect/reconnect under heavy parallel test load.
+            WsStep::Sleep(5_000),
         ],
     );
     let mut options = live_options();
@@ -1160,7 +1166,8 @@ fn live_reconnect_refetches_rest_history_and_heals_bars_closed_during_outage() {
         rows.push((t3, 131.0, 135.0, 130.5, 134.0, 6.0));
     }
 
-    // Reconnect: REST gap refetch runs before updating state, then WS resumes with forming t4.
+    // Reconnect: REST gap refetch runs on its own worker and merges asynchronously, while the
+    // resubscribed socket resumes with forming t4.
     wait_live_condition(&mut t, Duration::from_secs(12), |app| {
         app.app.pane_feed_state(0) == Some(&PaneFeedState::Live)
             && app.app.pane_bar_count(0) == 4
@@ -1229,10 +1236,195 @@ fn live_reconnect_refetches_rest_history_and_heals_bars_closed_during_outage() {
 }
 
 #[test]
+fn initial_open_gap_refetch_heals_bar_closed_between_history_snapshot_and_socket_subscribe() {
+    let root = TestRoot::new();
+    let floor = floor_minute(START_TIME_MS);
+    // Initial REST snapshot: t0, t1 (last closed bar open time t1 = floor - 2 min). At the app
+    // clock (floor + 5 s) more than one bar should already have closed since t1, so the
+    // first-open gap check must refetch. t2 is appended after the snapshot is taken and is
+    // never sent over the mock WebSocket, so only the initial-open gap heal can restore it.
+    let base = floor - 3 * MINUTE;
+    let t1 = base + MINUTE;
+    let t2 = base + 2 * MINUTE;
+    assert_eq!(t2, floor - MINUTE);
+    let server = RangeHistoryServer::start(history_rows(base, 2), 0);
+    // Emulated link latency delays the initial REST response while the socket connects early.
+    server.latency_ms.store(200, Ordering::SeqCst);
+    let ws = MockWsServer::start(vec![vec![WsStep::Sleep(8_000)]]);
+    let provider = MockProvider {
+        rest: server.base_url.clone(),
+        ws: ws.url.clone(),
+    };
+    let mut options = live_options();
+    options.stale_after_ms = 600_000;
+    let mut t = launch_live(&root, 2, provider, options, None);
+    t.choose_dropdown(ids::top_venue(), 1);
+
+    // Wait until the mock server has received the initial history request (and snapshotted the
+    // two rows), then let bar t2 close on the venue while the delayed response is in flight.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while kline_requests(&server).is_empty() {
+        t.frame();
+        assert!(
+            Instant::now() < deadline,
+            "initial history request was not recorded"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    server
+        .rows
+        .lock()
+        .expect("rows")
+        .push((t2, 150.0, 152.0, 149.0, 151.0, 7.0));
+
+    // The initial REST response was snapshotted before t2 existed and the socket never sends
+    // t2, so reaching three bars proves the initial-open gap refetch healed the missing bar.
+    wait_live_condition(&mut t, Duration::from_secs(8), |app| {
+        app.app.pane_load_state(0) == Some(&PaneLoadState::Loaded)
+            && app.app.pane_bar_count(0) == 3
+            && app.app.pane_feed_state(0) == Some(&PaneFeedState::Live)
+    });
+    let chart = t.app.pane_chart(0).expect("chart");
+    let series = &chart.panes[0].series;
+    let times: Vec<i64> = series.bars.iter().map(|bar| bar.time()).collect();
+    assert_eq!(times, vec![base, t1, t2]);
+    assert!(times.windows(2).all(|pair| pair[0] < pair[1]));
+    assert_eq!(
+        series.bars[2].close(),
+        151.0,
+        "t2 came from the initial-open REST gap refetch"
+    );
+    assert!(ws.connection_count() >= 1);
+
+    // The first-open gap refetch is a second as-of-now kline request with a small limit covering
+    // the bars expected to have closed since t1 plus the margin (not the 299-bar initial batch).
+    let requests = kline_requests(&server);
+    assert!(
+        requests.len() >= 2,
+        "initial request and initial-open gap refetch were issued: {requests:?}"
+    );
+    let expected_missing = ((START_TIME_MS - t1) / MINUTE) as u64;
+    let newest_fixture_time = (t2 + MINUTE) as u64;
+    let gap_limit = requests
+        .iter()
+        .filter(|target| {
+            query_number(target, "endTime").is_some_and(|end| end > newest_fixture_time)
+        })
+        .filter_map(|target| query_number(target, "limit"))
+        .filter(|limit| *limit < LIVE_INITIAL_HISTORY_BARS as u64)
+        .max()
+        .unwrap_or_else(|| panic!("no small-limit as-of-now gap refetch request in {requests:?}"));
+    assert!(
+        gap_limit > expected_missing,
+        "gap refetch limit {gap_limit} covers missing bars {expected_missing} plus margin; requests: {requests:?}"
+    );
+}
+
+#[test]
+fn early_live_then_disconnect_before_delayed_history_never_shows_live() {
+    let root = TestRoot::new();
+    let floor = floor_minute(START_TIME_MS);
+    let base = floor - MINUTE;
+    let server = RangeHistoryServer::start(history_rows(base, 2), 0);
+    server.latency_ms.store(200, Ordering::SeqCst);
+    // First socket connects, sends an early forming tick, reports LIVE and closes while the
+    // delayed history is still in flight; every later handshake is rejected so the socket stays
+    // in reconnect backoff well past the history result. History must land as RECONNECTING
+    // (even though the drained early tick is applied first) and never replay the stale pending
+    // LIVE.
+    let forming_time = base + 2 * MINUTE;
+    let ws = MockWsServer::start_with_fallback(
+        vec![vec![
+            WsStep::Text(binance_ws_kline(
+                "BTCUSDT",
+                "1m",
+                forming_time,
+                176.0,
+                178.0,
+                175.0,
+                177.0,
+                2.0,
+                false,
+            )),
+            WsStep::Sleep(20),
+            WsStep::CloseFrame,
+        ]],
+        vec![WsStep::RejectHandshake],
+    );
+    let provider = MockProvider {
+        rest: server.base_url.clone(),
+        ws: ws.url.clone(),
+    };
+    let mut options = live_options();
+    options.backoff_base_ms = 100;
+    options.backoff_max_ms = 100;
+    options.max_attempts = 100;
+    let mut t = launch_live(&root, 2, provider, options, None);
+    t.choose_dropdown(ids::top_venue(), 1);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        t.frame();
+        let state = t.app.pane_feed_state(0).cloned();
+        let loaded = t.app.pane_load_state(0) == Some(&PaneLoadState::Loaded)
+            && t.app.pane_bar_count(0) == 2;
+        assert_ne!(
+            state,
+            Some(PaneFeedState::Live),
+            "pane must never show LIVE while the socket is down or in reconnect backoff"
+        );
+        if loaded {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "delayed history never landed: state={state:?} bars={}",
+            t.app.pane_bar_count(0)
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // By now the first socket dropped and at least one reconnect attempt was made (the mock
+    // rejects every later handshake), so the latest socket state is RECONNECTING.
+    assert!(ws.connection_count() >= 2, "reconnect attempts ran");
+    // Sample frames across the backoff window: the latest socket state (RECONNECTING) must win
+    // over both the stale pending LIVE and the Connecting reset from applying history.
+    for _ in 0..15 {
+        t.frame();
+        let state = t.app.pane_feed_state(0).cloned();
+        assert!(
+            matches!(state, Some(PaneFeedState::Reconnecting { .. })),
+            "history applied while the socket backs off stays RECONNECTING: {state:?}"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(t.app.pane_load_state(0), Some(&PaneLoadState::Loaded));
+    assert_eq!(t.app.pane_bar_count(0), 2);
+    assert_eq!(
+        t.app.pane_forming(0).map(|bar| bar.time()),
+        Some(forming_time),
+        "the early buffered forming tick was drained on history apply"
+    );
+    assert_eq!(t.app.pane_forming(0).map(|bar| bar.close()), Some(177.0));
+    let labels: Vec<&str> = t
+        .app
+        .pane_feed_transitions(0)
+        .iter()
+        .map(|state| state.label())
+        .collect();
+    assert!(labels.contains(&"RECONNECTING"), "{labels:?}");
+    assert!(
+        !labels.contains(&"LIVE"),
+        "stale pending LIVE was never applied: {labels:?}"
+    );
+}
+
+#[test]
 fn live_initial_history_is_small_and_scroll_left_pages_older_bars_until_exhausted() {
     let root = TestRoot::new();
     let floor = floor_minute(START_TIME_MS);
-    let total_rows = 2500usize;
+    // Initial batch + four full older-history pages: the fourth page fills the fixture exactly,
+    // so one further pan issues a single exhausted-history probe.
+    let total_rows = LIVE_INITIAL_HISTORY_BARS + 4 * LIVE_OLDER_HISTORY_BARS;
     let start = floor - (total_rows as i64 - 1) * MINUTE;
     // Slow older pages (endTime requests) prove the first paint never waits for them.
     let older_delay_ms = 700;
@@ -1340,7 +1532,7 @@ fn live_initial_history_is_small_and_scroll_left_pages_older_bars_until_exhauste
                 "loading-older status is visible: {text}"
             );
         }
-        let new_total = expected_total + LIVE_INITIAL_HISTORY_BARS;
+        let new_total = expected_total + LIVE_OLDER_HISTORY_BARS;
         // The page arrives, the pane is recomputed (SMA Ready over the new bar count with the
         // value for the prepended series), and the forming bar survives unchanged.
         wait_live_condition(&mut t, Duration::from_secs(25), |app| {
@@ -1377,7 +1569,7 @@ fn live_initial_history_is_small_and_scroll_left_pages_older_bars_until_exhauste
         let oldest = t.app.pane_chart(0).expect("chart").panes[0].series.bars[0].time();
         assert_eq!(
             oldest,
-            first_time - (page as i64 + 1) * (LIVE_INITIAL_HISTORY_BARS as i64) * MINUTE
+            first_time - (page as i64 + 1) * (LIVE_OLDER_HISTORY_BARS as i64) * MINUTE
         );
         let text = t.semantics_text();
         assert!(
@@ -1465,8 +1657,8 @@ fn live_initial_history_is_small_and_scroll_left_pages_older_bars_until_exhauste
 ///
 /// Run with `OCHART_LIVE_SMOKE=1 cargo test -p ochart --test live_feed_flows
 /// live_first_batch_real_venues_timing -- --ignored --nocapture`. Fetches Binance BTCUSDT 1m
-/// 500 bars (the live initial batch) twice through the production adapter and prints only
-/// counts and timings - never prices, payloads or files.
+/// and Coinbase BTC-USD 1m `LIVE_INITIAL_HISTORY_BARS` bars twice through the production
+/// adapters and prints only counts and timings - never prices, payloads or files.
 #[test]
 #[ignore = "contacts public venue endpoints; run with OCHART_LIVE_SMOKE=1 --ignored --nocapture"]
 fn live_first_batch_real_venues_timing() {
@@ -1613,14 +1805,14 @@ fn older_history_failure_backs_off_exponentially_and_recovers() {
     assert_eq!(requests(&server), 4, "5 s is still inside the 8 s backoff");
     t.advance_ms(3_200); // 8.2 s after the third failure
     wait_live_condition(&mut t, Duration::from_secs(10), |app| {
-        app.app.pane_bar_count(0) == 2 * LIVE_INITIAL_HISTORY_BARS
+        app.app.pane_bar_count(0) == LIVE_INITIAL_HISTORY_BARS + LIVE_OLDER_HISTORY_BARS
             && app.app.pane_feed_error(0).is_none()
     });
     assert_eq!(requests(&server), 5, "recovered page used one request");
     // A successful page resets the backoff; the next pan retries immediately.
     drag_chart_by(&mut t, 4000.0);
     wait_live_condition(&mut t, Duration::from_secs(10), |app| {
-        app.app.pane_bar_count(0) == 3 * LIVE_INITIAL_HISTORY_BARS
+        app.app.pane_bar_count(0) == LIVE_INITIAL_HISTORY_BARS + 2 * LIVE_OLDER_HISTORY_BARS
     });
     assert_eq!(requests(&server), 6);
 }

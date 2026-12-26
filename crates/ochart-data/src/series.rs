@@ -231,6 +231,16 @@ impl SeriesStore {
         })
     }
 
+    /// Returns the current forming bar of `key`, or `None` when the series is unknown or has
+    /// no forming bar.
+    ///
+    /// Unlike [`SeriesStore::snapshot`] this does not clone the closed history, so live forming
+    /// updates can be read back without an O(history) copy.
+    pub fn forming(&self, key: &SeriesKey) -> Option<FormingBar> {
+        let index = self.find(key)?;
+        self.entries[index].forming
+    }
+
     /// Removes a series and returns its last snapshot, or `None` when it was not stored.
     ///
     /// Removing an existing series advances the store-wide revision.
@@ -534,6 +544,25 @@ mod tests {
             ApplyOutcome::Duplicate
         );
         assert_eq!(store.revision(), 2);
+    }
+
+    #[test]
+    fn forming_accessor_reads_current_forming_bar() {
+        let mut store = SeriesStore::new();
+        assert_eq!(store.forming(&key()), None);
+        store.apply_update(&forming_update(0, 100.0));
+        assert_eq!(store.forming(&key()), Some(forming(0, 100.0)));
+        store.apply_update(&forming_update(0, 102.0));
+        assert_eq!(store.forming(&key()), Some(forming(0, 102.0)));
+        // Finalizing the bucket clears the forming bar; the closed history stays snapshot-only.
+        store.apply_update(&closed_update(0, 103.0));
+        assert_eq!(store.forming(&key()), None);
+        assert_eq!(store.snapshot(&key()).expect("snapshot").bars.len(), 1);
+        // Unknown keys return None.
+        assert_eq!(
+            store.forming(&SeriesKey::new("BYBIT", "ETHUSDT", Timeframe::M1).expect("key")),
+            None
+        );
     }
 
     #[test]
