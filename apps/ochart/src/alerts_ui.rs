@@ -4,6 +4,7 @@
 //! Secret values are stored only as DPAPI-protected blobs under `<app data>/secrets/<id>.bin`;
 //! rule definitions, state JSON, workspace files, toasts and logs never contain the plaintext.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::io::Write as _;
@@ -255,6 +256,273 @@ impl SecretStore for DpapiSecretStore {
     }
 }
 
+/// Secret-store operations used by the alert save worker (all potentially blocking).
+pub trait AlertSecretStore: Send + Sync {
+    /// True when a blob exists for `id`.
+    fn contains(&self, id: &str) -> bool;
+    /// Encrypts and durably stores `plaintext` for `id`.
+    fn store(&self, id: &str, plaintext: &str) -> Result<(), String>;
+    /// Removes the blob for `id`, returning true when a file was removed.
+    fn remove(&self, id: &str) -> bool;
+}
+
+impl AlertSecretStore for DpapiSecretStore {
+    fn contains(&self, id: &str) -> bool {
+        DpapiSecretStore::contains(self, id)
+    }
+
+    fn store(&self, id: &str, plaintext: &str) -> Result<(), String> {
+        DpapiSecretStore::store(self, id, plaintext)
+    }
+
+    fn remove(&self, id: &str) -> bool {
+        DpapiSecretStore::remove(self, id)
+    }
+}
+
+/// Validates a webhook URL off the UI thread (full SSRF resolve-then-check).
+pub trait WebhookValidator: Send + Sync {
+    /// Returns `Ok` when `url` may receive webhook deliveries. Error text must be safe to show
+    /// in toasts and logs: it must not echo query strings, paths, userinfo or secrets.
+    fn validate(&self, url: &str, allow_local: bool) -> Result<(), String>;
+}
+
+/// Production validator backed by `ochart_alerts::validate_webhook_url` (system DNS resolver
+/// plus the SSRF blocked-range policy).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemWebhookValidator;
+
+impl WebhookValidator for SystemWebhookValidator {
+    fn validate(&self, url: &str, allow_local: bool) -> Result<(), String> {
+        ochart_alerts::validate_webhook_url(url, allow_local)
+            .map(|_| ())
+            .map_err(|error| match error {
+                // URL parse errors can echo fragments of the input; report a generic reason.
+                ochart_alerts::WebhookUrlError::InvalidUrl(_) => {
+                    String::from("invalid webhook URL")
+                }
+                other => other.to_string(),
+            })
+    }
+}
+
+/// Cheap, DNS-free webhook URL check run on the UI thread before a rule is saved.
+///
+/// Checks emptiness, length, the `http`/`https` scheme, userinfo, URL syntax and host; for IP
+/// literal hosts it also applies the SSRF blocked-range policy unless `allow_local` is set.
+/// Host names are never resolved here: the full resolve-then-check validation runs on the
+/// `ochart-alert-save` worker after the rule has been saved.
+///
+/// # Errors
+///
+/// Returns a plain-language, secret-free reason when the URL is clearly invalid.
+pub fn validate_webhook_url_syntax(url: &str, allow_local: bool) -> Result<(), String> {
+    if url.is_empty() {
+        return Err(String::from("webhook URL is empty"));
+    }
+    let limit = ochart_alerts::MAX_WEBHOOK_URL_LEN;
+    if url.len() > limit {
+        return Err(format!(
+            "webhook URL is {} bytes; limit is {limit}",
+            url.len()
+        ));
+    }
+    let Some(separator) = url.find("://") else {
+        return Err(String::from(
+            "invalid webhook URL: missing scheme (expected http:// or https://)",
+        ));
+    };
+    let scheme = &url[..separator];
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        let preview: String = scheme
+            .chars()
+            .filter(|character| !character.is_control())
+            .take(16)
+            .collect();
+        return Err(format!(
+            "unsupported webhook URL scheme '{preview}' (only http and https are allowed)"
+        ));
+    }
+    let rest = &url[separator + 3..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    if rest[..authority_end].contains('@') {
+        return Err(String::from("webhook URL must not contain userinfo"));
+    }
+    let parsed = ochart_net::Url::parse(url).map_err(|_| String::from("invalid webhook URL"))?;
+    if !matches!(
+        parsed.scheme,
+        ochart_net::UrlScheme::Http | ochart_net::UrlScheme::Https
+    ) {
+        return Err(String::from(
+            "unsupported webhook URL scheme (only http and https are allowed)",
+        ));
+    }
+    if parsed.host.is_empty() {
+        return Err(String::from("invalid webhook URL: URL has an empty host"));
+    }
+    if !allow_local
+        && let Ok(address) = parsed.host.parse::<std::net::IpAddr>()
+        && let Some(range) = ochart_alerts::blocked_ip_range(address)
+    {
+        return Err(format!(
+            "webhook host '{}' resolves to blocked {range} address {address}",
+            parsed.host
+        ));
+    }
+    Ok(())
+}
+
+/// UI-side validation status of a saved rule's webhook endpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WebhookValidationState {
+    /// Saved; full resolve-then-check validation is queued or running on the worker.
+    Pending,
+    /// Validated (and any new signing secret stored); webhook deliveries are enabled.
+    Valid,
+    /// Validation or secret storage failed; webhook delivery is disabled with this reason.
+    Invalid(String),
+}
+
+impl WebhookValidationState {
+    /// Short human label shown in the rule list.
+    pub fn label(&self) -> String {
+        match self {
+            Self::Pending => String::from("validating..."),
+            Self::Valid => String::from("ready"),
+            Self::Invalid(reason) => format!("disabled: {reason}"),
+        }
+    }
+}
+
+/// Result of background webhook validation + secret persistence for one saved rule.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WebhookSaveResult {
+    /// Rule whose webhook was validated.
+    pub rule_id: String,
+    /// `Ok` when validated and the secret (when new) was stored; sanitized error otherwise.
+    pub outcome: Result<(), String>,
+}
+
+enum SaveRequest {
+    ValidateWebhook {
+        rule_id: String,
+        url: String,
+        secret_id: String,
+        new_secret: Option<String>,
+        allow_local: bool,
+    },
+    RemoveSecret {
+        secret_id: String,
+    },
+    Shutdown,
+}
+
+/// Background worker `ochart-alert-save`: full SSRF validation (DNS) and DPAPI/file secret
+/// writes/removals run here so saving an alert rule never blocks the UI thread.
+struct AlertSaveManager {
+    sender: Sender<SaveRequest>,
+    receiver: Receiver<WebhookSaveResult>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl AlertSaveManager {
+    fn spawn(
+        hook: Arc<dyn WorkHook>,
+        validator: Arc<dyn WebhookValidator>,
+        secrets: Arc<dyn AlertSecretStore>,
+    ) -> Result<Self, String> {
+        let (request_tx, request_rx) = mpsc::channel::<SaveRequest>();
+        let (result_tx, result_rx) = mpsc::channel::<WebhookSaveResult>();
+        let handle = thread::Builder::new()
+            .name(String::from("ochart-alert-save"))
+            .spawn(move || save_loop(request_rx, result_tx, hook, validator, secrets))
+            .map_err(|error| format!("failed to spawn alert save worker: {error}"))?;
+        Ok(Self {
+            sender: request_tx,
+            receiver: result_rx,
+            handle: Some(handle),
+        })
+    }
+
+    fn enqueue_validate(
+        &self,
+        rule_id: &str,
+        url: &str,
+        secret_id: &str,
+        new_secret: Option<String>,
+        allow_local: bool,
+    ) -> bool {
+        self.sender
+            .send(SaveRequest::ValidateWebhook {
+                rule_id: rule_id.to_owned(),
+                url: url.to_owned(),
+                secret_id: secret_id.to_owned(),
+                new_secret,
+                allow_local,
+            })
+            .is_ok()
+    }
+
+    fn enqueue_remove(&self, secret_id: &str) -> bool {
+        self.sender
+            .send(SaveRequest::RemoveSecret {
+                secret_id: secret_id.to_owned(),
+            })
+            .is_ok()
+    }
+
+    fn poll(&self) -> Vec<WebhookSaveResult> {
+        self.receiver.try_iter().collect()
+    }
+
+    fn shutdown_and_join(&mut self) {
+        let _ = self.sender.send(SaveRequest::Shutdown);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn save_loop(
+    receiver: Receiver<SaveRequest>,
+    sender: Sender<WebhookSaveResult>,
+    hook: Arc<dyn WorkHook>,
+    validator: Arc<dyn WebhookValidator>,
+    secrets: Arc<dyn AlertSecretStore>,
+) {
+    while let Ok(request) = receiver.recv() {
+        match request {
+            SaveRequest::ValidateWebhook {
+                rule_id,
+                url,
+                secret_id,
+                new_secret,
+                allow_local,
+            } => {
+                hook.on_work(WorkKind::AlertSave);
+                // Full resolve-then-check validation first; only a validated URL persists a new
+                // secret blob, so an invalid URL never leaves a newly written secret behind.
+                let outcome = validator.validate(&url, allow_local).and_then(|()| {
+                    if let Some(plaintext) = new_secret {
+                        secrets.store(&secret_id, &plaintext).map_err(|error| {
+                            format!("could not store webhook signing secret: {error}")
+                        })?;
+                    }
+                    Ok(())
+                });
+                if sender.send(WebhookSaveResult { rule_id, outcome }).is_err() {
+                    break;
+                }
+            }
+            SaveRequest::RemoveSecret { secret_id } => {
+                hook.on_work(WorkKind::AlertSave);
+                let _ = secrets.remove(&secret_id);
+            }
+            SaveRequest::Shutdown => break,
+        }
+    }
+}
+
 /// Sink for native alert notifications and the optional sound beep.
 pub trait AlertNotifier: Send {
     /// Shows a native notification (title + body).
@@ -431,21 +699,33 @@ pub struct AlertManager {
     /// DPAPI-backed secret store used by the delivery worker.
     pub secrets: Arc<DpapiSecretStore>,
     delivery: AlertDeliveryManager,
+    save: AlertSaveManager,
     /// Webhook attempt configuration for this app instance.
     pub webhook_options: AlertWebhookOptions,
 }
 
 impl AlertManager {
     /// Loads the persisted alert state from `workspace_dir/alert-state.json` and spawns the
-    /// delivery worker. A corrupt state file is quarantined and reported as a warning.
+    /// `ochart-alert-webhook` delivery worker and the `ochart-alert-save` validation/secret
+    /// worker. `validator` and `secret_ops` override the production SSRF validator and secret
+    /// backend (tests inject slow/recording implementations); `None` uses the system resolver
+    /// and the DPAPI store under `secrets_dir`. A corrupt state file is quarantined and reported
+    /// as a warning.
     pub fn load(
         workspace_dir: &Path,
         secrets_dir: PathBuf,
         hook: Arc<dyn WorkHook>,
         webhook_options: AlertWebhookOptions,
+        validator: Option<Arc<dyn WebhookValidator>>,
+        secret_ops: Option<Arc<dyn AlertSecretStore>>,
     ) -> Result<(Self, Option<String>), String> {
         let secrets = Arc::new(DpapiSecretStore::new(secrets_dir));
-        let delivery = AlertDeliveryManager::spawn(hook, Arc::clone(&secrets))?;
+        let delivery = AlertDeliveryManager::spawn(Arc::clone(&hook), Arc::clone(&secrets))?;
+        let validator: Arc<dyn WebhookValidator> =
+            validator.unwrap_or_else(|| Arc::new(SystemWebhookValidator));
+        let secret_ops: Arc<dyn AlertSecretStore> = secret_ops
+            .unwrap_or_else(|| Arc::new(DpapiSecretStore::new(secrets.dir().to_path_buf())));
+        let save = AlertSaveManager::spawn(hook, validator, secret_ops)?;
         let path = workspace_dir.join(ALERT_STATE_FILE);
         let quarantine = |workspace_dir: &Path, path: &Path| {
             let target = workspace_dir.join(format!("{ALERT_STATE_FILE}.corrupt"));
@@ -492,6 +772,7 @@ impl AlertManager {
                 engine,
                 secrets,
                 delivery,
+                save,
                 webhook_options,
             },
             warning,
@@ -510,7 +791,8 @@ impl AlertManager {
             .is_some_and(|rule| rule.webhook_url.is_some())
     }
 
-    /// Removes the DPAPI blob for `secret_id` when no remaining rule references it.
+    /// Queues removal of the DPAPI blob for `secret_id` (on the save worker) when no
+    /// remaining rule references it.
     pub fn prune_secret(&self, secret_id: &str) {
         let still_used = self
             .engine
@@ -518,8 +800,32 @@ impl AlertManager {
             .iter()
             .any(|rule| rule.webhook_secret_id.as_deref() == Some(secret_id));
         if !still_used {
-            self.secrets.remove(secret_id);
+            let _ = self.save.enqueue_remove(secret_id);
         }
+    }
+
+    /// Queues full SSRF validation of a saved rule's webhook URL - and storage of a new
+    /// signing secret, when given - on the `ochart-alert-save` worker.
+    pub fn queue_webhook_validation(
+        &self,
+        rule_id: &str,
+        url: &str,
+        secret_id: &str,
+        new_secret: Option<String>,
+        allow_local: bool,
+    ) -> bool {
+        self.save
+            .enqueue_validate(rule_id, url, secret_id, new_secret, allow_local)
+    }
+
+    /// Queues removal of a secret blob on the `ochart-alert-save` worker.
+    pub fn queue_secret_removal(&self, secret_id: &str) -> bool {
+        self.save.enqueue_remove(secret_id)
+    }
+
+    /// Drains finished save-worker validations without blocking.
+    pub fn poll_webhook_saves(&self) -> Vec<WebhookSaveResult> {
+        self.save.poll()
     }
 
     /// Queues one triggered event for background webhook delivery.
@@ -539,9 +845,11 @@ impl AlertManager {
         changed
     }
 
-    /// Stops the delivery worker (cancelling in-flight deliveries) and joins it.
+    /// Stops the delivery worker (cancelling in-flight deliveries) and the save worker, and
+    /// joins both.
     pub fn shutdown_and_join(&mut self) {
         self.delivery.shutdown_and_join();
+        self.save.shutdown_and_join();
     }
 }
 
@@ -635,6 +943,9 @@ pub struct AlertUiState {
     pub tab: usize,
     /// Sequence used to generate unique rule ids.
     pub next_rule_seq: u64,
+    /// UI-side webhook validation status per rule id (pending/valid/invalid after async save
+    /// validation; rules loaded from disk have no entry and keep their saved webhook enabled).
+    pub webhook_validation: BTreeMap<String, WebhookValidationState>,
 }
 
 impl Default for AlertUiState {
@@ -643,6 +954,7 @@ impl Default for AlertUiState {
             editor: None,
             tab: TAB_RULES,
             next_rule_seq: 1,
+            webhook_validation: BTreeMap::new(),
         }
     }
 }

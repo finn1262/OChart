@@ -16,22 +16,29 @@
 //! * [`beep`] - system notification sound.
 //! * [`UiaBridge`] - Windows UI Automation server provider bridge over a plain
 //!   [`ochart_platform::uia::UiaTree`].
+//! * [`attach_parent_console`] - console attach + standard-handle repair for the GUI-subsystem
+//!   release executable's CLI modes.
+//! * [`process_memory_counters`] / [`process_working_set_bytes`] - current/peak process memory
+//!   for diagnostics and the app-level benchmark.
 //!
 //! All `windows` crate usage (Win32, COM, WIC, WinRT) stays inside this crate.
 
 mod clipboard;
 mod clock;
+mod console;
 mod dialogs;
 mod dpapi;
 mod input;
 mod notifications;
 mod paths;
+mod process;
 mod uia;
 mod wic;
 mod window;
 
 pub use clipboard::WindowsClipboard;
 pub use clock::SystemClock;
+pub use console::attach_parent_console;
 pub use dialogs::{open_file_dialog, save_file_dialog};
 pub use dpapi::{protect_secret, unprotect_secret};
 pub use notifications::show_notification;
@@ -43,6 +50,7 @@ pub use ochart_platform::{
     PlatformWindow, WindowOptions,
 };
 pub use paths::{app_data_dir, ensure_app_data_dir};
+pub use process::{ProcessMemory, process_memory_counters, process_working_set_bytes};
 pub use uia::UiaBridge;
 pub use wic::WicCodec;
 pub use window::{NativeWindow, WindowError, WindowEvent, WindowsWindow};

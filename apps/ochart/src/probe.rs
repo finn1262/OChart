@@ -33,6 +33,8 @@ pub enum WorkKind {
     LiveHistory,
     /// Signed webhook delivery attempt on the alert delivery worker thread.
     AlertDelivery,
+    /// Webhook URL validation (DNS) or DPAPI secret write/remove on the alert save worker.
+    AlertSave,
 }
 
 impl WorkKind {
@@ -49,6 +51,7 @@ impl WorkKind {
             Self::Export => "export",
             Self::LiveHistory => "live_history",
             Self::AlertDelivery => "alert_delivery",
+            Self::AlertSave => "alert_save",
         }
     }
 }
@@ -89,6 +92,7 @@ pub struct BlockingProbe {
     export: AtomicUsize,
     live_history: AtomicUsize,
     alert_delivery: AtomicUsize,
+    alert_save: AtomicUsize,
 }
 
 impl BlockingProbe {
@@ -108,6 +112,7 @@ impl BlockingProbe {
             export: AtomicUsize::new(0),
             live_history: AtomicUsize::new(0),
             alert_delivery: AtomicUsize::new(0),
+            alert_save: AtomicUsize::new(0),
         }
     }
 
@@ -170,6 +175,11 @@ impl BlockingProbe {
     pub fn alert_delivery_calls(&self) -> usize {
         self.alert_delivery.load(Ordering::SeqCst)
     }
+
+    /// Number of alert webhook validation / secret-store jobs observed on worker threads.
+    pub fn alert_save_calls(&self) -> usize {
+        self.alert_save.load(Ordering::SeqCst)
+    }
 }
 
 impl Default for BlockingProbe {
@@ -196,6 +206,7 @@ impl WorkHook for BlockingProbe {
             WorkKind::Export => &self.export,
             WorkKind::LiveHistory => &self.live_history,
             WorkKind::AlertDelivery => &self.alert_delivery,
+            WorkKind::AlertSave => &self.alert_save,
         }
         .fetch_add(1, Ordering::SeqCst);
     }

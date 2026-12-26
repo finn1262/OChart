@@ -10,15 +10,21 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::mocks::{MockHistoryServer, MockWsServer, RecordingNotifier, WsStep, binance_ws_kline};
+use common::mocks::{
+    MockHistoryServer, MockWsServer, RangeHistoryServer, RecordingNotifier, WsStep,
+    binance_ws_kline, query_number,
+};
 use common::{START_TIME_MS, TestApp, TestRoot};
 use ochart::app::App;
 use ochart::commands::CMD_ABOUT;
 use ochart::ids;
-use ochart::live_feed::{AdapterProvider, LiveFeedOptions};
+use ochart::live_feed::{AdapterProvider, LIVE_INITIAL_HISTORY_BARS, LiveFeedOptions};
 use ochart::probe::BlockingProbe;
 use ochart::state::{AppOptions, FeedState, LayoutMode, PaneFeedState, PaneLoadState};
-use ochart_adapters::{BinanceAdapter, VenueAdapter};
+use ochart_adapters::{BinanceAdapter, CoinbaseAdapter, LiveSubscription, VenueAdapter};
+use ochart_core::{BarUpdate, SeriesKey, Time, Timeframe};
+use ochart_net::{CancelToken, HttpClient, HttpRequest};
+use ochart_sdk::AdapterError;
 
 const MINUTE: i64 = 60_000;
 
@@ -67,13 +73,14 @@ fn live_options() -> LiveFeedOptions {
         backoff_max_ms: 100,
         max_attempts: 3,
         connect_timeout_ms: 2_000,
+        keepalive_override_ms: None,
     }
 }
 
-fn launch_live(
+fn launch_live<P: AdapterProvider + 'static>(
     root: &TestRoot,
     bars: usize,
-    adapter: MockProvider,
+    adapter: P,
     options: LiveFeedOptions,
     probe: Option<Arc<BlockingProbe>>,
 ) -> TestApp {
@@ -873,4 +880,511 @@ fn reselecting_same_venue_after_offline_retries_the_feed() {
         .rposition(|label| *label == "OFFLINE")
         .expect("offline recorded");
     assert!(labels[offline_pos + 1..].contains(&"LIVE"));
+}
+
+/// Binance adapter wrapper that advertises venue keepalive text and a keepalive interval.
+struct KeepaliveBinance {
+    inner: BinanceAdapter,
+    message: &'static str,
+}
+
+impl VenueAdapter for KeepaliveBinance {
+    fn descriptor(&self) -> &ochart_adapters::VenueDescriptor {
+        self.inner.descriptor()
+    }
+
+    fn default_symbols(&self) -> Vec<ochart_adapters::CanonicalSymbol> {
+        self.inner.default_symbols()
+    }
+
+    fn canonical_symbol(&self, input: &str) -> Option<ochart_adapters::CanonicalSymbol> {
+        self.inner.canonical_symbol(input)
+    }
+
+    fn max_history_bars(&self, timeframe: Timeframe) -> usize {
+        self.inner.max_history_bars(timeframe)
+    }
+
+    fn history_request(
+        &self,
+        series: &SeriesKey,
+        limit: usize,
+        end_time: Option<Time>,
+    ) -> Result<HttpRequest, AdapterError> {
+        self.inner.history_request(series, limit, end_time)
+    }
+
+    fn parse_history(
+        &self,
+        series: &SeriesKey,
+        body: &[u8],
+    ) -> Result<Vec<BarUpdate>, AdapterError> {
+        self.inner.parse_history(series, body)
+    }
+
+    fn live_subscription(&self, series: &SeriesKey) -> Result<LiveSubscription, AdapterError> {
+        let mut subscription = self.inner.live_subscription(series)?;
+        subscription.keepalive_interval_ms = Some(30_000);
+        Ok(subscription)
+    }
+
+    fn handle_ws_message(
+        &self,
+        series: &SeriesKey,
+        message: &str,
+    ) -> Result<Vec<BarUpdate>, AdapterError> {
+        self.inner.handle_ws_message(series, message)
+    }
+
+    fn keepalive_message(&self) -> Option<&'static str> {
+        Some(self.message)
+    }
+
+    fn throttle_history_request(&self, cancel: &CancelToken) -> Result<(), AdapterError> {
+        self.inner.throttle_history_request(cancel)
+    }
+
+    fn fetch_history(
+        &self,
+        client: &HttpClient,
+        series: &SeriesKey,
+        limit: usize,
+        end_time: Option<Time>,
+        cancel: &CancelToken,
+    ) -> Result<Vec<BarUpdate>, AdapterError> {
+        self.inner
+            .fetch_history(client, series, limit, end_time, cancel)
+    }
+}
+
+struct KeepaliveProvider {
+    rest: String,
+    ws: String,
+    message: &'static str,
+}
+
+impl AdapterProvider for KeepaliveProvider {
+    fn adapter(&self, venue: &str) -> Option<Arc<dyn VenueAdapter>> {
+        if venue.eq_ignore_ascii_case("BINANCE") {
+            let inner = BinanceAdapter::with_endpoints(&self.rest, &self.ws).ok()?;
+            Some(Arc::new(KeepaliveBinance {
+                inner,
+                message: self.message,
+            }))
+        } else {
+            None
+        }
+    }
+}
+
+/// Drags the chart pane content right by `dx` pixels (positive = toward older bars) in one frame.
+fn drag_chart_by(t: &mut TestApp, dx: f32) {
+    let rect = t.app.pane_chart_rect(0).expect("chart rect");
+    let x0 = rect.x + rect.w * 0.25;
+    let y0 = rect.y + rect.h * 0.5;
+    t.mouse_down(x0, y0);
+    t.mouse_move(x0 + dx, y0);
+    t.mouse_up(x0 + dx, y0);
+    t.frame();
+}
+
+#[test]
+fn live_socket_sends_venue_keepalive_text_while_idle() {
+    let root = TestRoot::new();
+    let base = floor_minute(START_TIME_MS) - 3 * MINUTE;
+    let history = MockHistoryServer::start(&history_rows(base, 3));
+    let t3 = base + 3 * MINUTE;
+    let ws = MockWsServer::start(vec![vec![
+        // The client is idle after subscribing: the mock reads two keepalive text frames.
+        WsStep::ReadClientText { timeout_ms: 2500 },
+        WsStep::ReadClientText { timeout_ms: 2500 },
+        WsStep::Text(binance_ws_kline(
+            "BTCUSDT", "1m", t3, 130.0, 131.0, 129.0, 130.5, 2.0, false,
+        )),
+        WsStep::Sleep(500),
+    ]]);
+    let provider = KeepaliveProvider {
+        rest: history.base_url.clone(),
+        ws: ws.url.clone(),
+        message: "{\"op\":\"ping\"}",
+    };
+    let mut options = live_options();
+    options.stale_after_ms = 600_000;
+    options.keepalive_override_ms = Some(40);
+    let mut t = launch_live(&root, 3, provider, options, None);
+    t.choose_dropdown(ids::top_venue(), 1);
+    wait_live_condition(&mut t, Duration::from_secs(10), |app| {
+        app.app.pane_feed_state(0) == Some(&PaneFeedState::Live) && app.app.pane_bar_count(0) == 3
+    });
+    // Idle socket: the worker sends the adapter's keepalive text every overridden interval.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        t.frame();
+        let texts = ws.client_texts.lock().expect("lock").clone();
+        if texts.len() >= 2 {
+            assert!(
+                texts.iter().all(|text| text == "{\"op\":\"ping\"}"),
+                "only the adapter keepalive text is sent: {texts:?}"
+            );
+            break;
+        }
+        if Instant::now() > deadline {
+            panic!("mock WS server did not receive keepalive text frames: {texts:?}");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The data frame still arrives and is applied after keepalive traffic.
+    wait_live_condition(&mut t, Duration::from_secs(8), |app| {
+        app.app.pane_forming(0).map(|bar| bar.close()) == Some(130.5)
+    });
+    assert_eq!(probe_keepalive_state(&t), (PaneFeedState::Live, 3, true));
+}
+
+fn probe_keepalive_state(t: &TestApp) -> (PaneFeedState, usize, bool) {
+    (
+        t.app
+            .pane_feed_state(0)
+            .cloned()
+            .unwrap_or(PaneFeedState::Demo),
+        t.app.pane_bar_count(0),
+        t.app.pane_forming(0).is_some(),
+    )
+}
+
+#[test]
+fn live_reconnect_refetches_rest_history_and_heals_bars_closed_during_outage() {
+    let root = TestRoot::new();
+    let base = floor_minute(START_TIME_MS) - 4 * MINUTE;
+    let server = RangeHistoryServer::start(history_rows(base, 2), 0);
+    let t2 = base + 2 * MINUTE;
+    let t3 = base + 3 * MINUTE;
+    let t4 = base + 4 * MINUTE;
+    let ws = MockWsServer::start(vec![
+        vec![
+            WsStep::Text(binance_ws_kline(
+                "BTCUSDT", "1m", t2, 130.0, 131.0, 129.0, 130.5, 3.0, false,
+            )),
+            WsStep::Sleep(150),
+            WsStep::CloseAbrupt,
+        ],
+        vec![
+            WsStep::Text(binance_ws_kline(
+                "BTCUSDT", "1m", t4, 136.0, 141.0, 135.5, 140.5, 9.0, false,
+            )),
+            WsStep::Sleep(1500),
+        ],
+    ]);
+    let mut options = live_options();
+    options.backoff_base_ms = 350;
+    options.backoff_max_ms = 600;
+    options.max_attempts = 4;
+    let provider = MockProvider {
+        rest: server.base_url.clone(),
+        ws: ws.url.clone(),
+    };
+    let mut t = launch_live(&root, 2, provider, options, None);
+    t.choose_dropdown(ids::top_venue(), 1);
+    // Initial history (t0, t1) + forming t2 from the live socket.
+    wait_live_condition(&mut t, Duration::from_secs(8), |app| {
+        app.app.pane_feed_state(0) == Some(&PaneFeedState::Live)
+            && app.app.pane_forming(0).map(|bar| bar.time()) == Some(t2)
+    });
+    assert_eq!(t.app.pane_bar_count(0), 2);
+
+    // While the socket is down (reconnect backoff), bars t2 and t3 close on the venue and show
+    // up in REST history.
+    {
+        let mut rows = server.rows.lock().expect("rows");
+        rows.push((t2, 130.0, 132.0, 129.5, 131.0, 5.0));
+        rows.push((t3, 131.0, 135.0, 130.5, 134.0, 6.0));
+    }
+
+    // Reconnect: REST gap refetch runs before updating state, then WS resumes with forming t4.
+    wait_live_condition(&mut t, Duration::from_secs(12), |app| {
+        app.app.pane_feed_state(0) == Some(&PaneFeedState::Live)
+            && app.app.pane_bar_count(0) == 4
+            && app.app.pane_forming(0).map(|bar| bar.close()) == Some(140.5)
+            && ws.connection_count() >= 2
+    });
+    let chart = t.app.pane_chart(0).expect("chart");
+    let series = &chart.panes[0].series;
+    let times: Vec<i64> = series.bars.iter().map(|bar| bar.time()).collect();
+    assert_eq!(times, vec![base, base + MINUTE, t2, t3]);
+    assert!(
+        times.windows(2).all(|pair| pair[0] < pair[1]),
+        "strictly ascending, no duplicates or reordering: {times:?}"
+    );
+    assert_eq!(
+        series.bars[2].close(),
+        131.0,
+        "bar closed during the outage came from the REST refetch"
+    );
+    assert_eq!(series.bars[3].close(), 134.0);
+    assert!(series.bars.iter().all(|bar| {
+        bar.open().is_finite()
+            && bar.high().is_finite()
+            && bar.low().is_finite()
+            && bar.close().is_finite()
+            && bar.volume().is_finite()
+    }));
+    let forming = series
+        .forming
+        .expect("forming re-established after reconnect");
+    assert_eq!(forming.time(), t4);
+    assert_eq!(forming.close(), 140.5);
+    assert_eq!(t.app.pane_forming(0).map(|bar| bar.time()), Some(t4));
+
+    // The reconnect refetch requested a limit covering the bars that should have closed since
+    // the last known closed bar (t1) up to the app clock, plus margin.
+    let expected_missing = ((START_TIME_MS - (base + MINUTE)) / MINUTE) as usize;
+    let requests = server.requests.lock().expect("requests").clone();
+    let newest_fixture_time = (t3 + MINUTE) as u64;
+    // Initial loads and reconnect refetches target "now" (endTime = wall clock, newer than any
+    // fixture row); older-history pages pass a cutoff at or before the newest loaded bar.
+    let refetch = requests
+        .iter()
+        .filter(|target| {
+            query_number(target, "endTime").is_some_and(|end| end > newest_fixture_time)
+        })
+        .filter_map(|target| query_number(target, "limit"))
+        .max()
+        .unwrap_or_else(|| panic!("no recent-history refetch request in {requests:?}"));
+    assert!(
+        refetch > expected_missing as u64,
+        "refetch limit {refetch} covers missing bars {expected_missing} plus margin; requests: {requests:?}"
+    );
+    assert!(
+        requests.len() >= 3,
+        "initial load, reconnect refetch and its older-page check were issued: {requests:?}"
+    );
+    // Closed history never rewrites existing bars: merges keep prior values.
+    let transitions: Vec<&str> = t
+        .app
+        .pane_feed_transitions(0)
+        .iter()
+        .map(|state| state.label())
+        .collect();
+    assert!(transitions.contains(&"RECONNECTING"), "{transitions:?}");
+}
+
+#[test]
+fn live_initial_history_is_small_and_scroll_left_pages_older_bars_until_exhausted() {
+    let root = TestRoot::new();
+    let floor = floor_minute(START_TIME_MS);
+    let total_rows = 2500usize;
+    let start = floor - (total_rows as i64 - 1) * MINUTE;
+    // Slow older pages (endTime requests) prove the first paint never waits for them.
+    let older_delay_ms = 700;
+    let server = RangeHistoryServer::start(history_rows(start, total_rows), older_delay_ms);
+    let ws = MockWsServer::start(vec![vec![WsStep::Sleep(8000)]]);
+    let provider = MockProvider {
+        rest: server.base_url.clone(),
+        ws: ws.url.clone(),
+    };
+    let mut options = live_options();
+    options.stale_after_ms = 600_000;
+    let mut t = launch_live(&root, total_rows, provider, options, None);
+
+    let last_time = start + (total_rows as i64 - 1) * MINUTE;
+    let select_started = Instant::now();
+    t.choose_dropdown(ids::top_venue(), 1);
+    wait_live_condition(&mut t, Duration::from_secs(10), |app| {
+        app.app.pane_feed_state(0) == Some(&PaneFeedState::Live)
+            && app.app.pane_load_state(0) == Some(&PaneLoadState::Loaded)
+            && app.app.pane_bar_count(0) == LIVE_INITIAL_HISTORY_BARS
+    });
+    let first_paint = select_started.elapsed();
+    eprintln!(
+        "live first batch (mock HTTP+WS, debug test binary): first_paint_ms={:.1}",
+        first_paint.as_secs_f64() * 1000.0
+    );
+    let initial_requests = server.requests.lock().expect("requests").clone();
+    assert!(
+        first_paint < Duration::from_millis(older_delay_ms),
+        "first live batch painted in {first_paint:?}, before the slow older-page delay; requests: {initial_requests:?}"
+    );
+    {
+        let requests = initial_requests;
+        assert_eq!(
+            requests.len(),
+            1,
+            "initial load uses exactly one small history request, no older pages yet: {requests:?}"
+        );
+        assert_eq!(
+            query_number(&requests[0], "limit"),
+            Some(LIVE_INITIAL_HISTORY_BARS as u64 + 1),
+            "Binance adapter requests limit + 1 page slot: {}",
+            requests[0]
+        );
+        assert!(
+            query_number(&requests[0], "endTime").is_some_and(|end| end > last_time as u64),
+            "first request is as-of-now (wall clock), not an older-history cutoff: {}",
+            requests[0]
+        );
+    }
+    let first_time = last_time - (LIVE_INITIAL_HISTORY_BARS as i64 - 1) * MINUTE;
+    assert_eq!(
+        t.app.pane_chart(0).expect("chart").panes[0].series.bars[0].time(),
+        first_time
+    );
+
+    // Pan to the left edge four times: each triggers one older page of 500 bars.
+    let mut expected_total = LIVE_INITIAL_HISTORY_BARS;
+    for page in 0..4usize {
+        drag_chart_by(&mut t, 4000.0);
+        let after_drag = t.app.pane_chart(0).expect("chart").panes[0].time_scale;
+        // Next frame renders the "Loading older..." state while the slow page is in flight.
+        t.frame();
+        if page == 0 {
+            assert_eq!(t.app.pane_load_state(0), Some(&PaneLoadState::Loaded));
+            assert_eq!(
+                t.app.pane_bar_count(0),
+                LIVE_INITIAL_HISTORY_BARS,
+                "pane keeps rendering loaded bars while older history is pending"
+            );
+            let text = t.semantics_text();
+            assert!(
+                text.contains("Loading older..."),
+                "loading-older status is visible: {text}"
+            );
+        }
+        wait_live_condition(&mut t, Duration::from_secs(10), |app| {
+            app.app.pane_bar_count(0) == expected_total + LIVE_INITIAL_HISTORY_BARS
+                && !app.app.pane_chart(0).expect("chart").panes[0]
+                    .series
+                    .bars
+                    .is_empty()
+        });
+        expected_total += LIVE_INITIAL_HISTORY_BARS;
+        let after_merge = t.app.pane_chart(0).expect("chart").panes[0].time_scale;
+        assert!(
+            (after_merge.bar_width - after_drag.bar_width).abs() < 1e-6,
+            "bar width preserved across prepend"
+        );
+        assert!(
+            (after_merge.right_offset - after_drag.right_offset).abs() < 1e-6,
+            "viewport/right edge preserved across prepend: drag {} merge {}",
+            after_drag.right_offset,
+            after_merge.right_offset
+        );
+        // Older bars are prepended: the oldest loaded bar moves back by one page.
+        let oldest = t.app.pane_chart(0).expect("chart").panes[0].series.bars[0].time();
+        assert_eq!(
+            oldest,
+            first_time - (page as i64 + 1) * (LIVE_INITIAL_HISTORY_BARS as i64) * MINUTE
+        );
+        let text = t.semantics_text();
+        assert!(
+            !text.contains("Loading older..."),
+            "status cleared after page: {text}"
+        );
+    }
+    assert_eq!(expected_total, total_rows);
+
+    // One more pan to the left requests past the venue's oldest row: the server has nothing
+    // older (only the cutoff bucket, returned as a provisional forming update), so no closed
+    // bars are added and pagination is marked exhausted.
+    let requests_before = server.requests.lock().expect("requests").len();
+    drag_chart_by(&mut t, 4000.0);
+    t.frame();
+    std::thread::sleep(Duration::from_millis(older_delay_ms + 250));
+    t.frame_n(4);
+    let exhausted_requests = server.requests.lock().expect("requests").clone();
+    assert_eq!(
+        exhausted_requests.len(),
+        requests_before + 1,
+        "one exhausted-history probe request: {exhausted_requests:?}"
+    );
+    let probe_request = exhausted_requests.last().expect("probe request");
+    assert_eq!(
+        query_number(probe_request, "endTime"),
+        Some(start as u64),
+        "cutoff is the oldest loaded bar: {probe_request}"
+    );
+    assert_eq!(
+        t.app.pane_bar_count(0),
+        total_rows,
+        "an exhausted probe adds no bars"
+    );
+    // Further drags to the left send no more requests once history is exhausted.
+    drag_chart_by(&mut t, 4000.0);
+    t.frame();
+    std::thread::sleep(Duration::from_millis(older_delay_ms + 150));
+    t.frame_n(4);
+    assert_eq!(
+        server.requests.lock().expect("requests").len(),
+        exhausted_requests.len(),
+        "exhausted history stops further older-history requests"
+    );
+
+    // Final history is continuous, sorted, unique and complete.
+    let bars = &t.app.pane_chart(0).expect("chart").panes[0].series.bars;
+    assert_eq!(bars.len(), total_rows);
+    for (index, bar) in bars.iter().enumerate() {
+        assert_eq!(bar.time(), start + index as i64 * MINUTE, "bar {index}");
+        assert!(
+            (bar.close() - (100.0 + index as f64)).abs() < 1e-9,
+            "bar {index} close {}",
+            bar.close()
+        );
+        if index > 0 {
+            assert!(bars[index - 1].time() < bar.time(), "strictly ascending");
+        }
+    }
+    // Loading + 4 pages + one exhausted probe = 6 history requests in total.
+    assert_eq!(exhausted_requests.len(), 1 + 4 + 1);
+}
+
+/// Opt-in real-endpoint timing probe for the live first history batch (issue #52).
+///
+/// Run with `OCHART_LIVE_SMOKE=1 cargo test -p ochart --test live_feed_flows
+/// live_first_batch_real_venues_timing -- --ignored --nocapture`. Fetches Binance BTCUSDT 1m
+/// 500 bars (the live initial batch) twice through the production adapter and prints only
+/// counts and timings - never prices, payloads or files.
+#[test]
+#[ignore = "contacts public venue endpoints; run with OCHART_LIVE_SMOKE=1 --ignored --nocapture"]
+fn live_first_batch_real_venues_timing() {
+    if std::env::var("OCHART_LIVE_SMOKE").ok().as_deref() != Some("1") {
+        eprintln!("OCHART_LIVE_SMOKE!=1; skipping real-endpoint first-batch timing probe");
+        return;
+    }
+    let binance = BinanceAdapter::new().expect("binance adapter");
+    let coinbase = CoinbaseAdapter::new().expect("coinbase adapter");
+    let client = HttpClient::new();
+    let venues: [(Arc<dyn VenueAdapter>, &str, &str); 2] = [
+        (Arc::new(binance), "BINANCE", "BTCUSDT"),
+        (Arc::new(coinbase), "COINBASE", "BTC-USD"),
+    ];
+    for (adapter, venue, symbol) in venues {
+        let series = SeriesKey::new(venue, symbol, Timeframe::M1).expect("series");
+        for run in 1..=2 {
+            let cancel = CancelToken::new();
+            let started = Instant::now();
+            let result =
+                adapter.fetch_history(&client, &series, LIVE_INITIAL_HISTORY_BARS, None, &cancel);
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            match result {
+                Ok(updates) => {
+                    let closed = updates.iter().filter(|update| !update.is_forming()).count();
+                    let forming = updates.iter().filter(|update| update.is_forming()).count();
+                    let times: Vec<i64> = updates
+                        .iter()
+                        .filter_map(|update| match update {
+                            BarUpdate::Closed(_, bar) => Some(bar.time()),
+                            _ => None,
+                        })
+                        .collect();
+                    let contiguous = times.windows(2).all(|pair| pair[1] - pair[0] == MINUTE);
+                    eprintln!(
+                        "live first batch (real endpoint) run={run} venue={venue} symbol={symbol} tf=1m requested={} closed={closed} forming={forming} contiguous={contiguous} elapsed_ms={elapsed_ms:.1}",
+                        LIVE_INITIAL_HISTORY_BARS
+                    );
+                }
+                Err(error) => eprintln!(
+                    "live first batch (real endpoint) run={run} venue={venue} failed after {elapsed_ms:.1} ms: {}",
+                    error.message()
+                ),
+            }
+        }
+    }
 }

@@ -8,6 +8,7 @@
 
 pub mod alerts_ui;
 pub mod app;
+pub mod bench_app;
 pub mod cli;
 pub mod commands;
 pub mod crashlog;

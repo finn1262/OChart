@@ -260,6 +260,226 @@ impl Drop for MockHistoryServer {
     }
 }
 
+/// Reads exactly `buf.len()` bytes before `deadline`, returning false on EOF/timeout.
+fn read_exact_until(stream: &mut TcpStream, buf: &mut [u8], deadline: std::time::Instant) -> bool {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        let _ = stream.set_read_timeout(Some(remaining.min(Duration::from_millis(100))));
+        match stream.read(&mut buf[filled..]) {
+            Ok(0) => return false,
+            Ok(read) => filled += read,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) => {}
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+/// Reads one masked client WebSocket frame (opcode, unmasked payload) before `deadline`.
+fn read_client_frame_until(
+    stream: &mut TcpStream,
+    deadline: std::time::Instant,
+) -> Option<(u8, Vec<u8>)> {
+    let mut head = [0u8; 2];
+    if !read_exact_until(stream, &mut head, deadline) {
+        return None;
+    }
+    let opcode = head[0] & 0x0F;
+    let masked = head[1] & 0x80 != 0;
+    let length_code = head[1] & 0x7F;
+    let payload_len: u64 = match length_code {
+        126 => {
+            let mut bytes = [0u8; 2];
+            if !read_exact_until(stream, &mut bytes, deadline) {
+                return None;
+            }
+            u64::from(u16::from_be_bytes(bytes))
+        }
+        127 => {
+            let mut bytes = [0u8; 8];
+            if !read_exact_until(stream, &mut bytes, deadline) {
+                return None;
+            }
+            u64::from_be_bytes(bytes)
+        }
+        other => u64::from(other),
+    };
+    if payload_len > 64 * 1024 {
+        return None;
+    }
+    let mask = if masked {
+        let mut bytes = [0u8; 4];
+        if !read_exact_until(stream, &mut bytes, deadline) {
+            return None;
+        }
+        Some(bytes)
+    } else {
+        None
+    };
+    let mut payload = vec![0u8; payload_len as usize];
+    if !payload.is_empty() && !read_exact_until(stream, &mut payload, deadline) {
+        return None;
+    }
+    if let Some(mask) = mask {
+        for (index, byte) in payload.iter_mut().enumerate() {
+            *byte ^= mask[index % 4];
+        }
+    }
+    Some((opcode, payload))
+}
+
+/// One synthetic OHLCV history row: `(open_time_ms, open, high, low, close, volume)`.
+pub type HistoryRow = (i64, f64, f64, f64, f64, f64);
+
+/// Scripted Binance-shaped REST history server honouring `limit` and `endTime` query
+/// parameters. Rows live in a shared list that tests may mutate to simulate bars closing
+/// while a live socket is disconnected; every request target is recorded.
+pub struct RangeHistoryServer {
+    pub base_url: String,
+    pub rows: Arc<Mutex<Vec<HistoryRow>>>,
+    pub requests: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+    addr: SocketAddr,
+    handle: Option<JoinHandle<()>>,
+}
+
+/// Reads a numeric query parameter (`name=123`) from a recorded request target.
+pub fn query_number(target: &str, name: &str) -> Option<u64> {
+    let query = target.split_once('?')?.1;
+    for pair in query.split('&') {
+        if let Some((key, value)) = pair.split_once('=')
+            && key == name
+        {
+            return value.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+impl RangeHistoryServer {
+    /// Starts the server seeded with `rows`. Requests whose `endTime` is at or before the
+    /// newest fixture row (older-history pagination; initial loads and current-time refetches
+    /// use the wall clock) sleep `older_delay_ms` before answering, simulating slow older
+    /// pages while first paint stays fast.
+    pub fn start(rows: Vec<HistoryRow>, older_delay_ms: u64) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind range history mock");
+        let addr = listener.local_addr().expect("addr");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let stop = Arc::new(AtomicBool::new(false));
+        let rows = Arc::new(Mutex::new(rows));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let stop_flag = Arc::clone(&stop);
+        let shared_rows = Arc::clone(&rows);
+        let shared_requests = Arc::clone(&requests);
+        let handle = thread::Builder::new()
+            .name(String::from("mock-range-history"))
+            .spawn(move || {
+                while !stop_flag.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(1500)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_millis(1500)));
+                            let mut raw = Vec::new();
+                            let mut scratch = [0u8; 2048];
+                            while raw.len() < 16 * 1024 {
+                                match stream.read(&mut scratch) {
+                                    Ok(0) => break,
+                                    Ok(read) => {
+                                        raw.extend_from_slice(&scratch[..read]);
+                                        if find_subslice(&raw, b"\r\n\r\n").is_some() {
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            let head = String::from_utf8_lossy(&raw).into_owned();
+                            let first_line = head.lines().next().unwrap_or_default();
+                            let mut parts = first_line.split_whitespace();
+                            let _method = parts.next().unwrap_or_default();
+                            let target = parts.next().unwrap_or("/").to_owned();
+                            shared_requests.lock().expect("lock").push(target.clone());
+                            let limit = query_number(&target, "limit")
+                                .and_then(|value| usize::try_from(value).ok())
+                                .unwrap_or(500)
+                                .max(1);
+                            let end_time = query_number(&target, "endTime").map(|value| value as i64);
+                            let select_rows = || -> Vec<HistoryRow> {
+                                let rows = shared_rows.lock().expect("lock");
+                                let mut eligible: Vec<HistoryRow> = rows
+                                    .iter()
+                                    .copied()
+                                    .filter(|row| end_time.is_none_or(|end| row.0 <= end))
+                                    .collect();
+                                if eligible.len() > limit {
+                                    eligible.drain(..eligible.len() - limit);
+                                }
+                                eligible
+                            };
+                            // Initial loads and "as of now" refetches use the current wall clock
+                            // as endTime (newer than every fixture row); older-history pagination
+                            // passes a cutoff at or before the newest loaded bar.
+                            let is_older_page = {
+                                let rows = shared_rows.lock().expect("lock");
+                                let newest = rows.last().map(|row| row.0).unwrap_or(i64::MIN);
+                                end_time.is_some_and(|end| end <= newest)
+                            };
+                            if is_older_page && older_delay_ms > 0 {
+                                // Delay outside the rows lock so gap refetches are not blocked.
+                                thread::sleep(Duration::from_millis(older_delay_ms));
+                            }
+                            let selected = select_rows();
+                            let payload = binance_kline_history(&selected);
+                            let status = "200 OK";
+                            let response = format!(
+                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                payload.len(),
+                                payload
+                            );
+                            let _ = stream.write_all(response.as_bytes());
+                            let _ = stream.flush();
+                            let _ = stream.shutdown(std::net::Shutdown::Both);
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(3));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+            .expect("spawn range history mock");
+        Self {
+            base_url: format!("http://{addr}"),
+            rows,
+            requests,
+            stop,
+            addr,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for RangeHistoryServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// One scripted action of a mock WebSocket connection.
 #[derive(Clone, Debug)]
 pub enum WsStep {
@@ -270,6 +490,12 @@ pub enum WsStep {
     /// Close the TCP connection before completing the WebSocket handshake, so the client's
     /// connect attempt fails (used to simulate a venue outage that exhausts reconnects).
     RejectHandshake,
+    /// Wait up to `timeout_ms` for one client text frame (for example venue keepalive text) and
+    /// append it to the server's `client_texts` log. The script continues when none arrives.
+    ReadClientText {
+        /// Maximum wait in milliseconds.
+        timeout_ms: u64,
+    },
 }
 
 /// Mock WebSocket server: each accepted connection runs the next script (the last script
@@ -277,6 +503,8 @@ pub enum WsStep {
 pub struct MockWsServer {
     pub url: String,
     pub connections: Arc<AtomicUsize>,
+    /// Text frames received from clients (recorded by `WsStep::ReadClientText`).
+    pub client_texts: Arc<Mutex<Vec<String>>>,
     stop: Arc<AtomicBool>,
     addr: SocketAddr,
     handle: Option<JoinHandle<()>>,
@@ -300,8 +528,10 @@ impl MockWsServer {
         listener.set_nonblocking(true).expect("nonblocking");
         let stop = Arc::new(AtomicBool::new(false));
         let connections = Arc::new(AtomicUsize::new(0));
+        let client_texts = Arc::new(Mutex::new(Vec::new()));
         let stop_flag = Arc::clone(&stop);
         let conns = Arc::clone(&connections);
+        let shared_texts = Arc::clone(&client_texts);
         let handle = thread::Builder::new()
             .name(String::from("mock-ws"))
             .spawn(move || {
@@ -321,6 +551,7 @@ impl MockWsServer {
                                 }
                                 None => fallback.clone().unwrap_or_else(|| last_script.clone()),
                             };
+                            let texts_log = Arc::clone(&shared_texts);
                             let _ = thread::Builder::new()
                                 .name(String::from("mock-ws-conn"))
                                 .spawn(move || {
@@ -348,6 +579,37 @@ impl MockWsServer {
                                                 let _ = stream.flush();
                                                 break;
                                             }
+                                            WsStep::ReadClientText { timeout_ms } => {
+                                                let deadline = std::time::Instant::now()
+                                                    + Duration::from_millis(timeout_ms);
+                                                loop {
+                                                    let remaining = deadline
+                                                        .saturating_duration_since(
+                                                            std::time::Instant::now(),
+                                                        );
+                                                    if remaining.is_zero() {
+                                                        break;
+                                                    }
+                                                    match read_client_frame_until(
+                                                        &mut stream,
+                                                        deadline,
+                                                    ) {
+                                                        Some((0x1, payload)) => {
+                                                            if let Ok(text) =
+                                                                String::from_utf8(payload)
+                                                            {
+                                                                texts_log
+                                                                    .lock()
+                                                                    .expect("lock")
+                                                                    .push(text);
+                                                            }
+                                                            break;
+                                                        }
+                                                        Some((0x8, _)) | None => break,
+                                                        Some(_) => continue,
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                     let _ = stream.shutdown(std::net::Shutdown::Both);
@@ -364,6 +626,7 @@ impl MockWsServer {
         Self {
             url: format!("ws://{addr}"),
             connections,
+            client_texts,
             stop,
             addr,
             handle: Some(handle),

@@ -225,6 +225,8 @@ impl App {
             secrets_dir,
             Arc::clone(&hook),
             options.webhook,
+            options.webhook_validator,
+            options.alert_secret_store,
         )
         .map_err(AppError::new)?;
         let adapter_provider: Arc<dyn AdapterProvider> = options
@@ -612,6 +614,7 @@ impl App {
     /// Pumps worker results and schedules autosave. Called at the start of every frame.
     pub fn tick(&mut self, now_ms: i64) {
         self.data.now_ms = now_ms;
+        self.live_feed.set_clock_ms(now_ms);
         self.pump_workers();
         self.maybe_autosave(now_ms);
     }
@@ -672,6 +675,7 @@ impl App {
         self.handle_actions(&actions, now_ms);
         self.handle_chart_input(events, &out, dpi);
         self.attach_charts(&mut out, dpi);
+        self.maybe_request_older_history();
         self.data.now_ms = now_ms;
         match crate::uia_app::project_output(&out) {
             Ok(tree) => self.last_uia_tree = tree,
@@ -1054,6 +1058,55 @@ impl App {
         if self.alerts.apply_finished_deliveries() {
             self.mark_dirty();
         }
+        let saves = self.alerts.poll_webhook_saves();
+        for result in saves {
+            match result.outcome {
+                Ok(()) => {
+                    self.data.alert_ui.webhook_validation.insert(
+                        result.rule_id,
+                        crate::alerts_ui::WebhookValidationState::Valid,
+                    );
+                }
+                Err(reason) => {
+                    let rule_id = result.rule_id;
+                    self.data.alert_ui.webhook_validation.insert(
+                        rule_id.clone(),
+                        crate::alerts_ui::WebhookValidationState::Invalid(reason.clone()),
+                    );
+                    let title = format!("Webhook disabled for {rule_id}");
+                    let message = format!(
+                        "{reason}. The rule stays active for chart alerts; webhook delivery is disabled until the URL is saved again."
+                    );
+                    let id = self.data.next_notification_id;
+                    self.data.next_notification_id = id.wrapping_add(1).max(1);
+                    self.data
+                        .notifications
+                        .push(crate::alerts_ui::NotificationEntry {
+                            id,
+                            rule_id: rule_id.clone(),
+                            title: title.clone(),
+                            message: message.clone(),
+                            timestamp_ms: self.data.now_ms,
+                            read: false,
+                        });
+                    if self.data.notifications.len() > MAX_NOTIFICATIONS {
+                        let overflow = self.data.notifications.len() - MAX_NOTIFICATIONS;
+                        self.data.notifications.drain(0..overflow);
+                    }
+                    let _ = self.push_toast(
+                        ochart_ui::StatusKind::Warning,
+                        title.clone(),
+                        message.clone(),
+                        Some((ids::toast_action_notifications(), String::from("View"))),
+                    );
+                    crate::crashlog::record_error_default(
+                        "alerts",
+                        &format!("webhook validation failed for {rule_id}: {reason}"),
+                    );
+                    self.mark_dirty();
+                }
+            }
+        }
     }
 
     fn pump_live_feed(&mut self) {
@@ -1141,6 +1194,38 @@ impl App {
                         self.refresh_status_if_pane(pane);
                     }
                 }
+                LiveMessage::GapHistory {
+                    conn_id,
+                    pane,
+                    updates,
+                    error,
+                    elapsed_ms: _,
+                } => {
+                    if self.live_feed.active_conn(pane) == Some(conn_id) {
+                        if let Some(detail) = error
+                            && let Some(pane_rt) = self.data.panes.get_mut(pane)
+                        {
+                            pane_rt.feed_error =
+                                Some(format!("history refetch after reconnect failed: {detail}"));
+                        }
+                        if !updates.is_empty() {
+                            self.on_gap_history(pane, updates);
+                        }
+                    }
+                }
+                LiveMessage::OlderHistory {
+                    conn_id,
+                    pane,
+                    job_id,
+                    series,
+                    before_time,
+                    result,
+                    elapsed_ms: _,
+                } => {
+                    if self.live_feed.active_conn(pane) == Some(conn_id) {
+                        self.on_older_history(pane, job_id, &series, before_time, result);
+                    }
+                }
             }
         }
     }
@@ -1155,6 +1240,8 @@ impl App {
             pane_rt.feed_error = Some(error.to_owned());
             pane_rt.bars.clear();
             pane_rt.forming = None;
+            pane_rt.older_loading = false;
+            pane_rt.older_requested = 0;
             pane_rt.series_revision = pane_rt.series_revision.saturating_add(1);
             pane_rt.study_job_id = 0;
             for study in &mut pane_rt.studies {
@@ -1207,6 +1294,9 @@ impl App {
         pane.study_job_id = 0;
         pane.feed_error = None;
         pane.feed_last_message_ms = Some(now);
+        pane.older_loading = false;
+        pane.older_requested = 0;
+        pane.history_exhausted = false;
         let latest_time = pane
             .forming
             .as_ref()
@@ -1320,36 +1410,15 @@ impl App {
                             latest_time.map_or(last.time(), |current| current.max(last.time())),
                         );
                     }
-                    let mut quote_update: Option<(String, Quote)> = None;
-                    if let Some(pane_rt) = self.data.panes.get_mut(pane) {
-                        pane_rt.bars = bars;
-                        pane_rt.forming = forming;
-                        pane_rt.feed_last_message_ms = Some(now);
-                        pane_rt.feed_state =
-                            live_state_for_bar(&self.live_options, timeframe, latest_time, now);
-                        let key = pane_rt.config.display_key();
-                        let series =
-                            SeriesData::new(key, SeriesKind::Candles, pane_rt.bars.clone())
-                                .with_volume(true)
-                                .with_forming(pane_rt.forming);
-                        if let Some(model) = pane_rt.chart.panes.first_mut() {
-                            model.series = series;
-                        }
-                        pane_rt.chart.refresh_scales();
-                        pane_rt.series_revision = pane_rt.series_revision.saturating_add(1);
-                        pane_rt.study_job_id = 0;
-                        for study in &mut pane_rt.studies {
-                            study.mark_calculating();
-                        }
-                        if let Some(quote) = quote_from_bars(&pane_rt.bars) {
-                            quote_update = Some((pane_rt.config.symbol.clone(), quote));
-                        }
-                    }
-                    if let Some((symbol, quote)) = quote_update {
-                        self.data.quotes.insert(symbol, quote);
-                    }
-                    self.rebuild_pane_study_plots(pane);
-                    self.submit_studies(pane);
+                    self.apply_closed_to_pane(
+                        pane,
+                        bars,
+                        forming,
+                        &newly_closed,
+                        now,
+                        timeframe,
+                        Some(latest_time),
+                    );
                     if is_closed && let Some(key) = &series_key {
                         for bar in &newly_closed {
                             self.evaluate_alerts_closed(key, bar);
@@ -1368,6 +1437,289 @@ impl App {
         }
         if any_data {
             self.refresh_status_if_pane(pane);
+        }
+    }
+
+    /// Applies a replaced closed-history snapshot (from a closed live update or a gap-heal
+    /// merge) to a pane: series, forming bar, viewport-preserving chart refresh, studies and
+    /// quote. `live_latest_time` is `Some` when the snapshot came from a live WebSocket update
+    /// (refreshes the feed freshness clock/state); gap-heal merges pass `None`.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_closed_to_pane(
+        &mut self,
+        pane: usize,
+        bars: Vec<ClosedBar>,
+        forming: Option<FormingBar>,
+        newly_closed: &[ClosedBar],
+        now: i64,
+        timeframe: Timeframe,
+        live_latest_time: Option<Option<i64>>,
+    ) {
+        let mut quote_update: Option<(String, Quote)> = None;
+        let mut latest_time: Option<i64> = live_latest_time.flatten();
+        if let Some(last) = newly_closed.last() {
+            latest_time = Some(latest_time.map_or(last.time(), |current| current.max(last.time())));
+        }
+        if let Some(pane_rt) = self.data.panes.get_mut(pane) {
+            pane_rt.bars = bars;
+            pane_rt.forming = forming;
+            if live_latest_time.is_some() {
+                pane_rt.feed_last_message_ms = Some(now);
+                pane_rt.feed_state =
+                    live_state_for_bar(&self.live_options, timeframe, latest_time, now);
+            }
+            let key = pane_rt.config.display_key();
+            let series = SeriesData::new(key, SeriesKind::Candles, pane_rt.bars.clone())
+                .with_volume(true)
+                .with_forming(pane_rt.forming);
+            if let Some(model) = pane_rt.chart.panes.first_mut() {
+                model.series = series;
+            }
+            pane_rt.chart.refresh_scales();
+            pane_rt.series_revision = pane_rt.series_revision.saturating_add(1);
+            pane_rt.study_job_id = 0;
+            for study in &mut pane_rt.studies {
+                study.mark_calculating();
+            }
+            if let Some(quote) = quote_from_bars(&pane_rt.bars) {
+                quote_update = Some((pane_rt.config.symbol.clone(), quote));
+            }
+        }
+        if let Some((symbol, quote)) = quote_update {
+            self.data.quotes.insert(symbol, quote);
+        }
+        self.rebuild_pane_study_plots(pane);
+        self.submit_studies(pane);
+    }
+
+    /// Merges a gap-heal REST refetch into the pane's live series on the UI thread (closed
+    /// bars closed while the socket was down are inserted, existing bars are kept).
+    fn on_gap_history(&mut self, pane: usize, updates: Vec<BarUpdate>) {
+        if self.replay_locked_pane_index(pane) {
+            return;
+        }
+        let Some(timeframe) = self.data.panes.get(pane).map(|p| p.config.timeframe) else {
+            return;
+        };
+        let series_key = self
+            .data
+            .panes
+            .get(pane)
+            .and_then(|pane_rt| pane_rt.config.series_key());
+        let heal = self.live_feed.apply_gap_history(pane, updates);
+        if heal.conflicts > 0
+            && let Some(pane_rt) = self.data.panes.get_mut(pane)
+        {
+            pane_rt.feed_error = Some(format!(
+                "history refetch conflicted with {} existing closed bar(s); kept existing bars",
+                heal.conflicts
+            ));
+        }
+        if let LiveApply::Closed {
+            bars,
+            forming,
+            newly_closed,
+        } = heal.apply
+        {
+            let now = self.data.now_ms;
+            self.apply_closed_to_pane(pane, bars, forming, &newly_closed, now, timeframe, None);
+            if let Some(key) = &series_key {
+                for bar in &newly_closed {
+                    self.evaluate_alerts_closed(key, bar);
+                }
+            }
+            self.mark_dirty();
+        }
+    }
+
+    /// Handles a scroll-left older-history page result for a live pane.
+    fn on_older_history(
+        &mut self,
+        pane: usize,
+        job_id: u64,
+        series: &SeriesKey,
+        before_time: i64,
+        result: Result<Vec<BarUpdate>, String>,
+    ) {
+        let Some(pane_rt) = self.data.panes.get(pane) else {
+            return;
+        };
+        if pane_rt.request_id != job_id
+            || !pane_rt.is_loaded()
+            || pane_rt.config.series_key().as_ref() != Some(series)
+        {
+            return;
+        }
+        if pane_rt.bars.first().map(|bar| bar.time()) != Some(before_time) {
+            // The oldest bar changed while the page was in flight; drop the stale page.
+            return;
+        }
+        let requested = pane_rt.older_requested.max(1);
+        if let Some(pane_rt) = self.data.panes.get_mut(pane) {
+            pane_rt.older_loading = false;
+            pane_rt.older_requested = 0;
+        }
+        if self.replay_locked_pane_index(pane) {
+            return;
+        }
+        let updates = match result {
+            Ok(updates) => updates,
+            Err(error) => {
+                if let Some(pane_rt) = self.data.panes.get_mut(pane) {
+                    pane_rt.feed_error = Some(format!("older history fetch failed: {error}"));
+                }
+                return;
+            }
+        };
+        let older_closed: Vec<ClosedBar> = updates
+            .into_iter()
+            .filter_map(|update| match update {
+                BarUpdate::Closed(key, bar) if &key == series && bar.time() < before_time => {
+                    Some(bar)
+                }
+                _ => None,
+            })
+            .collect();
+        if older_closed.is_empty() {
+            if let Some(pane_rt) = self.data.panes.get_mut(pane) {
+                pane_rt.history_exhausted = true;
+            }
+            return;
+        }
+        let heal = match self.live_feed.apply_older_history(pane, older_closed) {
+            Ok(heal) => heal,
+            Err(error) => {
+                if let Some(pane_rt) = self.data.panes.get_mut(pane) {
+                    pane_rt.feed_error = Some(format!("older history merge failed: {error}"));
+                }
+                return;
+            }
+        };
+        if heal.added == 0 {
+            if let Some(pane_rt) = self.data.panes.get_mut(pane) {
+                pane_rt.history_exhausted = true;
+            }
+            return;
+        }
+        let dpi = self.data.viewport.dpi_scale;
+        let settings = self.data.settings.clone();
+        let Some(pane_rt) = self.data.panes.get_mut(pane) else {
+            return;
+        };
+        let old_scale = pane_rt.chart.panes.first().map(|model| model.time_scale);
+        let old_forming = pane_rt.forming;
+        let mut chart = build_chart(
+            &settings,
+            &pane_rt.config,
+            &heal.bars,
+            old_forming,
+            pane_rt.chart_rect,
+            dpi,
+        );
+        let drawings = pane_rt.chart.snapshot_drawings();
+        let selection = pane_rt.chart.selection;
+        chart.restore_drawings(drawings);
+        if let Some(id) = selection {
+            let _ = chart.select_drawing(Some(id));
+        }
+        // Prepending older bars shifts every existing bar index by `heal.added` while the newest
+        // index grows by the same amount, so copying bar_width and right_offset preserves the
+        // visible bar window and right edge exactly.
+        if let (Some(scale), Some(model)) = (old_scale, chart.panes.first_mut()) {
+            model.time_scale = scale;
+        }
+        chart.refresh_scales();
+        pane_rt.chart = chart;
+        pane_rt.bars = heal.bars;
+        pane_rt.series_revision = pane_rt.series_revision.saturating_add(1);
+        pane_rt.study_job_id = 0;
+        for study in &mut pane_rt.studies {
+            study.mark_calculating();
+        }
+        if heal.added < requested {
+            pane_rt.history_exhausted = true;
+        }
+        if heal.conflicts > 0 {
+            pane_rt.feed_error = Some(format!(
+                "older history conflicted with {} existing bar(s); kept existing bars",
+                heal.conflicts
+            ));
+        }
+        self.rebuild_pane_study_plots(pane);
+        self.submit_studies(pane);
+    }
+
+    /// Requests an older-history page when a live pane is panned or zoomed so its leftmost
+    /// visible bar reaches the oldest loaded bar. Stops once the venue returns a short/empty
+    /// page or no new bars.
+    pub(crate) fn maybe_request_older_history(&mut self) {
+        let visible = self.data.visible_panes();
+        let mut plans = Vec::new();
+        for pane in 0..visible {
+            let Some(pane_rt) = self.data.panes.get(pane) else {
+                continue;
+            };
+            if !pane_rt.is_loaded()
+                || pane_rt.older_loading
+                || pane_rt.history_exhausted
+                || pane_rt.config.is_dataset()
+                || pane_rt.config.venue.eq_ignore_ascii_case(DEMO_VENUE)
+            {
+                continue;
+            }
+            if !matches!(
+                pane_rt.feed_state,
+                PaneFeedState::Connecting
+                    | PaneFeedState::Live
+                    | PaneFeedState::Delayed
+                    | PaneFeedState::Stale
+                    | PaneFeedState::Reconnecting { .. }
+            ) {
+                continue;
+            }
+            if self.live_feed.active_conn(pane).is_none() {
+                continue;
+            }
+            let Some(oldest) = pane_rt.bars.first().map(|bar| bar.time()) else {
+                continue;
+            };
+            let Some(plot_width) = pane_rt.chart.plot_rect(0).map(|rect| rect.w) else {
+                continue;
+            };
+            let Some(model) = pane_rt.chart.panes.first() else {
+                continue;
+            };
+            let Some((first_visible, _)) = model
+                .time_scale
+                .data_range(plot_width, model.series.total_slots())
+            else {
+                continue;
+            };
+            if first_visible > 1 {
+                continue;
+            }
+            let Some(series) = pane_rt.config.series_key() else {
+                continue;
+            };
+            let venue = pane_rt.config.venue.clone();
+            let job_id = pane_rt.request_id;
+            plans.push((pane, series, venue, oldest, job_id));
+        }
+        for (pane, series, venue, oldest, job_id) in plans {
+            let Some(adapter) = self.live_feed.provider().adapter(&venue) else {
+                continue;
+            };
+            let cap = adapter.max_history_bars(series.timeframe()).max(1);
+            let limit = crate::live_feed::LIVE_OLDER_HISTORY_BARS.min(cap).max(1);
+            if self
+                .live_feed
+                .request_older_history(pane, job_id, &series, &venue, oldest, limit)
+                .is_ok()
+                && let Some(pane_rt) = self.data.panes.get_mut(pane)
+            {
+                pane_rt.older_loading = true;
+                pane_rt.older_requested = limit;
+            }
         }
     }
 
@@ -1856,6 +2208,9 @@ impl App {
             };
         pane.feed_last_message_ms = None;
         pane.feed_error = None;
+        pane.older_loading = false;
+        pane.older_requested = 0;
+        pane.history_exhausted = false;
     }
 
     fn on_history_done(
@@ -2088,6 +2443,9 @@ impl App {
         };
         pane.feed_error = None;
         pane.feed_last_message_ms = None;
+        pane.older_loading = false;
+        pane.older_requested = 0;
+        pane.history_exhausted = false;
         let mut live_error: Option<String> = None;
         let sent = if let Some(dataset) = dataset.clone() {
             self.feed
@@ -2096,10 +2454,15 @@ impl App {
             self.feed
                 .request_history(job_id, index, series, demo_bars_count, end_time_ms)
         } else {
-            match self
-                .live_feed
-                .request_history(index, job_id, series, &venue, demo_bars_count)
-            {
+            // Live panes request only a small first batch so the first candles paint quickly;
+            // older bars page in on demand when the chart is panned/zoomed to its left edge.
+            match self.live_feed.request_history(
+                index,
+                job_id,
+                series,
+                &venue,
+                crate::live_feed::LIVE_INITIAL_HISTORY_BARS,
+            ) {
                 Ok(_) => true,
                 Err(error) => {
                     live_error = Some(error);
@@ -2801,14 +3164,37 @@ impl App {
             }
             if event.webhook_url.is_some() {
                 let allow_local = self.data.settings.local_webhook_opt_in;
-                let submitted = self.alerts.submit_delivery(event.clone(), allow_local);
-                if !submitted {
+                // A saved webhook stays disabled while its background validation is pending or
+                // after validation failed; the blocked attempt is recorded in the alert log.
+                let blocked_reason = match self.data.alert_ui.webhook_validation.get(&event.rule_id)
+                {
+                    Some(crate::alerts_ui::WebhookValidationState::Pending) => {
+                        Some(String::from("webhook validation is pending"))
+                    }
+                    Some(crate::alerts_ui::WebhookValidationState::Invalid(_)) => {
+                        Some(String::from("webhook disabled after URL validation failed"))
+                    }
+                    _ => None,
+                };
+                if let Some(reason) = blocked_reason {
                     let attempts = vec![DeliveryAttempt::new(
                         1,
                         event.triggered_at_ms,
-                        DeliveryOutcome::Blocked(String::from("delivery worker is not running")),
+                        DeliveryOutcome::Blocked(reason),
                     )];
                     self.alerts.engine.apply_delivery(&event, attempts);
+                } else {
+                    let submitted = self.alerts.submit_delivery(event.clone(), allow_local);
+                    if !submitted {
+                        let attempts = vec![DeliveryAttempt::new(
+                            1,
+                            event.triggered_at_ms,
+                            DeliveryOutcome::Blocked(String::from(
+                                "delivery worker is not running",
+                            )),
+                        )];
+                        self.alerts.engine.apply_delivery(&event, attempts);
+                    }
                 }
             }
         }
@@ -2849,6 +3235,15 @@ impl App {
             .iter()
             .filter(|entry| !entry.read)
             .count()
+    }
+
+    /// UI-side webhook validation status of a saved rule, when the rule was saved with a
+    /// webhook in this session (rules loaded from disk have no entry and stay enabled).
+    pub fn alert_webhook_state(
+        &self,
+        rule_id: &str,
+    ) -> Option<&crate::alerts_ui::WebhookValidationState> {
+        self.data.alert_ui.webhook_validation.get(rule_id)
     }
 
     /// Open alert rule editor draft, when the editor modal is open.

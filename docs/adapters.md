@@ -27,11 +27,21 @@ ochart-sdk DataAdapter):
   data-stream.binance.vision.
 - The placeholder adapter stays available as ochart_adapters::PlaceholderAdapter (an
   ochart-sdk DataAdapter). The venue registry is separate.
-- **App wiring (merged):** `apps/ochart/src/live_feed.rs` uses this registry on background
-  history/WebSocket worker threads, normalizing updates through `SeriesStore` and exposing
-  explicit per-pane feed states with reconnect/Retry (see [docs/user-guide.md](user-guide.md)
-  section 10). Automated tests use local mock HTTP/WebSocket servers; the manual 1-hour
-  real-endpoint soak per venue remains an open release check.
+- **App wiring (merged, beta-hardening #52):** `apps/ochart/src/live_feed.rs` uses this
+  registry on background history/WebSocket worker threads, normalizing updates through
+  `SeriesStore` and exposing explicit per-pane feed states with reconnect/Retry (see
+  [docs/user-guide.md](user-guide.md) section 10). Live panes request a small first batch
+  (`LIVE_INITIAL_HISTORY_BARS` = 500 closed bars) so the first candles paint quickly and page
+  older bars in on demand when the chart is panned/zoomed to its left edge (cutoff = oldest
+  loaded bar, 500 bars per page, stops on a short/empty page or the adapter depth cap). The
+  socket worker sends `adapter.keepalive_message()` at `subscription.keepalive_interval_ms`
+  whenever the socket is idle, using `ochart_net::WebSocket::read_message_timeout`, and on
+  every reconnect (plus the first open when a bar should already have closed since the initial
+  history fetch) refetches recent REST history covering the gap and merges it with
+  `ochart_data::merge_history(KeepExisting)` before resuming the stream. Automated tests use
+  local mock HTTP/WebSocket servers (including keepalive, outage gap-heal and slow older-page
+  pagination cases); the manual 1-hour real-endpoint soak per venue remains an open release
+  check.
 
 ## 2. Public API
 
@@ -110,6 +120,10 @@ buckets in ochart-core/ochart-data. In particular **W1 buckets start Thursday 00
   Deribit derived timeframes - returns complete closed buckets only with no forming update;
   live forming bars for those series come from the WebSocket stream.
 - limit counts closed bars; the forming update for the as-of bucket is additional.
+- Older-history pagination cutoff: pass the oldest already-loaded bar's open time as
+  `end_time`. Bars strictly older than it come back Closed; the cutoff bucket itself (if the
+  venue returns it) is classified Forming and ignored by the app's prepend path. (Passing
+  `oldest - 1` would classify the immediately preceding bar as provisional and lose it.)
 
 ### Usage sketch
 
@@ -154,9 +168,13 @@ buckets in ochart-core/ochart-data. In particular **W1 buckets start Thursday 00
         Ok(())
     }
 
-The application owns the loop, reconnects and the keepalive timer: while the socket is idle,
-send adapter.keepalive_message() every subscription.keepalive_interval_ms when both are
-present. tests/live_smoke.rs is a complete worked example driving ochart-net directly.
+The application owns the loop, reconnects, gap healing and the keepalive timer: while the
+socket is idle it waits with `socket.read_message_timeout(remaining)` (an `Ok(None)` idle
+expiry is not an error and never tears a partial frame) and sends `adapter.keepalive_message()`
+every `subscription.keepalive_interval_ms` when both are present; any received traffic resets
+the idle timer. On each reconnect it calls `fetch_history` for the bars that should have
+closed while disconnected and merges them into the pane history. tests/live_smoke.rs is a
+complete worked example driving ochart-net directly.
 
 Every adapter can also be constructed directly (BinanceAdapter::new() or
 BinanceAdapter::with_endpoints(rest_base, ws_base) for a local mock server). The registry keeps
@@ -432,7 +450,10 @@ recorded here; no venue payloads or prices are committed.
    confirm=0 daily bars).
 5. **Stateful live rollover:** Kraken, Hyperliquid and Deribit WS payloads have no closed flag.
    Buckets are closed only when the next adjacent bucket starts; jumps drop the partially
-   observed bucket. A reconnect should refetch REST history to fill gaps.
+   observed bucket. The app refetches REST history on every reconnect (and on the first socket
+   open when a bar should already have closed since the initial history fetch) and merges it
+   with `merge_history(KeepExisting)`, so bars closed during an outage are restored without
+   duplicates or rewrites.
 6. **Unpublished limits:** Coinbase REST and Deribit credit limits were not published in the
    2026-12-25 snapshot. Their history specs use RateLimitSpec::unpublished
    (RateLimitBasis::UnpublishedFallback): documented_requests/window/burst/rate getters return

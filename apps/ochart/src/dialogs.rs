@@ -1071,9 +1071,17 @@ fn alerts_rules_view(
                         ui.danger_button(ids::alert_delete(&rule.id), "Delete");
                     });
                     let webhook = if rule.webhook_url.is_some() {
-                        "Webhook: signed POST"
+                        match data.alert_ui.webhook_validation.get(&rule.id) {
+                            Some(crate::alerts_ui::WebhookValidationState::Pending) => {
+                                String::from("Webhook: validating...")
+                            }
+                            Some(crate::alerts_ui::WebhookValidationState::Invalid(reason)) => {
+                                format!("Webhook disabled: {reason}")
+                            }
+                            _ => String::from("Webhook: signed POST"),
+                        }
                     } else {
-                        "No webhook"
+                        String::from("No webhook")
                     };
                     let sound = if rule.sound { "Sound on" } else { "Sound off" };
                     ui.caption(&format!(

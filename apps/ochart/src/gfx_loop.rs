@@ -121,7 +121,12 @@ impl PlatformHooks for WindowsPlatformHooks {
     }
 }
 
-fn open_app(workspace_dir: PathBuf, datasets_dir: PathBuf, clipboard: bool) -> Result<App, String> {
+pub(crate) fn open_app(
+    workspace_dir: PathBuf,
+    datasets_dir: PathBuf,
+    clipboard: bool,
+    demo_bars: usize,
+) -> Result<App, String> {
     let app_root = workspace_dir
         .parent()
         .map(Path::to_path_buf)
@@ -131,7 +136,7 @@ fn open_app(workspace_dir: PathBuf, datasets_dir: PathBuf, clipboard: bool) -> R
         workspace_dir,
         datasets_dir,
     };
-    options.demo_bars = crate::state::DEFAULT_DEMO_BARS;
+    options.demo_bars = demo_bars.max(1);
     options.end_time_ms = crate::state::DEMO_END_TIME_MS;
     if clipboard {
         options = options.with_clipboard(Box::new(WindowsClipboard::new()));
@@ -179,7 +184,12 @@ pub fn run_gui() -> Result<(), String> {
     let root = ensure_app_data_dir().map_err(|error| format!("app data directory: {error}"))?;
     let workspace_dir = root.join("workspace");
     let datasets_dir = root.join("datasets");
-    let mut app = open_app(workspace_dir, datasets_dir, true)?;
+    let mut app = open_app(
+        workspace_dir,
+        datasets_dir,
+        true,
+        crate::state::DEFAULT_DEMO_BARS,
+    )?;
     let options =
         ochart_platform::WindowOptions::overlapped("OChart", 1440, 900).with_min_size(1024, 640);
     let mut window = WindowsWindow::create(&options)
@@ -367,7 +377,12 @@ fn run_smoke_inner(
     datasets_dir: PathBuf,
 ) -> Result<SmokeReport, String> {
     let started = Instant::now();
-    let mut app = open_app(workspace_dir, datasets_dir, false)?;
+    let mut app = open_app(
+        workspace_dir,
+        datasets_dir,
+        false,
+        crate::state::DEFAULT_DEMO_BARS,
+    )?;
     app.set_theme(AppThemeKind::Dark);
     let (width, height) = options.size;
     let window_options =
