@@ -11,8 +11,9 @@ use ochart_render::{Border, Color, DisplayList, Point, Rect, TextAlign, TextStyl
 use crate::chart::{Chart, CrosshairState, PendingCreate};
 use crate::countdown::format_countdown;
 use crate::drawing::{
-    Drawing, DrawingTool, FIBONACCI_LEVELS, HANDLE_RADIUS, PlotTransform, fibonacci_level_label,
-    fibonacci_level_price, handle_positions, ray_endpoint, text_bounds,
+    Drawing, DrawingId, DrawingStyle, DrawingTool, ELLIPSE_SEGMENTS, FIBONACCI_LEVELS,
+    HANDLE_RADIUS, LineStyle, PlotTransform, ellipse_points, fibonacci_level_label,
+    fibonacci_level_price, handle_anchor_indices, position_levels, ray_endpoint, text_bounds,
 };
 use crate::layout::{
     ChartLayout, PaneLayout, StudyPaneLayout, compute_layout, effective_price_scale,
@@ -1231,6 +1232,107 @@ fn rect_from_points(a: Point, b: Point) -> Rect {
     )
 }
 
+/// Dash length in pixels for [`LineStyle::Dashed`] strokes.
+const DASH_LENGTH: f32 = 8.0;
+/// Gap length in pixels between dashes for [`LineStyle::Dashed`] strokes.
+const DASH_GAP: f32 = 5.0;
+/// Dot length in pixels for [`LineStyle::Dotted`] strokes.
+const DOT_LENGTH: f32 = 2.0;
+/// Gap length in pixels between dots for [`LineStyle::Dotted`] strokes.
+const DOT_GAP: f32 = 4.0;
+
+/// Draws a straight segment with the drawing's line style (solid, dashed or dotted).
+fn draw_styled_segment(
+    list: &mut DisplayList,
+    from: Point,
+    to: Point,
+    color: Color,
+    width: f32,
+    style: LineStyle,
+) {
+    if style == LineStyle::Solid {
+        list.line(from, to, color, width);
+        return;
+    }
+    if !from.is_finite() || !to.is_finite() {
+        return;
+    }
+    let (dash, gap) = match style {
+        LineStyle::Solid => (0.0, 0.0),
+        LineStyle::Dashed => (DASH_LENGTH, DASH_GAP),
+        LineStyle::Dotted => (DOT_LENGTH, DOT_GAP),
+    };
+    let dx = to.x - from.x;
+    let dy = to.y - from.y;
+    let length = (dx * dx + dy * dy).sqrt();
+    if !length.is_finite() || length <= 0.0 {
+        return;
+    }
+    let ux = dx / length;
+    let uy = dy / length;
+    let period = dash + gap;
+    let mut position = 0.0f32;
+    let mut guard = 0usize;
+    while position < length && guard < 4096 {
+        guard += 1;
+        let end = (position + dash).min(length);
+        list.line(
+            Point::new(from.x + ux * position, from.y + uy * position),
+            Point::new(from.x + ux * end, from.y + uy * end),
+            color,
+            width,
+        );
+        position += period;
+    }
+}
+
+/// Draws a polyline with the drawing's line style (closed optionally).
+fn draw_styled_polyline(
+    list: &mut DisplayList,
+    points: &[Point],
+    color: Color,
+    width: f32,
+    style: LineStyle,
+    closed: bool,
+) {
+    if points.len() < 2 {
+        return;
+    }
+    if style == LineStyle::Solid {
+        list.polyline(points.to_vec(), color, width, closed);
+        return;
+    }
+    for segment in points.windows(2) {
+        draw_styled_segment(list, segment[0], segment[1], color, width, style);
+    }
+    if closed && let (Some(first), Some(last)) = (points.first(), points.last()) {
+        draw_styled_segment(list, *last, *first, color, width, style);
+    }
+}
+
+/// Draws a rectangle outline with the drawing's line style; solid rectangles keep the single
+/// border item so existing solid drawings and goldens stay byte-identical.
+fn draw_styled_rect_outline(
+    list: &mut DisplayList,
+    rect: Rect,
+    color: Color,
+    width: f32,
+    style: LineStyle,
+) {
+    if style == LineStyle::Solid {
+        list.rect(rect, None, Some(Border::new(width.max(1.0), color)));
+        return;
+    }
+    let top_left = Point::new(rect.x, rect.y);
+    let top_right = Point::new(rect.right(), rect.y);
+    let bottom_right = Point::new(rect.right(), rect.bottom());
+    let bottom_left = Point::new(rect.x, rect.bottom());
+    draw_styled_segment(list, top_left, top_right, color, width, style);
+    draw_styled_segment(list, top_right, bottom_right, color, width, style);
+    draw_styled_segment(list, bottom_right, bottom_left, color, width, style);
+    draw_styled_segment(list, bottom_left, top_left, color, width, style);
+}
+
 fn render_drawings(list: &mut DisplayList, chart: &Chart, tf: &PlotTransform, theme: &ChartTheme) {
     let plot = tf.plot;
     if !plot.is_finite_non_empty() {
@@ -1254,7 +1356,15 @@ fn render_drawings(list: &mut DisplayList, chart: &Chart, tf: &PlotTransform, th
         && selected.visible
         && !selected.locked
     {
-        for point in handle_positions(selected, tf) {
+        let opacity = selected.style.stroke_alpha;
+        let handle_fill = theme
+            .handle_fill
+            .with_alpha(DrawingStyle::scale_alpha(theme.handle_fill.a, opacity));
+        let handle_border = theme
+            .selection
+            .with_alpha(DrawingStyle::scale_alpha(theme.selection.a, opacity));
+        for index in handle_anchor_indices(selected) {
+            let point = tf.anchor_to_point(&selected.anchors[index]);
             if point.x >= plot.x - 8.0
                 && point.x <= plot.right() + 8.0
                 && point.y >= plot.y - 8.0
@@ -1268,8 +1378,8 @@ fn render_drawings(list: &mut DisplayList, chart: &Chart, tf: &PlotTransform, th
                 );
                 list.rect(
                     handle,
-                    Some(theme.handle_fill),
-                    Some(Border::new(1.5, theme.selection)),
+                    Some(handle_fill),
+                    Some(Border::new(1.5, handle_border)),
                 );
             }
         }
@@ -1297,41 +1407,47 @@ fn render_drawing_body(
         .style
         .stroke_width()
         .max(if theme.high_contrast { 2.0 } else { 0.0 });
-    let selection_color = theme.selection;
+    let style = &drawing.style;
+    let line_style = style.line_style;
+    let selection_color = style.apply_opacity(theme.selection);
     let main_color = if selected {
         selection_color
     } else {
-        base_color
+        style.apply_opacity(base_color)
     };
     match drawing.tool {
         DrawingTool::Select => {}
         DrawingTool::Trendline => {
             if points.len() >= 2 {
-                list.line(points[0], points[1], main_color, width);
+                draw_styled_segment(list, points[0], points[1], main_color, width, line_style);
             }
         }
         DrawingTool::Ray => {
             if points.len() >= 2 {
                 let far = ray_endpoint(points[0], points[1], plot);
-                list.line(points[0], far, main_color, width);
+                draw_styled_segment(list, points[0], far, main_color, width, line_style);
             }
         }
         DrawingTool::HorizontalLine => {
             let y = snap_half(points[0].y);
-            list.line(
+            draw_styled_segment(
+                list,
                 Point::new(plot.x, y),
                 Point::new(plot.right(), y),
                 main_color,
                 width,
+                line_style,
             );
         }
         DrawingTool::VerticalLine => {
             let x = snap_half(points[0].x);
-            list.line(
+            draw_styled_segment(
+                list,
                 Point::new(x, plot.y),
                 Point::new(x, plot.bottom()),
                 main_color,
                 width,
+                line_style,
             );
         }
         DrawingTool::Rectangle => {
@@ -1340,13 +1456,40 @@ fn render_drawing_body(
             }
             let rect = rect_from_points(points[0], points[1]);
             if rect.is_finite_non_empty() {
-                let fill = base_color.with_alpha(drawing.style.fill_alpha);
-                list.rect(
-                    rect,
-                    Some(fill),
-                    Some(Border::new(width.max(1.0), main_color)),
-                );
+                let fill = style.fill_color(base_color);
+                if line_style == LineStyle::Solid {
+                    list.rect(
+                        rect,
+                        Some(fill),
+                        Some(Border::new(width.max(1.0), main_color)),
+                    );
+                } else {
+                    list.rect(rect, Some(fill), None);
+                    draw_styled_rect_outline(list, rect, main_color, width, line_style);
+                }
             }
+        }
+        DrawingTool::Circle => {
+            if points.len() < 2 {
+                return;
+            }
+            let rect = rect_from_points(points[0], points[1]);
+            let outline = ellipse_points(points[0], points[1], ELLIPSE_SEGMENTS);
+            if rect.is_finite_non_empty() && outline.len() >= 3 {
+                list.polygon(outline.clone(), Some(style.fill_color(base_color)), None);
+                draw_styled_polyline(list, &outline, main_color, width, line_style, true);
+            }
+        }
+        DrawingTool::Path | DrawingTool::Brush => {
+            draw_styled_polyline(list, &points, main_color, width, line_style, false);
+        }
+        DrawingTool::LongPosition | DrawingTool::ShortPosition => {
+            if points.len() < 2 {
+                return;
+            }
+            render_position_body(
+                list, drawing, points[0], points[1], main_color, tf, plot, theme,
+            );
         }
         DrawingTool::Fibonacci => {
             if points.len() < 2 {
@@ -1356,7 +1499,7 @@ fn render_drawing_body(
             if rect.is_finite_non_empty() {
                 list.fill_rect(
                     rect,
-                    base_color.with_alpha(drawing.style.fill_alpha.min(24)),
+                    style.apply_opacity(base_color.with_alpha(style.fill_alpha.min(24))),
                 );
             }
             let x_left = rect.x;
@@ -1376,46 +1519,61 @@ fn render_drawing_body(
                 } else {
                     (width * 0.75).max(1.0)
                 };
-                list.line(
+                draw_styled_segment(
+                    list,
                     Point::new(x_left, y),
                     Point::new(x_right, y),
                     main_color,
                     line_width,
+                    line_style,
                 );
-                let label = format!(
-                    "{} {}",
-                    fibonacci_level_label(level),
-                    format_price(price, decimals)
-                );
-                let text_width = 140.0f32;
-                let text_x = (x_right - text_width - 4.0).max(plot.x + 2.0);
-                list.text_with(
-                    text_x,
-                    y - 15.0,
-                    Some(text_width),
-                    label,
-                    label_style.clone(),
-                    main_color,
-                    TextAlign::Right,
-                    false,
-                    true,
-                );
+                if style.show_labels {
+                    let label = format!(
+                        "{} {}",
+                        fibonacci_level_label(level),
+                        format_price(price, decimals)
+                    );
+                    let text_width = 140.0f32;
+                    let text_x = (x_right - text_width - 4.0).max(plot.x + 2.0);
+                    list.text_with(
+                        text_x,
+                        y - 15.0,
+                        Some(text_width),
+                        label,
+                        label_style.clone(),
+                        main_color,
+                        TextAlign::Right,
+                        false,
+                        true,
+                    );
+                }
             }
             if selected && rect.is_finite_non_empty() {
-                list.rect(rect, None, Some(Border::new(1.0, selection_color)));
+                if line_style == LineStyle::Solid {
+                    list.rect(rect, None, Some(Border::new(1.0, selection_color)));
+                } else {
+                    draw_styled_rect_outline(list, rect, selection_color, 1.0, line_style);
+                }
             }
         }
         DrawingTool::Text => {
             let bounds =
                 text_bounds(drawing, tf).unwrap_or(Rect::new(points[0].x, points[0].y, 80.0, 20.0));
             if selected {
-                list.rect(bounds, None, Some(Border::new(1.0, selection_color)));
+                if line_style == LineStyle::Solid {
+                    list.rect(bounds, None, Some(Border::new(1.0, selection_color)));
+                } else {
+                    draw_styled_rect_outline(list, bounds, selection_color, 1.0, line_style);
+                }
             }
-            let font = theme.text_style(drawing.style.font_size_px);
-            let color = drawing.style.color.unwrap_or(theme.text);
+            let font = theme.text_style(style.font_size_px);
+            let color = style.apply_opacity(style.color.unwrap_or(theme.text));
             let (text, text_color) = match drawing.text.as_deref() {
                 Some(value) if !value.is_empty() => (value.to_owned(), color),
-                _ => (String::from("(text)"), theme.text_muted),
+                _ => (
+                    String::from("(text)"),
+                    style.apply_opacity(theme.text_muted),
+                ),
             };
             list.text_with(
                 bounds.x + 4.0,
@@ -1437,24 +1595,34 @@ fn render_drawing_body(
             let b = points[1];
             let rect = rect_from_points(a, b);
             if rect.is_finite_non_empty() {
-                list.fill_rect(rect, theme.measure_fill);
-                list.rect(rect, None, Some(Border::new(1.0, main_color)));
+                list.fill_rect(rect, style.apply_opacity(theme.measure_fill));
+                if line_style == LineStyle::Solid {
+                    list.rect(rect, None, Some(Border::new(1.0, main_color)));
+                } else {
+                    draw_styled_rect_outline(list, rect, main_color, 1.0, line_style);
+                }
             }
             let y1 = snap_half(a.y);
             let y2 = snap_half(b.y);
-            list.line(
+            draw_styled_segment(
+                list,
                 Point::new(rect.x, y1),
                 Point::new(rect.right(), y1),
                 main_color,
                 1.0,
+                line_style,
             );
-            list.line(
+            draw_styled_segment(
+                list,
                 Point::new(rect.x, y2),
                 Point::new(rect.right(), y2),
                 main_color,
                 1.0,
+                line_style,
             );
-            if let Some(stats) = tf.measure_stats(drawing) {
+            if style.show_labels
+                && let Some(stats) = tf.measure_stats(drawing)
+            {
                 let decimals = tf.price.decimals_hint();
                 let delta_text = if stats.price_delta >= 0.0 {
                     format!("+{}", format_price(stats.price_delta, decimals))
@@ -1468,12 +1636,12 @@ fn render_drawing_body(
                     stats.bars,
                     format_duration(stats.duration_ms)
                 );
-                let direction_color = if stats.rising {
+                let direction_color = style.apply_opacity(if stats.rising {
                     theme.bullish
                 } else {
                     theme.bearish
-                };
-                let font = theme.text_style(drawing.style.font_size_px);
+                });
+                let font = theme.text_style(style.font_size_px);
                 let box_width = 208.0f32.min(plot.w.max(0.0));
                 let box_height = font.size_px * 2.5 + 8.0;
                 let top = if rect.y - box_height - 8.0 >= plot.y {
@@ -1492,7 +1660,7 @@ fn render_drawing_body(
                     list.rounded_rect(
                         label_rect,
                         3.0,
-                        Some(theme.axis_background.with_alpha(230)),
+                        Some(style.apply_opacity(theme.axis_background.with_alpha(230))),
                         Some(Border::new(1.0, main_color)),
                     );
                     let text_width = Some((box_width - 12.0).max(1.0));
@@ -1513,13 +1681,201 @@ fn render_drawing_body(
                         text_width,
                         second_line,
                         theme.axis_style(),
-                        theme.text_secondary,
+                        style.apply_opacity(theme.text_secondary),
                         TextAlign::Left,
                         false,
                         true,
                     );
                 }
             }
+        }
+    }
+}
+
+/// Renders the reward/risk zones, entry/target/stop lines, zone labels and measure-style stats
+/// box of a Long position or Short position drawing.
+#[allow(clippy::too_many_arguments)]
+fn render_position_body(
+    list: &mut DisplayList,
+    drawing: &Drawing,
+    entry_point: Point,
+    clicked_point: Point,
+    main_color: Color,
+    tf: &PlotTransform,
+    plot: Rect,
+    theme: &ChartTheme,
+) {
+    let Some(levels) = position_levels(drawing) else {
+        return;
+    };
+    let style = &drawing.style;
+    let line_style = style.line_style;
+    let entry_y = tf.price_to_y(levels.entry);
+    let target_y = tf.price_to_y(levels.target);
+    let stop_y = tf.price_to_y(levels.stop);
+    if !entry_y.is_finite() || !target_y.is_finite() || !stop_y.is_finite() {
+        return;
+    }
+    let left = entry_point.x.min(clicked_point.x);
+    let right = entry_point.x.max(clicked_point.x);
+    let width_px = (right - left).max(1.0);
+    let reward_top = entry_y.min(target_y);
+    let reward_bottom = entry_y.max(target_y);
+    let risk_top = entry_y.min(stop_y);
+    let risk_bottom = entry_y.max(stop_y);
+    let reward_rect = Rect::new(
+        left,
+        reward_top,
+        width_px,
+        (reward_bottom - reward_top).max(0.0),
+    );
+    let risk_rect = Rect::new(left, risk_top, width_px, (risk_bottom - risk_top).max(0.0));
+    let reward_color = style.apply_opacity(theme.bullish.with_alpha(style.fill_alpha));
+    let risk_color = style.apply_opacity(theme.bearish.with_alpha(style.fill_alpha));
+    if reward_rect.is_finite_non_empty() {
+        list.fill_rect(reward_rect, reward_color);
+    }
+    if risk_rect.is_finite_non_empty() {
+        list.fill_rect(risk_rect, risk_color);
+    }
+    let outer_left = left;
+    let outer_top = reward_top.min(risk_top);
+    let outer_bottom = reward_bottom.max(risk_bottom);
+    let outer = Rect::new(
+        outer_left,
+        outer_top,
+        width_px,
+        (outer_bottom - outer_top).max(0.0),
+    );
+    draw_styled_rect_outline(list, outer, main_color, 1.0, line_style);
+    for y in [entry_y, target_y, stop_y] {
+        let y = snap_half(y);
+        draw_styled_segment(
+            list,
+            Point::new(outer_left, y),
+            Point::new(outer_left + width_px, y),
+            main_color,
+            1.0,
+            line_style,
+        );
+    }
+    if !style.show_labels {
+        return;
+    }
+    let decimals = tf.price.decimals_hint();
+    let percent_of = |value: f64| {
+        if levels.entry != 0.0 {
+            value / levels.entry.abs() * 100.0
+        } else {
+            0.0
+        }
+    };
+    let font = theme.text_style(style.font_size_px);
+    let text_width = Some((width_px - 12.0).max(1.0));
+    let reward_label = format!(
+        "REWARD +{} (+{:.2}%)",
+        format_price(levels.reward, decimals),
+        percent_of(levels.reward)
+    );
+    let risk_label = format!(
+        "RISK -{} (-{:.2}%)",
+        format_price(levels.risk, decimals),
+        percent_of(levels.risk)
+    );
+    if reward_bottom - reward_top >= font.size_px {
+        list.text_with(
+            outer_left + 6.0,
+            reward_top + 3.0,
+            text_width,
+            reward_label,
+            font.clone(),
+            style.apply_opacity(theme.bullish),
+            TextAlign::Left,
+            false,
+            true,
+        );
+    }
+    if risk_bottom - risk_top >= font.size_px {
+        list.text_with(
+            outer_left + 6.0,
+            risk_top + 3.0,
+            text_width,
+            risk_label,
+            font.clone(),
+            style.apply_opacity(theme.bearish),
+            TextAlign::Left,
+            false,
+            true,
+        );
+    }
+    // Measure-style stats box (price delta/percent and bars/duration between entry and the
+    // second anchor's time) placed above or inside the box like the Measure tool.
+    if let Some(stats) = tf.measure_stats(drawing) {
+        let delta_text = if stats.price_delta >= 0.0 {
+            format!("+{}", format_price(stats.price_delta, decimals))
+        } else {
+            format_price(stats.price_delta, decimals)
+        };
+        let first_line = format!(
+            "{} {} ({:+.2}%)",
+            if levels.long { "LONG" } else { "SHORT" },
+            delta_text,
+            stats.percent
+        );
+        let second_line = format!(
+            "{} bars · {} · entry {}",
+            stats.bars,
+            format_duration(stats.duration_ms),
+            format_price(levels.entry, decimals)
+        );
+        let box_width = 248.0f32.min(plot.w.max(0.0));
+        let box_height = font.size_px * 2.5 + 8.0;
+        let top = if outer.y - box_height - 8.0 >= plot.y {
+            outer.y - box_height - 8.0
+        } else {
+            (outer.y + 6.0)
+                .min((plot.bottom() - box_height - 2.0).max(plot.y + 2.0))
+                .max(plot.y + 2.0)
+        };
+        let label_left = outer
+            .x
+            .min((plot.right() - box_width - 2.0).max(plot.x + 2.0))
+            .max(plot.x + 2.0);
+        let label_rect = Rect::new(label_left, top, box_width, box_height);
+        if label_rect.is_finite_non_empty() {
+            list.rounded_rect(
+                label_rect,
+                3.0,
+                Some(style.apply_opacity(theme.axis_background.with_alpha(230))),
+                Some(Border::new(1.0, main_color)),
+            );
+            let width_limit = Some((box_width - 12.0).max(1.0));
+            list.text_with(
+                label_left + 6.0,
+                top + 3.0,
+                width_limit,
+                first_line,
+                font.clone(),
+                style.apply_opacity(if levels.long {
+                    theme.bullish
+                } else {
+                    theme.bearish
+                }),
+                TextAlign::Left,
+                false,
+                true,
+            );
+            list.text_with(
+                label_left + 6.0,
+                top + 5.0 + font.size_px * 1.25,
+                width_limit,
+                second_line,
+                theme.axis_style(),
+                style.apply_opacity(theme.text_secondary),
+                TextAlign::Left,
+                false,
+                true,
+            );
         }
     }
 }
@@ -1603,6 +1959,47 @@ fn render_pending(
                 );
             }
             list.line(start, end, color, 1.0);
+        }
+        DrawingTool::Circle => {
+            let outline = ellipse_points(start, end, ELLIPSE_SEGMENTS);
+            if outline.len() >= 3 {
+                list.polygon(outline.clone(), Some(color.with_alpha(30)), None);
+                list.polyline(outline, color, 1.5, true);
+            }
+        }
+        DrawingTool::Path | DrawingTool::Brush => {
+            let mut points: Vec<Point> = pending
+                .points
+                .iter()
+                .map(|anchor| tf.anchor_to_point(anchor))
+                .filter(|point| point.is_finite())
+                .collect();
+            if points.is_empty() {
+                points.push(start);
+            }
+            let last = *points.last().unwrap_or(&start);
+            if (last.x - end.x).abs() > 0.1 || (last.y - end.y).abs() > 0.1 {
+                points.push(end);
+            }
+            if points.len() >= 2 {
+                list.polyline(points, color, 1.5, false);
+            } else {
+                list.line(start, end, color, 1.5);
+            }
+        }
+        DrawingTool::LongPosition | DrawingTool::ShortPosition => {
+            let temp = Drawing::new(
+                DrawingId::new(0),
+                pending.tool,
+                vec![pending.start, pending.current],
+            )
+            .with_style(
+                DrawingStyle::new()
+                    .with_color(color)
+                    .with_fill_alpha(30)
+                    .with_show_labels(false),
+            );
+            render_position_body(list, &temp, start, end, color, tf, plot, theme);
         }
         _ => {
             let _ = pane;

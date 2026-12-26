@@ -205,22 +205,4 @@ impl App {
         }
         out.display_list.items = merged;
     }
-
-    pub(crate) fn apply_drawing_flags(&mut self) {
-        let hide = self.data.hide_drawings;
-        let lock = self.data.lock_drawings;
-        for pane in &mut self.data.panes {
-            let ids: Vec<_> = pane
-                .chart
-                .drawings
-                .iter()
-                .map(|drawing| drawing.id)
-                .collect();
-            for id in ids {
-                pane.chart.set_drawing_visible(id, !hide);
-                pane.chart.set_drawing_locked(id, lock);
-            }
-        }
-        self.mark_dirty();
-    }
 }

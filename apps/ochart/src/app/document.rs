@@ -104,15 +104,20 @@ impl App {
             }
         }
         doc.studies = stored_studies;
-        // Drawings of every pane slot in data space.
+        // Drawings of every pane slot in data space, bound to the pane's venue + symbol; records
+        // for other symbols/layouts are preserved from the inactive store.
         let mut stored_drawings = Vec::new();
         for (index, pane) in self.data.panes.iter().enumerate().take(MAX_PANES) {
+            let (venue, symbol) = drawings_ui::pane_series_binding(&pane.config);
             for drawing in pane.chart.snapshot_drawings() {
-                if let Some(stored) = drawings_ui::drawing_to_storage(index, &layout_id, &drawing) {
+                if let Some(stored) =
+                    drawings_ui::drawing_to_storage(index, &layout_id, &venue, &symbol, &drawing)
+                {
                     stored_drawings.push(stored);
                 }
             }
         }
+        stored_drawings.extend(self.data.inactive_drawings.iter().cloned());
         doc.drawings = stored_drawings;
         // Lossy workspace mirror of the alert rules; the authoritative rule definitions and all
         // runtime state live in the `alert-state.json` sidecar written by the persistence worker.
@@ -221,6 +226,15 @@ impl App {
         }
     }
 
+    /// Rebinds every layout-bound inactive drawing to the currently active layout id so
+    /// switching layouts (including undo/redo of a layout change) never strands stashed
+    /// per-symbol drawings or leaves a record referencing a layout missing from the saved
+    /// document.
+    pub(crate) fn relabel_inactive_drawings_layout(&mut self) {
+        let layout_id = self.data.layout_mode.layout_id().to_owned();
+        drawings_ui::rebind_stored_drawings_layout(&mut self.data.inactive_drawings, &layout_id);
+    }
+
     fn apply_view_snapshot(&mut self, view: ViewSnapshot) -> Vec<usize> {
         // A snapshot can replace any pane's source; end replay cleanly before touching panes.
         let _ = self.end_replay_for_reset("Restoring the view");
@@ -228,6 +242,7 @@ impl App {
         let old_watchlist = self.data.watchlist.clone();
         self.data.watchlist = view.watchlist;
         self.data.layout_mode = view.layout_mode;
+        self.relabel_inactive_drawings_layout();
         self.data.active_pane = view
             .active_pane
             .min(view.layout_mode.pane_count().max(1) - 1);
@@ -239,8 +254,10 @@ impl App {
                 .get(index)
                 .is_some_and(|pane| pane.config != config);
             if changed {
+                self.stash_pane_drawings(index);
                 self.data.panes[index].config = config;
                 self.reset_pane_runtime(index);
+                self.load_pane_series_drawings(index);
                 reloaded.push(index);
             }
         }
@@ -498,13 +515,28 @@ pub(super) fn hydrate_document(
     if let Some(doc_id) = doc_layout_id.as_deref() {
         allowed_layouts.push(doc_id);
     }
-    let restored =
-        drawings_ui::restore_stored_drawings(&document.drawings, &allowed_layouts, warnings);
+    let pane_series: Vec<(String, String)> = data
+        .panes
+        .iter()
+        .take(MAX_PANES)
+        .map(|pane| drawings_ui::pane_series_binding(&pane.config))
+        .collect();
+    let (restored, inactive) = drawings_ui::partition_stored_drawings(
+        &document.drawings,
+        &allowed_layouts,
+        &pane_series,
+        warnings,
+    );
     for (index, drawings) in restored.into_iter().enumerate() {
         if !drawings.is_empty() {
             data.panes[index].chart.restore_drawings(drawings);
         }
     }
+    data.inactive_drawings = inactive;
+    // The app saves a single active layout; multi-layout documents may carry drawings bound to
+    // other layouts. Keep those records (for their series/pane) but rebind them to the active
+    // layout so they stay restorable and the saved document references only known layouts.
+    drawings_ui::rebind_stored_drawings_layout(&mut data.inactive_drawings, &target_layout);
 }
 
 pub(super) fn build_recovery_notice(
@@ -620,6 +652,18 @@ pub(super) fn apply_loaded_prefs(data: &mut AppData, stored: &crate::prefs::Stor
     data.settings.study_swarm_enabled = stored.study_swarm;
     data.settings.export_scale_2x = stored.export_scale_2x;
     data.settings.export_include_drawings = stored.export_include_drawings;
+    data.settings.drawing_favourites = stored
+        .drawing_favourites
+        .iter()
+        .copied()
+        .filter(|tool| tool.is_drawing())
+        .fold(Vec::new(), |mut tools, tool| {
+            if !tools.contains(&tool) {
+                tools.push(tool);
+            }
+            tools
+        });
+    data.settings.drawing_toolbar_offset = stored.drawing_toolbar_offset;
     if let Some(chart) = &stored.chart {
         data.settings.chart = chart.clone().sanitized();
     }

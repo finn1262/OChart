@@ -24,6 +24,7 @@ use ochart_adapters::{
 };
 use ochart_alerts::AlertLogKind;
 use ochart_core::ClosedBar;
+use ochart_engine::DrawingTool;
 use ochart_platform::{ImageCodec, ImageData, InputEvent, Key, Modifiers, MouseButton};
 use ochart_platform_windows::WicCodec;
 use ochart_render::{Color, RgbaImage};
@@ -327,6 +328,76 @@ fn golden_drawing_context_menu() {
     assert!(t.node(ids::chart_context_menu().child("popup")).is_some());
     assert_eq!(t.app.selected_drawings(), &[id]);
     assert_golden("drawing_context_menu", &t.render());
+}
+
+#[test]
+fn golden_drawing_properties_dialog() {
+    let root = TestRoot::new();
+    let mut t = TestApp::launch(&root, BARS);
+    let rect = t.app.pane_chart_rect(0).expect("chart rect");
+    let c1 = (rect.x + rect.w * 0.32, rect.y + rect.h * 0.28);
+    let c2 = (rect.x + rect.w * 0.46, rect.y + rect.h * 0.44);
+    t.click_id(ids::rail_tool(9));
+    t.click_at(c1.0, c1.1);
+    t.click_at(c2.0, c2.1);
+    assert_eq!(t.app.pane_chart(0).unwrap().drawings.len(), 1);
+    finish(&mut t);
+    t.key(Key::F3);
+    assert_eq!(t.app.dialog(), Some(Dialog::DrawingProperties));
+    t.frame();
+    t.set_text_input(ids::drawing_prop_color(), "#EF4444");
+    t.set_text_input(ids::drawing_prop_opacity(), "75");
+    t.set_text_input(ids::drawing_prop_width(), "2.5");
+    t.choose_dropdown(ids::drawing_prop_line_style(), 1);
+    t.frame();
+    assert_eq!(t.app.dialog(), Some(Dialog::DrawingProperties));
+    assert_golden("drawing_properties_dialog", &t.render());
+}
+
+#[test]
+fn golden_drawing_favourites_toolbar_and_new_tools() {
+    let root = TestRoot::new();
+    let mut t = TestApp::launch(&root, BARS);
+    let rect = t.app.pane_chart_rect(0).expect("chart rect");
+    let p = |fx: f32, fy: f32| (rect.x + rect.w * fx, rect.y + rect.h * fy);
+
+    let c1 = p(0.36, 0.22);
+    let c2 = p(0.48, 0.38);
+    t.click_id(ids::rail_tool(9));
+    t.click_at(c1.0, c1.1);
+    t.click_at(c2.0, c2.1);
+
+    t.click_id(ids::rail_tool(10));
+    for (fx, fy) in [(0.52, 0.20), (0.58, 0.30), (0.64, 0.22)] {
+        let point = p(fx, fy);
+        t.click_at(point.0, point.1);
+    }
+    t.key(Key::Enter);
+
+    t.click_id(ids::rail_tool(11));
+    t.drag(p(0.36, 0.52), p(0.52, 0.60), Modifiers::NONE);
+
+    t.click_id(ids::rail_tool(12));
+    let le = p(0.56, 0.48);
+    let lt = p(0.68, 0.58);
+    t.click_at(le.0, le.1);
+    t.click_at(lt.0, lt.1);
+
+    t.click_id(ids::rail_tool(13));
+    let se = p(0.72, 0.50);
+    let st = p(0.84, 0.40);
+    t.click_at(se.0, se.1);
+    t.click_at(st.0, st.1);
+    assert_eq!(t.app.pane_chart(0).unwrap().drawings.len(), 5);
+    finish(&mut t);
+    // Arm the first favourite (Trendline) so the floating toolbar shows its active accent.
+    t.click_id(ids::drawing_toolbar_tool(0));
+    assert_eq!(
+        t.app.pane_chart(0).unwrap().drawing_tool,
+        DrawingTool::Trendline
+    );
+    t.frame();
+    assert_golden("drawing_favourites_toolbar", &t.render());
 }
 
 #[test]

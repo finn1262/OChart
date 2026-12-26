@@ -183,8 +183,10 @@ impl App {
             return false;
         }
         let before = self.capture_edit();
+        self.stash_pane_drawings(pane_index);
         self.data.panes[pane_index].config = PaneConfig::dataset(name, Timeframe::M1);
         self.reset_pane_runtime(pane_index);
+        self.load_pane_series_drawings(pane_index);
         if pane_index < self.data.visible_panes() {
             self.request_pane_history(pane_index);
         }

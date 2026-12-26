@@ -144,6 +144,8 @@ impl App {
             CMD_DRAW_DELETE => self.delete_selected_drawings(),
             CMD_DRAW_DELETE_ALL => self.remove_all_drawings(),
             CMD_DRAW_EDIT_TEXT => self.open_drawing_text_editor(),
+            CMD_DRAW_PROPERTIES => self.open_drawing_properties(),
+            CMD_DRAW_FAVOURITE => self.toggle_drawing_favourite(),
             CMD_DRAW_LOCK => self.toggle_lock_selected_drawings(),
             CMD_DRAW_UNLOCK_ALL => self.unlock_all_drawings(),
             CMD_DRAW_HIDE => self.hide_selected_drawings(),
@@ -481,10 +483,24 @@ impl App {
             self.delete_context_menu_drawing();
         } else if widget == ids::ctx_remove_all_drawings() {
             self.remove_all_drawings();
+        } else if widget == ids::ctx_drawing_properties() {
+            self.open_context_menu_drawing_properties();
+        } else if widget == ids::ctx_toggle_lock_drawing() {
+            self.toggle_lock_context_menu_drawing();
+        } else if widget == ids::ctx_hide_drawing() {
+            self.hide_context_menu_drawing();
+        } else if widget == ids::drawing_prop_apply() {
+            self.apply_drawing_properties();
+        } else if widget == ids::drawing_prop_cancel() {
+            self.close_dialog();
+        } else if widget == ids::drawing_prop_delete() {
+            self.delete_drawing_from_properties();
         } else if !(self.try_alert_row_click(widget)
             || self.try_study_row_click(widget)
             || self.try_indicator_menu_click(widget)
-            || self.try_tool_rail_click(widget))
+            || self.try_tool_rail_click(widget)
+            || self.try_drawing_property_click(widget)
+            || self.try_drawing_toolbar_click(widget))
         {
             for index in 0..self.data.visible_panes() {
                 if widget == ids::pane_retry(index) {
@@ -537,6 +553,30 @@ impl App {
         for (index, tool) in DrawingTool::ALL.iter().enumerate() {
             if widget == ids::rail_tool(index) {
                 self.set_active_drawing_tool(*tool);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn try_drawing_toolbar_click(&mut self, widget: Id) -> bool {
+        let favourites = self.data.settings.drawing_favourites.clone();
+        for (index, tool) in favourites.iter().enumerate() {
+            if widget == ids::drawing_toolbar_tool(index) {
+                self.set_active_drawing_tool(*tool);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn try_drawing_property_click(&mut self, widget: Id) -> bool {
+        for (index, preset) in crate::state::DRAWING_COLOR_PRESETS.iter().enumerate() {
+            if widget == ids::drawing_prop_color_preset(index) {
+                if let Some(form) = self.data.drawing_properties.as_mut() {
+                    form.color = crate::chart_settings::format_hex_color(*preset);
+                    form.error = None;
+                }
                 return true;
             }
         }
@@ -643,11 +683,17 @@ impl App {
         {
             self.set_export_include_drawings(value);
         } else if widget == ids::rail_hide() {
-            self.data.hide_drawings = value;
-            self.apply_drawing_flags();
+            self.toggle_rail_hide(value);
         } else if widget == ids::rail_lock() {
-            self.data.lock_drawings = value;
-            self.apply_drawing_flags();
+            self.toggle_rail_lock(value);
+        } else if widget == ids::drawing_prop_lock() {
+            if let Some(form) = self.data.drawing_properties.as_mut() {
+                form.locked = value;
+            }
+        } else if widget == ids::drawing_prop_visible() {
+            if let Some(form) = self.data.drawing_properties.as_mut() {
+                form.visible = value;
+            }
         } else if let Some((input_id, is_bool)) = self.editor_input_kind(widget)
             && is_bool
         {
@@ -699,6 +745,26 @@ impl App {
             self.data.export.import_path = text.to_owned();
         } else if widget == ids::drawing_text_input() {
             self.data.drawing_text_draft = text.to_owned();
+        } else if widget == ids::drawing_prop_color() {
+            if let Some(form) = self.data.drawing_properties.as_mut() {
+                form.color = text.to_owned();
+                form.error = None;
+            }
+        } else if widget == ids::drawing_prop_opacity() {
+            if let Some(form) = self.data.drawing_properties.as_mut() {
+                form.opacity = text.to_owned();
+                form.error = None;
+            }
+        } else if widget == ids::drawing_prop_width() {
+            if let Some(form) = self.data.drawing_properties.as_mut() {
+                form.width = text.to_owned();
+                form.error = None;
+            }
+        } else if widget == ids::drawing_prop_text() {
+            if let Some(form) = self.data.drawing_properties.as_mut() {
+                form.text = text.to_owned();
+                form.error = None;
+            }
         } else if widget == ids::alert_editor_level() {
             if let Some(editor) = self.data.alert_ui.editor.as_mut() {
                 editor.level_text = text.to_owned();
@@ -779,6 +845,12 @@ impl App {
             }
         } else if widget == ids::drawing_text_input() {
             self.apply_drawing_text();
+        } else if widget == ids::drawing_prop_color()
+            || widget == ids::drawing_prop_opacity()
+            || widget == ids::drawing_prop_width()
+            || widget == ids::drawing_prop_text()
+        {
+            self.apply_drawing_properties();
         } else if widget == ids::import_path() || widget == ids::import_dataset() {
             self.start_import(now_ms);
         } else if widget == ids::replay_start_input() {
@@ -823,6 +895,11 @@ impl App {
                 self.data.symbol_search.market_types.get(index - 1).copied()
             };
             self.set_symbol_search_market(market);
+        } else if widget == ids::drawing_prop_line_style() {
+            if let Some(form) = self.data.drawing_properties.as_mut() {
+                form.line_style = index.min(ochart_engine::LineStyle::ALL.len().saturating_sub(1));
+                form.error = None;
+            }
         } else if widget == ids::alert_editor_series() {
             if let Some(editor) = self.data.alert_ui.editor.as_mut()
                 && index < editor.series_choices.len()

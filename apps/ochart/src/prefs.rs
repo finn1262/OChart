@@ -26,7 +26,8 @@ use crate::chart_settings::{
     BackgroundMode, ChartColorField, ChartSettings, clean_watermark_text, format_hex_color,
     parse_hex_color,
 };
-use crate::state::{AppSettings, AppThemeKind};
+use crate::drawings_ui::{tool_from_storage_id, tool_storage_id};
+use crate::state::{AppSettings, AppThemeKind, DEFAULT_FAVOURITE_TOOLS, DEFAULT_TOOLBAR_OFFSET};
 
 /// File name of the preferences sidecar inside the workspace directory.
 pub const PREFS_FILE_NAME: &str = "app-prefs.conf";
@@ -57,6 +58,10 @@ pub struct StoredPrefs {
     /// Chart appearance settings when the sidecar contains at least one `chart.*` key; `None`
     /// keeps the workspace preferences (`show_grid`, `show_crosshair`) for old sidecars.
     pub chart: Option<ChartSettings>,
+    /// Tools on the draggable floating favourites toolbar.
+    pub drawing_favourites: Vec<ochart_engine::DrawingTool>,
+    /// Logical offset of the floating favourites toolbar inside the active chart area.
+    pub drawing_toolbar_offset: (f32, f32),
 }
 
 impl Default for StoredPrefs {
@@ -74,6 +79,8 @@ impl Default for StoredPrefs {
             export_scale_2x: defaults.export_scale_2x,
             export_include_drawings: defaults.export_include_drawings,
             chart: None,
+            drawing_favourites: DEFAULT_FAVOURITE_TOOLS.to_vec(),
+            drawing_toolbar_offset: DEFAULT_TOOLBAR_OFFSET,
         }
     }
 }
@@ -152,6 +159,32 @@ pub fn load_prefs(workspace_dir: &Path) -> StoredPrefs {
             "export_include_drawings" => {
                 if let Some(flag) = parse_bool(value) {
                     prefs.export_include_drawings = flag;
+                }
+            }
+            "drawing_favourites" => {
+                let mut tools = Vec::new();
+                for token in value.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+                    if let Some(tool) = tool_from_storage_id(token)
+                        && tool.is_drawing()
+                        && !tools.contains(&tool)
+                    {
+                        tools.push(tool);
+                    }
+                }
+                prefs.drawing_favourites = tools;
+            }
+            "drawing_toolbar_x" => {
+                if let Ok(x) = value.parse::<f32>()
+                    && x.is_finite()
+                {
+                    prefs.drawing_toolbar_offset.0 = x.clamp(-10_000.0, 10_000.0);
+                }
+            }
+            "drawing_toolbar_y" => {
+                if let Ok(y) = value.parse::<f32>()
+                    && y.is_finite()
+                {
+                    prefs.drawing_toolbar_offset.1 = y.clamp(-10_000.0, 10_000.0);
                 }
             }
             other if other.starts_with("chart.") => {
@@ -314,6 +347,17 @@ pub fn format_prefs(settings: &AppSettings, show_watchlist: bool) -> String {
         u8::from(settings.export_include_drawings),
     );
     out.push_str(&format_chart_settings(&settings.chart));
+    let favourites: Vec<&str> = settings
+        .drawing_favourites
+        .iter()
+        .filter_map(|tool| tool_storage_id(*tool))
+        .collect();
+    out.push_str(&format!(
+        "drawing_favourites={}\ndrawing_toolbar_x={:.2}\ndrawing_toolbar_y={:.2}\n",
+        favourites.join(","),
+        settings.drawing_toolbar_offset.0,
+        settings.drawing_toolbar_offset.1,
+    ));
     out
 }
 

@@ -14,6 +14,7 @@ pub mod cli;
 pub mod commands;
 pub mod crashlog;
 mod dialogs;
+pub mod drawing_toolbar;
 pub mod drawings_ui;
 pub mod export;
 pub mod feed;

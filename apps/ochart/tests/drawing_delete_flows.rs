@@ -361,9 +361,22 @@ fn right_click_context_menu_deletes_target_and_remove_all_with_undo_redo() {
         .iter()
         .map(|child| child.name.as_str())
         .collect();
-    assert_eq!(labels, vec!["Delete drawing", "Remove all drawings"]);
-    assert!(!popup.children[0].state.contains(StateFlags::DISABLED));
-    assert!(!popup.children[1].state.contains(StateFlags::DISABLED));
+    assert_eq!(
+        labels,
+        vec![
+            "Properties...",
+            "Lock drawing",
+            "Hide drawing",
+            "Delete drawing",
+            "Remove all drawings"
+        ]
+    );
+    for (index, child) in popup.children.iter().enumerate() {
+        assert!(
+            !child.state.contains(StateFlags::DISABLED),
+            "menu item {index} should be enabled for a targeted visible unlocked drawing"
+        );
+    }
 
     // Delete drawing removes only the targeted drawing; the popup closes; undo/redo work.
     t.click_id(ids::ctx_delete_drawing());
@@ -426,12 +439,14 @@ fn context_menu_esc_click_away_disabled_item_keyboard_and_chart_still_works() {
     right_click_at(&mut t, empty.0, empty.1);
     assert!(t.app.selected_drawings().is_empty());
     let popup = context_popup(&t).expect("empty-canvas context menu");
-    assert_eq!(popup.children.len(), 2);
-    assert!(
-        popup.children[0].state.contains(StateFlags::DISABLED),
-        "Delete drawing must be disabled without a target"
-    );
-    assert!(!popup.children[1].state.contains(StateFlags::DISABLED));
+    assert_eq!(popup.children.len(), 5);
+    for (index, child) in popup.children.iter().enumerate().take(4) {
+        assert!(
+            child.state.contains(StateFlags::DISABLED),
+            "per-drawing item {index} must be disabled without a target"
+        );
+    }
+    assert!(!popup.children[4].state.contains(StateFlags::DISABLED));
     // Clicking the disabled item does nothing and leaves the menu open.
     t.click_id(ids::ctx_delete_drawing());
     assert_eq!(t.app.pane_chart(0).unwrap().drawings.len(), 2);
@@ -445,6 +460,7 @@ fn context_menu_esc_click_away_disabled_item_keyboard_and_chart_still_works() {
     right_click_at(&mut t, a_center.0, a_center.1);
     let popup = context_popup(&t).expect("drawing context menu");
     assert!(!popup.children[0].state.contains(StateFlags::DISABLED));
+    assert!(!popup.children[3].state.contains(StateFlags::DISABLED));
     assert_eq!(t.app.selected_drawings(), &[a]);
     t.key(Key::Delete);
     t.key(Key::Backspace);
@@ -505,10 +521,19 @@ fn context_menu_esc_click_away_disabled_item_keyboard_and_chart_still_works() {
         &anchors_before
     ));
 
-    // Keyboard activation: right-click B then Enter runs the highlighted Delete drawing item.
+    // Keyboard activation: right-click B then Enter runs the first highlighted item
+    // (Properties...), which opens the properties dialog for B and closes the menu.
     right_click_at(&mut t, b_center.0, b_center.1);
     assert_eq!(t.app.selected_drawings(), &[b]);
     t.key(Key::Enter);
+    assert!(context_popup(&t).is_none());
+    assert_eq!(t.app.dialog(), Some(Dialog::DrawingProperties));
+    t.key(Key::Escape);
+    assert_eq!(t.app.dialog(), None);
+    assert_eq!(t.app.pane_chart(0).unwrap().drawings.len(), 2);
+    // Deleting B from the context menu item still removes only B, and undo restores it.
+    right_click_at(&mut t, b_center.0, b_center.1);
+    t.click_id(ids::ctx_delete_drawing());
     assert!(context_popup(&t).is_none());
     assert!(t.app.pane_chart(0).unwrap().drawing(b).is_none());
     assert_eq!(t.app.pane_chart(0).unwrap().drawings.len(), 1);

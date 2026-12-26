@@ -577,6 +577,8 @@ mod tests {
             tool: "fib_retracement".into(),
             layout_id: Some("grid".into()),
             pane_id: Some("right".into()),
+            venue: None,
+            symbol: None,
             anchors: vec![
                 DrawingAnchor {
                     time_ms: 1,

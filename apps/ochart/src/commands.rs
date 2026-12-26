@@ -101,6 +101,10 @@ pub const CMD_DRAW_DELETE: &str = "drawing.delete";
 pub const CMD_DRAW_DELETE_ALL: &str = "drawing.delete_all";
 /// Command id: edit the text of the selected text drawing.
 pub const CMD_DRAW_EDIT_TEXT: &str = "drawing.edit_text";
+/// Command id: open the Drawing properties dialog for the selected drawing.
+pub const CMD_DRAW_PROPERTIES: &str = "drawing.properties";
+/// Command id: toggle the active drawing tool in/out of the favourites toolbar.
+pub const CMD_DRAW_FAVOURITE: &str = "drawing.toggle_favourite";
 /// Command id: lock or unlock the selected drawings.
 pub const CMD_DRAW_LOCK: &str = "drawing.lock";
 /// Command id: unlock every drawing on the active pane.
@@ -411,6 +415,12 @@ pub fn command_specs() -> Vec<CommandSpec> {
         ),
         spec(CMD_DRAW_DELETE_ALL, "Drawing: remove all on pane", None),
         spec(CMD_DRAW_EDIT_TEXT, "Drawing: edit text", Some("F2")),
+        spec(CMD_DRAW_PROPERTIES, "Drawing: properties...", Some("F3")),
+        spec(
+            CMD_DRAW_FAVOURITE,
+            "Drawing: toggle favourite tool",
+            Some("F4"),
+        ),
         spec(
             CMD_DRAW_LOCK,
             "Drawing: lock/unlock selection",

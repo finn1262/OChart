@@ -34,7 +34,7 @@ implementation. `WorkspaceDocument::default()` is a valid, empty schema-v1 works
 | `layouts` | `Vec<Layout>` | Chart layouts, each with `active_pane` and 1..=32 `Pane` objects |
 | `active_layout` | `Option<String>` | Layout shown on startup; must reference an existing layout |
 | `studies` | `Vec<StudyInstance>` | Indicator instances with `indicator_id`, optional `layout_id`/`pane_id`, `visible` (default true) and scalar `settings` |
-| `drawings` | `Vec<Drawing>` | Data-space drawings: tool, layout/pane binding, `anchors` (`time_ms` + `price`), style, optional text, visibility/lock |
+| `drawings` | `Vec<Drawing>` | Data-space drawings: tool, layout/pane binding, optional `venue`+`symbol` series binding, `anchors` (`time_ms` + `price`), style (colour, fill, line width/style, labels, opacity, fill alpha, font size), optional text, visibility/lock |
 | `alerts` | `Vec<AlertRecord>` | Bar-close price-cross rule definitions (series, condition, enabled/once, note) |
 | `datasets` | `Vec<DatasetRecord>` | Metadata of imported datasets: relative `.ochb` path, timeframe, bar count, time bounds, checksum |
 
@@ -43,11 +43,23 @@ Key schema decisions:
 - **Defaults**: `Theme::Dark`, timezone `UTC`, grid and crosshair on, snap off, default timeframe
   `1m`, `ui_scale` 1.0, `font_size_px` 13.0; `SeriesRef.timeframe` defaults to `1m`; studies and
   drawings default to visible; alerts default to enabled and repeating (`once = false`);
-  drawing style defaults to RGBA `[59, 130, 246, 255]`, width 1.5, solid line, no labels.
+  drawing style defaults to RGBA `[59, 130, 246, 255]`, `fill: None`, width 1.5,
+  `line_style: Solid`, `show_labels: false`, `stroke_alpha: 255`, `fill_alpha: 46` and
+  `font_size_px: 12.0`; a drawing's optional `venue` and `symbol` default to `None`. Because
+  every field has a serde default, records written before #68 (without `venue`, `symbol`,
+  `stroke_alpha`, `fill_alpha` or `font_size_px`) still load with those defaults and unbound
+  records match any symbol (the app maps `show_labels` to true for legacy unbound records
+  because the pre-#68 renderer always showed labels; bound records round-trip the stored flag).
 - **Setting values**: `SettingValue` is an untagged enum of `Bool`, `Int`, `Float` and `Text`,
   matching the indicator input value model.
 - **Data-space drawings**: anchors store UTC epoch milliseconds and price, never pixel
-  coordinates, so drawings survive zoom, pan, resize and DPI changes.
+  coordinates, so drawings survive zoom, pan, resize and DPI changes. `venue` and `symbol`
+  are optional additive series bindings used by the app to store drawings per symbol (legacy
+  `None` records are unbound); tool ids are `trend_line`, `ray`, `horizontal_line`,
+  `vertical_line`, `rectangle`, `fibonacci`, `text`, `measure`, `circle`, `path`,
+  `brush`, `long_position` and `short_position`. For filled tools the app also mirrors
+  `fill_alpha` into the legacy `fill: Some([r, g, b, fill_alpha])` slot; when both exist the
+  `fill[3]` alpha wins on load.
 - **Hard references** (validated, must resolve): `active_layout` -> layouts; study/drawing
   `layout_id` -> layouts; `pane_id` -> panes of that layout and requires `layout_id`.
 - **Soft references** (validated as identifiers only): `SeriesRef.dataset_id`. If a dataset was
@@ -79,7 +91,8 @@ strings in messages are truncated to a 40-character preview.
 | Dataset source | <= 512 bytes, single line (no control characters) |
 | Dataset path | <= 256 bytes, relative `/`-separated, segments 1+ chars of ASCII alphanumeric or `- _ .`, no empty / `.` / `..` segments, no leading `/`, no backslash, colon or drive |
 | Dataset checksum | exactly 64 lowercase hex characters when present; `first_time_ms <= last_time_ms` when both set |
-| Floats | `ui_scale` finite in 0.5..=4.0; `font_size_px` finite in 8.0..=48.0; drawing `line_width` finite in 0.25..=32.0; every anchor price, alert price and `SettingValue::Float` finite |
+| Floats | `ui_scale` finite in 0.5..=4.0; `font_size_px` finite in 8.0..=48.0 (including drawing `style.font_size_px`); drawing `line_width` finite in 0.25..=32.0; every anchor price, alert price and `SettingValue::Float` finite |
+| Drawing series binding | optional `venue` (1-32 bytes, venue format) and `symbol` (1-64 bytes, symbol format); either or both may be `None` for legacy unbound records |
 | String settings | <= 256 bytes, no control characters |
 | Layouts | 1..=32 panes; `active_pane < panes.len()` |
 | Collection caps | watchlists 128, watchlist entries 1000, layouts 64, studies 512, settings per study 128, drawings 20 000, anchors per drawing 64, alerts 1000, datasets 1000, recent symbols 50 |

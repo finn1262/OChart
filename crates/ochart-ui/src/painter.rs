@@ -69,6 +69,16 @@ pub enum BuiltinIcon {
     List,
     /// Chart / candles glyph.
     Chart,
+    /// Circle / ellipse outline.
+    Circle,
+    /// Multi-point polyline path.
+    Path,
+    /// Freehand brush squiggle.
+    Brush,
+    /// Long position (upward arrow over a baseline).
+    LongPosition,
+    /// Short position (downward arrow under a top line).
+    ShortPosition,
 }
 
 /// Painter that converts logical widget-local drawing commands into physical display items.
@@ -556,6 +566,34 @@ pub fn paint_icon(
                 false,
             );
         }
+        BuiltinIcon::Circle => circle(painter, (8.0, 8.0), 5.0, None, Some(color)),
+        BuiltinIcon::Path => poly(
+            painter,
+            &[(2.5, 12.0), (5.0, 5.0), (8.5, 9.8), (13.2, 3.6)],
+            false,
+        ),
+        BuiltinIcon::Brush => {
+            let curve = [
+                (2.4, 12.0),
+                (3.8, 7.2),
+                (5.8, 9.6),
+                (8.2, 4.6),
+                (10.6, 8.8),
+                (13.4, 5.0),
+            ];
+            poly(painter, &curve, false);
+            circle(painter, (13.4, 5.0), 1.1, Some(color), None);
+        }
+        BuiltinIcon::LongPosition => {
+            poly(painter, &[(3.0, 9.2), (8.0, 4.0), (13.0, 9.2)], false);
+            line(painter, (8.0, 4.0), (8.0, 12.5));
+            line(painter, (5.0, 12.5), (11.0, 12.5));
+        }
+        BuiltinIcon::ShortPosition => {
+            poly(painter, &[(3.0, 6.8), (8.0, 12.0), (13.0, 6.8)], false);
+            line(painter, (8.0, 3.5), (8.0, 12.0));
+            line(painter, (5.0, 3.5), (11.0, 3.5));
+        }
     }
 }
 
@@ -681,6 +719,11 @@ mod tests {
             BuiltinIcon::Folder,
             BuiltinIcon::List,
             BuiltinIcon::Chart,
+            BuiltinIcon::Circle,
+            BuiltinIcon::Path,
+            BuiltinIcon::Brush,
+            BuiltinIcon::LongPosition,
+            BuiltinIcon::ShortPosition,
         ];
         for icon in icons {
             let mut items = Vec::new();

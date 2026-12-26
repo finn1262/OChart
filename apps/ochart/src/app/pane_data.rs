@@ -1702,6 +1702,7 @@ impl App {
             return;
         }
         let before = self.capture_edit();
+        self.stash_pane_drawings(index);
         self.live_feed.cancel_pane(index);
         let Some(pane) = self.data.panes.get_mut(index) else {
             return;
@@ -1712,6 +1713,7 @@ impl App {
             pane.config.venue = String::from(DEMO_VENUE);
         }
         self.reset_pane_runtime(index);
+        self.load_pane_series_drawings(index);
         if index < self.data.visible_panes() {
             self.request_pane_history(index);
         } else {
@@ -1795,6 +1797,7 @@ impl App {
         {
             // Picking a demo symbol switches the pane back to the demo feed.
             let before = self.capture_edit();
+            self.stash_pane_drawings(index);
             self.live_feed.cancel_pane(index);
             if let Some(pane) = self.data.panes.get_mut(index) {
                 pane.config.venue = String::from(DEMO_VENUE);
@@ -1802,6 +1805,7 @@ impl App {
                 pane.config.symbol = symbol.to_owned();
             }
             self.reset_pane_runtime(index);
+            self.load_pane_series_drawings(index);
             if index < self.data.visible_panes() {
                 self.request_pane_history(index);
             }

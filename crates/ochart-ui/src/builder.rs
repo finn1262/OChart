@@ -830,6 +830,66 @@ impl<'a> UiFrame<'a> {
         self.close_frame();
     }
 
+    /// Absolute-positioned floating row on the base layer with no layout footprint.
+    ///
+    /// Lays out its children left-to-right at `(x, y)` in logical pixels with a fixed
+    /// `(width, height)`, painted above the regular shell content in build order. Interactive
+    /// children are hit-tested like normal base-layer widgets, so clicks outside the row fall
+    /// through to whatever is underneath. Used for the draggable favourite-tools strip.
+    pub fn floating_row(
+        &mut self,
+        id: impl Into<Id>,
+        style: FrameStyle,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        build: impl FnOnce(&mut UiFrame<'_>),
+    ) {
+        let id = self.scoped(id.into());
+        let pad = style.padding;
+        let gap = style.gap;
+        let width = width.max(0.0);
+        let height = height.max(0.0);
+        let content_w = (width - pad.horizontal()).max(0.0);
+        let content_h = (height - pad.vertical()).max(0.0);
+        let mut node = Node::new(
+            id,
+            NodeKind::Frame { style },
+            LRect::new(x, y, width, height),
+        );
+        node.disabled = self.is_disabled();
+        let root = self.tree.root;
+        node.parent = Some(root);
+        let idx = self.tree.add_node(node);
+        self.tree.nodes[root].children.push(idx);
+        self.stack.push(CFrame {
+            node: idx,
+            kind: CKind::Row,
+            attached: false,
+            origin_x: x + pad.left,
+            origin_y: y + pad.top,
+            content_w,
+            pad,
+            gap,
+            fixed_h: Some(content_h),
+            fill_h: content_h,
+            used_main: 0.0,
+            has_child: false,
+            max_child_h: 0.0,
+            spacers: Vec::new(),
+            grid_cols: 1,
+            grid_col: 0,
+            grid_row_max_h: 0.0,
+            center_x: false,
+            align_center: true,
+        });
+        self.scope.push(id);
+        build(self);
+        self.scope.pop();
+        self.close_frame();
+    }
+
     /// Equal-width grid with `columns` columns and a custom gap; height hugs content.
     pub fn grid(
         &mut self,
@@ -1802,6 +1862,30 @@ impl<'a> UiFrame<'a> {
 
     /// Square 28x28 icon-only button; `name` is the accessible name and tooltip text.
     pub fn icon_button(&mut self, id: impl Into<Id>, icon: BuiltinIcon, name: &str) -> Id {
+        self.icon_button_state(id, icon, name, false)
+    }
+
+    /// Icon-only button with an explicit active/toggled look: the accent-tinted background and
+    /// accent icon colour stay visible while `active` is true (used by the favourites toolbar).
+    /// Emits [`UiAction::Clicked`](crate::UiAction::Clicked) like [`Self::icon_button`] and keeps
+    /// the same fixed [`control_md`](crate::theme::Sizes::control_md) hit rectangle.
+    pub fn icon_button_active(
+        &mut self,
+        id: impl Into<Id>,
+        icon: BuiltinIcon,
+        name: &str,
+        active: bool,
+    ) -> Id {
+        self.icon_button_state(id, icon, name, active)
+    }
+
+    fn icon_button_state(
+        &mut self,
+        id: impl Into<Id>,
+        icon: BuiltinIcon,
+        name: &str,
+        active: bool,
+    ) -> Id {
         let id = self.scoped(id.into());
         let size = self.theme.sizes.control_md;
         let rect = self.alloc_leaf(SizeReq::Fixed(size), SizeReq::Fixed(size), size, |_| size);
@@ -1810,6 +1894,7 @@ impl<'a> UiFrame<'a> {
             NodeKind::IconButton {
                 icon,
                 name: name.to_owned(),
+                active,
             },
             rect,
         );

@@ -599,6 +599,22 @@ fn validate_drawings(
             &field(&base, "style.line_width"),
             issues,
         );
+        validate_float_in_range(
+            drawing.style.font_size_px,
+            MIN_FONT_SIZE_PX..=MAX_FONT_SIZE_PX,
+            &field(&base, "style.font_size_px"),
+            issues,
+        );
+        if let Some(venue) = &drawing.venue
+            && !is_valid_venue(venue)
+        {
+            issues.push(field(&base, "venue"), INVALID_VENUE_MESSAGE);
+        }
+        if let Some(symbol) = &drawing.symbol
+            && !is_valid_symbol(symbol)
+        {
+            issues.push(field(&base, "symbol"), INVALID_SYMBOL_MESSAGE);
+        }
         if let Some(text) = &drawing.text
             && !is_valid_free_text(text, MAX_TEXT_LEN)
         {
