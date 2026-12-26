@@ -39,7 +39,8 @@ use crate::export::{ExportJobState, PendingWorkspaceImport, WorkspaceImportMode}
 use crate::feed::{self, FeedManager, WorkerMessage};
 use crate::ids;
 use crate::live_feed::{
-    AdapterProvider, LiveApply, LiveFeedManager, LiveFeedOptions, LiveMessage, Wave1AdapterProvider,
+    AdapterProvider, LiveBatch, LiveFeedManager, LiveFeedOptions, LiveLatencySample, LiveMessage,
+    LiveUpdateStats, Wave1AdapterProvider,
 };
 use crate::persist::{PersistManager, PersistMessage};
 use crate::prefs::load_prefs;
@@ -54,8 +55,8 @@ use crate::state::{
     PaneRuntime, PlatformHooks, Quote, RecoveryNotice, Toast, VenueInfo, Viewport,
 };
 use crate::studies::{
-    self, StudyEditorState, StudyExecMode, StudyInstance, StudyManager, StudyMessage, StudyOutcome,
-    StudyRequestMsg, StudySpec, snapshot_studies,
+    self, StudyBarsUpdate, StudyEditorState, StudyExecMode, StudyInstance, StudyManager,
+    StudyMessage, StudyOutcome, StudyRequestMsg, StudySpec, snapshot_studies,
 };
 use crate::ui_shell;
 
@@ -161,6 +162,10 @@ pub struct App {
     pub(crate) live_early_updates: [Vec<BarUpdate>; MAX_PANES],
     /// Latest non-Connecting socket state received before the history refresh completed.
     pub(crate) live_pending_state: [Option<(u64, PaneFeedState)>; MAX_PANES],
+    /// Cumulative live-update coalescing counters (diagnostics and tests).
+    pub(crate) live_stats: LiveUpdateStats,
+    /// Bounded ring of recent live-update receipt/apply timing samples (latency probes).
+    pub(crate) live_latency_samples: Vec<LiveLatencySample>,
     pub(crate) symbol_catalog: crate::symbol_catalog::SymbolCatalogManager,
     pub(crate) source_clock: crate::source_clock::SourceClockManager,
     pub(crate) notifier: Box<dyn AlertNotifier>,
@@ -299,6 +304,8 @@ impl App {
             live_history_conn: [None; MAX_PANES],
             live_early_updates: std::array::from_fn(|_| Vec::new()),
             live_pending_state: [const { None }; MAX_PANES],
+            live_stats: LiveUpdateStats::default(),
+            live_latency_samples: Vec::new(),
             symbol_catalog: symbol_catalog_mgr,
             source_clock,
             notifier,
@@ -1224,6 +1231,7 @@ impl App {
             pane.load = PaneLoadState::Error(message.into());
             pane.bars.clear();
             pane.forming = None;
+            pane.invalidate_study_bars();
             pane.request_id = 0;
             for study in &mut pane.studies {
                 study.mark_calculating();
@@ -1282,6 +1290,23 @@ impl App {
             .panes
             .get(index)
             .and_then(|pane| pane.forming.as_ref())
+    }
+
+    /// Cumulative coalescing counters for live WebSocket update batches.
+    pub fn live_update_stats(&self) -> LiveUpdateStats {
+        self.live_stats
+    }
+
+    /// Drains the recorded live-update latency samples (socket receipt instant to app apply
+    /// instant), used by latency probes and diagnostics.
+    pub fn take_live_latency_samples(&mut self) -> Vec<LiveLatencySample> {
+        std::mem::take(&mut self.live_latency_samples)
+    }
+
+    /// Cumulative number of bar updates queued by WebSocket workers since the app opened (a
+    /// test hook to wait until a venue burst is queued before pumping a single frame).
+    pub fn queued_live_updates(&self) -> u64 {
+        self.live_feed.queued_updates()
     }
 
     /// Venue metadata catalog shown by the picker and About dialog.

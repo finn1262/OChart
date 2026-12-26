@@ -536,6 +536,14 @@ pub enum WsStep {
     /// Records `(label, Instant::now())` in the server's `marks` log (for timing assertions
     /// such as proving traffic resets the keepalive idle timer).
     Mark(String),
+    /// Records `(label, Instant::now())` in the server's `marks` log immediately before
+    /// sending the text frame (the mock venue's send timestamp for latency probes).
+    TextMarked {
+        /// Mark label stored in the marks log.
+        label: String,
+        /// WebSocket text frame payload.
+        text: String,
+    },
 }
 
 /// Mock WebSocket server: each accepted connection runs the next script (the last script
@@ -672,6 +680,15 @@ impl MockWsServer {
                                                     .lock()
                                                     .expect("lock")
                                                     .push((label, std::time::Instant::now()));
+                                            }
+                                            WsStep::TextMarked { label, text } => {
+                                                marks_log
+                                                    .lock()
+                                                    .expect("lock")
+                                                    .push((label, std::time::Instant::now()));
+                                                if send_text_frame(&mut stream, &text).is_err() {
+                                                    break;
+                                                }
                                             }
                                         }
                                     }

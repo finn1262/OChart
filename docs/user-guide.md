@@ -27,9 +27,10 @@
 > updates buffer separately and apply on exit); **live feeds**
 > (DEMO plus the seven wave-1 keyless venues - Binance, Bybit, OKX, Coinbase, Kraken,
 > Hyperliquid, Deribit - with canonical symbols, background history fetch, WebSocket forming and
-> closed updates validated through `ochart-data`'s `SeriesStore`, reconnect with backoff and
-> resubscribe, and explicit per-pane `DEMO`/`CONNECTING`/`LIVE`/`RECONNECTING`/`STALE`/
-> `DELAYED`/`OFFLINE`/`ERROR` states, header **Retry** after `OFFLINE` reconnect exhaustion
+> closed updates validated through `ochart-data`'s `SeriesStore` and coalesced once per frame,
+> automatic reconnect with capped exponential backoff that keeps retrying while the pane is
+> active plus retrying gap backfill, and explicit per-pane `DEMO`/`CONNECTING`/`LIVE`/`RECONNECTING`/`STALE`/
+> `DELAYED`/`OFFLINE`/`ERROR` states, header **Retry** for `OFFLINE`/`ERROR` panes
 > (and same-source re-selection retries), with attribution/terms/rate-limit metadata in the
 > venue picker and About); **imports** (CSV/JSON dialog with optional column mapping, timestamp-unit
 > override, duplicate policy, first-valid-rows preview and validation report, saved `.ochb`
@@ -780,30 +781,46 @@ pane from `DEMO` to that venue:
   Venue pings are answered automatically, and for
   venues that need client keepalive text (Bybit, OKX, Kraken, Hyperliquid, Deribit) the worker
   sends the adapter's keepalive message at the subscription interval whenever the socket has
-  been idle; any received traffic resets the timer. Forming updates render as a provisional bar
-  by mutating the chart series' forming bar in place (no bar-vector copy); a closed update for
-  the same bucket replaces it exactly once and updates the existing series buffers, studies and
-  alerts; duplicate/out-of-order/non-finite updates are rejected by `SeriesStore`. Malformed
+  been idle; any received traffic resets the timer. Live updates arrive over the WebSocket
+  only - the app never REST-polls while a socket is streaming (REST history is used only for
+  the initial batch, scroll-left older pages and gap backfill). Every frame drains all queued
+  socket messages and applies **one coalesced batch per pane**: closed bars are validated in
+  arrival order, appended in place to the pane history and the chart series (no history clone
+  or series rebuild), the latest forming bar is committed once, auto price scales refresh once
+  and studies are submitted at most once for the batch. Forming updates render as a provisional
+  bar by mutating the chart series' forming bar in place (O(1) in the history length); a closed
+  update for the same bucket replaces it exactly once, updates the history cache and evaluates
+  closed-bar alerts, and the study worker receives only the appended bars (its closed-bar
+  mirror is refreshed incrementally instead of cloning the full history on the UI thread);
+  duplicate/out-of-order/non-finite updates are rejected by `SeriesStore`. Malformed
   messages are ignored, counted and recorded as the pane's last feed error (visible in the pane
   header tooltip) without breaking the stream.
-- **Reconnect, gap healing and Retry:** when the socket drops or the venue closes it, the pane
-  switches to `RECONNECTING` and the thread reconnects with exponential backoff (base 250 ms,
-  cap 5 s), re-sending the subscription each time. On every reconnect - and once on the first
-  socket connection when at least one bar should already have closed since the initial history
-  fetch (evaluated as soon as the socket has opened and the REST history and app clock are
-  known) - a separate gap-refetch worker (`ochart-live-gap-<pane>`) refetches recent REST history
-  covering the bars that closed while disconnected (limit = bars expected since the last closed
-  bar plus a small margin, capped by venue depth) while the socket resumes immediately: the
-  REST call never blocks `State::Live` or incoming frames. The app merges the result into the
-  pane with `merge_history(KeepExisting)` (no duplicates, no rewrites of existing closed bars,
-  conflicts reported in the pane's feed error) and re-establishes the forming bar. After 5
-  consecutive failed attempts it reports `OFFLINE` and stops; cached bars stay on the chart and
-  are never shown as live. An `OFFLINE` pane shows a **Retry** button in its header: Retry
-  cancels any old feed work, resets the pane, paints any cached bars for that series, fetches
-  history again, moves the chip to `CONNECTING` and resumes `LIVE` streaming once the new
-  WebSocket handshake succeeds. Re-selecting the same live venue (Venue dropdown), symbol or
-  timeframe on an `OFFLINE`/`ERROR` pane also retries it. All retries reload from history, so
-  recovered bars are normalized without duplicates or gaps.
+- **Reconnect, gap healing and Retry:** when the socket drops, the venue closes it or a
+  connection attempt fails, the pane switches to `RECONNECTING` immediately (before the
+  backoff wait) and the thread keeps retrying while the pane is active with capped
+  exponential backoff (base 250 ms, cap 5 s), re-sending the subscription each time. There is
+  no permanent five-attempt give-up for network/socket failures; the attempt counter resets
+  after a successful connection and `OFFLINE` is reserved for non-retryable states (history
+  fetch failure, an unavailable/unsupported adapter or endpoint). On every reconnect - and
+  once on the first socket connection when at least one bar should already have closed since
+  the initial history fetch (evaluated as soon as the socket has opened and the REST history
+  and app clock are known) - a separate gap-refetch worker (`ochart-live-gap-<pane>`) refetches
+  recent REST history covering the bars that closed while disconnected (limit = bars expected
+  since the last closed bar plus a small margin, capped by venue depth) while the socket
+  resumes immediately: the REST call never blocks `State::Live` or incoming frames. A failed
+  gap refetch shows `history refetch after reconnect failed (retrying)` in the pane's feed
+  error and retries with the same capped backoff until it succeeds or the pane source changes;
+  the success clears the error detail. The app merges the result into the pane with
+  `merge_history(KeepExisting)` (no duplicates, no rewrites of existing closed bars, conflicts
+  reported in the pane's feed error), refreshes the history cache and re-establishes the
+  forming bar. A pane whose history fetch failed (or whose adapter is unavailable) reports
+  `OFFLINE`/`ERROR`; cached bars stay on the chart and are never shown as live. An `OFFLINE`
+  pane shows a **Retry** button in its header: Retry cancels any old feed work, resets the
+  pane, paints any cached bars for that series, fetches history again, moves the chip to
+  `CONNECTING` and resumes `LIVE` streaming once the new WebSocket handshake succeeds.
+  Re-selecting the same live venue (Venue dropdown), symbol or timeframe on an
+  `OFFLINE`/`ERROR` pane also retries it. All retries reload from history, so recovered bars
+  are normalized without duplicates or gaps.
 - **Venue clock for the countdown:** live panes sample the venue's server-time endpoint on the
   background `ochart-clock-<venue>` worker (60 s refresh, 15 s retry after failure; a failed
   sample keeps the last offset or falls back to the local clock) so the candle-close countdown
@@ -816,10 +833,10 @@ pane from `DEMO` to that venue:
   |---|---|
   | `CONNECTING` | History loading (or cached bars previewing a background refresh) or the WebSocket handshake in progress. |
   | `LIVE` | Streaming; the latest bar is not significantly behind the app clock. |
-  | `RECONNECTING` | Connection lost or refused; backing off before the next attempt. |
+  | `RECONNECTING` | Connection lost, closed or refused; backing off before the next automatic attempt (keeps retrying while the pane is active). |
   | `STALE` | Connected but no valid live data for 30 seconds. A new message clears it. |
   | `DELAYED` | Streaming, but the latest bar is more than 5 seconds behind the expected bucket end. |
-  | `OFFLINE` / `ERROR` | History fetch failed, reconnect attempts exhausted or the adapter is unavailable (for example a venue removed from the build). Press the pane body **Retry** (history/adapter failure) or the header **Retry** button (`OFFLINE` after reconnect exhaustion), re-select the same venue/symbol/timeframe, or pick another source. |
+  | `OFFLINE` / `ERROR` | History fetch failed or the adapter/endpoint is unavailable or unsupported (for example a venue removed from the build). Transient socket failures stay `RECONNECTING` instead. Press the pane body **Retry** (history/adapter failure) or the header **Retry** button (`OFFLINE`), re-select the same venue/symbol/timeframe, or pick another source. |
 
 - **Isolation and cancellation:** a failing venue affects only its own pane; other panes keep
   streaming. Changing venue, symbol, timeframe or layout cancels that pane's history fetch and
@@ -1159,7 +1176,7 @@ equivalent is described in [docs/accessibility.md](accessibility.md).
 | An alert rule never triggers | Rules evaluate **closed** bars only; verify the rule is enabled, the series picker matches the pane (venue/symbol/timeframe), and remember the first closed bar after creating/restarting only sets the baseline. Check the **History** tab for "Missed bars skipped", "Duplicate suppressed" or disabled crossings, and check the rule status line (a `Once` rule needs **Re-arm** after triggering). |
 | Webhook delivery says `blocked` | The URL failed SSRF validation (for example loopback without the opt-in, a redirect, a non-http scheme) or no secret is stored for the rule. Enable Settings > **Allow local/private webhook endpoints** for local receivers, or edit the rule and re-enter the secret. `HTTP 5xx` and transport errors are retried up to 3 attempts and shown in History. |
 | No alert beep | The beep needs both the rule's **Play sound on trigger** switch and Settings > **Alert sound**. Native notifications, toasts and the notification center do not depend on either switch. |
-| A live pane shows `OFFLINE` / `ERROR` | The history fetch failed, five reconnect attempts were exhausted or the venue adapter is unavailable. For an `OFFLINE` pane after reconnect exhaustion, press the **Retry** button in the pane header (or re-select the same venue/symbol/timeframe) to refetch history and reconnect; for history/adapter errors read the detail under **Couldn't load <symbol>** and press the pane **Retry**, pick another venue/symbol, or switch back to `DEMO` (which works offline). |
+| A live pane shows `OFFLINE` / `ERROR` | The history fetch failed or the venue adapter/endpoint is unavailable or unsupported. Transient socket drops and refused handshakes do not give up: the pane shows `RECONNECTING` and keeps retrying automatically with capped backoff (250 ms up to 5 s), backfilling the gap when it reconnects. For an `OFFLINE` pane press the **Retry** button in the pane header (or re-select the same venue/symbol/timeframe) to refetch history and reconnect; for history/adapter errors read the detail under **Couldn't load <symbol>** and press the pane **Retry**, pick another venue/symbol, or switch back to `DEMO` (which works offline). |
 | The Symbol dropdown only shows a few default symbols, or its status row says the refresh failed | Symbol discovery for the active venue failed (network error, venue HTTP error or a missing adapter) or is still loading. The cached/default symbols stay searchable and the pane's live feed is unaffected. Open the Symbol dropdown and select the status row (or re-select the venue / wait for the next refresh after 24 hours) to retry; check the error text in the status row or Symbol tooltip. |
 | A symbol is missing from the dropdown | The adapter lists only each venue's documented tradable scope (for example non-trading/expired instruments, out-of-allowlist quotes, Hyperliquid spot pairs and Deribit options are excluded); see [docs/adapters.md](adapters.md) section 3 for per-venue exclusions and live counts. |
 | A live pane shows `STALE` or `DELAYED` | `STALE`: no valid live data arrived for 30 s (it clears on the next message). `DELAYED`: the latest bar is more than 5 s behind the expected bucket end. Check your connection and the venue's status; cached bars stay visible and are not shown as live. |

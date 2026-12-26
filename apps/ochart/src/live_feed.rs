@@ -1,14 +1,37 @@
 //! Live venue feeds: history fetch and WebSocket streaming start in parallel on dedicated
 //! worker threads per pane, sharing one long-lived keep-alive `HttpClient` and one adapter
 //! instance per venue (connection pool and rate-limiter state survive across fetches). Pane
-//! changes cancel both workers cooperatively; reconnects use bounded exponential backoff and
-//! resubscribe; REST gap healing after a reconnect runs on its own worker so socket reads are
-//! never blocked; updates are validated through `SeriesStore`; feed states are explicit per
-//! pane and the adapter provider is injectable so tests can point adapters at local mock
-//! servers.
+//! changes cancel both workers cooperatively.
+//!
+//! Live updates travel over the venue WebSocket only - there is no REST polling while a
+//! socket is streaming (REST history is fetched for the initial load, older-history paging
+//! and reconnect/initial-open gap healing). The WebSocket worker retries transient
+//! network/socket failures forever while the pane is active with capped exponential backoff
+//! (`backoff_base_ms` -> `backoff_max_ms`), reports `Reconnecting { attempt }` truthfully,
+//! resets the attempt count after a successful connection and only reports `Fatal` (Offline)
+//! for non-retryable configuration/protocol errors. Every reconnect - and the first open when
+//! a bar should already have closed since the history snapshot - spawns a REST gap refetch
+//! worker that also retries with capped backoff until it succeeds or the pane feed is
+//! cancelled; it never blocks socket reads.
+//!
+//! Updates are validated in arrival order through `SeriesStore`. One drained frame's worth of
+//! updates for a pane is applied as a single batch (`apply_batch`) that returns only the
+//! delta (newly closed bars and the final forming bar), so the UI thread never clones the
+//! full closed history per update. Every WebSocket message carries the socket worker's receipt
+//! instant (`received_at`) so latency probes can split network delay from app processing.
+//! Feed states are explicit per pane and the adapter provider is injectable so tests can
+//! point adapters at local mock servers.
+//!
+//! Stream seam for future tick/trade feeds: venue-specific live parsing (including trade-built
+//! candles, derived-timeframe aggregation and any stateful trade buffers) stays inside
+//! `VenueAdapter::handle_ws_message`, which returns a `Vec<BarUpdate>` per text frame. The
+//! socket worker, `apply_batch`, coalescing and the app commit path are stream-agnostic: any
+//! adapter that emits closed/forming updates (candles or trade-built tick bars) gets the same
+//! validation, once-per-frame batching, in-place chart update, study mirror deltas and receipt
+//! timestamps without changing this module.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -17,7 +40,7 @@ use std::time::{Duration, Instant};
 use ochart_adapters::{AdapterRegistry, VenueAdapter};
 use ochart_core::{BarUpdate, ClosedBar, FormingBar, SeriesKey};
 use ochart_data::{ApplyOutcome, MergePolicy, RejectReason, SeriesStore, merge_history};
-use ochart_net::{CancelToken, HttpClient, WsMessage};
+use ochart_net::{CancelToken, HttpClient, NetError, NetErrorKind, WsMessage};
 
 use crate::probe::{WorkHook, WorkKind};
 use crate::state::{MAX_PANES, PaneFeedState, VenueInfo};
@@ -59,18 +82,21 @@ impl AdapterProvider for Wave1AdapterProvider {
 }
 
 /// Tunable live-feed timing (injectable for deterministic tests).
+///
+/// The WebSocket worker retries transient failures indefinitely while the pane is active:
+/// attempt `n` waits `min(backoff_base_ms * 2^(n-1), backoff_max_ms)` and the attempt count
+/// resets after a successful connection. Reconnect/initial-open gap refetches use the same
+/// capped backoff for their own retries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LiveFeedOptions {
     /// No valid live data for this long (using the app tick clock) marks the feed `STALE`.
     pub stale_after_ms: i64,
     /// Data lag behind the app clock beyond this marks the feed `DELAYED`.
     pub delayed_after_ms: i64,
-    /// Base reconnect backoff in milliseconds.
+    /// Base reconnect and gap-refetch retry backoff in milliseconds.
     pub backoff_base_ms: u64,
-    /// Maximum reconnect backoff in milliseconds.
+    /// Maximum reconnect and gap-refetch retry backoff in milliseconds.
     pub backoff_max_ms: u64,
-    /// Maximum consecutive reconnect attempts after a disconnect before giving up.
-    pub max_attempts: u32,
     /// WebSocket connect + handshake timeout in milliseconds.
     pub connect_timeout_ms: u64,
     /// Test/diagnostic override for the keepalive interval of adapters that publish a
@@ -85,11 +111,55 @@ impl Default for LiveFeedOptions {
             delayed_after_ms: 5_000,
             backoff_base_ms: 250,
             backoff_max_ms: 5_000,
-            max_attempts: 5,
             connect_timeout_ms: 10_000,
             keepalive_override_ms: None,
         }
     }
+}
+
+/// Cumulative live-update coalescing counters for the app instance.
+///
+/// The app drains every WebSocket message queued since the previous frame and applies one
+/// coalesced batch per pane: closed bars are appended in order, the latest forming bar is
+/// committed once, auto price scales refresh once and studies are submitted at most once.
+/// Tests and diagnostics read these counters to prove that N rapid updates in one frame cause
+/// at most one chart commit and one study submission.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LiveUpdateStats {
+    /// Coalesced live update batches delivered to a pane (one per pane per frame at most).
+    pub batches: u64,
+    /// Bar updates carried by those batches.
+    pub updates: u64,
+    /// Closed bars appended to pane history by live batches.
+    pub closed_bars: u64,
+    /// Forming-bar commits written to the chart (at most one per batch).
+    pub forming_commits: u64,
+    /// Chart series commits with an auto-scale refresh (at most one per batch).
+    pub chart_commits: u64,
+    /// Study compute jobs submitted to the study worker.
+    pub study_submits: u64,
+}
+
+/// Timing record for one WebSocket update message applied by the app.
+///
+/// Recorded for latency diagnostics and the `live_timing_probe` harness: `received_at` is
+/// captured by the socket worker when the venue text frame has been read (before parsing),
+/// `applied_at` is captured on the UI thread right after the coalesced batch that contained
+/// the message updated the pane model.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LiveLatencySample {
+    /// Pane that received the update.
+    pub pane: usize,
+    /// Instant the socket worker finished reading the WebSocket text frame carrying it.
+    pub received_at: Instant,
+    /// Instant the UI thread finished applying the coalesced batch containing it.
+    pub applied_at: Instant,
+    /// Bar updates carried by this WebSocket message.
+    pub updates: usize,
+    /// Closed bars appended by the containing coalesced batch.
+    pub closed_bars: usize,
+    /// Latest close price after the containing batch, when any bar is present.
+    pub latest_price: Option<f64>,
 }
 
 /// Screenshot/metadata catalog entry shown by the venue picker and About dialog.
@@ -193,6 +263,9 @@ pub enum LiveMessage {
         pane: usize,
         /// Bar updates in venue order.
         updates: Vec<BarUpdate>,
+        /// Instant the socket worker finished reading the venue text frame (before parsing),
+        /// used to split network delay from app processing in latency probes.
+        received_at: Instant,
     },
     /// Malformed or unrecognized WebSocket message (logged, never fatal).
     ProtocolIssue {
@@ -203,7 +276,7 @@ pub enum LiveMessage {
         /// Short error text.
         detail: String,
     },
-    /// Reconnect attempts exhausted; the feed is offline.
+    /// Non-retryable configuration/protocol failure; the feed is offline until retried.
     Fatal {
         /// Connection identifier.
         conn_id: u64,
@@ -248,12 +321,18 @@ pub enum LiveMessage {
 /// Result of merging REST gap history into a pane's live series on the UI thread.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GapHeal {
-    /// What changed in the pane's series (closed snapshot, or duplicate when nothing changed).
-    pub apply: LiveApply,
-    /// New closed bars added by the merge.
+    /// Full normalized closed history after the merge (existing bars kept, missing inserted).
+    pub bars: Vec<ClosedBar>,
+    /// Current forming bar after the merge.
+    pub forming: Option<FormingBar>,
+    /// Closed bars newly appended after the previous last closed bar.
+    pub newly_closed: Vec<ClosedBar>,
+    /// Number of closed bars added by the merge.
     pub added: usize,
     /// Overlapping timestamps whose fetched values differed from stored history (kept existing).
     pub conflicts: usize,
+    /// True when the merged series differs from the stored series (nothing to apply when false).
+    pub changed: bool,
 }
 
 /// Result of merging an older fetched history page before the pane's live series.
@@ -267,26 +346,36 @@ pub struct OlderHeal {
     pub conflicts: usize,
 }
 
-/// Outcome of applying one live update through the per-pane `SeriesStore`.
-#[derive(Clone, Debug, PartialEq)]
-pub enum LiveApply {
-    /// Forming bar changed (never enters closed history).
-    Forming(FormingBar),
-    /// Closed bar(s) applied; snapshot carries the full normalized closed history and forming.
-    Closed {
-        /// Full normalized closed history after the update.
-        bars: Vec<ClosedBar>,
-        /// Current forming bar after the update (cleared when finalized).
-        forming: Option<FormingBar>,
-        /// Closed bars newly appended by this update.
-        newly_closed: Vec<ClosedBar>,
-    },
-    /// Duplicate update, nothing changed.
-    Duplicate,
-    /// Update refused by the data layer (reason text).
-    Rejected(String),
-    /// No live history is registered for this pane.
-    NoSeries,
+/// Delta returned by applying one drained frame's worth of live updates to a pane's
+/// `SeriesStore` through [`LiveFeedManager::apply_batch`].
+///
+/// The UI thread appends `closed` to the pane history and chart series in place and commits
+/// `forming` once; no full closed-history snapshot is cloned per update.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LiveBatch {
+    /// True when the pane has a live series registered (the batch was validated against it).
+    pub has_series: bool,
+    /// Newly appended closed bars in ascending order (validated, duplicates excluded).
+    pub closed: Vec<ClosedBar>,
+    /// Latest forming bar after the whole batch (`None` when finalized or absent).
+    pub forming: Option<FormingBar>,
+    /// True when at least one forming update was accepted by the store in this batch.
+    pub forming_updated: bool,
+    /// True when any update in the batch changed the stored series.
+    pub changed: bool,
+    /// Closed bars evicted from the front by the store's per-series cap.
+    pub evicted_closed: usize,
+    /// Number of duplicate updates ignored.
+    pub duplicates: usize,
+    /// Rejected updates with plain-language reasons, in arrival order.
+    pub rejected: Vec<String>,
+}
+
+impl LiveBatch {
+    /// Latest closed-bar open time appended by the batch, when any closed bar arrived.
+    pub fn last_closed_time(&self) -> Option<i64> {
+        self.closed.last().map(ClosedBar::time)
+    }
 }
 
 /// Normalized history snapshot returned by `LiveFeedManager::insert_history`.
@@ -361,6 +450,9 @@ pub struct LiveFeedManager {
     adapters: HashMap<String, Arc<dyn VenueAdapter>>,
     /// Gap-refetch workers spawned from socket worker threads (joined at shutdown).
     extra_threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    /// Cumulative count of bar updates queued by socket workers (test/diagnostic hook to
+    /// wait until a burst is queued before pumping a single frame).
+    queued_updates: Arc<AtomicU64>,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -390,6 +482,7 @@ impl LiveFeedManager {
             client: Arc::new(HttpClient::new()),
             adapters: HashMap::new(),
             extra_threads: Arc::new(Mutex::new(Vec::new())),
+            queued_updates: Arc::new(AtomicU64::new(0)),
             threads: Vec::new(),
         }
     }
@@ -483,6 +576,8 @@ impl LiveFeedManager {
             client: Arc::clone(&self.client),
             hook: Arc::clone(&self.hook),
             extra_threads: Arc::clone(&self.extra_threads),
+            retry_base_ms: self.options.backoff_base_ms,
+            retry_max_ms: self.options.backoff_max_ms,
             limit,
         });
     }
@@ -512,6 +607,13 @@ impl LiveFeedManager {
     /// Number of history fetches still awaiting a result (including cancelled ones).
     pub fn pending_jobs(&self) -> usize {
         self.pending_history
+    }
+
+    /// Cumulative number of bar updates queued by WebSocket workers since the manager was
+    /// created. Tests snapshot it before a burst and wait for the expected delta so the whole
+    /// burst is queued before a single `App::frame` pump.
+    pub fn queued_updates(&self) -> u64 {
+        self.queued_updates.load(Ordering::SeqCst)
     }
 
     /// Active connection id for `pane`, when a live feed was requested.
@@ -636,6 +738,7 @@ impl LiveFeedManager {
                     client: Arc::clone(&self.client),
                     hook: Arc::clone(&self.hook),
                     extra_threads: Arc::clone(&self.extra_threads),
+                    queued_updates: Arc::clone(&self.queued_updates),
                 };
                 match thread::Builder::new()
                     .name(format!("ochart-live-ws-{pane}"))
@@ -703,12 +806,12 @@ impl LiveFeedManager {
         let snapshot = store
             .snapshot(&series)
             .ok_or_else(|| String::from("venue returned no bars for this series"))?;
+        let last = snapshot.bars.last().map(ClosedBar::time);
         let history = LiveHistory {
-            bars: snapshot.bars.clone(),
+            bars: snapshot.bars,
             forming: snapshot.forming,
         };
         let _ = outcome;
-        let last = snapshot.bars.last().map(ClosedBar::time);
         self.stores[pane] = Some(PaneSeries { series, store });
         self.set_last_closed(pane, last);
         // If the socket already connected while this history was in flight, the initial-open
@@ -717,54 +820,60 @@ impl LiveFeedManager {
         Ok(history)
     }
 
-    /// Applies one live update through the pane's `SeriesStore` (validating ordering, duplicates
-    /// and forming/closed replacement in the data layer).
-    pub fn apply_update(&mut self, pane: usize, update: &BarUpdate) -> LiveApply {
+    /// Applies one drained frame's worth of live updates for `pane` in arrival order through
+    /// the pane's `SeriesStore` (validating ordering, duplicates and forming/closed
+    /// replacement in the data layer) and returns only the delta the UI thread needs.
+    ///
+    /// Unlike a snapshot per update this never clones the closed history: closed bars the
+    /// store appended are copied out individually (usually one bar), forming updates are O(1)
+    /// in the history length and the final forming bar is read back once. Duplicates and
+    /// rejections are reported without changing the series. Callers append
+    /// [`LiveBatch::closed`] to the pane history and chart series in place and commit
+    /// [`LiveBatch::forming`] once.
+    pub fn apply_batch(&mut self, pane: usize, updates: &[BarUpdate]) -> LiveBatch {
+        let mut batch = LiveBatch::default();
         let Some(entry) = self.stores.get_mut(pane).and_then(|slot| slot.as_mut()) else {
-            return LiveApply::NoSeries;
+            return batch;
         };
-        if update.series() != &entry.series {
-            return LiveApply::Rejected(String::from("update belongs to another series"));
-        }
-        if update.is_forming() {
-            // Forming updates only replace the provisional candle: no closed-history snapshot
-            // or clone is needed, so high-rate ticks stay O(1) in the history length.
-            return match entry.store.apply_update(update) {
-                ApplyOutcome::Applied(_) => match entry.store.forming(&entry.series) {
-                    Some(bar) => LiveApply::Forming(bar),
-                    None => LiveApply::Duplicate,
-                },
-                ApplyOutcome::Duplicate => LiveApply::Duplicate,
-                ApplyOutcome::Rejected(reason) => LiveApply::Rejected(reject_text(&reason)),
-            };
-        }
-        let old_last_time = self
-            .last_closed
-            .get(pane)
-            .map(|slot| slot.load(Ordering::Relaxed))
-            .filter(|value| *value != i64::MIN);
-        match entry.store.apply_update(update) {
-            ApplyOutcome::Applied(_) => {
-                let Some(snapshot) = entry.store.snapshot(&entry.series) else {
-                    return LiveApply::NoSeries;
-                };
-                let last = snapshot.last_closed().map(ClosedBar::time);
-                let newly_closed: Vec<ClosedBar> = snapshot
-                    .bars
-                    .iter()
-                    .filter(|bar| old_last_time.is_none_or(|last| bar.time() > last))
-                    .cloned()
-                    .collect();
-                self.set_last_closed(pane, last);
-                LiveApply::Closed {
-                    bars: snapshot.bars,
-                    forming: snapshot.forming,
-                    newly_closed,
-                }
+        batch.has_series = true;
+        let series = entry.series.clone();
+        let mut last_closed: Option<i64> = None;
+        for update in updates {
+            if update.series() != &series {
+                batch
+                    .rejected
+                    .push(String::from("update belongs to another series"));
+                continue;
             }
-            ApplyOutcome::Duplicate => LiveApply::Duplicate,
-            ApplyOutcome::Rejected(reason) => LiveApply::Rejected(reject_text(&reason)),
+            match update {
+                BarUpdate::Forming(_, _) => match entry.store.apply_update(update) {
+                    ApplyOutcome::Applied(_) => {
+                        batch.changed = true;
+                        batch.forming_updated = true;
+                    }
+                    ApplyOutcome::Duplicate => batch.duplicates += 1,
+                    ApplyOutcome::Rejected(reason) => batch.rejected.push(reject_text(&reason)),
+                },
+                BarUpdate::Closed(_, bar) => match entry.store.apply_update(update) {
+                    ApplyOutcome::Applied(applied) => {
+                        batch.changed = true;
+                        batch.closed.push(*bar);
+                        batch.evicted_closed =
+                            batch.evicted_closed.saturating_add(applied.evicted_closed);
+                        last_closed = Some(bar.time());
+                    }
+                    ApplyOutcome::Duplicate => batch.duplicates += 1,
+                    ApplyOutcome::Rejected(reason) => batch.rejected.push(reject_text(&reason)),
+                },
+            }
         }
+        if batch.changed {
+            batch.forming = entry.store.forming(&series);
+        }
+        if let Some(last) = last_closed {
+            self.set_last_closed(pane, Some(last));
+        }
+        batch
     }
 
     /// Rebuilds the pane's `SeriesStore` from the pane's current closed history and forming bar
@@ -801,9 +910,12 @@ impl LiveFeedManager {
     /// last closed bar.
     pub fn apply_gap_history(&mut self, pane: usize, updates: Vec<BarUpdate>) -> GapHeal {
         let none = GapHeal {
-            apply: LiveApply::NoSeries,
+            bars: Vec::new(),
+            forming: None,
+            newly_closed: Vec::new(),
             added: 0,
             conflicts: 0,
+            changed: false,
         };
         let Some(entry) = self.stores.get_mut(pane).and_then(|slot| slot.as_mut()) else {
             return none;
@@ -850,32 +962,26 @@ impl LiveFeedManager {
         if let Some(bar) = forming {
             let _ = store.apply_update(&BarUpdate::Forming(series.clone(), bar));
         }
-        let Some(snapshot) = store.snapshot(&series) else {
-            return none;
-        };
-        let changed = snapshot.bars != existing.bars || snapshot.forming != existing.forming;
-        let newly_closed: Vec<ClosedBar> = snapshot
+        // The store validates the forming bar against the merged history; use its result so a
+        // forming bar at or before the newest closed bar is never published to the chart.
+        let stored_forming = store.forming(&series);
+        let changed = merged.bars != existing.bars || stored_forming != existing.forming;
+        let newly_closed: Vec<ClosedBar> = merged
             .bars
             .iter()
             .filter(|bar| old_last.is_none_or(|last| bar.time() > last))
-            .cloned()
+            .copied()
             .collect();
-        let apply = if changed {
-            LiveApply::Closed {
-                bars: snapshot.bars.clone(),
-                forming: snapshot.forming,
-                newly_closed,
-            }
-        } else {
-            LiveApply::Duplicate
-        };
-        let last = snapshot.bars.last().map(ClosedBar::time);
+        let last = merged.bars.last().map(ClosedBar::time);
         entry.store = store;
         self.set_last_closed(pane, last);
         GapHeal {
-            apply,
+            bars: merged.bars,
+            forming: stored_forming,
+            newly_closed,
             added: merged.added,
             conflicts: merged.conflicts.len(),
+            changed,
         }
     }
 
@@ -1044,6 +1150,39 @@ fn truncate_detail(text: &str) -> String {
     out
 }
 
+/// True for connect errors that retrying cannot fix (unusable endpoint configuration or an
+/// unsupported scheme). Transient network, DNS, TCP, TLS, timeout, handshake and closed-socket
+/// failures are always retryable while the pane feed is active.
+fn is_fatal_connect_error(error: &NetError) -> bool {
+    matches!(
+        error.kind(),
+        NetErrorKind::InvalidUrl | NetErrorKind::InvalidRequest | NetErrorKind::Unsupported
+    )
+}
+
+/// Capped exponential backoff delay for 1-based attempt `attempt`.
+fn backoff_delay_ms(attempt: u32, base_ms: u64, max_ms: u64) -> u64 {
+    let exponent = attempt.saturating_sub(1).min(20);
+    base_ms
+        .saturating_mul(1u64 << exponent)
+        .min(max_ms.max(base_ms))
+}
+
+/// Sleeps up to `delay_ms` in small steps so cancellation is noticed promptly. Returns false
+/// when the token was cancelled during the wait.
+fn sleep_cancellable(token: &CancelToken, delay_ms: u64) -> bool {
+    let mut slept = 0u64;
+    while slept < delay_ms {
+        if token.is_cancelled() {
+            return false;
+        }
+        let step = 20u64.min(delay_ms - slept);
+        thread::sleep(Duration::from_millis(step));
+        slept += step;
+    }
+    !token.is_cancelled()
+}
+
 struct SocketWorker {
     sender: Sender<LiveMessage>,
     adapter: Arc<dyn VenueAdapter>,
@@ -1059,6 +1198,7 @@ struct SocketWorker {
     client: Arc<HttpClient>,
     hook: Arc<dyn WorkHook>,
     extra_threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    queued_updates: Arc<AtomicU64>,
 }
 
 struct GapRefetchWorker {
@@ -1071,6 +1211,8 @@ struct GapRefetchWorker {
     client: Arc<HttpClient>,
     hook: Arc<dyn WorkHook>,
     extra_threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    retry_base_ms: u64,
+    retry_max_ms: u64,
     limit: usize,
 }
 
@@ -1090,11 +1232,10 @@ fn live_socket_loop(worker: SocketWorker) {
         client,
         hook,
         extra_threads,
+        queued_updates,
     } = worker;
     let mut failures: u32 = 0;
     let mut ever_connected = false;
-    #[allow(unused_assignments)]
-    let mut last_error = String::from("connection closed");
     // Venue keepalive text (for example Bybit {"op":"ping"}) sent at the subscription interval
     // whenever the socket has been idle. The interval can be overridden in tests.
     let keepalive_interval = options
@@ -1113,18 +1254,17 @@ fn live_socket_loop(worker: SocketWorker) {
         if token.is_cancelled() {
             return;
         }
-        let state = if failures == 0 {
-            PaneFeedState::Connecting
-        } else {
-            PaneFeedState::Reconnecting { attempt: failures }
-        };
-        if sender
-            .send(LiveMessage::State {
-                conn_id,
-                pane,
-                state,
-            })
-            .is_err()
+        // The first attempt reports Connecting; every retry already reported its
+        // Reconnecting { attempt } state right when the previous attempt failed, so the UI
+        // shows RECONNECTING during the backoff wait instead of the stale previous state.
+        if failures == 0
+            && sender
+                .send(LiveMessage::State {
+                    conn_id,
+                    pane,
+                    state: PaneFeedState::Connecting,
+                })
+                .is_err()
         {
             return;
         }
@@ -1157,6 +1297,8 @@ fn live_socket_loop(worker: SocketWorker) {
                             client: Arc::clone(&client),
                             hook: Arc::clone(&hook),
                             extra_threads: Arc::clone(&extra_threads),
+                            retry_base_ms: options.backoff_base_ms,
+                            retry_max_ms: options.backoff_max_ms,
                             limit,
                         });
                     }
@@ -1190,11 +1332,10 @@ fn live_socket_loop(worker: SocketWorker) {
                         let now = Instant::now();
                         if now >= next_keepalive {
                             if let Some((text, interval)) = keepalive {
-                                if let Err(error) = socket.send_text(text) {
+                                if socket.send_text(text).is_err() {
                                     if token.is_cancelled() {
                                         return;
                                     }
-                                    last_error = format!("keepalive send failed: {error}");
                                     break;
                                 }
                                 next_keepalive = Instant::now() + interval;
@@ -1207,21 +1348,28 @@ fn live_socket_loop(worker: SocketWorker) {
                     };
                     match socket.read_message_timeout(wait) {
                         Ok(Some(WsMessage::Text(text))) => {
+                            // Receipt instant of the venue frame: captured before parsing so
+                            // latency probes can separate network delay from app processing.
+                            let received_at = Instant::now();
                             if let Some((_, interval)) = keepalive {
                                 next_keepalive = Instant::now() + interval;
                             }
                             match adapter.handle_ws_message(&series, &text) {
                                 Ok(updates) => {
-                                    if !updates.is_empty()
-                                        && sender
+                                    if !updates.is_empty() {
+                                        let count = updates.len() as u64;
+                                        if sender
                                             .send(LiveMessage::Updates {
                                                 conn_id,
                                                 pane,
                                                 updates,
+                                                received_at,
                                             })
                                             .is_err()
-                                    {
-                                        return;
+                                        {
+                                            return;
+                                        }
+                                        queued_updates.fetch_add(count, Ordering::SeqCst);
                                     }
                                 }
                                 Err(error) => {
@@ -1239,13 +1387,9 @@ fn live_socket_loop(worker: SocketWorker) {
                                 }
                             }
                         }
-                        Ok(Some(WsMessage::Close { code, reason })) => {
-                            last_error = match code {
-                                Some(code) => {
-                                    format!("venue closed the stream (code {code} {reason})")
-                                }
-                                None => String::from("venue closed the stream"),
-                            };
+                        Ok(Some(WsMessage::Close { code: _, reason: _ })) => {
+                            // The venue closed the stream (normal rotation, idle timeout or
+                            // policy close): reconnect with backoff while the pane is active.
                             break;
                         }
                         Ok(Some(WsMessage::Ping(_)))
@@ -1259,11 +1403,10 @@ fn live_socket_loop(worker: SocketWorker) {
                         Ok(None) => {
                             // Idle read timeout: loop to send due keepalive text or notice cancel.
                         }
-                        Err(error) => {
+                        Err(_) => {
                             if token.is_cancelled() {
                                 return;
                             }
-                            last_error = format!("connection error: {error}");
                             break;
                         }
                     }
@@ -1273,40 +1416,50 @@ fn live_socket_loop(worker: SocketWorker) {
                 if token.is_cancelled() {
                     return;
                 }
-                last_error = format!("connect failed: {error}");
+                if is_fatal_connect_error(&error) {
+                    // Configuration/unsupported-endpoint failures cannot heal by retrying:
+                    // report an explicit OFFLINE state and stop this socket worker.
+                    let _ = sender.send(LiveMessage::Fatal {
+                        conn_id,
+                        pane,
+                        detail: truncate_detail(&format!("unsupported live endpoint: {error}")),
+                    });
+                    return;
+                }
             }
         }
         if token.is_cancelled() {
             return;
         }
+        // Transient network/socket failures retry for as long as the pane feed stays active:
+        // the pane reports Reconnecting { attempt } truthfully (immediately, before the
+        // backoff wait) and the attempt counter resets on the next successful connection.
+        // There is no permanent give-up here.
         failures = failures.saturating_add(1);
-        if failures > options.max_attempts {
-            let _ = sender.send(LiveMessage::Fatal {
+        if sender
+            .send(LiveMessage::State {
                 conn_id,
                 pane,
-                detail: truncate_detail(&last_error),
-            });
+                state: PaneFeedState::Reconnecting { attempt: failures },
+            })
+            .is_err()
+        {
             return;
         }
-        let exponent = failures.saturating_sub(1).min(20);
-        let delay = options
-            .backoff_base_ms
-            .saturating_mul(1u64 << exponent)
-            .min(options.backoff_max_ms.max(options.backoff_base_ms));
-        let mut slept = 0u64;
-        while slept < delay {
-            if token.is_cancelled() {
-                return;
-            }
-            let step = 20u64.min(delay - slept);
-            thread::sleep(Duration::from_millis(step));
-            slept += step;
+        let delay = backoff_delay_ms(failures, options.backoff_base_ms, options.backoff_max_ms);
+        if !sleep_cancellable(&token, delay) {
+            return;
         }
     }
 }
 
 /// Spawns a detached-from-socket gap-refetch worker that shares the manager's HTTP client,
-/// venue adapter and cancellation token. The worker reports back through `LiveMessage::GapHistory`.
+/// venue adapter and cancellation token. The worker reports back through
+/// `LiveMessage::GapHistory`.
+///
+/// A failed refetch is reported (so the pane shows the detail) and retried with the same
+/// capped exponential backoff as reconnect attempts until it succeeds or the pane feed is
+/// cancelled. Socket reads are never blocked while the gap is being healed.
 fn spawn_gap_refetch(worker: GapRefetchWorker) {
     let GapRefetchWorker {
         sender,
@@ -1318,31 +1471,54 @@ fn spawn_gap_refetch(worker: GapRefetchWorker) {
         client,
         hook,
         extra_threads,
+        retry_base_ms,
+        retry_max_ms,
         limit,
     } = worker;
     let spawned = thread::Builder::new()
         .name(format!("ochart-live-gap-{pane}"))
         .spawn(move || {
             hook.on_work(WorkKind::LiveHistory);
-            let started = Instant::now();
-            let result = adapter
-                .fetch_history(&client, &series, limit, None, &token)
-                .map_err(|error| error.message().to_owned());
-            if token.is_cancelled() {
-                return;
+            let mut failures: u32 = 0;
+            loop {
+                if token.is_cancelled() {
+                    return;
+                }
+                let started = Instant::now();
+                let result = adapter
+                    .fetch_history(&client, &series, limit, None, &token)
+                    .map_err(|error| error.message().to_owned());
+                if token.is_cancelled() {
+                    return;
+                }
+                let elapsed_ms = started.elapsed().as_millis();
+                match result {
+                    Ok(updates) => {
+                        let _ = sender.send(LiveMessage::GapHistory {
+                            conn_id,
+                            pane,
+                            updates,
+                            error: None,
+                            elapsed_ms,
+                        });
+                        return;
+                    }
+                    Err(error) => {
+                        let _ = sender.send(LiveMessage::GapHistory {
+                            conn_id,
+                            pane,
+                            updates: Vec::new(),
+                            error: Some(truncate_detail(&error)),
+                            elapsed_ms,
+                        });
+                        failures = failures.saturating_add(1);
+                        let delay = backoff_delay_ms(failures, retry_base_ms, retry_max_ms);
+                        if !sleep_cancellable(&token, delay) {
+                            return;
+                        }
+                    }
+                }
             }
-            let elapsed_ms = started.elapsed().as_millis();
-            let (updates, error) = match result {
-                Ok(updates) => (updates, None),
-                Err(error) => (Vec::new(), Some(truncate_detail(&error))),
-            };
-            let _ = sender.send(LiveMessage::GapHistory {
-                conn_id,
-                pane,
-                updates,
-                error,
-                elapsed_ms,
-            });
         });
     if let Ok(handle) = spawned
         && let Ok(mut handles) = extra_threads.lock()
@@ -1387,4 +1563,152 @@ fn gap_refetch_limit(
         GAP_REFETCH_MARGIN_BARS.max(2).min(cap)
     };
     Some(limit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fatal_connect_errors_are_limited_to_configuration_and_unsupported_kinds() {
+        for kind in [
+            NetErrorKind::InvalidUrl,
+            NetErrorKind::InvalidRequest,
+            NetErrorKind::Unsupported,
+        ] {
+            assert!(
+                is_fatal_connect_error(&NetError::new(kind, "configuration")),
+                "{kind:?} must be fatal"
+            );
+        }
+        for kind in [
+            NetErrorKind::Dns,
+            NetErrorKind::Connect,
+            NetErrorKind::Io,
+            NetErrorKind::Timeout,
+            NetErrorKind::Tls,
+            NetErrorKind::Protocol,
+            NetErrorKind::RedirectLimit,
+            NetErrorKind::ResponseTooLarge,
+            NetErrorKind::FrameTooLarge,
+            NetErrorKind::Handshake,
+            NetErrorKind::Closed,
+            NetErrorKind::Internal,
+        ] {
+            assert!(
+                !is_fatal_connect_error(&NetError::new(kind, "transient")),
+                "{kind:?} must retry while the pane is active"
+            );
+        }
+    }
+
+    #[test]
+    fn backoff_delay_doubles_from_base_and_is_capped() {
+        assert_eq!(backoff_delay_ms(1, 250, 5_000), 250);
+        assert_eq!(backoff_delay_ms(2, 250, 5_000), 500);
+        assert_eq!(backoff_delay_ms(5, 250, 5_000), 4_000);
+        assert_eq!(backoff_delay_ms(6, 250, 5_000), 5_000);
+        assert_eq!(backoff_delay_ms(40, 250, 5_000), 5_000);
+        assert_eq!(backoff_delay_ms(u32::MAX, 250, 5_000), 5_000);
+        // A maximum below the base never shrinks the base delay.
+        assert_eq!(backoff_delay_ms(1, 300, 100), 300);
+        assert_eq!(backoff_delay_ms(3, 300, 100), 300);
+        assert_eq!(backoff_delay_ms(2, 20, 100), 40);
+    }
+
+    fn closed(time: i64, close: f64) -> ClosedBar {
+        ClosedBar::new(time, close - 1.0, close + 1.0, close - 1.5, close, 10.0).expect("closed")
+    }
+
+    fn forming(time: i64, close: f64) -> FormingBar {
+        FormingBar::new(time, close - 1.0, close + 1.0, close - 1.5, close, 5.0).expect("forming")
+    }
+
+    #[test]
+    fn apply_batch_returns_only_the_delta_and_reports_duplicates_and_rejections() {
+        use ochart_core::Timeframe;
+        let mut manager = LiveFeedManager::new(
+            Arc::new(Wave1AdapterProvider),
+            Arc::new(crate::probe::NoopHook),
+            LiveFeedOptions::default(),
+        );
+        let series = SeriesKey::new("BINANCE", "BTCUSDT", Timeframe::M1).expect("series");
+        const MINUTE: i64 = 60_000;
+        manager
+            .insert_history(
+                0,
+                series.clone(),
+                vec![
+                    BarUpdate::Closed(series.clone(), closed(0, 100.0)),
+                    BarUpdate::Closed(series.clone(), closed(MINUTE, 101.0)),
+                ],
+            )
+            .expect("history");
+        // No live series on pane 1.
+        let empty = manager.apply_batch(
+            1,
+            &[BarUpdate::Closed(series.clone(), closed(2 * MINUTE, 102.0))],
+        );
+        assert!(!empty.has_series);
+        assert!(!empty.changed);
+        assert!(empty.closed.is_empty());
+        // One batch: duplicate, forming, finalizing closed, stale forming and conflicting closed.
+        let batch = manager.apply_batch(
+            0,
+            &[
+                BarUpdate::Closed(series.clone(), closed(MINUTE, 101.0)),
+                BarUpdate::Forming(series.clone(), forming(2 * MINUTE, 102.5)),
+                BarUpdate::Closed(series.clone(), closed(2 * MINUTE, 103.0)),
+                BarUpdate::Forming(series.clone(), forming(2 * MINUTE, 102.0)),
+                BarUpdate::Closed(series.clone(), closed(MINUTE, 999.0)),
+                BarUpdate::Closed(series.clone(), closed(3 * MINUTE, 104.0)),
+                BarUpdate::Forming(series.clone(), forming(4 * MINUTE, 105.0)),
+                BarUpdate::Forming(series.clone(), forming(3 * MINUTE + 1, 104.5)),
+                BarUpdate::Closed(series.clone(), closed(2 * MINUTE, 103.0)),
+            ],
+        );
+        assert!(batch.has_series);
+        assert!(batch.changed);
+        assert!(batch.forming_updated);
+        assert_eq!(
+            batch.closed,
+            vec![closed(2 * MINUTE, 103.0), closed(3 * MINUTE, 104.0)]
+        );
+        assert_eq!(batch.last_closed_time(), Some(3 * MINUTE));
+        assert_eq!(batch.forming, Some(forming(4 * MINUTE, 105.0)));
+        assert_eq!(batch.evicted_closed, 0);
+        assert_eq!(batch.duplicates, 2);
+        assert_eq!(
+            batch.rejected,
+            vec![
+                String::from("forming bar not newer than closed history"),
+                String::from("conflicting closed bar"),
+                String::from("out-of-order forming bar"),
+            ]
+        );
+        // A batch of only duplicates changes nothing and does not re-read the forming bar.
+        let duplicate = manager.apply_batch(
+            0,
+            &[
+                BarUpdate::Closed(series.clone(), closed(3 * MINUTE, 104.0)),
+                BarUpdate::Forming(series.clone(), forming(4 * MINUTE, 105.0)),
+            ],
+        );
+        assert!(duplicate.has_series);
+        assert!(!duplicate.changed);
+        assert!(!duplicate.forming_updated);
+        assert_eq!(duplicate.duplicates, 2);
+        assert!(duplicate.closed.is_empty());
+        assert!(duplicate.rejected.is_empty());
+        assert_eq!(duplicate.forming, None);
+        // Updates for another series are rejected without touching the stored series.
+        let other = SeriesKey::new("BINANCE", "ETHUSDT", Timeframe::M1).expect("other series");
+        let mismatch = manager.apply_batch(0, &[BarUpdate::Closed(other, closed(5 * MINUTE, 1.0))]);
+        assert!(mismatch.has_series);
+        assert!(!mismatch.changed);
+        assert_eq!(
+            mismatch.rejected,
+            vec![String::from("update belongs to another series")]
+        );
+    }
 }

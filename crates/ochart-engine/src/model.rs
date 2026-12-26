@@ -205,6 +205,53 @@ impl SeriesData {
     pub fn last_time(&self) -> Option<i64> {
         self.last_sample().map(|bar| bar.time)
     }
+
+    /// Appends one closed bar in place (amortized O(1), never clones the closed history).
+    ///
+    /// The bar must be strictly newer than the last closed bar; otherwise the series is left
+    /// unchanged and `false` is returned. When a forming bar is present at or before the new
+    /// closed bar's open time it is finalized (cleared), so the closed bar replaces it exactly
+    /// once. A forming bar newer than the closed bar is kept.
+    pub fn push_closed(&mut self, bar: ClosedBar) -> bool {
+        if self
+            .bars
+            .last()
+            .is_some_and(|last| bar.time() <= last.time())
+        {
+            return false;
+        }
+        self.bars.push(bar);
+        if self
+            .forming
+            .is_some_and(|forming| forming.time() <= bar.time())
+        {
+            self.forming = None;
+        }
+        true
+    }
+
+    /// Appends closed bars strictly newer than the current last closed bar, in order, in place.
+    ///
+    /// Stops at the first bar whose open time is not newer than the previous last closed bar;
+    /// that bar and any later ones are ignored. Returns the number of bars appended.
+    pub fn extend_closed(&mut self, bars: &[ClosedBar]) -> usize {
+        let mut added = 0;
+        for bar in bars {
+            if !self.push_closed(*bar) {
+                break;
+            }
+            added += 1;
+        }
+        added
+    }
+
+    /// Replaces the provisional forming bar in place (O(1)); `None` clears it.
+    ///
+    /// No closed history is cloned or reallocated. Callers that come from a validated
+    /// `SeriesStore` pass the store's current forming bar.
+    pub fn set_forming(&mut self, forming: Option<FormingBar>) {
+        self.forming = forming;
+    }
 }
 
 /// Where a study plot is drawn.
@@ -457,6 +504,57 @@ mod tests {
         assert_eq!(series.total_slots(), 1);
         assert_eq!(series.sample_at(0).map(|bar| bar.close), Some(10.5));
         assert_eq!(series.last_price(), Some(10.5));
+    }
+
+    #[test]
+    fn push_closed_and_extend_closed_update_in_place_and_finalize_forming() {
+        let mut series = SeriesData::new("S", SeriesKind::Candles, vec![bar(0, 100.0)]);
+        let forming = FormingBar::new(60_000, 100.5, 101.0, 100.0, 100.8, 2.0).expect("forming");
+        series.set_forming(Some(forming));
+        assert_eq!(series.forming, Some(forming));
+        // A closed bar for the same bucket finalizes the forming bar exactly once.
+        assert!(series.push_closed(bar(60_000, 101.0)));
+        assert_eq!(series.len(), 2);
+        assert_eq!(series.forming, None);
+        // Duplicate or older closed bars are refused without changing the series.
+        assert!(!series.push_closed(bar(60_000, 102.0)));
+        assert!(!series.push_closed(bar(0, 99.0)));
+        assert_eq!(series.len(), 2);
+        assert_eq!(series.bars[1].close(), 101.0);
+        // A forming bar newer than the closed history survives closed appends.
+        let newer = FormingBar::new(180_000, 101.0, 102.0, 100.0, 101.5, 1.0).expect("forming");
+        series.set_forming(Some(newer));
+        series.bars.reserve(8);
+        let buffer = series.bars.as_ptr();
+        assert_eq!(
+            series.extend_closed(&[bar(120_000, 102.0), bar(180_000, 103.0)]),
+            2
+        );
+        assert_eq!(
+            series.bars.as_ptr(),
+            buffer,
+            "in-place append reuses the reserved history buffer (no reallocation/rebuild)"
+        );
+        assert_eq!(series.len(), 4);
+        assert_eq!(series.forming, None, "closed bar at 180000 finalized it");
+        assert_eq!(series.bars[3].close(), 103.0);
+        // extend_closed stops at the first non-newer bar and appends nothing after it.
+        assert_eq!(
+            series.extend_closed(&[
+                bar(240_000, 104.0),
+                bar(180_000, 105.0),
+                bar(300_000, 106.0)
+            ]),
+            1
+        );
+        assert_eq!(series.len(), 5);
+        assert_eq!(series.bars[4].close(), 104.0);
+        // set_forming replaces and clears the provisional slot without touching closed bars.
+        series.set_forming(Some(newer));
+        assert_eq!(series.total_slots(), 6);
+        series.set_forming(None);
+        assert_eq!(series.total_slots(), 5);
+        assert_eq!(series.last_price(), Some(104.0));
     }
 
     #[test]

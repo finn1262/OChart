@@ -408,6 +408,7 @@ pub(super) fn hydrate_document(
         pane.studies.clear();
         pane.bars.clear();
         pane.forming = None;
+        pane.invalidate_study_bars();
         pane.request_id = 0;
         pane.load = PaneLoadState::Loading;
         pane.series_revision = pane.series_revision.saturating_add(1);

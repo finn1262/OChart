@@ -183,6 +183,7 @@ impl App {
             model.series = series;
         }
         pane.chart.refresh_scales();
+        pane.invalidate_study_bars();
         pane.series_revision = pane.series_revision.saturating_add(1);
         pane.study_job_id = 0;
         for study in &mut pane.studies {
@@ -387,6 +388,7 @@ impl App {
                 model.series = series;
             }
             pane.chart.refresh_scales();
+            pane.invalidate_study_bars();
             pane.series_revision = pane.series_revision.saturating_add(1);
             pane.study_job_id = 0;
             for study in &mut pane.studies {

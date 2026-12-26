@@ -21,11 +21,16 @@ use std::time::{Duration, Instant};
 use common::mocks::{MockWsServer, RangeHistoryServer, WsStep, binance_ws_kline};
 use common::{START_TIME_MS, TestApp, TestRoot};
 use ochart::app::App;
+use ochart::commands::study_add_command;
 use ochart::ids;
 use ochart::live_feed::{AdapterProvider, LIVE_INITIAL_HISTORY_BARS, LiveFeedOptions};
 use ochart::state::{AppOptions, FeedState, PaneFeedState, PaneLoadState};
+use ochart::studies::StudyStatus;
 use ochart_adapters::{BinanceAdapter, VenueAdapter};
-use ochart_core::Timeframe;
+use ochart_core::{ClosedBar, Timeframe};
+use ochart_indicators::BuiltinCatalog;
+use ochart_platform::{InputEvent, Modifiers, MouseButton};
+use ochart_render::DisplayItem;
 
 const MINUTE: i64 = 60_000;
 /// Mirrors `ochart::history_cache::HISTORY_CACHE_TTL_MS` (24 h) so this harness also compiles
@@ -76,7 +81,6 @@ fn live_options() -> LiveFeedOptions {
         delayed_after_ms: 1_000_000_000_000,
         backoff_base_ms: 20,
         backoff_max_ms: 100,
-        max_attempts: 3,
         connect_timeout_ms: 2_000,
         keepalive_override_ms: None,
     }
@@ -1047,5 +1051,507 @@ fn real_venues_first_paint_latency() {
     assert!(
         failures.is_empty(),
         "real venue latency budget failures: {failures:?}"
+    );
+}
+
+// ----- issue #71: coalescing, in-place closed updates, streaming + panning -----------------
+
+fn wait_live_pane(t: &mut TestApp) {
+    t.app.set_pane_venue("BINANCE");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        t.frame();
+        if t.app.pane_load_state(0) == Some(&PaneLoadState::Loaded)
+            && t.app.pane_bar_count(0) == LIVE_INITIAL_HISTORY_BARS
+            && t.app.pane_feed_state(0) == Some(&PaneFeedState::Live)
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "live pane never became ready: load={:?} bars={} state={:?}",
+            t.app.pane_load_state(0),
+            t.app.pane_bar_count(0),
+            t.app.pane_feed_state(0)
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn add_study_and_wait(t: &mut TestApp, id: &str) {
+    assert!(t.app.run_command(&study_add_command(id)), "add study {id}");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        t.frame();
+        let studies = t.app.pane_studies(0);
+        if studies.len() == 1 && studies[0].status == StudyStatus::Ready {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "study {id} never became ready: {:?}",
+            studies
+                .iter()
+                .map(|study| study.status.clone())
+                .collect::<Vec<_>>()
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn wait_study_ready_with_bars(t: &mut TestApp, bars: usize) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        t.frame();
+        let studies = t.app.pane_studies(0);
+        if !studies.is_empty()
+            && studies
+                .iter()
+                .all(|study| study.status == StudyStatus::Ready)
+            && studies[0]
+                .plots
+                .first()
+                .is_some_and(|plot| plot.values().len() == bars)
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "study never became ready for {bars} bars: {:?} plots={:?}",
+            studies
+                .iter()
+                .map(|study| study.status.clone())
+                .collect::<Vec<_>>(),
+            studies.first().map(|study| study
+                .plots
+                .iter()
+                .map(|plot| plot.values().len())
+                .collect::<Vec<_>>())
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn assert_sma_matches_batch(t: &TestApp, bars: usize) {
+    let study = &t.app.pane_studies(0)[0];
+    assert_eq!(study.status, StudyStatus::Ready);
+    let closed: Vec<ClosedBar> = t.app.pane_chart(0).expect("chart").panes[0]
+        .series
+        .bars
+        .clone();
+    assert_eq!(closed.len(), bars);
+    let catalog = BuiltinCatalog::new().expect("catalog");
+    let expected = catalog
+        .get("sma")
+        .expect("sma")
+        .compute(&closed, &study.settings)
+        .expect("batch compute");
+    let actual = study.plots[0].values();
+    let expected_values = expected.plots()[0].values();
+    assert_eq!(actual.len(), expected_values.len());
+    assert_eq!(actual.len(), bars);
+    for (index, (a, e)) in actual.iter().zip(expected_values.iter()).enumerate() {
+        if e.is_nan() {
+            assert!(a.is_nan(), "index {index}: expected NaN, got {a}");
+        } else {
+            let tolerance = 1e-9 * e.abs().max(1.0);
+            assert!(
+                (a - e).abs() <= tolerance,
+                "index {index}: incremental {a} != batch {e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn mock_rapid_updates_in_one_frame_coalesce_to_one_commit_and_one_study_submit() {
+    const CLOSED: usize = 8;
+    const FORMING: usize = 12;
+    let root = TestRoot::new();
+    let floor = floor_minute(START_TIME_MS);
+    let start = floor - LIVE_INITIAL_HISTORY_BARS as i64 * MINUTE;
+    let next_bar = floor;
+    let rows = history_rows(start, LIVE_INITIAL_HISTORY_BARS);
+    let mut script = vec![WsStep::Sleep(1500)];
+    for k in 0..CLOSED {
+        let close = 400.0 + k as f64 * 0.5;
+        script.push(WsStep::Text(binance_ws_kline(
+            "BTCUSDT",
+            "1m",
+            next_bar + k as i64 * MINUTE,
+            close - 0.5,
+            close + 0.5,
+            close - 1.0,
+            close,
+            10.0 + k as f64,
+            true,
+        )));
+    }
+    let forming_time = next_bar + CLOSED as i64 * MINUTE;
+    for j in 0..FORMING {
+        let close = 420.0 + j as f64 * 0.25;
+        script.push(WsStep::Text(binance_ws_kline(
+            "BTCUSDT",
+            "1m",
+            forming_time,
+            419.0,
+            close + 0.5,
+            418.0,
+            close,
+            20.0 + j as f64,
+            false,
+        )));
+    }
+    script.push(WsStep::Sleep(20_000));
+    let server = RangeHistoryServer::start(rows, 0);
+    let ws = MockWsServer::start(vec![script]);
+    let mut t = launch_mock(&root, provider(&server, &ws));
+    wait_live_pane(&mut t);
+    add_study_and_wait(&mut t, "sma");
+    t.frame();
+    let queued_before = t.app.queued_live_updates();
+    let stats_before = t.app.live_update_stats();
+    let _ = t.app.take_live_latency_samples();
+
+    // Wait until all 20 WebSocket messages are queued by the socket worker without pumping a
+    // frame, so the next App::frame drains and applies the whole burst in one batch.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while t.app.queued_live_updates() < queued_before + (CLOSED + FORMING) as u64 {
+        assert!(
+            Instant::now() < deadline,
+            "burst was never queued: queued={} expected={}",
+            t.app.queued_live_updates(),
+            queued_before + (CLOSED + FORMING) as u64
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // One frame applies every update: sequential closed bars + the latest forming bar once.
+    t.frame();
+    let stats = t.app.live_update_stats();
+    assert_eq!(
+        stats.batches - stats_before.batches,
+        1,
+        "one coalesced batch"
+    );
+    assert_eq!(
+        stats.updates - stats_before.updates,
+        (CLOSED + FORMING) as u64
+    );
+    assert_eq!(stats.closed_bars - stats_before.closed_bars, CLOSED as u64);
+    assert_eq!(
+        stats.chart_commits - stats_before.chart_commits,
+        1,
+        "one chart series commit + scale refresh"
+    );
+    assert_eq!(
+        stats.forming_commits - stats_before.forming_commits,
+        1,
+        "latest forming bar committed once"
+    );
+    assert_eq!(
+        stats.study_submits - stats_before.study_submits,
+        1,
+        "studies submitted at most once for the frame"
+    );
+    let final_forming_close = 420.0 + (FORMING - 1) as f64 * 0.25;
+    assert_eq!(
+        t.app.pane_bar_count(0),
+        LIVE_INITIAL_HISTORY_BARS + CLOSED,
+        "all closed bars appended exactly once"
+    );
+    assert_eq!(
+        t.app.pane_forming(0).map(|bar| bar.close()),
+        Some(final_forming_close)
+    );
+    let chart = t.app.pane_chart(0).expect("chart");
+    let series = &chart.panes[0].series;
+    assert_eq!(series.bars.len(), LIVE_INITIAL_HISTORY_BARS + CLOSED);
+    assert_eq!(series.bars.last().map(|bar| bar.close()), Some(403.5));
+    assert_eq!(
+        series.forming.map(|bar| bar.close()),
+        Some(final_forming_close)
+    );
+    let times: Vec<i64> = series.bars.iter().map(|bar| bar.time()).collect();
+    assert!(
+        times.windows(2).all(|pair| pair[0] < pair[1]),
+        "ascending, unique"
+    );
+    // The frame's display list already carries the latest forming price tag.
+    let price_text = format!("{final_forming_close:.2}");
+    assert_eq!(price_text, "422.75");
+    let out = t.last.as_ref().expect("frame output");
+    assert!(
+        out.display_list.items.iter().any(|item| {
+            matches!(item, DisplayItem::Text { text, .. } if text.contains(&price_text))
+        }),
+        "updates applied in the frame are in its display list"
+    );
+    // Receipt -> state latency for the coalesced batch: every message recorded one sample
+    // with the same apply instant, and the batch was applied well inside the 50 ms goal.
+    let samples = t.app.take_live_latency_samples();
+    assert_eq!(samples.len(), CLOSED + FORMING);
+    let applied_at = samples[0].applied_at;
+    assert!(samples.iter().all(|sample| sample.applied_at == applied_at));
+    assert!(
+        samples
+            .iter()
+            .all(|sample| sample.received_at <= sample.applied_at)
+    );
+    assert!(samples.iter().all(|sample| sample.updates == 1));
+    assert!(samples.iter().all(|sample| sample.closed_bars == CLOSED));
+    assert!(
+        samples
+            .iter()
+            .all(|sample| sample.latest_price == Some(final_forming_close))
+    );
+    let earliest_receipt = samples
+        .iter()
+        .map(|sample| sample.received_at)
+        .min()
+        .expect("earliest receipt");
+    let processing_ms = applied_at.duration_since(earliest_receipt).as_secs_f64() * 1000.0;
+    eprintln!(
+        "live coalescing (mock, debug test binary): updates={} batches=1 closed={CLOSED} forming={FORMING} receipt_to_state_ms={processing_ms:.3}",
+        CLOSED + FORMING
+    );
+    assert!(
+        processing_ms < 50.0,
+        "receipt -> state budget 50 ms exceeded for a 20-update coalesced batch: {processing_ms:.3} ms"
+    );
+    // Studies recompute once from the final history; the incremental append equals batch.
+    wait_study_ready_with_bars(&mut t, LIVE_INITIAL_HISTORY_BARS + CLOSED);
+    assert_eq!(t.app.last_study_incremental(0), Some(true));
+    assert_sma_matches_batch(&t, LIVE_INITIAL_HISTORY_BARS + CLOSED);
+    // Live updates stay on the WebSocket: no REST polling while streaming.
+    let rest_requests = kline_requests(&server).len();
+    assert_eq!(
+        rest_requests, 1,
+        "only the initial history REST request ran"
+    );
+    for _ in 0..20 {
+        t.frame();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        kline_requests(&server).len(),
+        rest_requests,
+        "no REST polling after the initial history load"
+    );
+}
+
+#[test]
+fn mock_closed_bar_appends_in_place_and_studies_stay_incremental() {
+    let root = TestRoot::new();
+    let floor = floor_minute(START_TIME_MS);
+    let start = floor - LIVE_INITIAL_HISTORY_BARS as i64 * MINUTE;
+    let next_bar = floor;
+    let forming_time = next_bar + MINUTE;
+    let rows = history_rows(start, LIVE_INITIAL_HISTORY_BARS);
+    let ws = MockWsServer::start(vec![vec![
+        WsStep::Sleep(1200),
+        WsStep::Text(binance_ws_kline(
+            "BTCUSDT", "1m", next_bar, 398.0, 400.5, 397.5, 400.0, 25.0, true,
+        )),
+        WsStep::Text(binance_ws_kline(
+            "BTCUSDT",
+            "1m",
+            forming_time,
+            400.0,
+            402.0,
+            399.5,
+            401.25,
+            3.0,
+            false,
+        )),
+        WsStep::Sleep(20_000),
+    ]]);
+    let server = RangeHistoryServer::start(rows, 0);
+    let mut t = launch_mock(&root, provider(&server, &ws));
+    wait_live_pane(&mut t);
+    add_study_and_wait(&mut t, "sma");
+    t.frame();
+    let stats_before = t.app.live_update_stats();
+    let (buffer, capacity) = {
+        let series = &t.app.pane_chart(0).expect("chart").panes[0].series;
+        (series.bars.as_ptr(), series.bars.capacity())
+    };
+    assert!(
+        capacity > LIVE_INITIAL_HISTORY_BARS,
+        "history series keeps headroom for in-place appends: capacity={capacity}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        t.frame();
+        if t.app.pane_bar_count(0) == LIVE_INITIAL_HISTORY_BARS + 1
+            && t.app.pane_forming(0).map(|bar| bar.close()) == Some(401.25)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "closed + forming update never applied: bars={} forming={:?}",
+            t.app.pane_bar_count(0),
+            t.app.pane_forming(0).map(|bar| bar.close())
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let chart = t.app.pane_chart(0).expect("chart");
+    let series = &chart.panes[0].series;
+    assert_eq!(series.bars.len(), LIVE_INITIAL_HISTORY_BARS + 1);
+    assert_eq!(
+        series.bars.as_ptr(),
+        buffer,
+        "closed bar was appended into the existing history buffer (no series rebuild/clone)"
+    );
+    assert_eq!(series.bars.last().map(|bar| bar.close()), Some(400.0));
+    assert_eq!(series.forming, t.app.pane_forming(0).copied());
+    assert_eq!(series.forming.map(|bar| bar.time()), Some(forming_time));
+    let stats = t.app.live_update_stats();
+    assert_eq!(stats.closed_bars - stats_before.closed_bars, 1);
+    assert!(stats.updates - stats_before.updates >= 2);
+    assert_eq!(
+        stats.study_submits - stats_before.study_submits,
+        1,
+        "studies submitted once for the closed bar (forming-only updates never resubmit)"
+    );
+    assert_eq!(
+        stats.chart_commits - stats_before.chart_commits,
+        stats.batches - stats_before.batches,
+        "every changed batch commits the chart once"
+    );
+    wait_study_ready_with_bars(&mut t, LIVE_INITIAL_HISTORY_BARS + 1);
+    assert_eq!(t.app.last_study_incremental(0), Some(true));
+    assert_sma_matches_batch(&t, LIVE_INITIAL_HISTORY_BARS + 1);
+}
+
+#[test]
+fn mock_streaming_pan_drags_stay_bounded_without_study_job_storm() {
+    const MINUTES: usize = 6;
+    const TICKS_PER_MINUTE: usize = 5;
+    let root = TestRoot::new();
+    let floor = floor_minute(START_TIME_MS);
+    let start = floor - LIVE_INITIAL_HISTORY_BARS as i64 * MINUTE;
+    let next_bar = floor;
+    let rows = history_rows(start, LIVE_INITIAL_HISTORY_BARS);
+    let mut script = vec![WsStep::Sleep(1200)];
+    let mut sequence = 0usize;
+    for minute in 0..MINUTES {
+        let bar_time = next_bar + minute as i64 * MINUTE;
+        let mut close = 300.0;
+        for _ in 0..TICKS_PER_MINUTE {
+            sequence += 1;
+            close = 300.0 + sequence as f64 * 0.25;
+            script.push(WsStep::Text(binance_ws_kline(
+                "BTCUSDT",
+                "1m",
+                bar_time,
+                299.0,
+                close + 0.5,
+                298.0,
+                close,
+                5.0,
+                false,
+            )));
+            script.push(WsStep::Sleep(4));
+        }
+        script.push(WsStep::Text(binance_ws_kline(
+            "BTCUSDT",
+            "1m",
+            bar_time,
+            299.0,
+            close + 0.5,
+            298.0,
+            close,
+            9.0,
+            true,
+        )));
+    }
+    let final_time = next_bar + MINUTES as i64 * MINUTE;
+    script.push(WsStep::Text(binance_ws_kline(
+        "BTCUSDT", "1m", final_time, 299.0, 310.0, 298.0, 305.0, 2.0, false,
+    )));
+    script.push(WsStep::Sleep(20_000));
+    let server = RangeHistoryServer::start(rows, 0);
+    let ws = MockWsServer::start(vec![script]);
+    let mut t = launch_mock(&root, provider(&server, &ws));
+    wait_live_pane(&mut t);
+    add_study_and_wait(&mut t, "sma");
+    t.frame();
+    let stats_before = t.app.live_update_stats();
+    let (cx, cy) = t
+        .app
+        .pane_chart_rect(0)
+        .map(|rect| (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5))
+        .unwrap_or((720.0, 450.0));
+    let offset_before = t.app.pane_chart(0).expect("chart").panes[0]
+        .time_scale
+        .right_offset;
+    let mut panned = false;
+    let mut frames = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(25);
+    loop {
+        let dx = if (frames / 6).is_multiple_of(2) {
+            8.0
+        } else {
+            -8.0
+        };
+        t.events.push(InputEvent::MouseMove { x: cx, y: cy });
+        t.events.push(InputEvent::MouseDown {
+            button: MouseButton::Left,
+            x: cx,
+            y: cy,
+            modifiers: Modifiers::NONE,
+        });
+        t.events.push(InputEvent::MouseMove { x: cx + dx, y: cy });
+        t.events.push(InputEvent::MouseUp {
+            button: MouseButton::Left,
+            x: cx + dx,
+            y: cy,
+            modifiers: Modifiers::NONE,
+        });
+        t.frame();
+        frames += 1;
+        if t.app.pane_chart(0).expect("chart").panes[0]
+            .time_scale
+            .right_offset
+            != offset_before
+        {
+            panned = true;
+        }
+        let bars = t.app.pane_bar_count(0);
+        let forming = t.app.pane_forming(0).map(|bar| bar.close());
+        if bars == LIVE_INITIAL_HISTORY_BARS + MINUTES && forming == Some(305.0) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "stream never completed while panning: bars={bars} forming={forming:?} frames={frames}"
+        );
+    }
+    assert!(panned, "repeated pan drags moved the time scale");
+    wait_study_ready_with_bars(&mut t, LIVE_INITIAL_HISTORY_BARS + MINUTES);
+    let stats = t.app.live_update_stats();
+    let updates = stats.updates - stats_before.updates;
+    let batches = stats.batches - stats_before.batches;
+    let closed = stats.closed_bars - stats_before.closed_bars;
+    let chart_commits = stats.chart_commits - stats_before.chart_commits;
+    let study_submits = stats.study_submits - stats_before.study_submits;
+    assert_eq!(
+        updates,
+        (MINUTES * TICKS_PER_MINUTE + MINUTES + 1) as u64,
+        "every streamed update applied exactly once"
+    );
+    assert_eq!(closed, MINUTES as u64);
+    assert_eq!(
+        chart_commits, batches,
+        "one chart commit per coalesced batch"
+    );
+    assert!(
+        study_submits >= 1 && study_submits <= MINUTES as u64,
+        "at most one study submission per closed bar (no study job storm): {study_submits} submits for {closed} closed bars over {frames} frames"
+    );
+    assert_sma_matches_batch(&t, LIVE_INITIAL_HISTORY_BARS + MINUTES);
+    eprintln!(
+        "live streaming pan (mock, debug test binary): frames={frames} updates={updates} batches={batches} closed={closed} study_submits={study_submits}"
     );
 }

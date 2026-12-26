@@ -295,6 +295,25 @@ impl App {
                         self.submit_studies(pane);
                     }
                 }
+                StudyMessage::Resync {
+                    job_id,
+                    pane,
+                    revision,
+                } => {
+                    // The worker's closed-bar mirror did not match an incremental append:
+                    // force the next job for this pane to carry a full snapshot, and resubmit
+                    // now when the rejected request is still the pane's current one.
+                    if let Some(pane_runtime) = self.data.panes.get_mut(pane) {
+                        pane_runtime.invalidate_study_bars();
+                    }
+                    let current = self.data.panes.get(pane).is_some_and(|pane_runtime| {
+                        pane_runtime.study_job_id == job_id
+                            && pane_runtime.series_revision == revision
+                    });
+                    if current && self.data.panes[pane].is_loaded() {
+                        self.submit_studies(pane);
+                    }
+                }
                 StudyMessage::Compared { request_id, result } => {
                     if self.data.swarm_compare == Some(SwarmCompareState::Running { request_id }) {
                         self.data.swarm_compare_result = Some(result);

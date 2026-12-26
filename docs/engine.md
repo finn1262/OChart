@@ -131,6 +131,24 @@ A forming bar (`SeriesData::forming`) is rendered as the last slot after closed 
 last price, the crosshair, auto-fit and time axis, and never enters `bars`. When it closes, the
 app pushes the closed bar and clears `forming`.
 
+**In-place live updates (issue #71).** High-rate feeds must not rebuild `SeriesData` or clone
+the closed history per update:
+
+- `SeriesData::set_forming(forming)` replaces or clears the provisional forming slot in O(1).
+- `SeriesData::push_closed(bar)` appends one closed bar in place (amortized O(1), never cloning
+  `bars`). It refuses (returns `false`, no change) a bar whose open time is not strictly newer
+  than the last closed bar, and it finalizes (clears) a forming bar at or before the new closed
+  bar's open time so the closed bar replaces it exactly once.
+- `SeriesData::extend_closed(&[ClosedBar])` appends closed bars strictly newer than the current
+  last closed bar in order, stops at the first bar that is not newer, and returns how many were
+  appended. Reserve headroom on `bars` when building a long-lived series so appends reuse the
+  existing buffer.
+- `Chart::append_live_bars(pane_index, closed, forming)` is the pane-level convenience: appends
+  the closed bars in place, sets the forming bar and refreshes auto price scales once for the
+  whole batch; returns the number of closed bars appended (0 for an unknown pane or no newer
+  bars). Update the pane model, quote, alerts, cache and studies once around this call rather
+  than per message.
+
 ## 4. Model reference
 
 ### 4.1 Data types
@@ -138,7 +156,7 @@ app pushes the closed bar and clears `forming`.
 | Type | Key API |
 |---|---|
 | `SeriesKind` | `Candles` (default), `Ohlc`, `Line`, `Area`; `label()`, `default_volume()` (true for Candles/OHLC). |
-| `SeriesData` | `new(key, kind, bars)`, `with_color`, `with_volume`, `with_forming`; fields `key`, `kind`, `bars`, `forming`, `color: Option<Color>`, `show_volume`, `visible`; helpers `len`, `is_empty`, `total_slots`, `sample_at(index)`, `last_sample`, `last_price`, `last_time`. |
+| `SeriesData` | `new(key, kind, bars)`, `with_color`, `with_volume`, `with_forming`; fields `key`, `kind`, `bars`, `forming`, `color: Option<Color>`, `show_volume`, `visible`; helpers `len`, `is_empty`, `total_slots`, `sample_at(index)`, `last_sample`, `last_price`, `last_time`, in-place live update `set_forming(forming)`, `push_closed(bar) -> bool`, `extend_closed(&[ClosedBar]) -> usize`. |
 | `BarData` | Flattened bar slot: `time`, `open`, `high`, `low`, `close`, `volume`, `forming`; `is_up()`, `nearest_ohlc(price)`. |
 | `StudyPlot` | `new(study_id, plot_id, label, placement, kind, color, values)` plus `overlay(..)` / `own_pane(..)` convenience constructors and `with_visible`. `values` aligns with closed bars by index; NaN or missing entries mean "no value". `value_at(index)` returns only finite values. |
 | `PlotPlacement` | `Overlay` (price plot, price scale) or `OwnPane` (sub-plot below the main plot grouped by `study_id`). |
