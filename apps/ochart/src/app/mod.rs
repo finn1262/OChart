@@ -135,6 +135,13 @@ pub(crate) struct CtrlClickPending {
     pub(crate) multi_before: Vec<DrawingId>,
 }
 
+/// Active drag of the floating favourites toolbar by its grip handle.
+#[derive(Clone, Copy)]
+pub(crate) struct DrawingToolbarDrag {
+    pub(crate) press_logical: (f32, f32),
+    pub(crate) start_offset: (f32, f32),
+}
+
 /// OChart application instance. Runs windowed (driven by `gfx_loop`) or headless (tests).
 pub struct App {
     pub(crate) ui: Ui,
@@ -149,6 +156,7 @@ pub struct App {
     pub(crate) modifiers: Modifiers,
     pub(crate) drawing_drag: Option<DrawingDrag>,
     pub(crate) pending_ctrl_click: Option<CtrlClickPending>,
+    pub(crate) drawing_toolbar_drag: Option<DrawingToolbarDrag>,
     pub(crate) study_tokens: [Option<CancelToken>; MAX_PANES],
     pub(crate) alerts: AlertManager,
     pub(crate) replay: ReplayController,
@@ -296,6 +304,7 @@ impl App {
             modifiers: Modifiers::NONE,
             drawing_drag: None,
             pending_ctrl_click: None,
+            drawing_toolbar_drag: None,
             study_tokens: std::array::from_fn(|_| None),
             alerts,
             replay: ReplayController::new(),
@@ -858,6 +867,14 @@ impl App {
             self.ui
                 .set_text(ids::drawing_text_input(), &self.data.drawing_text_draft);
         }
+        if self.data.dialog == Some(Dialog::DrawingProperties)
+            && let Some(form) = &self.data.drawing_properties
+        {
+            self.ui.set_text(ids::drawing_prop_color(), &form.color);
+            self.ui.set_text(ids::drawing_prop_opacity(), &form.opacity);
+            self.ui.set_text(ids::drawing_prop_width(), &form.width);
+            self.ui.set_text(ids::drawing_prop_text(), &form.text);
+        }
         if self.data.dialog == Some(Dialog::AlertEditor)
             && let Some(editor) = &self.data.alert_ui.editor
         {
@@ -1027,6 +1044,9 @@ impl App {
             self.data.drawing_text_target = None;
             self.data.drawing_text_draft.clear();
         }
+        if self.data.dialog == Some(Dialog::DrawingProperties) {
+            self.data.drawing_properties = None;
+        }
         if self.data.dialog == Some(Dialog::WorkspaceImportConfirm) {
             self.data.export.pending_workspace = None;
         }
@@ -1064,6 +1084,14 @@ impl App {
         let visible = mode.pane_count();
         if self.data.active_pane >= visible {
             self.data.active_pane = visible - 1;
+        }
+        // Inactive per-symbol drawings follow the active layout so switching layouts never
+        // strands or duplicates another symbol's drawings.
+        let layout_id = self.data.layout_mode.layout_id().to_owned();
+        for record in &mut self.data.inactive_drawings {
+            if record.layout_id.is_some() {
+                record.layout_id = Some(layout_id.clone());
+            }
         }
         self.sync_visible_loads();
         self.record_edit("Change layout", before);

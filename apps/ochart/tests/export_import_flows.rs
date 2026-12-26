@@ -738,7 +738,9 @@ fn workspace_import_clears_undo_history_for_replace_and_merge() {
     t.click_id(ids::rail_tool(5));
     t.click_at(plot.x + plot.w * 0.60, plot.y + plot.h * 0.60);
     t.click_at(plot.x + plot.w * 0.78, plot.y + plot.h * 0.78);
-    assert_eq!(t.app.pane_chart(0).unwrap().drawings.len(), 2);
+    // Drawings are bound to their symbol: the BTCUSD rectangle stays on BTCUSD and the newly
+    // switched ETHUSD pane only contains the rectangle drawn here.
+    assert_eq!(t.app.pane_chart(0).unwrap().drawings.len(), 1);
     assert!(t.app.add_watchlist_symbol("XRPUSD"));
     t.app.set_theme(AppThemeKind::Dark);
     assert_eq!(t.app.watchlist().len(), 4);

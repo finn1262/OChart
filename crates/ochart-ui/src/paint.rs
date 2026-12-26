@@ -758,8 +758,13 @@ impl<'a, 't> PaintCtx<'a, 't> {
                     }
                 }
             }
-            NodeKind::IconButton { icon, .. } => {
+            NodeKind::IconButton { icon, active, .. } => {
                 let icon = *icon;
+                let active = *active;
+                if active {
+                    self.canvas
+                        .rounded(rect, theme.radii.sm, Some(theme.accent.subtle), None);
+                }
                 if hovered || pressed {
                     let fill = if pressed {
                         theme.surfaces.active
@@ -772,6 +777,8 @@ impl<'a, 't> PaintCtx<'a, 't> {
                     theme.text.disabled
                 } else if hovered || pressed {
                     theme.text.primary
+                } else if active {
+                    theme.accent.text
                 } else {
                     theme.text.secondary
                 };

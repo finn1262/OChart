@@ -352,6 +352,13 @@ pub struct DrawingStyle {
     pub line_style: LineStyle,
     /// Whether price/time labels are shown next to the drawing.
     pub show_labels: bool,
+    /// Stroke/fill/label opacity multiplier (`0..=255`; default 255 = opaque). Added for the
+    /// full drawing style editor; older records default to opaque.
+    pub stroke_alpha: u8,
+    /// Fill alpha for closed shapes and label boxes (`0..=255`; default 46).
+    pub fill_alpha: u8,
+    /// Drawing label font size in logical pixels (`8..=48`; default 12).
+    pub font_size_px: f32,
 }
 
 impl Default for DrawingStyle {
@@ -362,6 +369,9 @@ impl Default for DrawingStyle {
             line_width: 1.5,
             line_style: LineStyle::Solid,
             show_labels: false,
+            stroke_alpha: 255,
+            fill_alpha: 46,
+            font_size_px: 12.0,
         }
     }
 }
@@ -378,6 +388,11 @@ pub struct Drawing {
     pub layout_id: Option<String>,
     /// Pane the drawing belongs to. Requires `layout_id`; `None` binds to the active pane.
     pub pane_id: Option<String>,
+    /// Venue (or `DATASET`) the drawing is bound to together with `symbol`. `None` is a legacy
+    /// unbound record that belongs to the series the pane shows when loaded.
+    pub venue: Option<String>,
+    /// Symbol (or dataset name) the drawing is bound to. `None` is a legacy unbound record.
+    pub symbol: Option<String>,
     /// Data-space anchors in drawing order.
     pub anchors: Vec<DrawingAnchor>,
     /// Visual style.
@@ -399,6 +414,8 @@ impl Default for Drawing {
             tool: String::new(),
             layout_id: None,
             pane_id: None,
+            venue: None,
+            symbol: None,
             anchors: Vec::new(),
             style: DrawingStyle::default(),
             text: None,

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use ochart_core::{ClosedBar, FormingBar, SeriesKey, Timeframe};
 use ochart_data::{ImportFormat, TimestampUnit};
-use ochart_engine::{Chart, ChartTheme, Drawing, DrawingId};
+use ochart_engine::{Chart, ChartTheme, Drawing, DrawingId, DrawingTool, LineStyle};
 use ochart_indicators::BuiltinCatalog;
 use ochart_platform::Clipboard;
 use ochart_render::{Color, Rect};
@@ -35,6 +35,30 @@ pub const DEMO_SYMBOLS: [&str; 8] = [
 ];
 /// Default watchlist symbols on a fresh workspace.
 pub const DEFAULT_WATCHLIST: [&str; 3] = ["BTCUSD", "ETHUSD", "SOLUSD"];
+/// Default tools shown on the draggable floating favourites toolbar.
+pub const DEFAULT_FAVOURITE_TOOLS: [DrawingTool; 7] = [
+    DrawingTool::Trendline,
+    DrawingTool::HorizontalLine,
+    DrawingTool::Fibonacci,
+    DrawingTool::Rectangle,
+    DrawingTool::Brush,
+    DrawingTool::Text,
+    DrawingTool::Measure,
+];
+/// Default logical offset of the floating favourites toolbar inside the active chart area.
+pub const DEFAULT_TOOLBAR_OFFSET: (f32, f32) = (12.0, 10.0);
+/// Colour preset swatches offered by the Drawing properties dialog (display order). The preset
+/// button id is `ids::drawing_prop_color_preset(index)`.
+pub const DRAWING_COLOR_PRESETS: [Color; 8] = [
+    Color::rgb(0x3B, 0x82, 0xF6),
+    Color::rgb(0x22, 0xC5, 0x5E),
+    Color::rgb(0xEF, 0x44, 0x44),
+    Color::rgb(0xEA, 0xB3, 0x08),
+    Color::rgb(0xA8, 0x55, 0xF7),
+    Color::rgb(0xF9, 0x73, 0x16),
+    Color::rgb(0xFF, 0xFF, 0xFF),
+    Color::rgb(0x9C, 0xA3, 0xAF),
+];
 /// Fixed synthetic demo cutoff: 2026-01-01T00:00:00Z in UTC epoch milliseconds.
 pub const DEMO_END_TIME_MS: i64 = 1_767_225_600_000;
 /// Default number of closed 1m demo bars generated per pane.
@@ -574,6 +598,8 @@ pub enum Dialog {
     Export,
     /// Text editor for the text drawing tool.
     DrawingText,
+    /// Drawing properties dialog (colour, opacity, width, line style, lock/hide, text).
+    DrawingProperties,
     /// Confirmation modal for applying an imported workspace.
     WorkspaceImportConfirm,
     /// Alert rule editor (create or edit a bar-close alert rule).
@@ -597,6 +623,7 @@ impl Dialog {
             Self::Diagnostics => id("dlg.diagnostics"),
             Self::Export => id("dlg.export"),
             Self::DrawingText => id("dlg.drawing_text"),
+            Self::DrawingProperties => id("dlg.drawing_properties"),
             Self::WorkspaceImportConfirm => id("dlg.ws_import"),
             Self::AlertEditor => id("dlg.alert_editor"),
             Self::ReplayStart => id("dlg.replay_start"),
@@ -617,6 +644,7 @@ impl Dialog {
             Self::Diagnostics => "Compute diagnostics",
             Self::Export => "Export and import",
             Self::DrawingText => "Drawing text",
+            Self::DrawingProperties => "Drawing properties",
             Self::WorkspaceImportConfirm => "Import workspace",
             Self::AlertEditor => "Alert rule",
             Self::ReplayStart => "Start replay",
@@ -1049,6 +1077,10 @@ pub struct AppSettings {
     /// Chart appearance settings (colours, background, grid, crosshair, scales, price line,
     /// countdown, status-line OHLC, watermark); persisted in the preferences sidecar.
     pub chart: crate::chart_settings::ChartSettings,
+    /// Tools shown in the draggable floating favourites toolbar (persisted in the sidecar).
+    pub drawing_favourites: Vec<DrawingTool>,
+    /// Logical offset of the favourites toolbar from the active chart's top-left corner.
+    pub drawing_toolbar_offset: (f32, f32),
 }
 
 impl Default for AppSettings {
@@ -1066,7 +1098,92 @@ impl Default for AppSettings {
             export_scale_2x: false,
             export_include_drawings: true,
             chart: crate::chart_settings::ChartSettings::default(),
+            drawing_favourites: DEFAULT_FAVOURITE_TOOLS.to_vec(),
+            drawing_toolbar_offset: DEFAULT_TOOLBAR_OFFSET,
         }
+    }
+}
+
+/// Draft form state for the Drawing properties dialog. Text fields hold raw user input until
+/// Apply validates and commits them as one undoable edit.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DrawingPropertiesForm {
+    /// Pane index owning the target drawing.
+    pub pane: usize,
+    /// Target drawing id.
+    pub id: DrawingId,
+    /// Hex colour draft (`#RRGGBB` or `#RRGGBBAA`).
+    pub color: String,
+    /// Opacity percent draft (0-100, maps to engine stroke_alpha 0..=255).
+    pub opacity: String,
+    /// Stroke width draft in pixels (0.5-8.0).
+    pub width: String,
+    /// Selected line style index in `LineStyle::ALL` (0 solid, 1 dashed, 2 dotted).
+    pub line_style: usize,
+    /// Per-drawing lock toggle.
+    pub locked: bool,
+    /// Per-drawing hide toggle (false hides).
+    pub visible: bool,
+    /// Text content draft (Text drawings only; ignored for other tools).
+    pub text: String,
+    /// True when the target is a Text drawing with editable content.
+    pub edit_text: bool,
+    /// Inline validation error shown under the fields.
+    pub error: Option<String>,
+}
+
+impl DrawingPropertiesForm {
+    /// Builds a draft form from the current properties of `drawing`.
+    pub fn from_drawing(pane: usize, drawing: &Drawing) -> Self {
+        let color = drawing.style.color.unwrap_or(Color::rgb(59, 130, 246));
+        let opacity = ((u16::from(drawing.style.stroke_alpha) * 100 + 127) / 255) as u32;
+        Self {
+            pane,
+            id: drawing.id,
+            color: crate::chart_settings::format_hex_color(color),
+            opacity: opacity.to_string(),
+            width: format!("{:.2}", drawing.style.stroke_width()),
+            line_style: LineStyle::ALL
+                .iter()
+                .position(|style| *style == drawing.style.line_style)
+                .unwrap_or(0),
+            locked: drawing.locked,
+            visible: drawing.visible,
+            text: drawing.text.clone().unwrap_or_default(),
+            edit_text: drawing.tool == DrawingTool::Text,
+            error: None,
+        }
+    }
+
+    /// Parses the colour, opacity and width drafts into an engine style.
+    pub fn parse_style(&self) -> Result<(Color, u8, f32, LineStyle), String> {
+        let color = crate::chart_settings::parse_hex_color(&self.color)?;
+        let opacity_value: f32 = self
+            .opacity
+            .trim()
+            .parse()
+            .map_err(|_| String::from("Invalid opacity: enter a number from 0 to 100."))?;
+        if !opacity_value.is_finite() || !(0.0..=100.0).contains(&opacity_value) {
+            return Err(String::from(
+                "Invalid opacity: enter a number from 0 to 100.",
+            ));
+        }
+        let opacity = ((opacity_value * 255.0 / 100.0).round() as u32).min(255) as u8;
+        let width: f32 = self
+            .width
+            .trim()
+            .parse()
+            .map_err(|_| String::from("Invalid width: enter a number from 0.5 to 8.0."))?;
+        if !width.is_finite() || !(0.5..=8.0).contains(&width) {
+            return Err(String::from(
+                "Invalid width: enter a number from 0.5 to 8.0.",
+            ));
+        }
+        let line_style = LineStyle::ALL
+            .get(self.line_style)
+            .copied()
+            .unwrap_or(LineStyle::Solid);
+        Ok((color, opacity, width, line_style))
     }
 }
 
@@ -1366,6 +1483,11 @@ pub(crate) struct AppData {
     pub drawing_clipboard: Vec<Drawing>,
     pub drawing_text_draft: String,
     pub drawing_text_target: Option<(usize, DrawingId)>,
+    /// Stored drawings for layouts/series not currently displayed on a pane; merged back into
+    /// the saved workspace document so switching symbols never loses another symbol's drawings.
+    pub inactive_drawings: Vec<ochart_storage::Drawing>,
+    /// Draft state of the Drawing properties dialog while open.
+    pub drawing_properties: Option<DrawingPropertiesForm>,
     pub export: ExportDialogState,
     // Persistence worker bookkeeping (UI thread only).
     pub persist_in_flight: bool,
@@ -1493,6 +1615,8 @@ impl AppData {
             drawing_clipboard: Vec::new(),
             drawing_text_draft: String::new(),
             drawing_text_target: None,
+            inactive_drawings: Vec::new(),
+            drawing_properties: None,
             export: ExportDialogState::default(),
             persist_in_flight: false,
             persist_seq: 0,

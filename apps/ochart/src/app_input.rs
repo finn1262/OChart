@@ -100,12 +100,18 @@ impl App {
             || out.popup_open
             || has_popup_semantics(out)
             || symbol_search_was_open;
+        let dpi_scale = dpi.max(0.5);
+        let toolbar_layout = crate::drawing_toolbar::toolbar_layout(&self.data);
         // A chart context-menu item click, click-away close or Escape close was handled by the
         // toolkit popup layer this frame; the same pointer/key events must not reach the chart.
         let context_menu_consumed = out.actions.iter().any(|action| match action {
             UiAction::MenuClosed(owner) => *owner == ids::chart_context_menu(),
             UiAction::Clicked(widget) => {
-                *widget == ids::ctx_delete_drawing() || *widget == ids::ctx_remove_all_drawings()
+                *widget == ids::ctx_delete_drawing()
+                    || *widget == ids::ctx_remove_all_drawings()
+                    || *widget == ids::ctx_drawing_properties()
+                    || *widget == ids::ctx_toggle_lock_drawing()
+                    || *widget == ids::ctx_hide_drawing()
             }
             _ => false,
         });
@@ -147,9 +153,36 @@ impl App {
                             _ => {}
                         }
                     }
+                    if *key == Key::Enter
+                        && !overlay_open
+                        && !modifiers.ctrl
+                        && !modifiers.shift
+                        && !modifiers.alt
+                        && !focus_uses_key(out, *key)
+                    {
+                        // Enter finishes a pending Path (or Brush) preview when the chart owns
+                        // the key; focused buttons route Enter to their own action instead.
+                        let pane = self.data.active_index();
+                        if self.data.panes[pane].chart.has_pending() {
+                            let before = self.capture_edit();
+                            if let Some(ChartEvent::DrawingCreated(id)) =
+                                self.data.panes[pane].chart.finish_pending()
+                            {
+                                self.data.panes[pane]
+                                    .chart
+                                    .set_drawing_tool(DrawingTool::Select);
+                                self.data.selected_drawings = vec![id];
+                                self.drawing_drag = None;
+                                self.pending_ctrl_click = None;
+                                self.record_edit("Create drawing", before);
+                            }
+                            continue;
+                        }
+                    }
                     if *key == Key::Escape && !overlay_open {
                         self.drawing_drag = None;
                         self.pending_ctrl_click = None;
+                        self.drawing_toolbar_drag = None;
                         self.interaction_pane = None;
                         let pane = self.data.active_index();
                         let chart = &mut self.data.panes[pane].chart;
@@ -196,6 +229,11 @@ impl App {
                     if out.active_modal.is_some() || out.palette_open {
                         continue;
                     }
+                    if let Some(layout) = toolbar_layout
+                        && layout.contains(*x / dpi_scale, *y / dpi_scale)
+                    {
+                        continue;
+                    }
                     self.handle_chart_right_click(*x, *y, dpi);
                 }
                 InputEvent::MouseDown {
@@ -207,6 +245,18 @@ impl App {
                     self.apply_modifiers(*modifiers);
                     if overlay_open || context_menu_consumed {
                         continue;
+                    }
+                    if let Some(layout) = toolbar_layout {
+                        let (lx, ly) = (*x / dpi_scale, *y / dpi_scale);
+                        if layout.contains(lx, ly) {
+                            if layout.handle_contains(lx, ly) {
+                                self.drawing_toolbar_drag = Some(DrawingToolbarDrag {
+                                    press_logical: (lx, ly),
+                                    start_offset: self.data.settings.drawing_toolbar_offset,
+                                });
+                            }
+                            continue;
+                        }
                     }
                     let Some(index) = self.pane_at_point(*x, *y, dpi, true) else {
                         continue;
@@ -312,6 +362,27 @@ impl App {
                     if overlay_open || context_menu_consumed {
                         continue;
                     }
+                    if let Some(drag) = self.drawing_toolbar_drag {
+                        let (lx, ly) = (*x / dpi_scale, *y / dpi_scale);
+                        if let Some(layout) = crate::drawing_toolbar::toolbar_layout(&self.data) {
+                            let desired_x =
+                                layout.chart_x + drag.start_offset.0 + (lx - drag.press_logical.0);
+                            let desired_y =
+                                layout.chart_y + drag.start_offset.1 + (ly - drag.press_logical.1);
+                            let (clamped_x, clamped_y) =
+                                layout.clamp_position(desired_x, desired_y);
+                            let new_offset =
+                                (clamped_x - layout.chart_x, clamped_y - layout.chart_y);
+                            let old = self.data.settings.drawing_toolbar_offset;
+                            if (new_offset.0 - old.0).abs() > f32::EPSILON
+                                || (new_offset.1 - old.1).abs() > f32::EPSILON
+                            {
+                                self.data.settings.drawing_toolbar_offset = new_offset;
+                                self.mark_dirty();
+                            }
+                        }
+                        continue;
+                    }
                     if let Some(pending) = &self.pending_ctrl_click {
                         let dx = *x - pending.press.x;
                         let dy = *y - pending.press.y;
@@ -378,6 +449,14 @@ impl App {
                     if context_menu_consumed {
                         continue;
                     }
+                    if self.drawing_toolbar_drag.take().is_some() {
+                        continue;
+                    }
+                    if let Some(layout) = toolbar_layout
+                        && layout.contains(*x / dpi_scale, *y / dpi_scale)
+                    {
+                        continue;
+                    }
                     if let Some(index) = self.interaction_pane.take() {
                         let point = Point::new(*x, *y);
                         let mods = engine_modifiers(*modifiers);
@@ -408,8 +487,21 @@ impl App {
                             self.prune_selection();
                             continue;
                         }
-                        if let Some(pane) = self.data.panes.get_mut(index) {
-                            pane.chart.pointer_up(point, mods);
+                        let before_up = self.capture_edit();
+                        let up_event = self
+                            .data
+                            .panes
+                            .get_mut(index)
+                            .and_then(|pane| pane.chart.pointer_up(point, mods));
+                        if let Some(ChartEvent::DrawingCreated(id)) = up_event {
+                            if let Some(pane) = self.data.panes.get_mut(index) {
+                                pane.chart.set_drawing_tool(DrawingTool::Select);
+                            }
+                            self.data.selected_drawings = vec![id];
+                            self.drawing_drag = None;
+                            self.record_edit("Create drawing", before_up);
+                            self.prune_selection();
+                            continue;
                         }
                         if let Some(drag) = self.drawing_drag.take()
                             && drag.pane == index
@@ -435,6 +527,11 @@ impl App {
                 } => {
                     self.apply_modifiers(*modifiers);
                     if overlay_open || context_menu_consumed {
+                        continue;
+                    }
+                    if let Some(layout) = toolbar_layout
+                        && layout.contains(*x / dpi_scale, *y / dpi_scale)
+                    {
                         continue;
                     }
                     if let Some(index) = self.pane_at_point(*x, *y, dpi, false)

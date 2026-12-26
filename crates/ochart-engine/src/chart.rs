@@ -14,10 +14,10 @@ use ochart_core::{ClosedBar, FormingBar};
 use ochart_render::{Color, Point, Rect};
 
 use crate::drawing::{
-    ANGLE_SNAP_STEP_DEGREES, DEFAULT_HIT_TOLERANCE, DataAnchor, Drawing, DrawingHit, DrawingId,
-    DrawingStyle, DrawingTool, HANDLE_HIT_TOLERANCE, PlotTransform, constrain_angle,
-    drag_move_anchors, hit_handle, hit_test, resize_drawing_handle,
-    resize_drawing_handle_to_anchor, snap_pixel, translate_drawing,
+    ANGLE_SNAP_STEP_DEGREES, BRUSH_MAX_ANCHORS, BRUSH_SAMPLE_DISTANCE, DEFAULT_HIT_TOLERANCE,
+    DataAnchor, Drawing, DrawingHit, DrawingId, DrawingStyle, DrawingTool, HANDLE_HIT_TOLERANCE,
+    PATH_MAX_ANCHORS, PlotTransform, constrain_angle, drag_move_anchors, hit_handle, hit_test,
+    resize_drawing_handle, resize_drawing_handle_to_anchor, snap_pixel, translate_drawing,
 };
 use crate::layout::{ChartLayout, MIN_PANE_HEIGHT, compute_layout, effective_price_scale};
 use crate::model::{BarData, PaneId, PaneModel, PlotKind, PlotPlacement, SeriesData};
@@ -149,6 +149,9 @@ pub(crate) struct PendingCreate {
     pub(crate) raw: Point,
     /// Whether Shift was held for the latest preview (45-degree trendline/ray constraint).
     pub(crate) shift: bool,
+    /// Committed vertices for Path (all placed points) and sampled anchors for Brush. Empty for
+    /// the fixed-count tools.
+    pub(crate) points: Vec<DataAnchor>,
 }
 
 #[derive(Debug, Clone)]
@@ -838,6 +841,56 @@ impl Chart {
                     current: anchor,
                     raw: pixel,
                     shift: modifiers.shift,
+                    points: Vec::new(),
+                });
+            } else if tool == DrawingTool::Path {
+                if let Some(pending) = self
+                    .pending
+                    .as_mut()
+                    .filter(|pending| pending.tool == DrawingTool::Path)
+                {
+                    let first = pending.points.first().copied();
+                    let last = pending.points.last().copied();
+                    let near = |point: Option<DataAnchor>| {
+                        point.is_some_and(|anchor| {
+                            let point = tf.anchor_to_point(&anchor);
+                            point.is_finite()
+                                && ((point.x - pixel.x).powi(2) + (point.y - pixel.y).powi(2))
+                                    <= HANDLE_HIT_TOLERANCE * HANDLE_HIT_TOLERANCE
+                        })
+                    };
+                    let can_finish = pending.points.len() >= 2;
+                    let near_endpoint = can_finish && (near(first) || near(last));
+                    if near_endpoint || pending.points.len() >= PATH_MAX_ANCHORS {
+                        let points = pending.points.clone();
+                        self.pending = None;
+                        if let Some(id) = self.create_drawing(DrawingTool::Path, points) {
+                            return Some(ChartEvent::DrawingCreated(id));
+                        }
+                        return event;
+                    }
+                    pending.points.push(anchor);
+                    pending.current = anchor;
+                    pending.raw = pixel;
+                    pending.shift = modifiers.shift;
+                } else {
+                    self.pending = Some(PendingCreate {
+                        tool,
+                        start: anchor,
+                        current: anchor,
+                        raw: pixel,
+                        shift: modifiers.shift,
+                        points: vec![anchor],
+                    });
+                }
+            } else if tool == DrawingTool::Brush {
+                self.pending = Some(PendingCreate {
+                    tool,
+                    start: anchor,
+                    current: anchor,
+                    raw: pixel,
+                    shift: modifiers.shift,
+                    points: vec![anchor],
                 });
             } else {
                 self.pending = None;
@@ -1058,10 +1111,29 @@ impl Chart {
                 modifiers.shift,
                 snap,
             );
+            let mut appended: Option<DataAnchor> = None;
+            if tool == DrawingTool::Brush
+                && let Some(pending) = self.pending.as_ref()
+                && pending.points.len() < BRUSH_MAX_ANCHORS
+                && !pending.points.is_empty()
+            {
+                let far_enough = pending.points.last().is_none_or(|last| {
+                    let last_px = tf.anchor_to_point(last);
+                    last_px.is_finite()
+                        && ((last_px.x - pixel.x).powi(2) + (last_px.y - pixel.y).powi(2))
+                            >= BRUSH_SAMPLE_DISTANCE * BRUSH_SAMPLE_DISTANCE
+                });
+                if far_enough {
+                    appended = Some(current);
+                }
+            }
             if let Some(pending) = self.pending.as_mut() {
                 pending.raw = pixel;
                 pending.shift = modifiers.shift;
                 pending.current = current;
+                if let Some(anchor) = appended {
+                    pending.points.push(anchor);
+                }
             }
             None
         } else {
@@ -1073,8 +1145,12 @@ impl Chart {
     /// Ends an in-progress drag at `pixel` and updates the hover crosshair.
     ///
     /// Returns [`ChartEvent::DrawingModified`] when a drawing was actually moved or resized.
+    /// Releasing a Brush stroke creates the Brush drawing when at least two anchors were sampled
+    /// (returning [`ChartEvent::DrawingCreated`]); a click without a drag discards it. Other
+    /// pending previews stay active.
     pub fn pointer_up(&mut self, pixel: Point, modifiers: InputModifiers) -> Option<ChartEvent> {
         let drag = self.drag.take();
+        let had_drag = drag.is_some();
         let event = match drag {
             Some(DragState::MoveDrawing { id, moved, .. }) if moved => {
                 Some(ChartEvent::DrawingModified(id))
@@ -1084,10 +1160,68 @@ impl Chart {
             }
             _ => None,
         };
+        let mut created = None;
+        if !had_drag
+            && let Some(pending) = self
+                .pending
+                .as_ref()
+                .filter(|pending| pending.tool == DrawingTool::Brush)
+        {
+            let mut points = pending.points.clone();
+            if pixel.is_finite()
+                && points.len() < BRUSH_MAX_ANCHORS
+                && let Some(tf) = self.transform(0)
+            {
+                let endpoint = snap_pixel(
+                    &self.panes[0].series,
+                    &tf,
+                    pixel,
+                    self.effective_snap(modifiers),
+                )
+                .anchor;
+                let far_enough = points.last().is_none_or(|last| {
+                    let last_px = tf.anchor_to_point(last);
+                    last_px.is_finite()
+                        && ((last_px.x - pixel.x).powi(2) + (last_px.y - pixel.y).powi(2)) > 0.25
+                });
+                if far_enough && endpoint.is_finite() {
+                    points.push(endpoint);
+                }
+            }
+            self.pending = None;
+            if points.len() >= 2
+                && let Some(id) = self.create_drawing(DrawingTool::Brush, points)
+            {
+                created = Some(ChartEvent::DrawingCreated(id));
+            }
+        }
         if pixel.is_finite() {
             self.hover_update(pixel, modifiers);
         }
-        event
+        created.or(event)
+    }
+
+    /// Finishes the active Path or Brush creation preview (Enter key or explicit UI action).
+    ///
+    /// Creates the drawing when the pending Path has at least two vertices (or a Brush has at
+    /// least two sampled anchors) and returns [`ChartEvent::DrawingCreated`]. Returns `None` and
+    /// leaves incomplete previews and other tools untouched.
+    pub fn finish_pending(&mut self) -> Option<ChartEvent> {
+        let can_finish = self.pending.as_ref().is_some_and(|pending| {
+            matches!(pending.tool, DrawingTool::Path | DrawingTool::Brush)
+                && pending.points.len() >= 2
+        });
+        if !can_finish {
+            return None;
+        }
+        let pending = self.pending.take()?;
+        let id = self.create_drawing(pending.tool, pending.points)?;
+        Some(ChartEvent::DrawingCreated(id))
+    }
+
+    /// True while a creation preview (two-click tool, Path vertices or Brush stroke) is active.
+    pub fn has_pending(&self) -> bool {
+        self.pending.is_some()
     }
 
     /// Clears the crosshair when the pointer leaves the chart. Active drags keep running so
@@ -1369,11 +1503,9 @@ impl Chart {
         if !tool.is_drawing() {
             return None;
         }
-        let needed = tool.anchor_count();
-        if anchors.len() < needed {
+        if !tool.valid_anchor_count(anchors.len()) {
             return None;
         }
-        let anchors: Vec<DataAnchor> = anchors.into_iter().take(needed).collect();
         if anchors.iter().any(|anchor| !anchor.is_finite()) {
             return None;
         }
@@ -2348,12 +2480,26 @@ mod tests {
     }
 
     #[test]
-    fn all_eight_tools_are_hit_testable_through_the_chart() {
+    fn all_thirteen_tools_are_hit_testable_through_the_chart() {
         let mut chart = chart();
         let tf = chart.transform(0).expect("transform");
         let plot = tf.plot;
         let a = DataAnchor::new(10 * 60_000, 110.0);
         let b = DataAnchor::new(25 * 60_000, 140.0);
+        let circle_a = DataAnchor::new(28 * 60_000, 120.0);
+        let circle_b = DataAnchor::new(34 * 60_000, 150.0);
+        let path = vec![
+            DataAnchor::new(36 * 60_000, 115.0),
+            DataAnchor::new(39 * 60_000, 155.0),
+            DataAnchor::new(42 * 60_000, 125.0),
+        ];
+        let brush = vec![
+            DataAnchor::new(43 * 60_000, 120.0),
+            DataAnchor::new(45 * 60_000, 160.0),
+            DataAnchor::new(47 * 60_000, 130.0),
+        ];
+        let pos_a = DataAnchor::new(48 * 60_000, 130.0);
+        let pos_b = DataAnchor::new(54 * 60_000, 170.0);
         let ids: Vec<DrawingId> = [
             (DrawingTool::Trendline, vec![a, b]),
             (DrawingTool::Ray, vec![a, b]),
@@ -2363,6 +2509,11 @@ mod tests {
             (DrawingTool::Fibonacci, vec![a, b]),
             (DrawingTool::Text, vec![a]),
             (DrawingTool::Measure, vec![a, b]),
+            (DrawingTool::Circle, vec![circle_a, circle_b]),
+            (DrawingTool::Path, path.clone()),
+            (DrawingTool::Brush, brush.clone()),
+            (DrawingTool::LongPosition, vec![pos_a, pos_b]),
+            (DrawingTool::ShortPosition, vec![pos_a, pos_b]),
         ]
         .into_iter()
         .map(|(tool, anchors)| chart.create_drawing(tool, anchors).expect("created"))
@@ -2372,6 +2523,14 @@ mod tests {
         // Each tool's unique target pixel for selection.
         let pa = tf.anchor_to_point(&a);
         let pb = tf.anchor_to_point(&b);
+        let ca = tf.anchor_to_point(&circle_a);
+        let cb = tf.anchor_to_point(&circle_b);
+        let path_a = tf.anchor_to_point(&path[0]);
+        let path_b = tf.anchor_to_point(&path[1]);
+        let brush_a = tf.anchor_to_point(&brush[0]);
+        let brush_b = tf.anchor_to_point(&brush[1]);
+        let pos_a_px = tf.anchor_to_point(&pos_a);
+        let pos_b_px = tf.anchor_to_point(&pos_b);
         let targets = [
             pointer((pa.x + pb.x) * 0.5, (pa.y + pb.y) * 0.5), // trendline
             pointer(pb.x + (pb.x - pa.x), pb.y + (pb.y - pa.y)), // ray extension
@@ -2381,6 +2540,17 @@ mod tests {
             pointer((pa.x + pb.x) * 0.5, (pa.y + pb.y) * 0.5), // fibonacci interior
             pointer(pa.x + 12.0, pa.y + 8.0),                  // text box
             pointer((pa.x + pb.x) * 0.5, (pa.y + pb.y) * 0.5), // measure interior
+            pointer((ca.x + cb.x) * 0.5, (ca.y + cb.y) * 0.5), // circle centre
+            pointer((path_a.x + path_b.x) * 0.5, (path_a.y + path_b.y) * 0.5), // path segment
+            pointer((brush_a.x + brush_b.x) * 0.5, (brush_a.y + brush_b.y) * 0.5), // brush segment
+            pointer(
+                (pos_a_px.x + pos_b_px.x) * 0.5,
+                (pos_a_px.y + pos_b_px.y) * 0.5,
+            ), // long box
+            pointer(
+                (pos_a_px.x + pos_b_px.x) * 0.5,
+                (pos_a_px.y + pos_b_px.y) * 0.5,
+            ), // short box
         ];
         // Only the topmost drawing at a shared pixel is selected; hiding topmost ones exposes
         // the drawings underneath.
@@ -2777,7 +2947,10 @@ mod tests {
     fn ctrl_snap_creation_all_tools_and_pending_release_reverts_immediately() {
         // Every drawing tool snaps its created points to the nearest OHLC while the snap
         // modifier is held, through the single shared helper.
-        for tool in DrawingTool::DRAWING_TOOLS {
+        for tool in DrawingTool::DRAWING_TOOLS
+            .into_iter()
+            .filter(|tool| tool.requires_two_clicks() || tool.is_one_click())
+        {
             let mut chart = chart();
             let tf = chart.transform(0).expect("transform");
             let bar5 = chart.panes[0].series.sample_at(5).expect("bar 5");

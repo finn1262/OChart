@@ -8,8 +8,11 @@
 > 1/2/4-pane layouts; timeframes; **studies** (add/remove/reorder any of the nine built-ins on
 > the active pane, descriptor-driven settings editor, overlay and own-pane plots,
 > crosshair-aware legend, background computation, optional deterministic compute swarm with
-> diagnostics and a swarm vs single comparison); **drawings** (all eight tools plus Select,
-> data-space anchors persisted in the workspace, move/resize handles, Ctrl multi-select,
+> diagnostics and a swarm vs single comparison); **drawings** (all thirteen tools plus Select:
+> Trend line, Ray, Horizontal/Vertical line, Rectangle, Circle, Path, Brush, Fibonacci, Text,
+> Measure, Long position and Short position; data-space anchors persisted per symbol in the
+> workspace, restyle properties dialog for colour/opacity/width/line style plus per-drawing
+> lock/hide and text, draggable floating favourites toolbar, move/resize handles, Ctrl multi-select,
 > multi-drag, duplicate, copy/cut/paste, lock/unlock, hide/show, z-order, text editing, Ctrl-held
 > OHLC snapping (create, resize, body move, crosshair; release returns to free movement
 > immediately) plus persistent magnet snapping, Shift 45° constraint, measure stats, Fibonacci
@@ -42,7 +45,7 @@
 > persistence/autosave on a worker thread; hidden-pane persistence; lossless high-contrast theme
 > round trip; local-only crash/error logs; Settings; command palette; About; headless tests, CPU
 > goldens and `ochart --smoke`. **Still open:** keyboard chart crosshair navigation, an in-app
-> shortcuts screen, per-drawing style editing beyond the default colour/width, arbitrary saved
+> shortcuts screen, arbitrary saved
 > layouts beyond the four presets and a manual 1-hour live soak; the M8/M9 manual checks (clean
 > Windows 10/11 VMs, multi-vendor GPU/DPI matrix, Narrator/Accessibility Insights pass, public
 > beta) are still open ([docs/testing.md](testing.md)).
@@ -255,13 +258,31 @@ and rule controls) is projected to Windows UI Automation by the app window loop 
 The drawing toolbar is the leftmost column of the shell (to the left of the chart column and
 watchlist).
 
-- **TOOL** code (`SEL`, `TL`, `RAY`, `HL`, `VL`, `BOX`, `FIB`, `TXT`, `MEA`) and nine tool
-  buttons: **Select** plus **Trend line**, **Ray**, **Horizontal line**, **Vertical line**,
-  **Rectangle**, **Fibonacci**, **Text** and **Measure**.
+- **TOOL** code (`SEL`, `TL`, `RAY`, `HL`, `VL`, `BOX`, `FIB`, `TXT`, `MEA`, `CIR`,
+  `PATH`, `BRU`, `LONG`, `SHRT`) and fourteen tool buttons: **Select** plus the thirteen
+  drawing tools **Trend line**, **Ray**, **Horizontal line**, **Vertical line**, **Rectangle**,
+  **Circle**, **Path**, **Brush**, **Fibonacci**, **Text**, **Measure**, **Long position** and
+  **Short position**. Every button has a tooltip with its usage hint and exposes its label to
+  UI Automation. On windows shorter than 760 logical pixels the rail widens and lays the tools
+  out in two columns so every tool and control stays visible; if even that overflows, the rail
+  scrolls with the mouse wheel.
 - **MAG** toggle (persistent always-snap magnet: drawing anchors and the crosshair snap to the
   nearest bar OHLC with or without `Ctrl`; default off, where movement is free and holding
-  `Ctrl` snaps), **HIDE** and **LOCK** switches (hide/lock all drawings in every pane),
-  **Undo**, **Redo** and **Delete** (removes the selected drawing(s)).
+  `Ctrl` snaps). **HIDE** and **LOCK** toggles act on the focused drawing(s) when the active
+  pane has a selection, and on every drawing in every pane when nothing is selected; the HIDE
+  toggle keeps the hidden selection so clicking it again restores the same drawings. **Undo**,
+  **Redo** and **Delete** (removes the selected drawing(s)).
+- **Floating favourites toolbar:** a compact draggable strip floats over the top-left of the
+  active chart with a drag handle (grip) and one icon button per favourite tool (defaults:
+  Trendline, Horizontal line, Fibonacci, Rectangle, Brush, Text, Measure). Clicking a favourite
+  arms that tool for the chart; the active tool button is highlighted with the accent tint and
+  tooltips name the tool, hint and "(active)". Drag the grip to move the strip anywhere inside
+  the active chart area - it is clamped to the chart bounds and never lets clicks, drags,
+  right-clicks or the wheel outside its own rectangle be swallowed; chart input inside its
+  bounds is consumed. Its position and favourite list persist in `app-prefs.conf`
+  (`drawing_favourites`, `drawing_toolbar_x`, `drawing_toolbar_y`). Press `F4` (or palette
+  **Drawing: toggle favourite tool**, command `drawing.toggle_favourite`) with a drawing tool
+  armed to add or remove it from the strip.
 
 ### Bottom status strip
 
@@ -491,20 +512,37 @@ changes are undoable and persisted per pane slot in the workspace document.
 
 *Fibonacci retracement levels and a Measure box with stats, drawn on the demo chart (CPU golden).*
 
-The left drawing toolbar (the leftmost shell column) offers Select plus eight drawing tools:
-**Trend line**, **Ray**, **Horizontal line**, **Vertical line**, **Rectangle**,
-**Fibonacci retracement** (levels 0, 0.236, 0.382, 0.5, 0.618, 0.786, 1 with price labels),
-**Text** and **Measure**.
+The left drawing toolbar (the leftmost shell column) offers Select plus thirteen drawing tools:
+**Trend line**, **Ray**, **Horizontal line**, **Vertical line**, **Rectangle**, **Circle**,
+**Path**, **Brush**, **Fibonacci retracement** (levels 0, 0.236, 0.382, 0.5, 0.618, 0.786, 1
+with price labels), **Text**, **Measure**, **Long position** and **Short position**, plus the
+draggable floating favourites strip described in section 3.
 
-- **Create:** choose a tool (toolbar button or palette `tool.<id>`), then click one point for
-  horizontal/vertical line and Text, or two points for the two-click tools (trend line, ray,
-  rectangle, Fibonacci, measure). Two-click tools arm a pending preview; `Shift` constrains
+- **Create:** choose a tool (rail button, favourite button, palette `tool.<id>`, or `F4` to
+  favourite the armed tool), then click one point for horizontal/vertical line and Text, or two
+  points for the two-click tools (trend line, ray, rectangle, Circle, Fibonacci, measure, Long
+  position, Short position). The Position tools use anchor 0 as the entry and the second click
+  as the target/stop level: Long mirrors the target above and stop below the entry (Short the
+  reverse) into a symmetric 1:1 reward/risk box with green reward and red risk zones, zone
+  labels and a measure-style stats box (price delta/percent, bars, duration, entry). Two-click
+  tools arm a pending preview; `Shift` constrains
   trend line/ray angles to 45° steps. Hold `Ctrl` while placing points to snap each point (and
   the live preview) to the nearest open, high, low or close of the candle under the pointer;
   releasing `Ctrl` returns the preview to free movement immediately at the same pixel. Persistent
   magnet snap (toolbar **MAG** or Settings) keeps snapping on with or without `Ctrl`. Text opens a
   text dialog (up to 512 bytes of UTF-8; empty text renders a placeholder). After placing a drawing
   the tool returns to Select; `Esc` cancels a pending preview and returns to Select.
+- **Path:** click to add vertices (2 to 64 anchors). Finish with `Enter`, a double-click, or a
+  click near the first/last vertex (within the handle hit tolerance); a new vertex is added by
+  the first click of a double-click and the second click finishes. `Esc` discards the pending
+  path. Every vertex exposes a handle after creation.
+- **Brush:** press and drag to draw freehand; anchors are sampled along the pointer path every
+  5 pixels (capped at 64) and the stroke is created on release (a plain click without dragging
+  creates nothing). The selected Brush exposes only its first and last handles; `Esc` cancels
+  a pending stroke.
+- **Circle:** two clicks define the bounding rectangle; the ellipse inscribed in it is filled
+  with the drawing fill alpha and stroked with the chosen line style. Hit-testing uses the
+  ellipse interior/edge and the two opposite-corner handles resize it.
 - **Select:** click a drawing (or its handle) with Select; its anchor handles (8×8 squares) are
   drawn. `Ctrl`+click toggles drawings in a multi-selection when the press releases without
   moving past the 3 px click threshold; drag past it to move the drawing with snapping instead.
@@ -523,9 +561,10 @@ The left drawing toolbar (the leftmost shell column) offers Select plus eight dr
   in the palette: copy/cut/paste/duplicate/delete. Deleting removes every drawing in the
   multi-selection as one undo step.
 - **Right-click context menu:** right-click a visible, unlocked drawing to select it and open the
-  chart context menu with **Delete drawing** and **Remove all drawings**; right-click empty chart
-  canvas to open the menu with **Remove all drawings** only (disabled when the pane has no
-  drawings; right-clicking a pane without drawings does nothing). `Esc` or a left click away
+  chart context menu with **Properties...** (`F3`), **Lock drawing**/**Unlock drawing**,
+  **Hide drawing**, **Delete drawing** and **Remove all drawings**; right-click empty chart
+  canvas to open the menu with **Remove all drawings** only (the per-drawing items are disabled
+  without a target, and right-clicking a pane without drawings does nothing). `Esc` or a left click away
   closes the menu without beginning a drag or creating a drawing. Right-click also clears focus
   from a text field, and clicking the chart always moves keyboard focus off text fields so
   `Delete`/`Backspace` act on the drawing selection again. While you type in any text or numeric
@@ -536,20 +575,46 @@ The left drawing toolbar (the leftmost shell column) offers Select plus eight dr
   (including locked and hidden ones) as a single undoable edit; the toast offers **Undo**, and the
   toolbar **Undo**/**Redo** or `Ctrl+Z`/`Ctrl+Y` restore/reapply the whole set. Other panes are not
   touched.
+- **Properties dialog:** `F3`, the palette command `drawing.properties` (**Drawing:
+  properties...**) or context-menu **Properties...** opens a modal for the selected drawing:
+  colour (hex `#RRGGBB`/`#RRGGBBAA` plus eight one-click preset swatches), opacity 0-100%,
+  line width 0.5-8 px, line style (Solid / Dashed / Dotted), per-drawing **Locked** and
+  **Visible** toggles, the text content for Text drawings, plus **Delete**, **Cancel** and
+  **Apply**. Invalid colour/opacity/width drafts keep the dialog open with an inline error and
+  never change the drawing. **Apply** commits every change as one undoable edit; `Enter` in a
+  numeric/text field also applies. Opacity multiplies stroke, fill, label, selection and handle
+  alpha; line styles render as solid, evenly dashed or dotted segments; the first Escape closes
+  the dialog because focus opens on the Locked toggle.
 - **Lock / hide:** `Ctrl+L` locks or unlocks the selection (locked drawings render normally but
   ignore hit-testing and cannot be edited); palette `drawing.unlock_all` unlocks the pane.
   `drawing.hide` hides the selected drawings and clears the selection; `drawing.show_all`
-  shows them again. The toolbar **HIDE** / **LOCK** switches act on all drawings in every pane.
+  shows them again. The toolbar **HIDE** / **LOCK** toggles act on the focused drawing(s) when
+  something is selected (keeping the selection so a second click restores the same drawings)
+  and on every drawing in every pane when nothing is selected. Both flags are stored per drawing
+  with the rest of its style.
 - **Z-order:** `Ctrl+Shift+]` bring to front, `Ctrl+Shift+[` send to back; palette
   `drawing.raise` / `drawing.lower` step one place.
 - **Text:** `F2` (or palette `drawing.edit_text`) edits the selected Text drawing; applying is
   an undoable edit.
 - **Data space and persistence:** anchors are stored as UTC epoch milliseconds + price (never
-  pixels) in `WorkspaceDocument.drawings` bound to the pane slot and layout; drawings survive
-  pan, zoom, scale changes, DPI changes and restart. Engine drawings are written with colour
-  (default blue RGBA 59,130,246,255) and line width; prices are rounded to four decimals on save
-  so stored JSON floats stay checksum-stable. Other storage DTO style fields (fill, dashed/dotted
-  line style, show-labels) are reset to defaults because the engine style does not use them yet.
+  pixels) in `WorkspaceDocument.drawings` bound to the pane slot, layout and the pane's
+  `(venue, symbol)` series; drawings survive pan, zoom, scale changes, DPI changes and restart.
+  Engine drawings are written with colour (default blue RGBA 59,130,246,255; explicit alpha kept),
+  line width, line style (solid/dashed/dotted), opacity (`stroke_alpha`), fill alpha
+  (`fill_alpha` and the legacy `fill` RGBA slot for filled shapes), label visibility
+  (`show_labels`) and font size (`font_size_px`); prices are rounded to four decimals on save
+  so stored JSON floats stay checksum-stable. Legacy records without the newer style fields or
+  without `venue`/`symbol` still load: style fields default to solid opaque, unbound records
+  belong to whichever series the pane shows, and legacy unbound records keep pre-#68 labels-on
+  rendering even though older files stored `show_labels: false` (new bound records round-trip
+  the flag).
+- **Per-symbol drawings:** each drawing belongs to the symbol (and venue) it was created on.
+  Switching symbol/venue/dataset or restoring a different pane configuration saves the pane's
+  current drawings into the workspace's inactive store (bound to the old series) and restores
+  the drawings bound to the new series (or none). Switching back restores them with their
+  styles, lock/hide flags and text; other symbols' drawings survive saving and restart. Timeframe
+  changes keep the same symbol's drawings unchanged. Layout switches keep inactive drawings
+  attached to the new layout; legacy unbound records load into the active series.
 - **Deletion persistence:** deleting a drawing, cutting, or removing all drawings is written by
   the normal autosave/snapshot path; after closing (or `Ctrl+S`) and reopening the app the
   deleted drawings stay gone. Undo/redo history is session-only: a fresh launch starts with an
@@ -558,8 +623,9 @@ The left drawing toolbar (the leftmost shell column) offers Select plus eight dr
   non-finite price) are skipped on load/import with a visible notice banner, a `Recovered`
   status button and a Details dialog listing each skipped record; valid drawings in the same
   document still load. Undo history covers drawings and studies together (200 steps).
-- Drawings belong to the pane slot they were created on; multi-pane layouts show each pane's own
-  drawing set. Per-drawing colour/width/style editors are a later addition.
+- Drawings belong to the pane slot and symbol they were created on; multi-pane layouts show
+  each pane's own drawing set. Path and Brush are capped at 64 anchors (matching the storage
+  limit); a Brush hides its interior anchors from the handle set.
 
 ## 9. Alerts and webhooks
 
@@ -1057,6 +1123,8 @@ The complete, verified map is in **[docs/shortcuts.md](shortcuts.md)**. Most use
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom in / zoom out / reset active chart view |
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` / `Ctrl+D` | Drawing copy / cut / paste / duplicate |
 | `Delete` / `Backspace` / `F2` / `Ctrl+L` | Delete drawing(s) / edit text drawing / lock-unlock selection |
+| `F3` / `F4` | Drawing properties dialog / add or remove the armed tool on the favourites toolbar |
+| `Enter` (Path/Brush pending) | Finish the pending Path or Brush drawing (Esc cancels) |
 | `Ctrl+Shift+]` / `Ctrl+Shift+[` | Bring drawings to front / send to back |
 | `Esc` | Toolkit built-in: close palette/dropdown/menu/modal, revert a focused field first, or cancel a pending chart drawing preview and return to Select; never exits the app |
 | `Space` (replay active) | Play/pause replay (when focus is not on a control that consumes Space; a focused button is activated instead) |
@@ -1077,7 +1145,7 @@ equivalent is described in [docs/accessibility.md](accessibility.md).
 | `workspace\workspace.json` | Current checksummed workspace snapshot (preferences, watchlist, layouts with **all four pane slots**, studies, drawings, alert rules, dataset metadata) |
 | `workspace\workspace.json.bak` | Previous good snapshot, rotated on every snapshot |
 | `workspace\journal.jsonl` | Append-only journal of saved documents since the snapshot; replayed on start |
-| `workspace\app-prefs.conf` | UI sidecar written atomically (temp file, `sync_all`, rename) by the persistence worker: `theme` (`dark`/`light`/`high_contrast`), reduced motion, alert sound, local webhook opt-in, swarm workers/budget, `study_swarm`, `export_scale_2x`, `export_include_drawings`, watchlist visibility and the chart appearance block `chart.body_up`, `chart.body_down`, `chart.border_up`, `chart.border_down`, `chart.wick_up`, `chart.wick_down`, `chart.background`, `chart.gradient_top`, `chart.gradient_bottom`, `chart.grid`, `chart.crosshair`, `chart.axis_text`, `chart.price_line`, `chart.watermark` (each empty for theme default or `#RRGGBB`/`#RRGGBBAA`), `chart.background_mode` (`solid`/`gradient`), `chart.show_body_up`, `chart.show_body_down`, `chart.show_border_up`, `chart.show_border_down`, `chart.show_wick_up`, `chart.show_wick_down`, `chart.show_grid`, `chart.show_crosshair`, `chart.show_price_scale`, `chart.show_time_scale`, `chart.show_price_line`, `chart.show_countdown`, `chart.show_status_ohlc`, `chart.show_watermark` (`0`/`1`) and `chart.watermark_text`. Unknown keys and malformed values are ignored; an old sidecar without any `chart.*` line keeps the workspace `show_grid`/`show_crosshair` preferences |
+| `workspace\app-prefs.conf` | UI sidecar written atomically (temp file, `sync_all`, rename) by the persistence worker: `theme` (`dark`/`light`/`high_contrast`), reduced motion, alert sound, local webhook opt-in, swarm workers/budget, `study_swarm`, `export_scale_2x`, `export_include_drawings`, watchlist visibility and the chart appearance block `chart.body_up`, `chart.body_down`, `chart.border_up`, `chart.border_down`, `chart.wick_up`, `chart.wick_down`, `chart.background`, `chart.gradient_top`, `chart.gradient_bottom`, `chart.grid`, `chart.crosshair`, `chart.axis_text`, `chart.price_line`, `chart.watermark` (each empty for theme default or `#RRGGBB`/`#RRGGBBAA`), `chart.background_mode` (`solid`/`gradient`), `chart.show_body_up`, `chart.show_body_down`, `chart.show_border_up`, `chart.show_border_down`, `chart.show_wick_up`, `chart.show_wick_down`, `chart.show_grid`, `chart.show_crosshair`, `chart.show_price_scale`, `chart.show_time_scale`, `chart.show_price_line`, `chart.show_countdown`, `chart.show_status_ohlc`, `chart.show_watermark` (`0`/`1`), `chart.watermark_text`, `drawing_favourites` (comma-separated tool ids), `drawing_toolbar_x` and `drawing_toolbar_y` (logical offset of the floating favourites strip inside the active chart area). Unknown keys and malformed values are ignored; an old sidecar without any `chart.*` line keeps the workspace `show_grid`/`show_crosshair` preferences |
 | `workspace\alert-state.json` | Authoritative alert state written atomically by the persistence worker beside the workspace: full rule definitions (including webhook URL and opaque secret id), per-rule baselines, `once_triggered` flags, persisted dedupe keys and the redacted History log (with delivery attempts). Never contains secret values. The workspace document `alerts` array holds a lossy mirror for schema compatibility |
 | `workspace\alert-state.json.corrupt` | Quarantined invalid alert state file; the app starts with no rules and shows a recovery warning |
 | `workspace\symbols-<venue>.cache` | Cached discovered instrument list per live venue in format **v2** (plain text header `ochart-symbol-cache\tv2\tVENUE\tfetched_at_ms` + one symbol per line with symbol, venue symbol, display name, base, quote, market type `spot`/`perp`/`future` and description; written atomically by `ochart-symbols-<venue>` workers, 24 h TTL; legacy v1 five-field files still load and their metadata is upgraded from the adapter; not part of the workspace document or export) |
@@ -1093,7 +1161,7 @@ equivalent is described in [docs/accessibility.md](accessibility.md).
 
 - **Saved:** theme, display timezone, magnet snap, watchlist symbols, active layout mode, active
   pane, all four pane symbols/venues/timeframes/dataset sources, studies with scalar settings,
-  drawings (time/price anchors, tool, colour/width, text, lock/visibility, z-order), alert rules
+  drawings (time/price anchors, tool, pane/layout and venue/symbol binding, colour/width/line style/opacity/fill/font/labels, text, lock/visibility, z-order), alert rules
   (workspace mirror) with the full alert state, dedupe keys, log and delivery attempts in
   `alert-state.json`, chart appearance settings (sidecar `chart.*` block; `show_grid` and
   `show_crosshair` are mirrored in the workspace `preferences`, so they also restore from the
@@ -1224,10 +1292,10 @@ equivalent is described in [docs/accessibility.md](accessibility.md).
   before the next write; the watchlist remains demo-only. The venue server-clock helper
   (`fetch_server_time`) is provided for the chart countdown and falls back to the HTTP `Date`
   header (whole-second resolution) on Hyperliquid only for its expected HTTP 422 response.
-- **Studies/drawings follow-ups:** per-drawing colour/width/fill/text style editor UI,
-  own-pane title formatting (currently the engine renders the study instance id as the sub-plot
-  title), storing the full storage drawing style DTO fields, study visibility toggles in the
-  panel.
+- **Studies/drawings follow-ups:** per-drawing font-size/label-visibility editing in the
+  properties dialog (the fields are stored and rendered but currently keep their defaults: 12 px
+  labels on), own-pane title formatting (currently the engine renders the study instance id as
+  the sub-plot title), study visibility toggles in the panel.
 - **Import/export follow-ups:** dataset metadata records in the exported workspace document,
   100k-row import progress reporting, and native DirectWrite text in exported PNGs.
 - **Accessibility:** Windows UI Automation now covers the shell semantics tree (buttons, text

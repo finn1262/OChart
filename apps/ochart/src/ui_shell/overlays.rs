@@ -7,12 +7,35 @@ use super::*;
 pub(super) fn drawing_context_menu(ui: &mut UiFrame<'_>, data: &AppData) {
     let menu = data.context_menu;
     let pane = menu.and_then(|menu| data.panes.get(menu.pane));
-    let can_delete = menu.is_some_and(|menu| {
+    let target_drawing = menu.and_then(|menu| {
         menu.target
-            .is_some_and(|id| pane.is_some_and(|pane| pane.chart.drawing(id).is_some()))
+            .and_then(|id| pane.and_then(|pane| pane.chart.drawing(id)))
     });
+    let can_delete = target_drawing.is_some();
+    let locked = target_drawing.is_some_and(|drawing| drawing.locked);
+    let visible = target_drawing.is_some_and(|drawing| drawing.visible);
     let has_drawings = pane.is_some_and(|pane| !pane.chart.drawings.is_empty());
     ui.context_menu(ids::chart_context_menu(), |ui| {
+        ui.menu_item_with(
+            ids::ctx_drawing_properties(),
+            MenuItemOptions::new("Properties...")
+                .shortcut("F3")
+                .enabled(can_delete),
+        );
+        ui.menu_item_with(
+            ids::ctx_toggle_lock_drawing(),
+            MenuItemOptions::new(if locked {
+                "Unlock drawing"
+            } else {
+                "Lock drawing"
+            })
+            .enabled(can_delete),
+        );
+        ui.menu_item_with(
+            ids::ctx_hide_drawing(),
+            MenuItemOptions::new("Hide drawing").enabled(visible),
+        );
+        ui.menu_separator();
         ui.menu_item_with(
             ids::ctx_delete_drawing(),
             MenuItemOptions::new("Delete drawing")

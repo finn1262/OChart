@@ -25,6 +25,15 @@ pub const DEFAULT_HIT_TOLERANCE: f32 = 6.0;
 /// Angle increment in degrees used by the Shift constraint on trendlines and rays.
 pub const ANGLE_SNAP_STEP_DEGREES: f32 = 45.0;
 
+/// Maximum number of anchors stored by a Path drawing.
+pub const PATH_MAX_ANCHORS: usize = 64;
+
+/// Maximum number of anchors stored by a Brush drawing.
+pub const BRUSH_MAX_ANCHORS: usize = 64;
+
+/// Minimum pointer distance in pixels between two sampled Brush anchors.
+pub const BRUSH_SAMPLE_DISTANCE: f32 = 5.0;
+
 /// Tools available on the drawing toolbar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum DrawingTool {
@@ -47,11 +56,22 @@ pub enum DrawingTool {
     Text,
     /// Two-click price/time measurement box with statistics.
     Measure,
+    /// Two-click ellipse/circle inscribed in the rectangle between opposite corners.
+    Circle,
+    /// Multi-point polyline: click to add vertices, finish with Enter, a double-click or a
+    /// click near the first/last vertex.
+    Path,
+    /// Freehand brush stroke sampled into anchors while dragging.
+    Brush,
+    /// Two-click long position tool: entry plus target/stop level with reward and risk zones.
+    LongPosition,
+    /// Two-click short position tool: entry plus target/stop level with reward and risk zones.
+    ShortPosition,
 }
 
 impl DrawingTool {
-    /// The eight drawing tools (everything except `Select`).
-    pub const DRAWING_TOOLS: [Self; 8] = [
+    /// The thirteen drawing tools (everything except `Select`).
+    pub const DRAWING_TOOLS: [Self; 13] = [
         Self::Trendline,
         Self::Ray,
         Self::HorizontalLine,
@@ -60,10 +80,16 @@ impl DrawingTool {
         Self::Fibonacci,
         Self::Text,
         Self::Measure,
+        Self::Circle,
+        Self::Path,
+        Self::Brush,
+        Self::LongPosition,
+        Self::ShortPosition,
     ];
 
-    /// All toolbar tools starting with `Select`.
-    pub const ALL: [Self; 9] = [
+    /// All toolbar tools starting with `Select`. The first nine entries keep their historical
+    /// rail indices; the newer tools follow.
+    pub const ALL: [Self; 14] = [
         Self::Select,
         Self::Trendline,
         Self::Ray,
@@ -73,19 +99,31 @@ impl DrawingTool {
         Self::Fibonacci,
         Self::Text,
         Self::Measure,
+        Self::Circle,
+        Self::Path,
+        Self::Brush,
+        Self::LongPosition,
+        Self::ShortPosition,
     ];
 
-    /// True for the eight drawing tools; false for `Select`.
+    /// True for the thirteen drawing tools; false for `Select`.
     pub const fn is_drawing(self) -> bool {
         !matches!(self, Self::Select)
     }
 
-    /// True when creating the drawing needs two clicks (trendline, ray, rectangle, Fibonacci,
-    /// measure).
+    /// True when creating the drawing needs two clicks (trendline, ray, rectangle, circle,
+    /// Fibonacci, measure, long/short position).
     pub const fn requires_two_clicks(self) -> bool {
         matches!(
             self,
-            Self::Trendline | Self::Ray | Self::Rectangle | Self::Fibonacci | Self::Measure
+            Self::Trendline
+                | Self::Ray
+                | Self::Rectangle
+                | Self::Circle
+                | Self::Fibonacci
+                | Self::Measure
+                | Self::LongPosition
+                | Self::ShortPosition
         )
     }
 
@@ -95,12 +133,60 @@ impl DrawingTool {
         matches!(self, Self::HorizontalLine | Self::VerticalLine | Self::Text)
     }
 
-    /// Number of data anchors a finished drawing of this tool stores (0 for `Select`).
+    /// True for the click-to-add-vertices Path tool.
+    pub const fn is_path(self) -> bool {
+        matches!(self, Self::Path)
+    }
+
+    /// True for the freehand drag Brush tool.
+    pub const fn is_brush(self) -> bool {
+        matches!(self, Self::Brush)
+    }
+
+    /// True for the Long position and Short position tools.
+    pub const fn is_position(self) -> bool {
+        matches!(self, Self::LongPosition | Self::ShortPosition)
+    }
+
+    /// True when the tool stores a variable number of anchors (Path, Brush).
+    pub const fn has_variable_anchors(self) -> bool {
+        matches!(self, Self::Path | Self::Brush)
+    }
+
+    /// Number of data anchors a finished drawing of this tool stores (0 for `Select`; Path and
+    /// Brush report their minimum of two anchors and accept up to [`Self::max_anchors`]).
     pub const fn anchor_count(self) -> usize {
         match self {
             Self::Select => 0,
             Self::HorizontalLine | Self::VerticalLine | Self::Text => 1,
-            Self::Trendline | Self::Ray | Self::Rectangle | Self::Fibonacci | Self::Measure => 2,
+            Self::Trendline
+            | Self::Ray
+            | Self::Rectangle
+            | Self::Fibonacci
+            | Self::Measure
+            | Self::Circle
+            | Self::LongPosition
+            | Self::ShortPosition
+            | Self::Path
+            | Self::Brush => 2,
+        }
+    }
+
+    /// Maximum anchor count accepted by [`Self::valid_anchor_count`].
+    pub const fn max_anchors(self) -> usize {
+        match self {
+            Self::Path => PATH_MAX_ANCHORS,
+            Self::Brush => BRUSH_MAX_ANCHORS,
+            other => other.anchor_count(),
+        }
+    }
+
+    /// True when `count` anchors are valid for this tool.
+    pub const fn valid_anchor_count(self, count: usize) -> bool {
+        if self.has_variable_anchors() {
+            count >= self.anchor_count() && count <= self.max_anchors()
+        } else {
+            count == self.anchor_count()
         }
     }
 
@@ -116,6 +202,37 @@ impl DrawingTool {
             Self::Fibonacci => "Fibonacci",
             Self::Text => "Text",
             Self::Measure => "Measure",
+            Self::Circle => "Circle",
+            Self::Path => "Path",
+            Self::Brush => "Brush",
+            Self::LongPosition => "Long position",
+            Self::ShortPosition => "Short position",
+        }
+    }
+}
+
+/// Stroke pattern of a drawing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum LineStyle {
+    /// Continuous line.
+    #[default]
+    Solid,
+    /// Evenly dashed line.
+    Dashed,
+    /// Dotted line.
+    Dotted,
+}
+
+impl LineStyle {
+    /// All line styles in display order.
+    pub const ALL: [Self; 3] = [Self::Solid, Self::Dashed, Self::Dotted];
+
+    /// Human-readable style name.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Solid => "Solid",
+            Self::Dashed => "Dashed",
+            Self::Dotted => "Dotted",
         }
     }
 }
@@ -165,10 +282,18 @@ pub struct DrawingStyle {
     pub color: Option<ochart_render::Color>,
     /// Stroke width in pixels (sanitized to `0.5..=8.0`, default `1.5`).
     pub width: f32,
-    /// Fill alpha for rectangles, Fibonacci boxes and measure boxes (`0..=255`).
+    /// Fill alpha for closed shapes and label boxes (`0..=255`, default `46`).
     pub fill_alpha: u8,
-    /// Font size for text and measure labels in physical pixels (`8..=48`, default `12`).
+    /// Font size for text and label boxes in physical pixels (`8..=48`, default `12`).
     pub font_size_px: f32,
+    /// Stroke pattern (solid, dashed or dotted; default solid).
+    pub line_style: LineStyle,
+    /// Stroke/fill/label opacity multiplier (`0..=255`, default `255` = fully opaque). It is
+    /// multiplied with the explicit colour alpha and the fill alpha by the renderer.
+    pub stroke_alpha: u8,
+    /// Whether level/stat labels are drawn (Fibonacci levels, measure and position stats).
+    /// Defaults to `true` for new drawings.
+    pub show_labels: bool,
 }
 
 impl Default for DrawingStyle {
@@ -178,12 +303,16 @@ impl Default for DrawingStyle {
             width: 1.5,
             fill_alpha: 46,
             font_size_px: 12.0,
+            line_style: LineStyle::Solid,
+            stroke_alpha: 255,
+            show_labels: true,
         }
     }
 }
 
 impl DrawingStyle {
-    /// Creates the default style (theme colour, 1.5 px stroke, alpha 46 fill, 12 px text).
+    /// Creates the default style (theme colour, 1.5 px solid stroke, alpha 46 fill, 12 px text,
+    /// fully opaque, labels shown).
     pub fn new() -> Self {
         Self::default()
     }
@@ -212,6 +341,24 @@ impl DrawingStyle {
         self
     }
 
+    /// Sets the stroke pattern.
+    pub fn with_line_style(mut self, line_style: LineStyle) -> Self {
+        self.line_style = line_style;
+        self
+    }
+
+    /// Sets the stroke/fill/label opacity multiplier (`0..=255`).
+    pub fn with_stroke_alpha(mut self, stroke_alpha: u8) -> Self {
+        self.stroke_alpha = stroke_alpha;
+        self
+    }
+
+    /// Sets whether level/stat labels are shown.
+    pub fn with_show_labels(mut self, show_labels: bool) -> Self {
+        self.show_labels = show_labels;
+        self
+    }
+
     /// Sanitized stroke width in pixels.
     pub fn stroke_width(&self) -> f32 {
         if self.width.is_finite() {
@@ -228,6 +375,32 @@ impl DrawingStyle {
         } else {
             12.0
         }
+    }
+
+    /// Multiplies a base alpha by an opacity factor (`0..=255`), rounding to nearest.
+    pub fn scale_alpha(alpha: u8, opacity: u8) -> u8 {
+        ((u16::from(alpha) * u16::from(opacity) + 127) / 255) as u8
+    }
+
+    /// Applies [`DrawingStyle::stroke_alpha`] to `color` (returns `color` unchanged when the
+    /// opacity is 255).
+    pub fn apply_opacity(&self, color: ochart_render::Color) -> ochart_render::Color {
+        if self.stroke_alpha == 255 {
+            color
+        } else {
+            color.with_alpha(Self::scale_alpha(color.a, self.stroke_alpha))
+        }
+    }
+
+    /// Effective stroke/text colour: the explicit colour (or `base`) with stroke opacity
+    /// applied.
+    pub fn stroke_color(&self, base: ochart_render::Color) -> ochart_render::Color {
+        self.apply_opacity(self.color.unwrap_or(base))
+    }
+
+    /// Effective fill colour: `base` with the fill alpha and stroke opacity applied.
+    pub fn fill_color(&self, base: ochart_render::Color) -> ochart_render::Color {
+        self.apply_opacity(base.with_alpha(self.fill_alpha))
     }
 }
 
@@ -296,11 +469,11 @@ impl Drawing {
         self.anchors.get(index)
     }
 
-    /// True when the drawing has the right number of anchors for its tool and all prices are
-    /// finite.
+    /// True when the drawing has a valid number of anchors for its tool (exact for fixed-count
+    /// tools, `2..=max_anchors()` for Path and Brush) and all prices are finite.
     pub fn is_valid(&self) -> bool {
         self.tool.is_drawing()
-            && self.anchors.len() == self.tool.anchor_count()
+            && self.tool.valid_anchor_count(self.anchors.len())
             && self.anchors.iter().all(DataAnchor::is_finite)
     }
 }
@@ -474,7 +647,58 @@ pub fn fibonacci_prices(drawing: &Drawing) -> Vec<(f64, f64)> {
         .collect()
 }
 
-/// Price and time statistics of a Measure drawing.
+/// Target, stop and risk/reward levels of a Long position or Short position drawing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PositionLevels {
+    /// Entry price (anchor 0).
+    pub entry: f64,
+    /// Profit target price.
+    pub target: f64,
+    /// Stop-loss price.
+    pub stop: f64,
+    /// Absolute reward per unit (`|target - entry|`).
+    pub reward: f64,
+    /// Absolute risk per unit (`|entry - stop|`).
+    pub risk: f64,
+    /// True for [`DrawingTool::LongPosition`], false for [`DrawingTool::ShortPosition`].
+    pub long: bool,
+}
+
+/// Resolves the entry, target and stop prices of a Long/Short position drawing.
+///
+/// Anchor 0 is the entry. Anchor 1 is the clicked target/stop level: for a Long position a price
+/// at or above entry is the target and the stop is mirrored below entry; a price below entry is
+/// the stop and the target is mirrored above entry. A Short position mirrors this (a price at or
+/// below entry is the target, above entry is the stop). The mirrored level keeps a symmetric 1:1
+/// risk/reward box while the second click always defines the boundary the user dragged to.
+/// Returns `None` for other tools or missing/non-finite anchors.
+pub fn position_levels(drawing: &Drawing) -> Option<PositionLevels> {
+    if !drawing.tool.is_position() {
+        return None;
+    }
+    let entry = drawing.anchors.first()?.price;
+    let clicked = drawing.anchors.get(1)?.price;
+    if !entry.is_finite() || !clicked.is_finite() {
+        return None;
+    }
+    let long = drawing.tool == DrawingTool::LongPosition;
+    let distance = (clicked - entry).abs();
+    let (target, stop) = if long {
+        (entry + distance, entry - distance)
+    } else {
+        (entry - distance, entry + distance)
+    };
+    Some(PositionLevels {
+        entry,
+        target,
+        stop,
+        reward: distance,
+        risk: distance,
+        long,
+    })
+}
+
+/// Price and time statistics of a Measure (or position) drawing.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MeasureStats {
     /// Time of the first anchor.
@@ -497,12 +721,17 @@ pub struct MeasureStats {
     pub rising: bool,
 }
 
-/// Computes measure statistics for a Measure drawing given the bar spacing in milliseconds.
+/// Computes measure statistics for a Measure, Long position or Short position drawing given the
+/// bar spacing in milliseconds.
 ///
-/// Returns `None` unless `drawing.tool == Measure`, there are at least two finite anchors and
-/// `bar_step_ms > 0`.
+/// Returns `None` unless the tool is `Measure`, `LongPosition` or `ShortPosition`, there are at
+/// least two finite anchors and `bar_step_ms > 0`.
 pub fn measure_stats(drawing: &Drawing, bar_step_ms: i64) -> Option<MeasureStats> {
-    if drawing.tool != DrawingTool::Measure || bar_step_ms <= 0 {
+    if !matches!(
+        drawing.tool,
+        DrawingTool::Measure | DrawingTool::LongPosition | DrawingTool::ShortPosition
+    ) || bar_step_ms <= 0
+    {
         return None;
     }
     let start = drawing.anchors.first().copied()?;
@@ -529,6 +758,22 @@ pub fn measure_stats(drawing: &Drawing, bar_step_ms: i64) -> Option<MeasureStats
         duration_ms,
         rising: price_delta >= 0.0,
     })
+}
+
+/// Indices of the anchors that expose editable handles.
+///
+/// Every anchor for most tools. A Brush stroke exposes only its first and last anchor so a
+/// freehand stroke keeps a compact handle set while Path exposes every vertex.
+pub fn handle_anchor_indices(drawing: &Drawing) -> Vec<usize> {
+    let count = drawing.anchors.len();
+    if count == 0 {
+        return Vec::new();
+    }
+    if drawing.tool == DrawingTool::Brush && count > 2 {
+        vec![0, count - 1]
+    } else {
+        (0..count).collect()
+    }
 }
 
 /// Pixel positions of the anchor handles of a drawing.
@@ -558,7 +803,8 @@ pub fn hit_handle(
         return None;
     }
     let mut best: Option<(usize, f32)> = None;
-    for (index, point) in handle_positions(drawing, tf).into_iter().enumerate() {
+    for index in handle_anchor_indices(drawing) {
+        let point = tf.anchor_to_point(&drawing.anchors[index]);
         if !point.is_finite() {
             continue;
         }
@@ -653,6 +899,48 @@ fn body_hit(drawing: &Drawing, tf: &PlotTransform, pixel: Point, tolerance: f32)
             let inside = rect.inset(-tolerance).contains(pixel.x, pixel.y);
             inside || segment_distance(pixel, points[0], points[1]) <= tolerance
         }
+        DrawingTool::Circle => {
+            if points.len() < 2 {
+                return false;
+            }
+            let rect = rect_from_points(points[0], points[1]);
+            ellipse_contains(rect, pixel, tolerance)
+        }
+        DrawingTool::Path | DrawingTool::Brush => {
+            if points.len() < 2 {
+                return point_distance(pixel, points[0]) <= tolerance;
+            }
+            let extra = if drawing.tool == DrawingTool::Brush {
+                drawing.style.stroke_width() * 0.5
+            } else {
+                0.0
+            };
+            let hit_tolerance = tolerance + extra;
+            points
+                .windows(2)
+                .any(|segment| segment_distance(pixel, segment[0], segment[1]) <= hit_tolerance)
+        }
+        DrawingTool::LongPosition | DrawingTool::ShortPosition => {
+            let Some(levels) = position_levels(drawing) else {
+                return false;
+            };
+            if points.len() < 2 {
+                return false;
+            }
+            let x = points[0].x.min(points[1].x);
+            let x2 = points[0].x.max(points[1].x);
+            let entry_y = tf.price_to_y(levels.entry);
+            let target_y = tf.price_to_y(levels.target);
+            let stop_y = tf.price_to_y(levels.stop);
+            if !entry_y.is_finite() || !target_y.is_finite() || !stop_y.is_finite() {
+                return false;
+            }
+            let top = entry_y.min(target_y).min(stop_y);
+            let bottom = entry_y.max(target_y).max(stop_y);
+            let rect = Rect::new(x, top, (x2 - x).max(0.0), (bottom - top).max(0.0));
+            rect.inset(-tolerance).contains(pixel.x, pixel.y)
+                || segment_distance(pixel, points[0], points[1]) <= tolerance
+        }
         DrawingTool::Text => match text_bounds(drawing, tf) {
             Some(rect) => rect.inset(-tolerance).contains(pixel.x, pixel.y),
             None => false,
@@ -679,6 +967,54 @@ pub fn text_bounds(drawing: &Drawing, tf: &PlotTransform) -> Option<Rect> {
     let width = (max_chars as f32 * font * 0.72 + 10.0).max(28.0);
     let height = (lines as f32 * font * 1.35 + 6.0).max(font + 8.0);
     Some(Rect::new(point.x, point.y, width, height))
+}
+
+/// Number of polyline segments used to approximate an ellipse/circle outline.
+pub const ELLIPSE_SEGMENTS: usize = 48;
+
+/// Points of the ellipse inscribed in the rectangle between opposite corners `a` and `b`.
+///
+/// Returns an empty vector when the bounding rectangle is not finite or has no area. Used by
+/// the Circle tool renderer and hit-testing.
+pub fn ellipse_points(a: Point, b: Point, segments: usize) -> Vec<Point> {
+    let rect = rect_from_points(a, b);
+    if !rect.is_finite_non_empty() {
+        return Vec::new();
+    }
+    let segments = segments.max(8);
+    let cx = rect.x + rect.w * 0.5;
+    let cy = rect.y + rect.h * 0.5;
+    let rx = rect.w * 0.5;
+    let ry = rect.h * 0.5;
+    let mut points = Vec::with_capacity(segments);
+    for index in 0..segments {
+        let angle = index as f32 / segments as f32 * std::f32::consts::TAU;
+        points.push(Point::new(cx + rx * angle.cos(), cy + ry * angle.sin()));
+    }
+    points
+}
+
+/// True when `pixel` lies inside (or within `tolerance` pixels of) the ellipse inscribed in
+/// `rect`. Degenerate zero-area rectangles fall back to a point-distance test.
+pub fn ellipse_contains(rect: Rect, pixel: Point, tolerance: f32) -> bool {
+    if !rect.is_finite_non_empty() {
+        return false;
+    }
+    let tolerance = if tolerance.is_finite() {
+        tolerance.max(0.0)
+    } else {
+        0.0
+    };
+    let cx = rect.x + rect.w * 0.5;
+    let cy = rect.y + rect.h * 0.5;
+    let rx = rect.w * 0.5 + tolerance;
+    let ry = rect.h * 0.5 + tolerance;
+    if rx <= 0.0 || ry <= 0.0 {
+        return (pixel.x - cx).abs() <= tolerance && (pixel.y - cy).abs() <= tolerance;
+    }
+    let nx = (pixel.x - cx) / rx;
+    let ny = (pixel.y - cy) / ry;
+    nx * nx + ny * ny <= 1.0
 }
 
 /// Far endpoint of a ray from `start` through `through`, extended well past `plot`.
@@ -1071,25 +1407,87 @@ mod tests {
 
     #[test]
     fn tool_metadata_describes_click_requirements() {
-        assert_eq!(DrawingTool::ALL.len(), 9);
-        assert_eq!(DrawingTool::DRAWING_TOOLS.len(), 8);
+        assert_eq!(DrawingTool::ALL.len(), 14);
+        assert_eq!(DrawingTool::DRAWING_TOOLS.len(), 13);
+        // The first nine rail entries keep their historical order and indices.
+        assert_eq!(
+            &DrawingTool::ALL[..9],
+            &[
+                DrawingTool::Select,
+                DrawingTool::Trendline,
+                DrawingTool::Ray,
+                DrawingTool::HorizontalLine,
+                DrawingTool::VerticalLine,
+                DrawingTool::Rectangle,
+                DrawingTool::Fibonacci,
+                DrawingTool::Text,
+                DrawingTool::Measure,
+            ]
+        );
+        assert_eq!(
+            &DrawingTool::ALL[9..],
+            &[
+                DrawingTool::Circle,
+                DrawingTool::Path,
+                DrawingTool::Brush,
+                DrawingTool::LongPosition,
+                DrawingTool::ShortPosition,
+            ]
+        );
         assert!(!DrawingTool::Select.is_drawing());
         assert_eq!(DrawingTool::Select.anchor_count(), 0);
         for tool in DrawingTool::DRAWING_TOOLS {
             assert!(tool.is_drawing());
-            assert!(tool.requires_two_clicks() ^ tool.is_one_click());
+            assert!(
+                tool.requires_two_clicks()
+                    || tool.is_one_click()
+                    || tool.is_path()
+                    || tool.is_brush(),
+                "{tool:?}"
+            );
             assert!(!tool.label().is_empty());
-            let expected = if tool.requires_two_clicks() { 2 } else { 1 };
-            assert_eq!(tool.anchor_count(), expected, "{tool:?}");
+            if tool.requires_two_clicks() {
+                assert_eq!(tool.anchor_count(), 2, "{tool:?}");
+                assert!(!tool.has_variable_anchors());
+            } else if tool.is_one_click() {
+                assert_eq!(tool.anchor_count(), 1, "{tool:?}");
+                assert!(!tool.has_variable_anchors());
+            } else {
+                // Path and Brush build variable-length anchor lists from 2 up to 64.
+                assert_eq!(tool.anchor_count(), 2, "{tool:?}");
+                assert!(tool.has_variable_anchors());
+                assert_eq!(tool.max_anchors(), 64);
+                assert!(tool.valid_anchor_count(2));
+                assert!(tool.valid_anchor_count(64));
+                assert!(!tool.valid_anchor_count(1));
+                assert!(!tool.valid_anchor_count(65));
+            }
         }
         assert!(DrawingTool::Trendline.requires_two_clicks());
         assert!(DrawingTool::Measure.requires_two_clicks());
         assert!(DrawingTool::Fibonacci.requires_two_clicks());
         assert!(DrawingTool::Ray.requires_two_clicks());
         assert!(DrawingTool::Rectangle.requires_two_clicks());
+        assert!(DrawingTool::Circle.requires_two_clicks());
+        assert!(DrawingTool::LongPosition.requires_two_clicks());
+        assert!(DrawingTool::ShortPosition.requires_two_clicks());
+        assert!(DrawingTool::LongPosition.is_position());
+        assert!(DrawingTool::ShortPosition.is_position());
+        assert!(!DrawingTool::Trendline.is_position());
         assert!(DrawingTool::HorizontalLine.is_one_click());
         assert!(DrawingTool::VerticalLine.is_one_click());
         assert!(DrawingTool::Text.is_one_click());
+        assert!(DrawingTool::Path.is_path());
+        assert!(DrawingTool::Brush.is_brush());
+        assert!(!DrawingTool::Path.requires_two_clicks());
+        assert!(!DrawingTool::Path.is_one_click());
+        assert!(!DrawingTool::Brush.requires_two_clicks());
+        assert!(!DrawingTool::Brush.is_one_click());
+        assert_eq!(LineStyle::ALL.len(), 3);
+        assert_eq!(LineStyle::default(), LineStyle::Solid);
+        assert_eq!(LineStyle::Solid.label(), "Solid");
+        assert_eq!(LineStyle::Dashed.label(), "Dashed");
+        assert_eq!(LineStyle::Dotted.label(), "Dotted");
         assert_eq!(DrawingId::new(7).raw(), 7);
         let style = DrawingStyle::new()
             .with_width(50.0)
@@ -1099,6 +1497,33 @@ mod tests {
         assert_eq!(style.text_size(), 8.0);
         assert_eq!(DrawingStyle::default().stroke_width(), 1.5);
         assert_eq!(DrawingStyle::default().text_size(), 12.0);
+        let defaults = DrawingStyle::default();
+        assert_eq!(defaults.line_style, LineStyle::Solid);
+        assert_eq!(defaults.stroke_alpha, 255);
+        assert_eq!(defaults.fill_alpha, 46);
+        assert!(defaults.show_labels);
+        let styled = DrawingStyle::new()
+            .with_line_style(LineStyle::Dotted)
+            .with_stroke_alpha(128)
+            .with_show_labels(false);
+        assert_eq!(styled.line_style, LineStyle::Dotted);
+        assert_eq!(styled.stroke_alpha, 128);
+        assert!(!styled.show_labels);
+        // Opacity multiplies base alpha, fill alpha and scales to nearest.
+        assert_eq!(DrawingStyle::scale_alpha(255, 255), 255);
+        assert_eq!(DrawingStyle::scale_alpha(255, 0), 0);
+        assert_eq!(DrawingStyle::scale_alpha(255, 128), 128);
+        assert_eq!(DrawingStyle::scale_alpha(200, 128), 100);
+        let opaque = DrawingStyle::new();
+        let colour = ochart_render::Color::rgba(10, 20, 30, 255);
+        assert_eq!(opaque.apply_opacity(colour), colour);
+        let faded = DrawingStyle::new().with_stroke_alpha(128);
+        assert_eq!(faded.apply_opacity(colour).a, 128);
+        assert_eq!(faded.stroke_color(colour).a, 128);
+        assert_eq!(
+            faded.fill_color(colour).a,
+            DrawingStyle::scale_alpha(46, 128)
+        );
     }
 
     #[test]
