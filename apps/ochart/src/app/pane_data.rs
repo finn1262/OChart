@@ -1,0 +1,1504 @@
+//! Live/pane data application: history requests, live feed updates, gap healing, older-history
+//! paging and pane source switching.
+
+use super::*;
+
+fn quote_from_bars(bars: &[ClosedBar]) -> Option<Quote> {
+    let last = bars.last()?;
+    let previous = if bars.len() >= 2 {
+        bars[bars.len() - 2].close()
+    } else {
+        last.open()
+    };
+    Some(feed::quote_from_closes(previous, last.close()))
+}
+
+impl App {
+    /// Recomputes the status-strip feed chip from replay/live state of the active pane.
+    pub(crate) fn refresh_status_feed_state(&mut self) {
+        if self.replay.is_active() {
+            self.data.feed_state = FeedState::Replay;
+            return;
+        }
+        let index = self.data.active_index();
+        let state = self.data.panes[index].feed_state.clone();
+        self.data.feed_state = match state {
+            PaneFeedState::Demo => FeedState::Live,
+            other => other.to_feed_state(),
+        };
+    }
+
+    pub(super) fn refresh_status_if_pane(&mut self, pane: usize) {
+        if pane == self.data.active_index() {
+            self.refresh_status_feed_state();
+        }
+    }
+
+    pub(super) fn pump_live_feed(&mut self) {
+        let messages = self.live_feed.poll();
+        for message in messages {
+            match message {
+                LiveMessage::History {
+                    conn_id,
+                    pane,
+                    job_id,
+                    series,
+                    venue,
+                    result,
+                    elapsed_ms: _,
+                } => {
+                    if self.live_feed.active_conn(pane) != Some(conn_id) {
+                        continue;
+                    }
+                    let matches = self.data.panes.get(pane).is_some_and(|pane_rt| {
+                        pane_rt.request_id == job_id
+                            && pane_rt.config.series_key().as_ref() == Some(&series)
+                    });
+                    if !matches {
+                        continue;
+                    }
+                    match result {
+                        Ok(updates) => {
+                            match self.live_feed.insert_history(pane, series.clone(), updates) {
+                                Ok(history) => {
+                                    self.apply_live_history_to_pane(
+                                        pane, conn_id, &series, &venue, history,
+                                    );
+                                }
+                                Err(error) => self.fail_live_history(pane, &venue, &series, &error),
+                            }
+                        }
+                        Err(error) => self.fail_live_history(pane, &venue, &series, &error),
+                    }
+                }
+                LiveMessage::State {
+                    conn_id,
+                    pane,
+                    state,
+                } => {
+                    if self.live_feed.active_conn(pane) == Some(conn_id) {
+                        self.record_feed_transition(pane, state.clone());
+                        if let Some(pane_rt) = self.data.panes.get_mut(pane) {
+                            pane_rt.feed_state = state;
+                            self.refresh_status_if_pane(pane);
+                        }
+                    }
+                }
+                LiveMessage::Updates {
+                    conn_id,
+                    pane,
+                    updates,
+                } => {
+                    if self.live_feed.active_conn(pane) == Some(conn_id) {
+                        self.on_live_updates(pane, updates);
+                    }
+                }
+                LiveMessage::ProtocolIssue {
+                    conn_id,
+                    pane,
+                    detail,
+                } => {
+                    if self.live_feed.active_conn(pane) == Some(conn_id)
+                        && let Some(pane_rt) = self.data.panes.get_mut(pane)
+                    {
+                        pane_rt.feed_malformed = pane_rt.feed_malformed.saturating_add(1);
+                        pane_rt.feed_error = Some(detail);
+                    }
+                }
+                LiveMessage::Fatal {
+                    conn_id,
+                    pane,
+                    detail,
+                } => {
+                    if self.live_feed.active_conn(pane) == Some(conn_id) {
+                        self.record_feed_transition(pane, PaneFeedState::Offline(detail.clone()));
+                        if let Some(pane_rt) = self.data.panes.get_mut(pane) {
+                            pane_rt.feed_state = PaneFeedState::Offline(detail.clone());
+                            pane_rt.feed_error = Some(detail);
+                        }
+                        self.refresh_status_if_pane(pane);
+                    }
+                }
+                LiveMessage::GapHistory {
+                    conn_id,
+                    pane,
+                    updates,
+                    error,
+                    elapsed_ms: _,
+                } => {
+                    if self.live_feed.active_conn(pane) == Some(conn_id) {
+                        if let Some(detail) = error
+                            && let Some(pane_rt) = self.data.panes.get_mut(pane)
+                        {
+                            pane_rt.feed_error =
+                                Some(format!("history refetch after reconnect failed: {detail}"));
+                        }
+                        if !updates.is_empty() {
+                            self.on_gap_history(pane, updates);
+                        }
+                    }
+                }
+                LiveMessage::OlderHistory {
+                    conn_id,
+                    pane,
+                    job_id,
+                    series,
+                    before_time,
+                    result,
+                    elapsed_ms: _,
+                } => {
+                    if self.live_feed.active_conn(pane) == Some(conn_id) {
+                        self.on_older_history(pane, job_id, &series, before_time, result);
+                    }
+                }
+            }
+        }
+    }
+
+    fn fail_live_history(&mut self, pane: usize, venue: &str, series: &SeriesKey, error: &str) {
+        if self.replay_locked_pane_index(pane) {
+            return;
+        }
+        if let Some(pane_rt) = self.data.panes.get_mut(pane) {
+            pane_rt.load = PaneLoadState::Error(format!("{venue} {}: {error}", series.symbol()));
+            pane_rt.feed_state = PaneFeedState::Offline(error.to_owned());
+            pane_rt.feed_error = Some(error.to_owned());
+            pane_rt.bars.clear();
+            pane_rt.forming = None;
+            pane_rt.older_loading = false;
+            pane_rt.older_requested = 0;
+            pane_rt.older_retries = 0;
+            pane_rt.older_retry_after_ms = 0;
+            pane_rt.series_revision = pane_rt.series_revision.saturating_add(1);
+            pane_rt.study_job_id = 0;
+            for study in &mut pane_rt.studies {
+                study.mark_calculating();
+            }
+        }
+        self.rebuild_pane_study_plots(pane);
+        self.refresh_status_if_pane(pane);
+    }
+
+    fn apply_live_history_to_pane(
+        &mut self,
+        pane_index: usize,
+        conn_id: u64,
+        series: &SeriesKey,
+        venue: &str,
+        history: crate::live_feed::LiveHistory,
+    ) {
+        // Defense in depth: live history never overwrites a pane that is replaying.
+        if self.replay_locked_pane_index(pane_index) {
+            return;
+        }
+        let dpi = self.data.viewport.dpi_scale;
+        let settings = self.data.settings.clone();
+        let now = self.data.now_ms;
+        let forming = history.forming;
+        let last_closed = history.bars.last().copied();
+        let Some(pane) = self.data.panes.get_mut(pane_index) else {
+            return;
+        };
+        let mut chart = build_chart(
+            &settings,
+            &pane.config,
+            &history.bars,
+            forming,
+            pane.chart_rect,
+            dpi,
+        );
+        let drawings = pane.chart.snapshot_drawings();
+        let selection = pane.chart.selection;
+        chart.restore_drawings(drawings);
+        if let Some(id) = selection {
+            let _ = chart.select_drawing(Some(id));
+        }
+        pane.bars = history.bars;
+        pane.forming = forming;
+        pane.load = PaneLoadState::Loaded;
+        pane.chart = chart;
+        pane.series_revision = pane.series_revision.saturating_add(1);
+        pane.study_job_id = 0;
+        pane.feed_error = None;
+        pane.feed_last_message_ms = Some(now);
+        pane.older_loading = false;
+        pane.older_requested = 0;
+        pane.history_exhausted = false;
+        pane.older_retries = 0;
+        pane.older_retry_after_ms = 0;
+        let latest_time = pane
+            .forming
+            .as_ref()
+            .map(FormingBar::time)
+            .or_else(|| pane.bars.last().map(ClosedBar::time));
+        for study in &mut pane.studies {
+            study.mark_calculating();
+        }
+        if let Some(quote) = quote_from_bars(&pane.bars) {
+            self.data.quotes.insert(series.symbol().to_owned(), quote);
+        }
+        self.rebuild_pane_study_plots(pane_index);
+        self.prune_selection();
+        self.submit_studies(pane_index);
+        let started = self
+            .live_feed
+            .start_live(pane_index, conn_id, series.clone(), venue);
+        let _ = (latest_time, now);
+        let next_state = match &started {
+            // History is loaded; the socket thread reports CONNECTING then LIVE once the
+            // WebSocket handshake and subscription succeed.
+            Ok(()) => PaneFeedState::Connecting,
+            Err(error) => PaneFeedState::Error(error.clone()),
+        };
+        if let Some(pane) = self.data.panes.get_mut(pane_index) {
+            pane.feed_state = next_state;
+            if let Err(error) = started {
+                pane.feed_error = Some(error);
+            }
+        }
+        if let Some(last) = &last_closed {
+            self.reconcile_alert_baselines(series, last);
+        }
+        self.refresh_status_if_pane(pane_index);
+    }
+
+    fn on_live_updates(&mut self, pane: usize, updates: Vec<BarUpdate>) {
+        let now = self.data.now_ms;
+        if self.replay.is_active() && self.replay.pane() == pane {
+            let mut latest: Option<i64> = None;
+            for update in updates {
+                let time = match &update {
+                    BarUpdate::Forming(_, bar) => bar.time(),
+                    BarUpdate::Closed(_, bar) => bar.time(),
+                };
+                latest = Some(latest.map_or(time, |current| current.max(time)));
+                self.replay.buffer_update(update);
+            }
+            if let Some(pane_rt) = self.data.panes.get_mut(pane) {
+                pane_rt.feed_last_message_ms = Some(now);
+                if matches!(
+                    pane_rt.feed_state,
+                    PaneFeedState::Live | PaneFeedState::Delayed | PaneFeedState::Stale
+                ) {
+                    pane_rt.feed_state = live_state_for_bar(
+                        &self.live_options,
+                        pane_rt.config.timeframe,
+                        latest,
+                        now,
+                    );
+                }
+            }
+            self.refresh_status_if_pane(pane);
+            return;
+        }
+        let mut any_data = false;
+        let mut latest_time: Option<i64> = None;
+        for update in updates {
+            let is_closed = matches!(update, BarUpdate::Closed(..));
+            let series_key = self
+                .data
+                .panes
+                .get(pane)
+                .and_then(|p| p.config.series_key());
+            let timeframe = self
+                .data
+                .panes
+                .get(pane)
+                .map(|p| p.config.timeframe)
+                .unwrap_or(Timeframe::M1);
+            match self.live_feed.apply_update(pane, &update) {
+                LiveApply::Forming(bar) => {
+                    any_data = true;
+                    latest_time =
+                        Some(latest_time.map_or(bar.time(), |current| current.max(bar.time())));
+                    if let Some(pane_rt) = self.data.panes.get_mut(pane) {
+                        pane_rt.forming = Some(bar);
+                        pane_rt.feed_last_message_ms = Some(now);
+                        pane_rt.feed_state =
+                            live_state_for_bar(&self.live_options, timeframe, latest_time, now);
+                        // Forming updates render immediately on the chart (provisional bar).
+                        let key = pane_rt.config.display_key();
+                        let series =
+                            SeriesData::new(key, SeriesKind::Candles, pane_rt.bars.clone())
+                                .with_volume(true)
+                                .with_forming(pane_rt.forming);
+                        if let Some(model) = pane_rt.chart.panes.first_mut() {
+                            model.series = series;
+                        }
+                        pane_rt.chart.refresh_scales();
+                    }
+                }
+                LiveApply::Closed {
+                    bars,
+                    forming,
+                    newly_closed,
+                } => {
+                    any_data = true;
+                    if let Some(last) = newly_closed.last() {
+                        latest_time = Some(
+                            latest_time.map_or(last.time(), |current| current.max(last.time())),
+                        );
+                    }
+                    self.apply_closed_to_pane(
+                        pane,
+                        bars,
+                        forming,
+                        &newly_closed,
+                        now,
+                        timeframe,
+                        Some(latest_time),
+                    );
+                    if is_closed && let Some(key) = &series_key {
+                        for bar in &newly_closed {
+                            self.evaluate_alerts_closed(key, bar);
+                        }
+                    }
+                    self.mark_dirty();
+                }
+                LiveApply::Duplicate => {}
+                LiveApply::Rejected(reason) => {
+                    if let Some(pane_rt) = self.data.panes.get_mut(pane) {
+                        pane_rt.feed_error = Some(format!("ignored update: {reason}"));
+                    }
+                }
+                LiveApply::NoSeries => {}
+            }
+        }
+        if any_data {
+            self.refresh_status_if_pane(pane);
+        }
+    }
+
+    /// Applies a replaced closed-history snapshot (from a closed live update or a gap-heal
+    /// merge) to a pane: series, forming bar, viewport-preserving chart refresh, studies and
+    /// quote. `live_latest_time` is `Some` when the snapshot came from a live WebSocket update
+    /// (refreshes the feed freshness clock/state); gap-heal merges pass `None`.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_closed_to_pane(
+        &mut self,
+        pane: usize,
+        bars: Vec<ClosedBar>,
+        forming: Option<FormingBar>,
+        newly_closed: &[ClosedBar],
+        now: i64,
+        timeframe: Timeframe,
+        live_latest_time: Option<Option<i64>>,
+    ) {
+        let mut quote_update: Option<(String, Quote)> = None;
+        let mut latest_time: Option<i64> = live_latest_time.flatten();
+        if let Some(last) = newly_closed.last() {
+            latest_time = Some(latest_time.map_or(last.time(), |current| current.max(last.time())));
+        }
+        if let Some(pane_rt) = self.data.panes.get_mut(pane) {
+            pane_rt.bars = bars;
+            pane_rt.forming = forming;
+            if live_latest_time.is_some() {
+                pane_rt.feed_last_message_ms = Some(now);
+                pane_rt.feed_state =
+                    live_state_for_bar(&self.live_options, timeframe, latest_time, now);
+            }
+            let key = pane_rt.config.display_key();
+            let series = SeriesData::new(key, SeriesKind::Candles, pane_rt.bars.clone())
+                .with_volume(true)
+                .with_forming(pane_rt.forming);
+            if let Some(model) = pane_rt.chart.panes.first_mut() {
+                model.series = series;
+            }
+            pane_rt.chart.refresh_scales();
+            pane_rt.series_revision = pane_rt.series_revision.saturating_add(1);
+            pane_rt.study_job_id = 0;
+            for study in &mut pane_rt.studies {
+                study.mark_calculating();
+            }
+            if let Some(quote) = quote_from_bars(&pane_rt.bars) {
+                quote_update = Some((pane_rt.config.symbol.clone(), quote));
+            }
+        }
+        if let Some((symbol, quote)) = quote_update {
+            self.data.quotes.insert(symbol, quote);
+        }
+        self.rebuild_pane_study_plots(pane);
+        self.submit_studies(pane);
+    }
+
+    /// Merges a gap-heal REST refetch into the pane's live series on the UI thread (closed
+    /// bars closed while the socket was down are inserted, existing bars are kept).
+    fn on_gap_history(&mut self, pane: usize, updates: Vec<BarUpdate>) {
+        if self.replay_locked_pane_index(pane) {
+            return;
+        }
+        let Some(timeframe) = self.data.panes.get(pane).map(|p| p.config.timeframe) else {
+            return;
+        };
+        let series_key = self
+            .data
+            .panes
+            .get(pane)
+            .and_then(|pane_rt| pane_rt.config.series_key());
+        let heal = self.live_feed.apply_gap_history(pane, updates);
+        if heal.conflicts > 0
+            && let Some(pane_rt) = self.data.panes.get_mut(pane)
+        {
+            pane_rt.feed_error = Some(format!(
+                "history refetch conflicted with {} existing closed bar(s); kept existing bars",
+                heal.conflicts
+            ));
+        }
+        if let LiveApply::Closed {
+            bars,
+            forming,
+            newly_closed,
+        } = heal.apply
+        {
+            let now = self.data.now_ms;
+            self.apply_closed_to_pane(pane, bars, forming, &newly_closed, now, timeframe, None);
+            if let Some(key) = &series_key {
+                for bar in &newly_closed {
+                    self.evaluate_alerts_closed(key, bar);
+                }
+            }
+            self.mark_dirty();
+        }
+    }
+
+    /// Handles a scroll-left older-history page result for a live pane.
+    fn on_older_history(
+        &mut self,
+        pane: usize,
+        job_id: u64,
+        series: &SeriesKey,
+        before_time: i64,
+        result: Result<Vec<BarUpdate>, String>,
+    ) {
+        let Some(pane_rt) = self.data.panes.get(pane) else {
+            return;
+        };
+        if pane_rt.request_id != job_id
+            || !pane_rt.is_loaded()
+            || pane_rt.config.series_key().as_ref() != Some(series)
+        {
+            return;
+        }
+        if pane_rt.bars.first().map(|bar| bar.time()) != Some(before_time) {
+            // The oldest bar changed while the page was in flight; drop the stale page.
+            return;
+        }
+        let requested = pane_rt.older_requested.max(1);
+        if let Some(pane_rt) = self.data.panes.get_mut(pane) {
+            pane_rt.older_loading = false;
+            pane_rt.older_requested = 0;
+        }
+        if self.replay_locked_pane_index(pane) {
+            return;
+        }
+        let updates = match result {
+            Ok(updates) => updates,
+            Err(error) => {
+                self.note_older_history_failure(
+                    pane,
+                    &format!("older history fetch failed: {error}"),
+                );
+                return;
+            }
+        };
+        let older_closed: Vec<ClosedBar> = updates
+            .into_iter()
+            .filter_map(|update| match update {
+                BarUpdate::Closed(key, bar) if &key == series && bar.time() < before_time => {
+                    Some(bar)
+                }
+                _ => None,
+            })
+            .collect();
+        if older_closed.is_empty() {
+            if let Some(pane_rt) = self.data.panes.get_mut(pane) {
+                pane_rt.history_exhausted = true;
+                pane_rt.older_retries = 0;
+                pane_rt.older_retry_after_ms = 0;
+            }
+            return;
+        }
+        let heal = match self.live_feed.apply_older_history(pane, older_closed) {
+            Ok(heal) => heal,
+            Err(error) => {
+                self.note_older_history_failure(
+                    pane,
+                    &format!("older history merge failed: {error}"),
+                );
+                return;
+            }
+        };
+        if heal.added == 0 {
+            if let Some(pane_rt) = self.data.panes.get_mut(pane) {
+                pane_rt.history_exhausted = true;
+                pane_rt.older_retries = 0;
+                pane_rt.older_retry_after_ms = 0;
+            }
+            return;
+        }
+        let dpi = self.data.viewport.dpi_scale;
+        let settings = self.data.settings.clone();
+        let Some(pane_rt) = self.data.panes.get_mut(pane) else {
+            return;
+        };
+        let old_scale = pane_rt.chart.panes.first().map(|model| model.time_scale);
+        let old_forming = pane_rt.forming;
+        let mut chart = build_chart(
+            &settings,
+            &pane_rt.config,
+            &heal.bars,
+            old_forming,
+            pane_rt.chart_rect,
+            dpi,
+        );
+        let drawings = pane_rt.chart.snapshot_drawings();
+        let selection = pane_rt.chart.selection;
+        chart.restore_drawings(drawings);
+        if let Some(id) = selection {
+            let _ = chart.select_drawing(Some(id));
+        }
+        // Prepending older bars shifts every existing bar index by `heal.added` while the newest
+        // index grows by the same amount, so copying bar_width and right_offset preserves the
+        // visible bar window and right edge exactly.
+        if let (Some(scale), Some(model)) = (old_scale, chart.panes.first_mut()) {
+            model.time_scale = scale;
+        }
+        chart.refresh_scales();
+        pane_rt.chart = chart;
+        pane_rt.bars = heal.bars;
+        pane_rt.series_revision = pane_rt.series_revision.saturating_add(1);
+        pane_rt.study_job_id = 0;
+        for study in &mut pane_rt.studies {
+            study.mark_calculating();
+        }
+        if heal.added < requested {
+            pane_rt.history_exhausted = true;
+        }
+        pane_rt.older_retries = 0;
+        pane_rt.older_retry_after_ms = 0;
+        if pane_rt
+            .feed_error
+            .as_deref()
+            .is_some_and(|error| error.starts_with("older history fetch failed"))
+        {
+            pane_rt.feed_error = None;
+        }
+        if heal.conflicts > 0 {
+            pane_rt.feed_error = Some(format!(
+                "older history conflicted with {} existing bar(s); kept existing bars",
+                heal.conflicts
+            ));
+        }
+        self.rebuild_pane_study_plots(pane);
+        self.submit_studies(pane);
+    }
+
+    /// Records a failed older-history fetch and starts (or grows) the per-pane retry cooldown so
+    /// a persistent failure does not spawn a new worker request on every frame while the chart
+    /// stays at its left edge.
+    fn note_older_history_failure(&mut self, pane: usize, message: &str) {
+        let now = self.data.now_ms;
+        if let Some(pane_rt) = self.data.panes.get_mut(pane) {
+            pane_rt.older_retries = pane_rt.older_retries.saturating_add(1);
+            let exponent = pane_rt.older_retries.saturating_sub(1).min(4);
+            let delay = crate::live_feed::OLDER_HISTORY_RETRY_BASE_MS
+                .saturating_mul(1i64 << exponent)
+                .min(crate::live_feed::OLDER_HISTORY_RETRY_MAX_MS);
+            pane_rt.older_retry_after_ms = now.saturating_add(delay);
+            pane_rt.feed_error = Some(message.to_owned());
+        }
+    }
+
+    /// Requests an older-history page when a live pane is panned or zoomed so its leftmost
+    /// visible bar reaches the oldest loaded bar. Stops once the venue returns a short/empty
+    /// page or no new bars.
+    pub(crate) fn maybe_request_older_history(&mut self) {
+        let visible = self.data.visible_panes();
+        let mut plans = Vec::new();
+        for pane in 0..visible {
+            let Some(pane_rt) = self.data.panes.get(pane) else {
+                continue;
+            };
+            if !pane_rt.is_loaded()
+                || pane_rt.older_loading
+                || pane_rt.history_exhausted
+                || pane_rt.config.is_dataset()
+                || pane_rt.config.venue.eq_ignore_ascii_case(DEMO_VENUE)
+            {
+                continue;
+            }
+            // Failed older-history pages back off exponentially instead of retrying every frame.
+            if pane_rt.older_retries > 0 && self.data.now_ms < pane_rt.older_retry_after_ms {
+                continue;
+            }
+            if !matches!(
+                pane_rt.feed_state,
+                PaneFeedState::Connecting
+                    | PaneFeedState::Live
+                    | PaneFeedState::Delayed
+                    | PaneFeedState::Stale
+                    | PaneFeedState::Reconnecting { .. }
+            ) {
+                continue;
+            }
+            if self.live_feed.active_conn(pane).is_none() {
+                continue;
+            }
+            let Some(oldest) = pane_rt.bars.first().map(|bar| bar.time()) else {
+                continue;
+            };
+            let Some(plot_width) = pane_rt.chart.plot_rect(0).map(|rect| rect.w) else {
+                continue;
+            };
+            let Some(model) = pane_rt.chart.panes.first() else {
+                continue;
+            };
+            let Some((first_visible, _)) = model
+                .time_scale
+                .data_range(plot_width, model.series.total_slots())
+            else {
+                continue;
+            };
+            if first_visible > 1 {
+                continue;
+            }
+            let Some(series) = pane_rt.config.series_key() else {
+                continue;
+            };
+            let venue = pane_rt.config.venue.clone();
+            let job_id = pane_rt.request_id;
+            plans.push((pane, series, venue, oldest, job_id));
+        }
+        for (pane, series, venue, oldest, job_id) in plans {
+            let Some(adapter) = self.live_feed.provider().adapter(&venue) else {
+                continue;
+            };
+            let cap = adapter.max_history_bars(series.timeframe()).max(1);
+            let limit = crate::live_feed::LIVE_OLDER_HISTORY_BARS.min(cap).max(1);
+            if self
+                .live_feed
+                .request_older_history(pane, job_id, &series, &venue, oldest, limit)
+                .is_ok()
+                && let Some(pane_rt) = self.data.panes.get_mut(pane)
+            {
+                pane_rt.older_loading = true;
+                pane_rt.older_requested = limit;
+            }
+        }
+    }
+
+    pub(super) fn update_live_stale(&mut self) {
+        let now = self.data.now_ms;
+        let stale_after = self.live_options.stale_after_ms;
+        let mut changed: Vec<usize> = Vec::new();
+        for (index, pane) in self.data.panes.iter_mut().enumerate() {
+            if matches!(
+                pane.feed_state,
+                PaneFeedState::Live | PaneFeedState::Delayed
+            ) && let Some(last) = pane.feed_last_message_ms
+                && now.saturating_sub(last) > stale_after
+            {
+                pane.feed_state = PaneFeedState::Stale;
+                changed.push(index);
+            }
+        }
+        for index in changed {
+            self.record_feed_transition(index, PaneFeedState::Stale);
+            self.refresh_status_if_pane(index);
+        }
+    }
+
+    /// Records a bounded per-pane feed state transition for diagnostics and tests.
+    fn record_feed_transition(&mut self, pane: usize, state: PaneFeedState) {
+        self.data.feed_transitions.push((pane, state));
+        if self.data.feed_transitions.len() > 256 {
+            let overflow = self.data.feed_transitions.len() - 256;
+            self.data.feed_transitions.drain(0..overflow);
+        }
+    }
+
+    pub(super) fn rebuild_pane_study_plots(&mut self, pane: usize) {
+        let catalog = &self.data.catalog;
+        if let Some(pane_runtime) = self.data.panes.get_mut(pane) {
+            studies::rebuild_chart_study_plots(
+                &mut pane_runtime.chart,
+                &pane_runtime.studies,
+                catalog,
+            );
+        }
+    }
+
+    pub(super) fn prune_selection(&mut self) {
+        let active = self.data.active_index();
+        let Some(pane) = self.data.panes.get(active) else {
+            self.data.selected_drawings.clear();
+            return;
+        };
+        let existing: Vec<DrawingId> = pane.chart.drawings.iter().map(|d| d.id).collect();
+        let current_selection = pane.chart.selection;
+        self.data
+            .selected_drawings
+            .retain(|id| existing.contains(id));
+        if let Some(primary) = current_selection
+            && !existing.contains(&primary)
+        {
+            let next = self.data.selected_drawings.last().copied();
+            let chart = &mut self.data.panes[active].chart;
+            let _ = chart.select_drawing(next);
+        }
+        let selection = self.data.panes[active].chart.selection;
+        if self.data.selected_drawings.is_empty()
+            && let Some(primary) = selection
+        {
+            self.data.selected_drawings.push(primary);
+        }
+    }
+
+    /// Appends one newly closed bar to pane `index` (live/replay style update), bumps the series
+    /// revision by one so studies update incrementally, and never keeps stale study values.
+    pub fn append_closed_bar(&mut self, index: usize, bar: ClosedBar) -> bool {
+        let Some(pane) = self.data.panes.get(index) else {
+            return false;
+        };
+        if let Some(last) = pane.bars.last()
+            && bar.time() <= last.time()
+        {
+            return false;
+        }
+        if pane.bars.is_empty() || !pane.is_loaded() {
+            return false;
+        }
+        if self.replay.is_active() && self.replay.pane() == index {
+            // Live updates during replay never enter the revealed view: buffer for exit.
+            if let Some(key) = pane.config.series_key() {
+                self.replay.buffer_update(BarUpdate::Closed(key, bar));
+                return true;
+            }
+            return false;
+        }
+        let series_key = pane.config.series_key();
+        let Some(pane) = self.data.panes.get_mut(index) else {
+            return false;
+        };
+        pane.bars.push(bar);
+        // A closed bar finalizes (replaces) a forming bar with the same or older open time.
+        if pane
+            .forming
+            .is_some_and(|forming| forming.time() <= bar.time())
+        {
+            pane.forming = None;
+        }
+        pane.series_revision = pane.series_revision.saturating_add(1);
+        let key = pane.config.display_key();
+        let series = SeriesData::new(key, SeriesKind::Candles, pane.bars.clone())
+            .with_volume(true)
+            .with_forming(pane.forming);
+        if let Some(model) = pane.chart.panes.first_mut() {
+            model.series = series;
+        }
+        pane.chart.refresh_scales();
+        for study in &mut pane.studies {
+            study.mark_calculating();
+        }
+        self.rebuild_pane_study_plots(index);
+        self.submit_studies(index);
+        if let Some(key) = &series_key {
+            self.evaluate_alerts_closed(key, &bar);
+        }
+        self.mark_dirty();
+        true
+    }
+
+    /// Injects a provisional forming bar into pane `index` (for tests and injected feeds).
+    ///
+    /// The forming bar is provisional: it never enters closed history, is never written to the
+    /// workspace and never triggers alerts. Returns false when the pane is not loaded, the bar
+    /// is not newer than the last closed bar, or the pane is replaying (replay buffers live
+    /// updates separately and applies them on exit).
+    pub fn apply_forming_bar(&mut self, index: usize, bar: FormingBar) -> bool {
+        let Some(pane) = self.data.panes.get(index) else {
+            return false;
+        };
+        if !pane.is_loaded() {
+            return false;
+        }
+        if pane
+            .bars
+            .last()
+            .is_some_and(|last| bar.time() <= last.time())
+        {
+            return false;
+        }
+        if self.replay.is_active() && self.replay.pane() == index {
+            if let Some(key) = pane.config.series_key() {
+                self.replay.buffer_update(BarUpdate::Forming(key, bar));
+                return true;
+            }
+            return false;
+        }
+        let display_key = pane.config.display_key();
+        let forming = Some(bar);
+        let Some(pane) = self.data.panes.get_mut(index) else {
+            return false;
+        };
+        pane.forming = forming;
+        let series = SeriesData::new(display_key, SeriesKind::Candles, pane.bars.clone())
+            .with_volume(true)
+            .with_forming(forming);
+        if let Some(model) = pane.chart.panes.first_mut() {
+            model.series = series;
+        }
+        pane.chart.refresh_scales();
+        pane.series_revision = pane.series_revision.saturating_add(1);
+        for study in &mut pane.studies {
+            study.mark_calculating();
+        }
+        self.rebuild_pane_study_plots(index);
+        self.submit_studies(index);
+        true
+    }
+
+    pub(crate) fn submit_studies(&mut self, pane_index: usize) {
+        if let Some(token) = self.study_tokens[pane_index].take() {
+            token.cancel();
+        }
+        // While replay is active on this pane, studies only ever receive the revealed slice
+        // (cursor bar closed, no forming bar, nothing to the right of the cursor).
+        let replay_revealed = if self.replay.is_active() && self.replay.pane() == pane_index {
+            Some(self.replay.revealed())
+        } else {
+            None
+        };
+        let prepared = {
+            let Some(pane) = self.data.panes.get(pane_index) else {
+                return;
+            };
+            if pane.studies.is_empty() || !pane.is_loaded() || pane.bars.is_empty() {
+                return;
+            }
+            pane.config.series_key().map(|series| {
+                let specs: Vec<StudySpec> = pane
+                    .studies
+                    .iter()
+                    .map(|study| StudySpec {
+                        instance_id: study.id.clone(),
+                        indicator_id: study.indicator_id.clone(),
+                        settings: study.settings.clone(),
+                    })
+                    .collect();
+                let (bars, forming) = match replay_revealed {
+                    Some(revealed) => (
+                        Arc::new(pane.bars[..revealed.min(pane.bars.len())].to_vec()),
+                        None,
+                    ),
+                    None => (Arc::new(pane.bars.clone()), pane.forming),
+                };
+                (series, pane.series_revision, bars, forming, specs)
+            })
+        };
+        let Some((series, revision, bars, forming, specs)) = prepared else {
+            return;
+        };
+        let job_id = self.data.study_job_counter;
+        self.data.study_job_counter = self.data.study_job_counter.wrapping_add(1).max(1);
+        self.study_mgr.set_latest(pane_index, job_id);
+        self.data.panes[pane_index].study_job_id = job_id;
+        let mode = if self.data.settings.study_swarm_enabled {
+            StudyExecMode::Swarm {
+                workers: self.data.settings.swarm_workers as usize,
+                budget_units: self.data.settings.swarm_budget_units,
+            }
+        } else {
+            StudyExecMode::Runtime
+        };
+        let cancel = CancelToken::new();
+        let request = StudyRequestMsg::Compute {
+            job_id,
+            pane: pane_index,
+            series,
+            revision,
+            bars,
+            forming,
+            mode,
+            specs,
+            cancel: cancel.clone(),
+        };
+        self.study_tokens[pane_index] = Some(cancel);
+        if !self.study_mgr.request_compute(request) {
+            for study in &mut self.data.panes[pane_index].studies {
+                study.status =
+                    studies::StudyStatus::Error(String::from("study worker is not running"));
+                study.plots.clear();
+            }
+        }
+    }
+
+    pub(crate) fn reset_pane_runtime(&mut self, index: usize) {
+        // Callers must refuse or end replay for `index` before resetting it; the replayed pane's
+        // full series lives in `pane.bars` and must stay intact until `exit_replay` restores it.
+        debug_assert!(
+            !self.replay_locked_pane_index(index),
+            "reset_pane_runtime called on the pane being replayed"
+        );
+        let dpi = self.viewport_dpi();
+        let theme_kind = self.data.settings.theme.chart_kind();
+        let Some(pane) = self.data.panes.get_mut(index) else {
+            return;
+        };
+        let drawings = pane.chart.snapshot_drawings();
+        let selection = pane.chart.selection;
+        pane.request_id = 0;
+        pane.load = PaneLoadState::Loading;
+        pane.bars.clear();
+        pane.forming = None;
+        pane.series_revision = pane.series_revision.saturating_add(1);
+        pane.study_job_id = 0;
+        for study in &mut pane.studies {
+            study.mark_calculating();
+        }
+        pane.chart = Chart::empty(pane.chart_rect, chart_theme(theme_kind, dpi, true));
+        pane.chart.restore_drawings(drawings);
+        if let Some(id) = selection {
+            let _ = pane.chart.select_drawing(Some(id));
+        }
+        pane.feed_state =
+            if pane.config.is_dataset() || pane.config.venue.eq_ignore_ascii_case(DEMO_VENUE) {
+                PaneFeedState::Demo
+            } else {
+                PaneFeedState::Connecting
+            };
+        pane.feed_last_message_ms = None;
+        pane.feed_error = None;
+        pane.older_loading = false;
+        pane.older_requested = 0;
+        pane.history_exhausted = false;
+        pane.older_retries = 0;
+        pane.older_retry_after_ms = 0;
+    }
+
+    pub(super) fn on_history_done(
+        &mut self,
+        job_id: u64,
+        pane_index: usize,
+        series: SeriesKey,
+        bars: Vec<ClosedBar>,
+        forming: Option<FormingBar>,
+    ) {
+        // Defense in depth: a late history result must never replace a replaying pane's chart.
+        if self.replay_locked_pane_index(pane_index) {
+            return;
+        }
+        let dpi = self.data.viewport.dpi_scale;
+        let matches = self.data.panes.get(pane_index).is_some_and(|pane| {
+            pane.request_id == job_id && pane.config.series_key().as_ref() == Some(&series)
+        });
+        if !matches {
+            return;
+        }
+        if bars.is_empty() {
+            if let Some(pane) = self.data.panes.get_mut(pane_index) {
+                pane.bars.clear();
+                pane.forming = None;
+                pane.load = PaneLoadState::Empty(format!(
+                    "No demo bars were generated for {} {}.",
+                    pane.config.symbol,
+                    pane.config.timeframe.code()
+                ));
+                for study in &mut pane.studies {
+                    study.mark_calculating();
+                }
+                self.rebuild_pane_study_plots(pane_index);
+            }
+            return;
+        }
+        if let Some(quote) = quote_from_bars(&bars) {
+            // Dataset panes do not overwrite demo watchlist quotes.
+            if self.data.panes[pane_index].config.dataset.is_none() {
+                self.data.quotes.insert(series.symbol().to_owned(), quote);
+            }
+        }
+        let last_closed = bars.last().copied();
+        let settings = self.data.settings.clone();
+        let Some(pane) = self.data.panes.get_mut(pane_index) else {
+            return;
+        };
+        let mut chart = build_chart(
+            &settings,
+            &pane.config,
+            &bars,
+            forming,
+            pane.chart_rect,
+            dpi,
+        );
+        let drawings = pane.chart.snapshot_drawings();
+        let selection = pane.chart.selection;
+        chart.restore_drawings(drawings);
+        if let Some(id) = selection {
+            let _ = chart.select_drawing(Some(id));
+        }
+        pane.bars = bars;
+        pane.forming = forming;
+        pane.load = PaneLoadState::Loaded;
+        pane.chart = chart;
+        pane.series_revision = pane.series_revision.saturating_add(1);
+        pane.study_job_id = 0;
+        pane.feed_state = PaneFeedState::Demo;
+        pane.feed_error = None;
+        pane.feed_last_message_ms = None;
+        for study in &mut pane.studies {
+            study.mark_calculating();
+        }
+        self.rebuild_pane_study_plots(pane_index);
+        self.prune_selection();
+        self.submit_studies(pane_index);
+        if let Some(last) = &last_closed {
+            self.reconcile_alert_baselines(&series, last);
+        }
+        self.refresh_status_if_pane(pane_index);
+    }
+
+    pub(super) fn on_dataset_loaded(
+        &mut self,
+        job_id: u64,
+        pane_index: usize,
+        dataset: String,
+        result: Result<Vec<ClosedBar>, String>,
+    ) {
+        if self.replay_locked_pane_index(pane_index) {
+            return;
+        }
+        let matches = self.data.panes.get(pane_index).is_some_and(|pane| {
+            pane.request_id == job_id && pane.config.dataset.as_deref() == Some(dataset.as_str())
+        });
+        if !matches {
+            return;
+        }
+        match result {
+            Ok(bars) if !bars.is_empty() => {
+                let dpi = self.data.viewport.dpi_scale;
+                let settings = self.data.settings.clone();
+                let Some(pane) = self.data.panes.get_mut(pane_index) else {
+                    return;
+                };
+                let mut chart =
+                    build_chart(&settings, &pane.config, &bars, None, pane.chart_rect, dpi);
+                let drawings = pane.chart.snapshot_drawings();
+                let selection = pane.chart.selection;
+                chart.restore_drawings(drawings);
+                if let Some(id) = selection {
+                    let _ = chart.select_drawing(Some(id));
+                }
+                pane.bars = bars;
+                pane.forming = None;
+                pane.load = PaneLoadState::Loaded;
+                pane.chart = chart;
+                pane.series_revision = pane.series_revision.saturating_add(1);
+                pane.study_job_id = 0;
+                for study in &mut pane.studies {
+                    study.mark_calculating();
+                }
+                pane.feed_state =
+                    PaneFeedState::Offline(String::from("Local dataset (cached, not live)"));
+                pane.feed_error = None;
+                pane.feed_last_message_ms = None;
+                self.rebuild_pane_study_plots(pane_index);
+                // A local dataset is cached data, never live: show OFFLINE explicitly.
+                self.data.feed_state = FeedState::Offline;
+                self.prune_selection();
+                self.submit_studies(pane_index);
+            }
+            Ok(_) => {
+                if let Some(pane) = self.data.panes.get_mut(pane_index) {
+                    pane.load = PaneLoadState::Empty(format!(
+                        "Dataset '{dataset}' contains no closed bars."
+                    ));
+                }
+            }
+            Err(error) => {
+                if let Some(pane) = self.data.panes.get_mut(pane_index) {
+                    pane.load = PaneLoadState::Error(format!("Dataset load failed: {error}"));
+                }
+            }
+        }
+    }
+
+    pub(super) fn on_import_done(&mut self, job_id: u64, summary: ImportSummary) {
+        // Always keep the latest report, even when the dialog was closed or the import was
+        // cancelled while the worker was finishing (the dataset may already be on disk).
+        self.data.last_import = Some(summary.clone());
+        let success_toast = summary.ok;
+        if self.data.dialog == Some(Dialog::Import) {
+            let phase = self.data.import.phase.clone();
+            if phase == (ImportPhase::Running { job_id }) || phase == ImportPhase::Configure {
+                self.data.import.phase = ImportPhase::Done(summary.clone());
+                self.data.import_cancel = None;
+                if success_toast {
+                    self.push_toast(
+                        ochart_ui::StatusKind::Success,
+                        "Import complete",
+                        format!("{} bars saved to dataset {}", summary.bars, summary.dataset),
+                        None,
+                    );
+                } else {
+                    let message = summary
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| String::from("Import failed"));
+                    self.push_error_toast("Import failed", message);
+                }
+                return;
+            }
+        }
+        if success_toast {
+            self.push_toast(
+                ochart_ui::StatusKind::Success,
+                "Import complete",
+                format!(
+                    "{} bars saved to dataset {} (report kept in the last import summary).",
+                    summary.bars, summary.dataset
+                ),
+                None,
+            );
+        } else if let Some(message) = summary.error.clone() {
+            self.push_error_toast("Import failed", message);
+        }
+    }
+
+    pub(super) fn request_pane_history(&mut self, index: usize) {
+        if self.block_replay_pane_reset(index, "Reloading the pane") {
+            return;
+        }
+        let dpi = self.data.viewport.dpi_scale;
+        let job_id = self.data.request_counter;
+        self.data.request_counter = self.data.request_counter.wrapping_add(1);
+        let demo_bars_count = self.data.demo_bars;
+        let end_time_ms = self.data.end_time_ms;
+        let theme = self.data.settings.theme.chart_kind();
+        let Some(pane) = self.data.panes.get_mut(index) else {
+            return;
+        };
+        let drawings = pane.chart.snapshot_drawings();
+        let selection = pane.chart.selection;
+        pane.request_id = job_id;
+        pane.bars.clear();
+        pane.forming = None;
+        pane.load = PaneLoadState::Loading;
+        pane.series_revision = pane.series_revision.saturating_add(1);
+        pane.study_job_id = 0;
+        for study in &mut pane.studies {
+            study.mark_calculating();
+        }
+        pane.chart = Chart::empty(pane.chart_rect, chart_theme(theme, dpi, true));
+        pane.chart.restore_drawings(drawings);
+        if let Some(id) = selection {
+            let _ = pane.chart.select_drawing(Some(id));
+        }
+        let Some(series) = pane.config.series_key() else {
+            pane.load = PaneLoadState::Error(String::from("Invalid series identifier"));
+            return;
+        };
+        let dataset = pane.config.dataset.clone();
+        let venue = pane.config.venue.clone();
+        pane.feed_state = if dataset.is_some() || venue.eq_ignore_ascii_case(DEMO_VENUE) {
+            PaneFeedState::Demo
+        } else {
+            PaneFeedState::Connecting
+        };
+        pane.feed_error = None;
+        pane.feed_last_message_ms = None;
+        pane.older_loading = false;
+        pane.older_requested = 0;
+        pane.history_exhausted = false;
+        pane.older_retries = 0;
+        pane.older_retry_after_ms = 0;
+        let mut live_error: Option<String> = None;
+        let sent = if let Some(dataset) = dataset.clone() {
+            self.feed
+                .request_dataset(job_id, index, dataset, self.data.dirs.datasets_dir.clone())
+        } else if venue.eq_ignore_ascii_case(DEMO_VENUE) {
+            self.feed
+                .request_history(job_id, index, series, demo_bars_count, end_time_ms)
+        } else {
+            // Live panes request only a small first batch so the first candles paint quickly;
+            // older bars page in on demand when the chart is panned/zoomed to its left edge.
+            match self.live_feed.request_history(
+                index,
+                job_id,
+                series,
+                &venue,
+                crate::live_feed::LIVE_INITIAL_HISTORY_BARS,
+            ) {
+                Ok(_) => true,
+                Err(error) => {
+                    live_error = Some(error);
+                    false
+                }
+            }
+        };
+        if let Some(error) = live_error {
+            if let Some(pane) = self.data.panes.get_mut(index) {
+                pane.load = PaneLoadState::Error(error.clone());
+                pane.feed_state = PaneFeedState::Error(error.clone());
+                pane.feed_error = Some(error);
+                pane.request_id = job_id;
+            }
+        } else if !sent && let Some(pane) = self.data.panes.get_mut(index) {
+            pane.load = PaneLoadState::Error(String::from("Data worker is not running"));
+            pane.feed_state = PaneFeedState::Error(String::from("Data worker is not running"));
+        }
+        self.rebuild_pane_study_plots(index);
+        self.refresh_status_if_pane(index);
+        self.data.pending_jobs = self.feed.pending_jobs() + self.live_feed.pending_jobs();
+    }
+
+    pub(crate) fn sync_visible_loads(&mut self) {
+        let visible = self.data.visible_panes();
+        for index in 0..visible {
+            if self
+                .data
+                .panes
+                .get(index)
+                .is_some_and(|pane| pane.request_id == 0)
+            {
+                self.request_pane_history(index);
+            }
+        }
+    }
+
+    pub(crate) fn request_quotes(&mut self) {
+        let symbols = self.data.watchlist.clone();
+        let end_time_ms = self.data.end_time_ms;
+        let bars = self.data.demo_bars;
+        if self.feed.request_quotes(symbols, bars, end_time_ms) {
+            self.data.pending_jobs = self.feed.pending_jobs();
+        }
+    }
+
+    pub(crate) fn set_pane_symbol_impl(&mut self, index: usize, symbol: &str, label: &str) {
+        if self.block_replay_pane_reset(index, &format!("Changing the symbol ({label})")) {
+            return;
+        }
+        let Some(pane) = self.data.panes.get(index) else {
+            return;
+        };
+        let was_dataset = pane.config.dataset.is_some();
+        let venue = pane.config.venue.clone();
+        let live_venue = !was_dataset
+            && !venue.eq_ignore_ascii_case(DEMO_VENUE)
+            && !venue.eq_ignore_ascii_case(crate::state::DATASET_VENUE);
+        if pane.config.symbol == symbol && !was_dataset {
+            if live_venue {
+                // Re-selecting the same symbol on an offline/error live pane retries the feed.
+                let _ = self.retry_pane_feed(index);
+            }
+            return;
+        }
+        if live_venue {
+            let canonical_ok = self
+                .adapter_provider
+                .adapter(&venue)
+                .and_then(|adapter| adapter.canonical_symbol(symbol))
+                .is_some_and(|canonical| canonical.symbol() == symbol);
+            if !canonical_ok {
+                return;
+            }
+        } else if !DEMO_SYMBOLS.contains(&symbol) {
+            return;
+        }
+        let before = self.capture_edit();
+        self.live_feed.cancel_pane(index);
+        let Some(pane) = self.data.panes.get_mut(index) else {
+            return;
+        };
+        pane.config.symbol = symbol.to_owned();
+        pane.config.dataset = None;
+        if pane.config.venue == crate::state::DATASET_VENUE {
+            pane.config.venue = String::from(DEMO_VENUE);
+        }
+        self.reset_pane_runtime(index);
+        if index < self.data.visible_panes() {
+            self.request_pane_history(index);
+        } else {
+            self.refresh_status_if_pane(index);
+        }
+        self.record_edit(label, before);
+    }
+
+    pub(crate) fn set_pane_timeframe_impl(
+        &mut self,
+        index: usize,
+        timeframe: Timeframe,
+        label: &str,
+    ) {
+        if self.block_replay_pane_reset(index, &format!("Changing the timeframe ({label})")) {
+            return;
+        }
+        let Some(pane) = self.data.panes.get(index) else {
+            return;
+        };
+        let venue = pane.config.venue.clone();
+        let live_venue = !pane.config.is_dataset() && !venue.eq_ignore_ascii_case(DEMO_VENUE);
+        if pane.config.timeframe == timeframe {
+            if live_venue {
+                // Re-selecting the same timeframe on an offline/error live pane retries the feed.
+                let _ = self.retry_pane_feed(index);
+            }
+            return;
+        }
+        if live_venue {
+            // Live venues only support the intervals declared by their adapter descriptor.
+            let supported = pane.config.series_key().map(|current| {
+                let key = SeriesKey::new(current.venue(), current.symbol(), timeframe);
+                key.ok().is_some_and(|key| {
+                    self.adapter_provider
+                        .adapter(&venue)
+                        .is_some_and(|adapter| adapter.validate_series(&key).is_ok())
+                })
+            });
+            if supported == Some(false) {
+                let _ = self.push_toast(
+                    ochart_ui::StatusKind::Warning,
+                    "Timeframe not supported",
+                    format!(
+                        "{venue} {} does not offer {} live data.",
+                        pane.config.symbol,
+                        timeframe.code()
+                    ),
+                    None,
+                );
+                return;
+            }
+        }
+        let before = self.capture_edit();
+        self.live_feed.cancel_pane(index);
+        let Some(pane) = self.data.panes.get_mut(index) else {
+            return;
+        };
+        pane.config.timeframe = timeframe;
+        self.reset_pane_runtime(index);
+        if index < self.data.visible_panes() {
+            self.request_pane_history(index);
+        } else {
+            self.refresh_status_if_pane(index);
+        }
+        self.record_edit(label, before);
+    }
+
+    /// Sets the symbol of the active pane and starts loading its demo history.
+    pub fn set_active_pane_symbol(&mut self, symbol: &str) -> bool {
+        if !DEMO_SYMBOLS.contains(&symbol) {
+            return false;
+        }
+        let index = self.data.active_index();
+        if self.block_replay_pane_reset(index, "Changing the symbol") {
+            return false;
+        }
+        let venue = self.data.panes[index].config.venue.clone();
+        if self.data.panes[index].config.dataset.is_some()
+            || !venue.eq_ignore_ascii_case(DEMO_VENUE)
+        {
+            // Picking a demo symbol switches the pane back to the demo feed.
+            let before = self.capture_edit();
+            self.live_feed.cancel_pane(index);
+            if let Some(pane) = self.data.panes.get_mut(index) {
+                pane.config.venue = String::from(DEMO_VENUE);
+                pane.config.dataset = None;
+                pane.config.symbol = symbol.to_owned();
+            }
+            self.reset_pane_runtime(index);
+            if index < self.data.visible_panes() {
+                self.request_pane_history(index);
+            }
+            self.refresh_status_if_pane(index);
+            self.record_edit("Change symbol", before);
+            return true;
+        }
+        self.set_pane_symbol_impl(index, symbol, "Change symbol");
+        true
+    }
+
+    /// Sets the timeframe of the active pane and starts loading its demo history.
+    pub fn set_active_pane_timeframe(&mut self, timeframe: Timeframe) -> bool {
+        let index = self.data.active_index();
+        if self.block_replay_pane_reset(index, "Changing the timeframe") {
+            return false;
+        }
+        self.set_pane_timeframe_impl(index, timeframe, "Change timeframe");
+        true
+    }
+}
+
+impl App {
+    /// Retries a live venue pane whose feed failed or exhausted its reconnect attempts.
+    ///
+    /// Cancels any prior feed work, resets the pane runtime, starts a fresh history fetch and
+    /// moves the pane to `CONNECTING` until the new WebSocket handshake succeeds. Returns false
+    /// for demo/dataset panes, panes that are not `OFFLINE`/`ERROR`, or while the pane is
+    /// replaying.
+    pub fn retry_pane_feed(&mut self, index: usize) -> bool {
+        if self.block_replay_pane_reset(index, "Retrying the feed") {
+            return false;
+        }
+        let Some(pane) = self.data.panes.get(index) else {
+            return false;
+        };
+        if pane.config.is_dataset() || pane.config.venue.eq_ignore_ascii_case(DEMO_VENUE) {
+            return false;
+        }
+        if !matches!(
+            pane.feed_state,
+            PaneFeedState::Offline(_) | PaneFeedState::Error(_)
+        ) {
+            return false;
+        }
+        self.live_feed.cancel_pane(index);
+        self.reset_pane_runtime(index);
+        self.request_pane_history(index);
+        true
+    }
+
+    /// Switches the active pane to `venue` (`DEMO` or a wave-1 venue code). Refused with a
+    /// notice while the active pane is replaying. Returns true when the pane shows `venue`
+    /// afterwards.
+    pub fn set_pane_venue(&mut self, venue: &str) -> bool {
+        let index = self.data.active_index();
+        if self.block_replay_pane_reset(index, "Changing the venue") {
+            return false;
+        }
+        self.set_pane_venue_impl(index, venue, "Change venue");
+        self.data.panes[index]
+            .config
+            .venue
+            .eq_ignore_ascii_case(venue.trim())
+    }
+
+    /// Switches the active pane to `symbol` on its current venue. Refused with a notice while
+    /// the active pane is replaying. Returns true when the pane shows `symbol` afterwards.
+    pub fn set_pane_symbol(&mut self, symbol: &str) -> bool {
+        let index = self.data.active_index();
+        if self.block_replay_pane_reset(index, "Changing the symbol") {
+            return false;
+        }
+        self.set_pane_symbol_impl(index, symbol, "Change symbol");
+        self.data.panes[index].config.symbol == symbol
+    }
+}
+
+fn live_state_for_bar(
+    options: &LiveFeedOptions,
+    timeframe: Timeframe,
+    bar_time: Option<i64>,
+    now_ms: i64,
+) -> PaneFeedState {
+    match bar_time {
+        Some(time) => {
+            let lag = now_ms.saturating_sub(time.saturating_add(timeframe.duration_ms()));
+            if lag > options.delayed_after_ms {
+                PaneFeedState::Delayed
+            } else {
+                PaneFeedState::Live
+            }
+        }
+        None => PaneFeedState::Live,
+    }
+}

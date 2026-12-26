@@ -1,0 +1,162 @@
+//! Chart construction, theme scaling, drawing visibility/lock flags and display-list assembly
+//! with study legends and alert lines.
+
+use super::*;
+
+pub(crate) fn chart_theme(kind: ChartThemeKind, dpi: f32, active: bool) -> ChartTheme {
+    let mut theme = ChartTheme::from_kind(kind);
+    let scale = dpi.clamp(0.5, 4.0);
+    theme.axis_font_px *= scale;
+    theme.label_font_px *= scale;
+    theme.axis_width *= scale;
+    theme.time_axis_height *= scale;
+    theme.pane_gap *= scale;
+    theme.stroke_width = (theme.stroke_width * scale).max(1.0);
+    theme.candle_stroke_width = (theme.candle_stroke_width * scale).max(1.0);
+    theme.grid_width = (theme.grid_width * scale).max(1.0);
+    theme.crosshair_width = (theme.crosshair_width * scale).max(1.0);
+    if !active {
+        theme.selection = Color::TRANSPARENT;
+    }
+    theme
+}
+
+pub(super) fn build_chart(
+    settings: &AppSettings,
+    config: &PaneConfig,
+    bars: &[ClosedBar],
+    forming: Option<FormingBar>,
+    area: Rect,
+    dpi: f32,
+) -> Chart {
+    let key = config.display_key();
+    let series = SeriesData::new(key, SeriesKind::Candles, bars.to_vec())
+        .with_volume(true)
+        .with_forming(forming);
+    let mut chart = Chart::new(area, series);
+    chart.set_theme(chart_theme(settings.theme.chart_kind(), dpi, true));
+    let _ = chart.set_timezone(&settings.timezone);
+    chart.magnet = settings.magnet;
+    for pane in &mut chart.panes {
+        let mut scale = TimeScale::with_bar_width(DEFAULT_BAR_WIDTH_DIP * dpi.clamp(0.5, 4.0));
+        scale.right_offset = 5.0;
+        pane.time_scale = scale;
+    }
+    chart.refresh_scales();
+    chart
+}
+
+impl App {
+    pub(crate) fn attach_charts(&mut self, out: &mut UiOutput, dpi: f32) {
+        let mut marker_rects: [Option<Rect>; MAX_PANES] = [None; MAX_PANES];
+        for item in &out.display_list.items {
+            if let ochart_render::DisplayItem::Rect {
+                rect,
+                radius,
+                fill: Some(fill),
+                border: None,
+            } = item
+                && *radius == 0.0
+                && let Some(index) = ui_shell::marker_index(*fill)
+                && index < MAX_PANES
+            {
+                marker_rects[index] = Some(*rect);
+            }
+        }
+        let mut lists: Vec<Option<ochart_render::DisplayList>> = vec![None; MAX_PANES];
+        let active_index = self.data.active_index();
+        let theme_kind = self.data.settings.theme.chart_kind();
+        let timezone = self.data.settings.timezone.clone();
+        let magnet = self.data.settings.magnet;
+        let visible = self.data.visible_panes();
+        let catalog = &self.data.catalog;
+        for index in 0..visible.min(MAX_PANES) {
+            let Some(rect) = marker_rects[index] else {
+                continue;
+            };
+            let Some(pane) = self.data.panes.get_mut(index) else {
+                continue;
+            };
+            if pane.chart_rect != rect {
+                pane.chart_rect = rect;
+            }
+            if pane.chart.area != rect {
+                pane.chart.set_area(rect);
+            }
+            let theme = chart_theme(theme_kind, dpi, index == active_index);
+            pane.chart.set_theme(theme.clone());
+            let _ = pane.chart.set_timezone(&timezone);
+            pane.chart.magnet = magnet;
+            let mut list = pane.chart.build_display_list();
+            let decimals = pane_decimals(pane);
+            crate::studies::append_legend_to_list(&mut list, pane, catalog, decimals, &theme);
+            crate::alerts_ui::append_alert_lines(
+                &mut list,
+                &pane.config,
+                self.alerts.engine.rules(),
+                pane.chart.transform(0).as_ref(),
+                &theme,
+                decimals,
+            );
+            lists[index] = Some(list);
+        }
+        let old_items = std::mem::take(&mut out.display_list.items);
+        let mut merged = Vec::with_capacity(old_items.len());
+        for item in old_items {
+            let mut replaced = false;
+            if let ochart_render::DisplayItem::Rect {
+                rect,
+                radius,
+                fill: Some(fill),
+                border: None,
+            } = &item
+                && *radius == 0.0
+                && let Some(index) = ui_shell::marker_index(*fill)
+                && index < MAX_PANES
+                && marker_rects[index] == Some(*rect)
+            {
+                if let Some(list) = lists[index].as_ref() {
+                    merged.extend(list.items.iter().cloned());
+                }
+                replaced = true;
+            }
+            if !replaced {
+                merged.push(item);
+            }
+        }
+        out.display_list.items = merged;
+    }
+
+    pub(crate) fn apply_drawing_flags(&mut self) {
+        let hide = self.data.hide_drawings;
+        let lock = self.data.lock_drawings;
+        for pane in &mut self.data.panes {
+            let ids: Vec<_> = pane
+                .chart
+                .drawings
+                .iter()
+                .map(|drawing| drawing.id)
+                .collect();
+            for id in ids {
+                pane.chart.set_drawing_visible(id, !hide);
+                pane.chart.set_drawing_locked(id, lock);
+            }
+        }
+        self.mark_dirty();
+    }
+}
+
+fn pane_decimals(pane: &PaneRuntime) -> u32 {
+    let start = pane.bars.len().saturating_sub(120);
+    let mut low = f64::INFINITY;
+    let mut high = f64::NEG_INFINITY;
+    for bar in &pane.bars[start..] {
+        low = low.min(bar.low());
+        high = high.max(bar.high());
+    }
+    if low.is_finite() && high.is_finite() {
+        ochart_core::format::decimals_for_range(low, high).clamp(2, 4)
+    } else {
+        2
+    }
+}
