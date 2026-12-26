@@ -136,6 +136,15 @@ pub struct App {
     pub(crate) alerts: AlertManager,
     pub(crate) replay: ReplayController,
     pub(crate) live_feed: LiveFeedManager,
+    /// Persistent + in-memory closed-history cache for live venue panes.
+    pub(crate) history_cache: crate::history_cache::HistoryCache,
+    /// Connection id whose history refresh has been applied per pane (early WebSocket
+    /// updates/state messages are buffered until this matches; `None` while refreshing).
+    pub(crate) live_history_conn: [Option<u64>; MAX_PANES],
+    /// Live updates received for a pane whose history refresh is still in flight.
+    pub(crate) live_early_updates: [Vec<BarUpdate>; MAX_PANES],
+    /// Latest non-Connecting socket state received before the history refresh completed.
+    pub(crate) live_pending_state: [Option<(u64, PaneFeedState)>; MAX_PANES],
     pub(crate) symbol_catalog: crate::symbol_catalog::SymbolCatalogManager,
     pub(crate) notifier: Box<dyn AlertNotifier>,
     pub(crate) adapter_provider: Arc<dyn AdapterProvider>,
@@ -227,6 +236,9 @@ impl App {
                 .apply_cache(&entry.venue, entry.symbols, entry.fetched_at_ms);
         }
         warnings.extend(cached.warnings);
+        let (history_cache, cache_warnings) =
+            crate::history_cache::HistoryCache::load(&data.dirs.workspace_dir);
+        warnings.extend(cache_warnings);
         data.base_document = base_document;
         data.load_warnings = warnings.clone();
         // UI-only sidecar preferences (theme disambiguates high contrast; the workspace
@@ -261,6 +273,10 @@ impl App {
             alerts,
             replay: ReplayController::new(),
             live_feed,
+            history_cache,
+            live_history_conn: [None; MAX_PANES],
+            live_early_updates: std::array::from_fn(|_| Vec::new()),
+            live_pending_state: [const { None }; MAX_PANES],
             symbol_catalog: symbol_catalog_mgr,
             notifier,
             adapter_provider,
@@ -787,6 +803,7 @@ impl App {
             );
         }
         self.live_feed.shutdown_and_join();
+        self.history_cache.flush_and_join();
         self.symbol_catalog.shutdown_and_join();
         self.alerts.shutdown_and_join();
         self.persist.shutdown_and_join();

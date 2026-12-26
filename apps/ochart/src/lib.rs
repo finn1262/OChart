@@ -18,6 +18,7 @@ pub mod export;
 pub mod feed;
 pub mod fetch;
 pub mod gfx_loop;
+pub mod history_cache;
 pub mod ids;
 pub mod live_feed;
 pub mod persist;
