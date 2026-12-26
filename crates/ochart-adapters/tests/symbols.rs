@@ -782,3 +782,62 @@ fn server_time_errors_are_reported() {
     assert!(error.message().contains("cancelled"), "{}", error.message());
     assert!(requests.lock().expect("requests").is_empty());
 }
+
+#[test]
+fn hyperliquid_date_header_fallback_is_limited_to_http_422() {
+    let adapter = adapter_with_endpoints("hyperliquid", "http://127.0.0.1:1");
+    let date = "Sat, 26 Dec 2026 08:06:55 GMT";
+    let response = |status: u16, body: &[u8]| HttpResponse {
+        status,
+        headers: vec![(String::from("Date"), String::from(date))],
+        body: body.to_vec(),
+    };
+    // The expected live HTTP 422 response uses the whole-second Date header fallback.
+    let fallback = adapter
+        .parse_server_time_response(&response(
+            422,
+            b"Failed to deserialize the JSON body into the target type",
+        ))
+        .expect("422 date fallback");
+    assert_eq!(fallback, 1_798_272_415_000);
+    // Other non-2xx statuses are errors even when a Date header is present.
+    for status in [400u16, 429, 500, 503] {
+        let error = adapter
+            .parse_server_time_response(&response(status, b"busy"))
+            .expect_err("non-422 status with Date must fail");
+        assert!(
+            error.message().contains(&format!("HTTP status {status}")),
+            "{status}: {}",
+            error.message()
+        );
+    }
+    // A 2xx response with a malformed or unusable body fails even with a Date header.
+    for body in [
+        &b"not json"[..],
+        b"{}",
+        br#"{"time":0}"#,
+        br#"{"error":"bad"}"#,
+    ] {
+        let error = adapter
+            .parse_server_time_response(&response(200, body))
+            .expect_err("bad 2xx body with Date must fail");
+        assert!(
+            error.message().contains("server time"),
+            "{body:?}: {}",
+            error.message()
+        );
+    }
+    // A 422 with an unparseable Date header is still an explicit error.
+    let error = adapter
+        .parse_server_time_response(&HttpResponse {
+            status: 422,
+            headers: vec![(String::from("Date"), String::from("not a date"))],
+            body: b"failed".to_vec(),
+        })
+        .expect_err("unparseable date");
+    assert!(
+        error.message().contains("Date header"),
+        "{}",
+        error.message()
+    );
+}

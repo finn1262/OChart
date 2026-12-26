@@ -224,52 +224,52 @@ impl VenueAdapter for HyperliquidAdapter {
     }
 
     fn parse_server_time_response(&self, response: &HttpResponse) -> Result<i64, AdapterError> {
-        // Live POST /info {"type":"time"} answers HTTP 422; the Date response header (whole-
-        // second resolution) is the documented clock source. A 2xx JSON body carrying a
-        // millisecond timestamp (number, {time}, {serverTime} or {result}) is accepted first
-        // so mock servers and any future working time response can give finer resolution.
-        let body_note = if (200..=299).contains(&response.status) {
-            match parse_json_limited(
+        // Live POST /info {"type":"time"} answers HTTP 422; only that expected status falls
+        // back to the Date response header (whole-second resolution). A 2xx JSON body carrying
+        // a millisecond timestamp (number, {time}, {serverTime} or {result}) is accepted so
+        // mock servers and any future working time response can give finer resolution. Other
+        // non-2xx statuses and malformed/unusable 2xx bodies are adapter errors.
+        if (200..=299).contains(&response.status) {
+            let value = parse_json_limited(
                 &response.body,
                 ID,
                 "server time",
                 MAX_SERVER_TIME_BODY_BYTES,
-            ) {
-                Ok(value) => {
-                    let candidate = match &value {
-                        Value::Number(number) => number.as_i64(),
-                        Value::Object(map) => {
-                            ["time", "serverTime", "result"].iter().find_map(|key| {
-                                map.get(*key)
-                                    .and_then(|field| value_i64(field, ID, "server time").ok())
-                            })
-                        }
-                        _ => None,
-                    };
-                    if let Some(millis) = candidate
-                        && millis > 0
-                    {
-                        return Ok(millis);
-                    }
-                    String::from("body has no positive millisecond time")
-                }
-                Err(error) => error.message().to_owned(),
-            }
-        } else {
-            format!("HTTP status {}", response.status)
-        };
-        if let Some(date) = response.header("date") {
-            if let Some(millis) = parse_http_date_ms(date)
-                && millis > 0
-            {
-                return Ok(millis);
-            }
+            )?;
+            let candidate = match &value {
+                Value::Number(number) => number.as_i64(),
+                Value::Object(map) => ["time", "serverTime", "result"].iter().find_map(|key| {
+                    map.get(*key)
+                        .and_then(|field| value_i64(field, ID, "server time").ok())
+                }),
+                _ => None,
+            };
+            return match candidate {
+                Some(millis) if millis > 0 => Ok(millis),
+                _ => Err(err(format!(
+                    "server time: response body has no positive millisecond time (HTTP status {})",
+                    response.status
+                ))),
+            };
+        }
+        if response.status != 422 {
             return Err(err(format!(
-                "server time: unparseable Date header '{date}'"
+                "server time: HTTP status {} with no usable time",
+                response.status
             )));
         }
+        let Some(date) = response.header("date") else {
+            return Err(err(
+                "server time: no usable time (HTTP status 422) and no Date header",
+            ));
+        };
+        if let Some(millis) = parse_http_date_ms(date)
+            && millis > 0
+        {
+            return Ok(millis);
+        }
         Err(err(format!(
-            "server time: no usable time ({body_note}) and no Date header"
+            "server time: unparseable Date header '{date}'"
         )))
     }
 
