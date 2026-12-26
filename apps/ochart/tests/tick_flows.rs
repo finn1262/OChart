@@ -26,6 +26,9 @@ use ochart_sdk::AdapterError;
 use ochart_ui::StateFlags;
 
 const BASE: i64 = START_TIME_MS - 3_600_000;
+/// Binance aggregate-trade ids (`a`) and live trade ids (`t`) are unrelated sequences; the
+/// mock keeps them in separate numeric ranges so overlap dedupe cannot rely on id equality.
+const AGG_ID_OFFSET: u64 = 10_000;
 
 fn binance_trade(id: u64, time: i64, maker: bool) -> String {
     let price = 100.0 + id as f64 * 0.5;
@@ -38,17 +41,32 @@ fn binance_trade_time(id: u64) -> i64 {
     BASE + (id as i64 - 1) * 1_000
 }
 
+fn binance_trade_price(id: u64) -> f64 {
+    100.0 + id as f64 * 0.5
+}
+
+fn binance_agg_id(id: u64) -> u64 {
+    AGG_ID_OFFSET + id
+}
+
+/// Maker side for trade `id`; REST aggregate rows and live stream events for the same fill
+/// must agree on side so canonical-fingerprint dedupe matches the overlap.
+fn binance_is_maker(id: u64) -> bool {
+    id.is_multiple_of(2)
+}
+
+fn binance_agg_row(id: u64) -> String {
+    let time = binance_trade_time(id);
+    let agg = binance_agg_id(id);
+    format!(
+        r#"{{"a":{agg},"p":"{:.2}","q":"1.00","f":{agg},"l":{agg},"T":{time},"m":{}}}"#,
+        binance_trade_price(id),
+        binance_is_maker(id)
+    )
+}
+
 fn binance_trades_json(ids: impl Iterator<Item = u64>) -> String {
-    let rows: Vec<String> = ids
-        .map(|id| {
-            let time = binance_trade_time(id);
-            format!(
-                r#"{{"a":{id},"p":"{:.2}","q":"1.00","f":{id},"l":{id},"T":{time},"m":{}}}"#,
-                100.0 + id as f64 * 0.5,
-                id % 2 == 0
-            )
-        })
-        .collect();
+    let rows: Vec<String> = ids.map(binance_agg_row).collect();
     format!("[{}]", rows.join(","))
 }
 
@@ -266,25 +284,22 @@ fn tick_pane_backfills_builds_bars_reconnect_gap_older_paging_and_cached_reload(
                 .and_then(|rest| rest.split('&').next())
                 .and_then(|value| value.parse::<i64>().ok())
             {
-                // Older history: ids 1..=15 strictly older than the initial snapshot.
+                // Older history: trades 1..=15 strictly older than the initial snapshot.
                 std::thread::sleep(Duration::from_millis(80));
                 let rows: Vec<String> = (1u64..=15)
                     .filter(|id| binance_trade_time(*id) <= end_time)
-                    .map(|id| {
-                        let time = binance_trade_time(id);
-                        format!(
-                            r#"{{"a":{id},"p":"{:.2}","q":"1.00","f":{id},"l":{id},"T":{time},"m":{}}}"#,
-                            100.0 + id as f64 * 0.5,
-                            id % 2 == 0
-                        )
-                    })
+                    .map(binance_agg_row)
                     .collect();
                 return (200, Vec::new(), format!("[{}]", rows.join(",")));
             }
-            // Initial history request and the initial-open gap overlap both see ids 16..=40;
-            // requests after that (the reconnect trade-gap refetch) see ids 16..=55 including
-            // the trades missed while disconnected.
+            // Initial history request and the initial-open gap overlap both see trades
+            // 16..=40; requests after that (the reconnect trade-gap refetch) are delayed so
+            // live post-reconnect trades arrive while the HTTP refetch is still in flight and
+            // return trades 16..=55 including those missed while disconnected.
             let index = call_counter.fetch_add(1, Ordering::SeqCst);
+            if index >= 2 {
+                std::thread::sleep(Duration::from_millis(350));
+            }
             let last = if index < 2 { 40 } else { 55 };
             return (200, Vec::new(), binance_trades_json(16..=last));
         }
@@ -312,20 +327,26 @@ fn tick_pane_backfills_builds_bars_reconnect_gap_older_paging_and_cached_reload(
         script0.push(WsStep::Text(binance_trade(
             id,
             binance_trade_time(id),
-            id % 2 == 0,
+            binance_is_maker(id),
         )));
         script0.push(WsStep::Sleep(8));
     }
     script0.push(WsStep::Text(binance_trade(
         46,
         binance_trade_time(46),
-        false,
+        binance_is_maker(46),
     )));
     script0.push(WsStep::Sleep(350));
     script0.push(WsStep::CloseAbrupt);
+    // Connection 2 sends live trade 56 immediately on reconnect, long before the delayed
+    // reconnect gap HTTP response lands. The pane must buffer it behind the gap barrier and
+    // merge it after the missed 47..=55 trades instead of corrupting the forming bar.
     let script1 = vec![
-        WsStep::Sleep(120),
-        WsStep::Text(binance_trade(56, binance_trade_time(56), false)),
+        WsStep::Text(binance_trade(
+            56,
+            binance_trade_time(56),
+            binance_is_maker(56),
+        )),
         WsStep::Sleep(2000),
     ];
     let ws = MockWsServer::start(vec![script0, script1]);
@@ -404,6 +425,13 @@ fn tick_pane_backfills_builds_bars_reconnect_gap_older_paging_and_cached_reload(
     assert!(times.contains(&binance_trade_time(16)), "{times:?}");
     assert!(times.contains(&binance_trade_time(26)), "{times:?}");
     assert!(times.contains(&binance_trade_time(36)), "{times:?}");
+    // 25 backfilled + 6 live trades; the initial-open overlap (aggTrades 16..=40 with a: ids
+    // vs live t: ids) was deduplicated by canonical fingerprint, not counted twice.
+    assert_eq!(
+        t.app.pane_tick_history_trades(0),
+        31,
+        "initial-open overlap must not double-count trades"
+    );
 
     // Reconnect: the trade-history gap refetch returns ids 16..=55. Duplicates 41..=46 are
     // skipped; the missed trades 47..=55 close the forming bar 46..=55; live trade 56 opens
@@ -420,6 +448,14 @@ fn tick_pane_backfills_builds_bars_reconnect_gap_older_paging_and_cached_reload(
     );
     let times = bar_times(&t);
     assert!(times.contains(&binance_trade_time(46)), "{times:?}");
+    // 25 backfilled + 6 live + 9 missed (47..=55) + buffered live 56 = 41 unique trades. The
+    // reconnect gap overlap (aggTrades 16..=55 vs live 41..=46 and the delayed live 56) must
+    // add exactly 47..=55 before 56, with no double-count and no out-of-order close.
+    assert_eq!(
+        t.app.pane_tick_history_trades(0),
+        41,
+        "reconnect overlap and buffered live trade must merge to 41 unique trades"
+    );
 
     // Older trade-history paging (TimeRange venue, endTime cursor): ids 1..=15 align to one
     // complete 10-trade bar at trade 6 (trade 1..=5 dropped leading); the next short page
@@ -443,6 +479,24 @@ fn tick_pane_backfills_builds_bars_reconnect_gap_older_paging_and_cached_reload(
         t.app.pane_forming(0).map(|bar| bar.time()),
         Some(binance_trade_time(56))
     );
+    // Exact OHLCV proves trades 46..=55 closed the bar and trade 56 opens a fresh forming bar
+    // (if trade 56 had been applied before 47..=55 the close would be 128.0 and grouping off).
+    let bars = &t.app.pane_chart(0).expect("chart").panes[0].series.bars;
+    let expected_bars = [(6u64, 15u64), (16, 25), (26, 35), (36, 45), (46, 55)];
+    for (bar, (first_id, last_id)) in bars.iter().zip(expected_bars) {
+        assert_eq!(bar.time(), binance_trade_time(first_id));
+        assert_eq!(bar.open(), binance_trade_price(first_id));
+        assert_eq!(bar.high(), binance_trade_price(last_id));
+        assert_eq!(bar.low(), binance_trade_price(first_id));
+        assert_eq!(bar.close(), binance_trade_price(last_id));
+        assert_eq!(bar.volume(), 10.0);
+    }
+    let forming = t.app.pane_forming(0).expect("forming");
+    assert_eq!(forming.open(), 128.0);
+    assert_eq!(forming.high(), 128.0);
+    assert_eq!(forming.low(), 128.0);
+    assert_eq!(forming.close(), 128.0);
+    assert_eq!(forming.volume(), 1.0);
     assert_eq!(
         t.app.pane_history_start(0).map(|marker| marker.time),
         Some(binance_trade_time(6))
@@ -479,9 +533,21 @@ fn tick_pane_backfills_builds_bars_reconnect_gap_older_paging_and_cached_reload(
     t.wait_saved();
     drop(t);
 
-    let slow_server = DynamicHttpServer::start(|path| {
+    // Gate the refresh response explicitly instead of relying on a sleep, so the cached
+    // preview assertions below run while the refresh is guaranteed to be in flight.
+    let refresh_gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let gate_for_server = Arc::clone(&refresh_gate);
+    let slow_server = DynamicHttpServer::start(move |path| {
         if path.starts_with("/api/v3/aggTrades") {
-            std::thread::sleep(Duration::from_millis(800));
+            let (lock, condvar) = &*gate_for_server;
+            let mut released = lock.lock().expect("refresh gate");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !*released && Instant::now() < deadline {
+                let (guard, _) = condvar
+                    .wait_timeout(released, Duration::from_millis(50))
+                    .expect("refresh gate wait");
+                released = guard;
+            }
             return (200, Vec::new(), binance_trades_json(16..=40));
         }
         if path.starts_with("/api/v3/exchangeInfo") {
@@ -500,14 +566,28 @@ fn tick_pane_backfills_builds_bars_reconnect_gap_older_paging_and_cached_reload(
     t2.frame();
     assert_eq!(t2.app.pane_timeframe(0), Some(Timeframe::Ticks(10)));
     assert_eq!(t2.app.pane_venue(0), Some("BINANCE"));
+    // The cache stores a prefix of the final bars depending on which completed batch triggered
+    // the last forced disk save; the preview must paint at least two cached closed bars and
+    // every cached bar must be one of the expected bars while the gated refresh is in flight.
+    let cached_times = bar_times(&t2);
     assert!(
-        t2.app.pane_bar_count(0) >= 4,
+        cached_times.len() >= 2,
         "cached tick bars painted before refresh: {}",
-        t2.app.pane_bar_count(0)
+        cached_times.len()
     );
+    let allowed = [
+        binance_trade_time(6),
+        binance_trade_time(16),
+        binance_trade_time(26),
+        binance_trade_time(36),
+        binance_trade_time(46),
+    ];
+    for time in &cached_times {
+        assert!(allowed.contains(time), "unexpected cached bar time {time}");
+    }
     assert_eq!(
         t2.app.pane_tick_history_start_ms(0),
-        Some(binance_trade_time(6))
+        cached_times.first().copied()
     );
     assert!(
         t2.app
@@ -516,6 +596,12 @@ fn tick_pane_backfills_builds_bars_reconnect_gap_older_paging_and_cached_reload(
         "{:?}",
         t2.app.pane_tick_history_note(0)
     );
+    // Release the refresh gate and verify the fresh snapshot replaces the preview.
+    {
+        let (lock, condvar) = &*refresh_gate;
+        *lock.lock().expect("refresh gate") = true;
+        condvar.notify_all();
+    }
     wait_for(
         &mut t2,
         Duration::from_secs(15),
@@ -692,22 +778,29 @@ fn stream_only_venue_builds_live_tick_bars_and_reports_unrecoverable_gaps() {
     // instead of attempting a fetch that cannot succeed.
     assert!(t.app.pane_history_exhausted(0));
 
-    // Reconnect reports the unrecoverable gap honestly instead of pretending to backfill.
+    // Reconnect reports the unrecoverable gap honestly but keeps the informative history note.
     wait_for(
         &mut t,
         Duration::from_secs(20),
         "stream-only reconnect notice",
         |t| {
-            t.app
-                .pane_tick_history_note(0)
-                .is_some_and(|note| note.contains("cannot be backfilled"))
+            t.app.pane_feed_error(0).is_some_and(|error| {
+                error.contains("tick history gap unavailable")
+                    && error.contains("no trade-history endpoint")
+            })
         },
+    );
+    let error = t.app.pane_feed_error(0).expect("gap error detail");
+    assert!(
+        error.contains("tick history gap unavailable")
+            && error.contains("no trade-history endpoint"),
+        "{error}"
     );
     assert!(
         t.app
-            .pane_feed_error(0)
-            .is_some_and(|error| error.contains("tick history gap unavailable")),
-        "{:?}",
-        t.app.pane_feed_error(0)
+            .pane_tick_history_note(0)
+            .is_some_and(|note| note.contains("streams live trades only")),
+        "informative history note must not be overwritten: {:?}",
+        t.app.pane_tick_history_note(0)
     );
 }

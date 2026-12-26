@@ -414,7 +414,14 @@ to the next candle's duration.
     marks where loaded tick history starts (at the first loaded trade / oldest loaded tick bar).
   - A live venue pane loads a recent-trade snapshot first (up to the venue cap: 1,000 trades
     for Binance/Bybit/Coinbase/Kraken/Deribit, 500 for OKX) and then builds bars live from the
-    venue's trade stream. Binance and Deribit accept an end-time cursor, so panning/zooming to
+    venue's trade stream. Binance history uses aggregate-trade ids (`a:<id>`) and live streams
+    use trade ids (`t:<id>`); every trade is deduplicated by id **and** exact
+    `(time, price, quantity, side)` fingerprint, so identical fills are counted once across the
+    snapshot, live stream and reconnect refill (a multi-fill aggregate row can still differ from
+    individual live fills at the boundary). After any tick reconnect, live trades are buffered
+    while the trade-history gap refill is in flight and then merged with the refetched trades in
+    chronological order, so a fast post-reconnect trade cannot open or close a bar before missed
+    trades are applied. Binance and Deribit accept an end-time cursor, so panning/zooming to
     the left edge pages older tick bars in (aligned to complete N-trade bars). Bybit, OKX,
     Coinbase and Kraken expose only recent trades, so older tick bars are unavailable and the
     pane stops pagination with a note instead of guessing. Hyperliquid has no public REST trade

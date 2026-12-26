@@ -353,12 +353,25 @@ pub enum LiveMessage {
         /// Worker elapsed milliseconds.
         elapsed_ms: u128,
     },
+    /// A tick gap refetch started on the socket worker before State::Live and any trade
+    /// frames; live trades arriving for this connection are buffered until the matching
+    /// `TickGap` result is merged with them in chronological order.
+    TickGapStarted {
+        /// Connection identifier.
+        conn_id: u64,
+        /// Target pane slot.
+        pane: usize,
+        /// Gap refetch generation (monotonic per socket worker); stale results are ignored.
+        gap_id: u64,
+    },
     /// Trade-history gap refetch result after a tick socket (re)connect.
     TickGap {
         /// Connection identifier.
         conn_id: u64,
         /// Target pane slot.
         pane: usize,
+        /// Gap refetch generation matching the preceding `TickGapStarted`.
+        gap_id: u64,
         /// Raw trades fetched at or after the reconnect (overlap is deduplicated).
         trades: Vec<Trade>,
         /// Fetch failure text when the refetch failed (the live socket continues regardless).
@@ -630,28 +643,23 @@ impl LiveFeedManager {
         if gate.claimed.swap(true, Ordering::SeqCst) {
             return;
         }
+        if series.timeframe().is_tick() {
+            // Tick panes run their overlap refetch on the socket worker at every (re)connect
+            // so the TickGapStarted barrier is ordered before any trade frames; the manager
+            // initial-open gate is only for candle bar-time gaps.
+            return;
+        }
         let Some(adapter) = self.adapter_for(series.venue()) else {
             return;
         };
-        let tick = series.timeframe().is_tick();
-        let limit = if tick {
-            let support = adapter.descriptor().trade_history();
-            if !support.supports_history() {
-                // Stream-only venues have no REST trade history to overlap-backfill with.
-                return;
-            }
-            tick_history_limit(adapter.as_ref(), LIVE_INITIAL_TICK_TRADES)
-        } else {
-            let Some(limit) = gap_refetch_limit(
-                adapter.as_ref(),
-                &series,
-                false,
-                &self.last_closed[pane],
-                &self.clock_ms,
-            ) else {
-                return;
-            };
-            limit
+        let Some(limit) = gap_refetch_limit(
+            adapter.as_ref(),
+            &series,
+            false,
+            &self.last_closed[pane],
+            &self.clock_ms,
+        ) else {
+            return;
         };
         spawn_gap_refetch(GapRefetchWorker {
             sender: self.sender.clone(),
@@ -666,7 +674,8 @@ impl LiveFeedManager {
             retry_base_ms: self.options.backoff_base_ms,
             retry_max_ms: self.options.backoff_max_ms,
             limit,
-            tick,
+            tick: false,
+            gap_id: 0,
         });
     }
 
@@ -1451,6 +1460,8 @@ struct GapRefetchWorker {
     limit: usize,
     /// True for tick panes: fetch raw trades and report `TickGap` instead of `GapHistory`.
     tick: bool,
+    /// Gap refetch generation for tick panes (0 for candle gap refetches).
+    gap_id: u64,
 }
 
 /// Per-request trade limit for a tick-pane history or gap fetch, clamped to the venue cap.
@@ -1484,6 +1495,7 @@ fn live_socket_loop(worker: SocketWorker) {
     } = worker;
     let mut failures: u32 = 0;
     let mut ever_connected = false;
+    let mut gap_seq: u64 = 0;
     // Venue keepalive text (for example Bybit {"op":"ping"}) sent at the subscription interval
     // whenever the socket has been idle. The interval can be overridden in tests.
     let keepalive_interval = options
@@ -1525,22 +1537,30 @@ fn live_socket_loop(worker: SocketWorker) {
                 // streaming immediately: the REST refetch must never block State::Live or the
                 // read loop. Its GapHistory message is merged on the UI thread without
                 // rewriting existing closed bars.
-                if reconnected {
-                    // A reconnect refetch supersedes the initial-open check when the history is
-                    // already known; when history is still pending the manager keeps its
-                    // pending initial check so it can heal once `last_closed` lands.
-                    if last_closed.load(Ordering::SeqCst) != i64::MIN {
-                        initial_gap.claimed.store(true, Ordering::SeqCst);
-                    }
-                    if tick && !adapter.descriptor().trade_history().supports_history() {
-                        let _ = sender.send(LiveMessage::TickGapUnavailable {
-                            conn_id,
-                            pane,
-                            detail: adapter.descriptor().trade_history_note().to_owned(),
-                        });
-                    } else if tick {
+                if tick {
+                    // Tick panes always announce and start the trade overlap refetch on the
+                    // socket worker (first open and every reconnect) before State::Live or
+                    // any trade frame, so the UI buffers live trades until the refetch lands
+                    // and merges both batches chronologically with deduplication.
+                    initial_gap.claimed.store(true, Ordering::SeqCst);
+                    initial_gap.socket_opened.store(true, Ordering::SeqCst);
+                    let trade_history = adapter.descriptor().trade_history();
+                    if trade_history.supports_history() {
                         let limit = tick_history_limit(adapter.as_ref(), LIVE_INITIAL_TICK_TRADES);
                         if limit > 0 {
+                            gap_seq = gap_seq.saturating_add(1);
+                            let gap_id = gap_seq;
+                            if sender
+                                .send(LiveMessage::TickGapStarted {
+                                    conn_id,
+                                    pane,
+                                    gap_id,
+                                })
+                                .is_err()
+                            {
+                                let _ = socket.close();
+                                return;
+                            }
                             spawn_gap_refetch(GapRefetchWorker {
                                 sender: sender.clone(),
                                 adapter: Arc::clone(&adapter),
@@ -1555,9 +1575,24 @@ fn live_socket_loop(worker: SocketWorker) {
                                 retry_max_ms: options.backoff_max_ms,
                                 limit,
                                 tick: true,
+                                gap_id,
                             });
                         }
-                    } else if let Some(limit) =
+                    } else if reconnected {
+                        let _ = sender.send(LiveMessage::TickGapUnavailable {
+                            conn_id,
+                            pane,
+                            detail: adapter.descriptor().trade_history_note().to_owned(),
+                        });
+                    }
+                } else if reconnected {
+                    // A reconnect refetch supersedes the initial-open check when the history is
+                    // already known; when history is still pending the manager keeps its
+                    // pending initial check so it can heal once `last_closed` lands.
+                    if last_closed.load(Ordering::SeqCst) != i64::MIN {
+                        initial_gap.claimed.store(true, Ordering::SeqCst);
+                    }
+                    if let Some(limit) =
                         gap_refetch_limit(adapter.as_ref(), &series, true, &last_closed, &clock_ms)
                     {
                         spawn_gap_refetch(GapRefetchWorker {
@@ -1574,6 +1609,7 @@ fn live_socket_loop(worker: SocketWorker) {
                             retry_max_ms: options.backoff_max_ms,
                             limit,
                             tick: false,
+                            gap_id: 0,
                         });
                     }
                 } else {
@@ -1784,6 +1820,7 @@ fn spawn_gap_refetch(worker: GapRefetchWorker) {
         retry_max_ms,
         limit,
         tick,
+        gap_id,
     } = worker;
     let spawned = thread::Builder::new()
         .name(format!("ochart-live-gap-{pane}"))
@@ -1808,6 +1845,7 @@ fn spawn_gap_refetch(worker: GapRefetchWorker) {
                             let _ = sender.send(LiveMessage::TickGap {
                                 conn_id,
                                 pane,
+                                gap_id,
                                 trades,
                                 error: None,
                                 elapsed_ms,
@@ -1818,6 +1856,7 @@ fn spawn_gap_refetch(worker: GapRefetchWorker) {
                             let _ = sender.send(LiveMessage::TickGap {
                                 conn_id,
                                 pane,
+                                gap_id,
                                 trades: Vec::new(),
                                 error: Some(truncate_detail(&error)),
                                 elapsed_ms,

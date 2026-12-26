@@ -777,9 +777,16 @@ the check requires at least one closed bar.
    public REST trade history and reports every reconnect gap as unrecoverable instead of faking
    a backfill. Trade-history endpoint shapes were implemented from the public API docs and
    synthetic fixtures, not live-verified in this environment. Binance backfill uses aggregate
-   trades (id a, fields p/q/T/m) while the live stream uses individual @trade events (id t):
-   overlapping trades are deduplicated by exact (time, price, quantity, side) fingerprint where
-   identical, but a multi-fill aggregate trade cannot be matched exactly to individual fills.
+   trades (namespaced ids `a:<aggTradeId>`, fields p/q/T/m) while the live stream uses individual
+   `@trade` events (namespaced ids `t:<tradeId>`). The tick builder checks both the venue id and
+   the canonical `(time, price, quantity, side)` fingerprint for every trade, so single-fill
+   aggregate rows overlapping live fills (initial-open and reconnect refetches) are removed even
+   though `a` and `t` are unrelated id namespaces; two genuinely identical fills are treated
+   as one. A multi-fill aggregate trade (one `a` row summarising several fills) still cannot
+   match individual `@trade` rows by fingerprint, so bars straddling the snapshot/reconnect
+   boundary can group fills differently from the live stream. Reconnect refetches run behind a
+   `TickGapStarted` barrier: post-reconnect live trades are buffered and merged with the
+   refetched trades in one chronologically sorted, deduplicated batch.
 1. **Weekly alignment:** Binance, Bybit, OKX, Coinbase and Deribit weekly bars are derived from
    daily or hourly UTC candles to satisfy OChart's epoch-aligned (Thursday 00:00 UTC) W1 buckets
    instead of using native Monday-based weeks. Kraken 10080-minute and Hyperliquid 1w candles

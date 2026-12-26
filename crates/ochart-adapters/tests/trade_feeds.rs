@@ -36,7 +36,7 @@ const CASES: &[TradeCase] = &[
         fixture: include_str!("../../../fixtures/providers/binance/trade_history.json"),
         path: "/api/v3/aggTrades",
         query_parts: &["symbol=BTCUSDT", "limit=4"],
-        ids: ["1", "2", "3", "4"],
+        ids: ["a:1", "a:2", "a:3", "a:4"],
     },
     TradeCase {
         id: "bybit",
@@ -188,8 +188,8 @@ fn mock_trade_history_enforces_limit_cursor_and_stream_only_honesty() {
         .fetch_trade_history(&client, &series, 2, None, &cancel)
         .expect("limit 2");
     assert_eq!(trades.len(), 2);
-    assert_eq!(trades[0].id(), Some("3"));
-    assert_eq!(trades[1].id(), Some("4"));
+    assert_eq!(trades[0].id(), Some("a:3"));
+    assert_eq!(trades[1].id(), Some("a:4"));
     assert!(
         adapter
             .fetch_trade_history(&client, &series, 1_001, None, &cancel)

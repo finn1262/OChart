@@ -4,9 +4,13 @@
 //! close = last trade price, volume = sum of quantities, and the bar open time is the first
 //! trade time. While fewer than `n` trades are present the bar is a provisional
 //! [`FormingBar`]. Trades are processed in ascending time order within each batch (so
-//! newest-first venue snapshots are handled deterministically); duplicate trades are dropped by
-//! venue id or identical fingerprint, and trades older than the open forming bar are dropped and
-//! counted as late rather than rewriting closed history.
+//! newest-first venue snapshots are handled deterministically); duplicate trades are dropped when
+//! either their venue id was already seen or their canonical `(time, price, quantity, side)`
+//! fingerprint matches an already-seen trade (the fingerprint is always checked in addition to
+//! the id, so feeds whose REST backfill and live stream use different id namespaces - for
+//! example Binance aggregate-trade ids vs live trade ids - still deduplicate overlapping fills).
+//! Trades older than the open forming bar, or older than the last closed bar when no forming bar
+//! is open, are dropped and counted as late rather than rewriting closed history.
 //!
 //! Because [`ClosedBar`] timestamps must be strictly ascending and unique, a bar whose first
 //! trade shares the exact millisecond of the previous bar's open time (possible for 1-trade
@@ -277,9 +281,14 @@ impl TickBarBuilder {
     /// Applies a batch of trades (in any order; the batch is sorted ascending by time and id)
     /// and returns the closed bars completed plus the current forming bar snapshot.
     ///
-    /// Duplicate trades are skipped using venue ids or identical
-    /// `(time, price, quantity, side)` fingerprints. A trade older than the open forming
-    /// bar is counted as late and dropped so closed history is never rewritten.
+    /// Duplicate trades are skipped when their venue id was already seen **or** their canonical
+    /// `(time, price, quantity, side)` fingerprint matches an already-seen trade; the
+    /// fingerprint check always runs in addition to the id check so overlaps between feeds with
+    /// different id namespaces (for example Binance aggregate-trade ids vs live trade ids) are
+    /// still removed. Two genuine fills with identical time, price, quantity and side are
+    /// therefore treated as one trade. A trade older than the open forming bar, or older than
+    /// the last closed bar when no forming bar is open, is counted as late and dropped so
+    /// closed history is never rewritten.
     ///
     /// # Errors
     ///
@@ -299,11 +308,13 @@ impl TickBarBuilder {
             last_trade_time: self.last_trade_time,
         };
         for trade in ordered {
+            let fingerprint = TradeFingerprint::of(trade);
+            let duplicate_id = trade.id().is_some_and(|id| self.seen_id_set.contains(id));
+            if duplicate_id || self.seen_fingerprint_set.contains(&fingerprint) {
+                update.duplicates += 1;
+                continue;
+            }
             if let Some(id) = trade.id() {
-                if self.seen_id_set.contains(id) {
-                    update.duplicates += 1;
-                    continue;
-                }
                 self.seen_ids.push_back(id.to_owned());
                 self.seen_id_set.insert(id.to_owned());
                 if self.seen_ids.len() > TICK_DEDUPE_MEMORY
@@ -311,25 +322,26 @@ impl TickBarBuilder {
                 {
                     self.seen_id_set.remove(&oldest);
                 }
-            } else {
-                let fingerprint = TradeFingerprint::of(trade);
-                if self.seen_fingerprint_set.contains(&fingerprint) {
-                    update.duplicates += 1;
+            }
+            self.seen_fingerprints.push_back(fingerprint);
+            self.seen_fingerprint_set.insert(fingerprint);
+            if self.seen_fingerprints.len() > TICK_DEDUPE_MEMORY
+                && let Some(oldest) = self.seen_fingerprints.pop_front()
+            {
+                self.seen_fingerprint_set.remove(&oldest);
+            }
+            if let Some(current) = &self.current {
+                if trade.time() < current.first_trade_time {
+                    // Older than the open forming bar: applying it would rewrite the bar's
+                    // open time or reorder closed history, so report it as late.
+                    update.late_dropped += 1;
                     continue;
                 }
-                self.seen_fingerprints.push_back(fingerprint);
-                self.seen_fingerprint_set.insert(fingerprint);
-                if self.seen_fingerprints.len() > TICK_DEDUPE_MEMORY
-                    && let Some(oldest) = self.seen_fingerprints.pop_front()
-                {
-                    self.seen_fingerprint_set.remove(&oldest);
-                }
-            }
-            if let Some(current) = &self.current
-                && trade.time() < current.first_trade_time
+            } else if let Some(last_closed) = self.last_closed_time
+                && trade.time() < last_closed
             {
-                // Older than the open forming bar: applying it would rewrite the bar's open
-                // time or reorder closed history, so report it as a late/missed trade instead.
+                // No forming bar is open and the trade predates the last closed bar's open
+                // time: drop it as late instead of starting a nudged bar out of order.
                 update.late_dropped += 1;
                 continue;
             }
@@ -433,13 +445,16 @@ pub fn sorted_unique_trades(trades: &[Trade]) -> Vec<Trade> {
     let mut fingerprints: HashSet<TradeFingerprint> = HashSet::new();
     let mut out = Vec::with_capacity(ordered.len());
     for trade in ordered {
-        let keep = match trade.id() {
-            Some(id) => ids.insert(id.to_owned()),
-            None => fingerprints.insert(TradeFingerprint::of(&trade)),
-        };
-        if keep {
-            out.push(trade);
+        let fingerprint = TradeFingerprint::of(&trade);
+        let duplicate_id = trade.id().is_some_and(|id| ids.contains(id));
+        if duplicate_id || fingerprints.contains(&fingerprint) {
+            continue;
         }
+        if let Some(id) = trade.id() {
+            ids.insert(id.to_owned());
+        }
+        fingerprints.insert(fingerprint);
+        out.push(trade);
     }
     out
 }
@@ -678,10 +693,17 @@ mod tests {
         assert_eq!(update.closed[0].time(), 1_002);
         assert_eq!(update.closed[1].time(), 1_003);
         assert_eq!(update.forming, None);
-        // A partial forming bar after a same-ms burst is also nudged past the last close.
+        // A partial forming bar after a same-ms burst is also nudged past the last close when
+        // the trade is at the last closed open time; an older trade is dropped as late.
         let (mut builder, _) = TickBarBuilder::from_history(2, &trades).expect("2T");
+        let late = builder
+            .apply_trades(&[trade(1_000, 90.0, 1.0, "older")])
+            .expect("late");
+        assert_eq!(late.accepted, 0);
+        assert_eq!(late.late_dropped, 1);
+        assert!(late.forming.is_none());
         let update = builder
-            .apply_trades(&[trade(1_000, 105.0, 1.0, "7")])
+            .apply_trades(&[trade(1_001, 105.0, 1.0, "7")])
             .expect("forming");
         assert_eq!(update.forming.expect("forming").time(), 1_002);
     }
@@ -731,5 +753,64 @@ mod tests {
         assert_eq!(unique[0].id(), Some("1"));
         assert_eq!(unique[1].id(), None);
         assert_eq!(unique[2].id(), Some("2"));
+    }
+    #[test]
+    fn cross_namespace_ids_dedupe_by_canonical_fingerprint() {
+        // The same real fill delivered with two different venue id namespaces (for example
+        // Binance live "t:7" and backfill "a:7") is deduplicated by its canonical
+        // (time, price, quantity, side) fingerprint even though both ids are distinct.
+        let mut builder = TickBarBuilder::new(2).expect("builder");
+        let first = builder
+            .apply_trades(&[trade(1_000, 100.0, 1.0, "t:7")])
+            .expect("first");
+        assert_eq!(first.accepted, 1);
+        assert_eq!(first.forming_trades, 1);
+        let overlap = builder
+            .apply_trades(&[trade(1_000, 100.0, 1.0, "a:7")])
+            .expect("overlap");
+        assert_eq!(overlap.accepted, 0);
+        assert_eq!(overlap.duplicates, 1);
+        assert_eq!(overlap.forming_trades, 1);
+        // The next distinct fill closes the bar with exactly two trades.
+        let close = builder
+            .apply_trades(&[trade(1_100, 101.0, 2.0, "t:8")])
+            .expect("close");
+        assert_eq!(close.closed.len(), 1);
+        assert_eq!(close.closed[0].time(), 1_000);
+        assert_eq!(close.closed[0].open(), 100.0);
+        assert_eq!(close.closed[0].close(), 101.0);
+        assert_eq!(close.closed[0].volume(), 3.0);
+        assert_eq!(close.forming_trades, 0);
+        assert_eq!(builder.duplicate_count(), 1);
+        // sorted_unique_trades applies the same id + fingerprint rule.
+        let unique = sorted_unique_trades(&[
+            trade(1_000, 100.0, 1.0, "t:7"),
+            trade(1_000, 100.0, 1.0, "a:7"),
+            trade(1_000, 100.0, 1.0, "t:9"),
+        ]);
+        assert_eq!(unique.len(), 1);
+    }
+
+    #[test]
+    fn late_trade_without_forming_bar_is_dropped_not_nudged() {
+        let trades = vec![trade(1_000, 100.0, 1.0, "1"), trade(1_100, 101.0, 1.0, "2")];
+        let (mut builder, history) = TickBarBuilder::from_history(2, &trades).expect("history");
+        assert_eq!(history.closed.len(), 1);
+        let update = builder
+            .apply_trades(&[trade(900, 99.0, 5.0, "late")])
+            .expect("late");
+        assert_eq!(update.accepted, 0);
+        assert_eq!(update.late_dropped, 1);
+        assert_eq!(update.duplicates, 0);
+        assert!(update.closed.is_empty());
+        assert_eq!(update.forming, None);
+        // A trade at the same millisecond as the last closed bar is a valid same-ms next bar
+        // start and is nudged forward by 1 ms instead of being dropped.
+        let update = builder
+            .apply_trades(&[trade(1_000, 102.0, 2.0, "same-ms")])
+            .expect("same ms");
+        assert_eq!(update.accepted, 1);
+        assert_eq!(update.late_dropped, 0);
+        assert_eq!(update.forming.expect("forming").time(), 1_001);
     }
 }

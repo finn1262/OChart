@@ -170,6 +170,15 @@ pub struct App {
     pub(crate) live_early_updates: [Vec<BarUpdate>; MAX_PANES],
     /// Raw tick trades received for a pane whose tick history refresh is still in flight.
     pub(crate) live_early_trades: [Vec<Trade>; MAX_PANES],
+    /// Pending tick gap refetch barrier per pane: `(conn_id, gap_id)` announced by the socket
+    /// worker before post-reconnect trade frames. While set, live trades are buffered.
+    pub(crate) tick_gap_pending: [Option<(u64, u64)>; MAX_PANES],
+    /// Completed tick gap refetch waiting for the pane's tick builder / merge: `(conn_id,
+    /// gap_id, trades)`.
+    pub(crate) tick_gap_ready: [Option<(u64, u64, Vec<Trade>)>; MAX_PANES],
+    /// Live trades received while a tick gap refetch barrier is pending; merged with the gap
+    /// refetch trades in one chronologically sorted, deduplicated batch.
+    pub(crate) tick_gap_buffer: [Vec<Trade>; MAX_PANES],
     /// Latest non-Connecting socket state received before the history refresh completed.
     pub(crate) live_pending_state: [Option<(u64, PaneFeedState)>; MAX_PANES],
     /// Cumulative live-update coalescing counters (diagnostics and tests).
@@ -315,6 +324,9 @@ impl App {
             live_history_conn: [None; MAX_PANES],
             live_early_updates: std::array::from_fn(|_| Vec::new()),
             live_early_trades: std::array::from_fn(|_| Vec::new()),
+            tick_gap_pending: [None; MAX_PANES],
+            tick_gap_ready: std::array::from_fn(|_| None),
+            tick_gap_buffer: std::array::from_fn(|_| Vec::new()),
             live_pending_state: [const { None }; MAX_PANES],
             live_stats: LiveUpdateStats::default(),
             live_latency_samples: Vec::new(),

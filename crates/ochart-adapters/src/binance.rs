@@ -443,7 +443,12 @@ impl VenueAdapter for BinanceAdapter {
         if symbol != canonical.venue_symbol() {
             return Ok(Vec::new());
         }
-        let id = value_i64(field(object, "t", ID, "ws trade")?, ID, "ws trade id")?.to_string();
+        // Live trade ids (t) and aggregate-trade ids (a) are unrelated sequences; namespace
+        // them so the tick builder never mistakes an id collision for an overlapping fill.
+        let id = format!(
+            "t:{}",
+            value_i64(field(object, "t", ID, "ws trade")?, ID, "ws trade id")?
+        );
         let price = value_f64(field(object, "p", ID, "ws trade")?, ID, "ws trade price")?;
         let quantity = value_f64(field(object, "q", ID, "ws trade")?, ID, "ws trade quantity")?;
         let time = value_i64(field(object, "T", ID, "ws trade")?, ID, "ws trade time")?;
@@ -501,7 +506,10 @@ impl VenueAdapter for BinanceAdapter {
         let mut trades = Vec::with_capacity(rows.len());
         for row in rows {
             let entry = as_object(row, ID, "aggTrade")?;
-            let id = value_i64(field(entry, "a", ID, "aggTrade")?, ID, "aggTrade id")?.to_string();
+            let id = format!(
+                "a:{}",
+                value_i64(field(entry, "a", ID, "aggTrade")?, ID, "aggTrade id")?
+            );
             let price = value_f64(field(entry, "p", ID, "aggTrade")?, ID, "aggTrade price")?;
             let quantity = value_f64(field(entry, "q", ID, "aggTrade")?, ID, "aggTrade quantity")?;
             let time = value_i64(field(entry, "T", ID, "aggTrade")?, ID, "aggTrade time")?;
@@ -912,7 +920,7 @@ mod tests {
         assert_eq!(trades[0].price(), 109.5);
         assert_eq!(trades[0].quantity(), 0.1);
         assert_eq!(trades[0].side(), Some(TradeSide::Sell));
-        assert_eq!(trades[0].id(), Some("1"));
+        assert_eq!(trades[0].id(), Some("t:1"));
         let other_symbol = ws_trade_fixture().replace("BTCUSDT", "ETHUSDT");
         assert!(
             adapter
@@ -928,10 +936,11 @@ mod tests {
             )
             .expect("trade history");
         assert_eq!(history.len(), 4);
-        assert_eq!(history[0].id(), Some("1"));
+        assert_eq!(history[0].id(), Some("a:1"));
         assert_eq!(history[0].side(), Some(TradeSide::Buy));
         assert_eq!(history[1].side(), Some(TradeSide::Sell));
         assert_eq!(history[3].time(), 1_767_226_144_000);
+        assert_eq!(history[3].id(), Some("a:4"));
         let request = adapter
             .trade_history_request(&series, 1_000, Some(1_767_226_144_000))
             .expect("request");

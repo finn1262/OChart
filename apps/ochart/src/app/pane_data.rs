@@ -16,6 +16,8 @@ type PendingLiveUpdates = Vec<(u64, Vec<BarUpdate>, std::time::Instant)>;
 type PendingLiveTrades = Vec<(u64, Vec<Trade>, std::time::Instant)>;
 /// Bound on tick trades buffered per pane while its tick history refresh is in flight.
 const MAX_EARLY_LIVE_TRADES: usize = 8192;
+/// Bound on live tick trades buffered per pane while a tick gap refetch is pending.
+const MAX_TICK_GAP_TRADES: usize = 16_384;
 
 fn quote_from_bars(bars: &[ClosedBar]) -> Option<Quote> {
     let last = bars.last()?;
@@ -83,6 +85,7 @@ impl App {
                         | LiveMessage::ProtocolIssue { pane, .. }
                         | LiveMessage::Fatal { pane, .. }
                         | LiveMessage::GapHistory { pane, .. }
+                        | LiveMessage::TickGapStarted { pane, .. }
                         | LiveMessage::TickGap { pane, .. }
                         | LiveMessage::TickGapUnavailable { pane, .. }
                         | LiveMessage::OlderHistory { pane, .. }
@@ -282,33 +285,54 @@ impl App {
                     Err(error) => self.fail_live_history(pane, &venue, &series, &error),
                 }
             }
+            LiveMessage::TickGapStarted {
+                conn_id,
+                pane,
+                gap_id,
+            } => {
+                if self.live_feed.active_conn(pane) == Some(conn_id) && pane < MAX_PANES {
+                    let previous = self.tick_gap_pending[pane];
+                    self.tick_gap_pending[pane] = Some((conn_id, gap_id));
+                    if previous.is_some_and(|(_, previous_id)| previous_id != gap_id) {
+                        // A newer reconnect superseded the previous gap refetch; drop its
+                        // unmerged result but keep buffered live trades for the new merge.
+                        self.tick_gap_ready[pane] = None;
+                    }
+                }
+            }
             LiveMessage::TickGap {
                 conn_id,
                 pane,
+                gap_id,
                 trades,
                 error,
                 elapsed_ms: _,
             } => {
-                if self.live_feed.active_conn(pane) == Some(conn_id) {
-                    if let Some(detail) = error {
-                        if let Some(pane_rt) = self.data.panes.get_mut(pane) {
-                            pane_rt.feed_error = Some(format!(
-                                "trade history refetch after reconnect failed (retrying): {detail}"
-                            ));
-                        }
-                    } else {
-                        let clear_issue = self.data.panes.get(pane).is_some_and(|pane_rt| {
-                            pane_rt.feed_error.as_deref().is_some_and(|error| {
-                                error.starts_with("trade history refetch after reconnect failed")
-                            })
-                        });
-                        if clear_issue && let Some(pane_rt) = self.data.panes.get_mut(pane) {
-                            pane_rt.feed_error = None;
-                        }
-                        if !trades.is_empty() {
-                            self.on_tick_gap(pane, trades);
-                        }
+                if self.live_feed.active_conn(pane) != Some(conn_id) || pane >= MAX_PANES {
+                    return;
+                }
+                if self.tick_gap_pending[pane] != Some((conn_id, gap_id)) {
+                    // Stale gap refetch (superseded by a newer reconnect): never apply it out
+                    // of order.
+                    return;
+                }
+                if let Some(detail) = error {
+                    if let Some(pane_rt) = self.data.panes.get_mut(pane) {
+                        pane_rt.feed_error = Some(format!(
+                            "trade history refetch after reconnect failed (retrying): {detail}"
+                        ));
                     }
+                } else {
+                    let clear_issue = self.data.panes.get(pane).is_some_and(|pane_rt| {
+                        pane_rt.feed_error.as_deref().is_some_and(|error| {
+                            error.starts_with("trade history refetch after reconnect failed")
+                        })
+                    });
+                    if clear_issue && let Some(pane_rt) = self.data.panes.get_mut(pane) {
+                        pane_rt.feed_error = None;
+                    }
+                    self.tick_gap_ready[pane] = Some((conn_id, gap_id, trades));
+                    self.try_apply_tick_gap(pane);
                 }
             }
             LiveMessage::TickGapUnavailable {
@@ -320,7 +344,11 @@ impl App {
                     && let Some(pane_rt) = self.data.panes.get_mut(pane)
                 {
                     let short: String = detail.chars().take(160).collect();
-                    pane_rt.tick_history_note = Some(detail.clone());
+                    // Keep the informative history-start note; surface the unrecoverable gap as
+                    // the pane's feed error detail instead of overwriting it.
+                    if pane_rt.tick_history_note.is_none() {
+                        pane_rt.tick_history_note = Some(detail);
+                    }
                     pane_rt.feed_error = Some(format!("tick history gap unavailable: {short}"));
                 }
             }
@@ -486,6 +514,9 @@ impl App {
             self.live_history_conn[pane] = None;
             self.live_early_updates[pane].clear();
             self.live_early_trades[pane].clear();
+            self.tick_gap_pending[pane] = None;
+            self.tick_gap_ready[pane] = None;
+            self.tick_gap_buffer[pane].clear();
             self.live_pending_state[pane] = None;
         }
     }
@@ -718,13 +749,105 @@ impl App {
             pane_rt.tick_history_note = Some(note);
             pane_rt.history_exhausted = !can_page;
         }
-        self.drain_early_tick_trades(pane_index, conn_id);
+        // While a tick gap barrier is pending, early trades must wait for the refetch so
+        // missed trades between the snapshot and socket open are merged chronologically
+        // instead of being dropped as late behind a newer early live trade.
+        let pending_gap = self.tick_gap_pending[pane_index]
+            .is_some_and(|(conn, _)| self.live_feed.active_conn(pane_index) == Some(conn));
+        if pending_gap {
+            let early = std::mem::take(&mut self.live_early_trades[pane_index]);
+            if !early.is_empty() {
+                self.buffer_tick_gap_trades(pane_index, early);
+            }
+        } else {
+            self.drain_early_tick_trades(pane_index, conn_id);
+        }
+        self.try_apply_tick_gap(pane_index);
         self.drain_early_live_messages(pane_index, conn_id);
     }
 
-    /// Applies one coalesced batch of raw trades to a tick pane's [`ochart_data::TickBarBuilder`]
-    /// and feeds the resulting closed/forming bar updates through the normal live commit path.
+    /// Applies one coalesced batch of live trades to a tick pane, or buffers them while a tick
+    /// gap refetch barrier is pending so missed trades and post-reconnect live trades are merged
+    /// in one chronologically sorted, deduplicated batch.
     fn on_live_trades(
+        &mut self,
+        pane: usize,
+        trades: Vec<Trade>,
+        receipts: &[(std::time::Instant, usize)],
+    ) {
+        if pane >= MAX_PANES {
+            return;
+        }
+        let pending = self.tick_gap_pending[pane]
+            .is_some_and(|(conn_id, _)| self.live_feed.active_conn(pane) == Some(conn_id));
+        if pending {
+            self.buffer_tick_gap_trades(pane, trades);
+            let now = self.data.now_ms;
+            if let Some(pane_rt) = self.data.panes.get_mut(pane) {
+                pane_rt.feed_last_message_ms = Some(now);
+            }
+            self.refresh_status_if_pane(pane);
+            return;
+        }
+        self.apply_tick_trades_now(pane, trades, receipts);
+    }
+
+    /// Buffers live tick trades received while the pane's tick gap refetch is pending.
+    fn buffer_tick_gap_trades(&mut self, pane: usize, trades: Vec<Trade>) {
+        let Some(buffer) = self.tick_gap_buffer.get_mut(pane) else {
+            return;
+        };
+        for trade in trades {
+            if buffer.len() >= MAX_TICK_GAP_TRADES {
+                buffer.remove(0);
+            }
+            buffer.push(trade);
+        }
+    }
+
+    /// Merges and applies a completed tick gap refetch together with any live trades buffered
+    /// while the barrier was pending. Does nothing until both the tick history builder exists
+    /// and the matching gap result has arrived.
+    fn try_apply_tick_gap(&mut self, pane: usize) {
+        if pane >= MAX_PANES {
+            return;
+        }
+        let Some((conn_id, gap_id)) = self.tick_gap_pending[pane] else {
+            return;
+        };
+        if self.live_feed.active_conn(pane) != Some(conn_id) {
+            self.tick_gap_pending[pane] = None;
+            self.tick_gap_ready[pane] = None;
+            self.tick_gap_buffer[pane].clear();
+            return;
+        }
+        let ready_matches =
+            self.tick_gap_ready[pane]
+                .as_ref()
+                .is_some_and(|(ready_conn, ready_gap, _)| {
+                    *ready_conn == conn_id && *ready_gap == gap_id
+                });
+        if !ready_matches
+            || !self
+                .data
+                .panes
+                .get(pane)
+                .is_some_and(|pane_rt| pane_rt.tick_builder.is_some())
+        {
+            return;
+        }
+        let Some((_, _, gap_trades)) = self.tick_gap_ready[pane].take() else {
+            return;
+        };
+        self.tick_gap_pending[pane] = None;
+        let mut combined = gap_trades;
+        combined.append(&mut self.tick_gap_buffer[pane]);
+        self.apply_tick_trades_now(pane, combined, &[]);
+    }
+
+    /// Applies one ordered batch of raw trades to a tick pane's [`ochart_data::TickBarBuilder`]
+    /// and feeds the resulting closed/forming bar updates through the normal live commit path.
+    fn apply_tick_trades_now(
         &mut self,
         pane: usize,
         trades: Vec<Trade>,
@@ -754,9 +877,16 @@ impl App {
                 pane_rt.tick_history_trades.saturating_add(update.accepted);
             if update.late_dropped > 0 {
                 pane_rt.feed_error = Some(format!(
-                    "ignored {} late trade(s) older than the open forming tick bar",
+                    "ignored {} late trade(s) older than the open forming or last closed tick bar",
                     update.late_dropped
                 ));
+            } else if pane_rt
+                .feed_error
+                .as_deref()
+                .is_some_and(|error| error.starts_with("ignored "))
+            {
+                // A successful later batch clears a transient late-trade notice.
+                pane_rt.feed_error = None;
             }
             if pane_rt.tick_history_start_ms.is_none() {
                 pane_rt.tick_history_start_ms = builder.first_trade_time();
@@ -788,52 +918,6 @@ impl App {
             && let Some(first) = update.first_trade_time
         {
             pane_rt.tick_history_start_ms = Some(first);
-        }
-    }
-
-    /// Applies a trade-history refetch after a tick reconnect through the pane's tick builder.
-    /// Trades already seen are deduplicated by venue id/fingerprint; missed trades complete
-    /// the forming bar and any bars that closed while disconnected.
-    fn on_tick_gap(&mut self, pane: usize, trades: Vec<Trade>) {
-        if self.replay_locked_pane_index(pane) {
-            return;
-        }
-        let Some(series) = self
-            .data
-            .panes
-            .get(pane)
-            .and_then(|pane_rt| pane_rt.config.series_key())
-        else {
-            return;
-        };
-        let applied = (|| {
-            let pane_rt = self.data.panes.get_mut(pane)?;
-            let builder = pane_rt.tick_builder.as_mut()?;
-            let update = match builder.apply_trades(&trades) {
-                Ok(update) => update,
-                Err(error) => {
-                    pane_rt.feed_error = Some(format!("tick gap refetch build failed: {error}"));
-                    return None;
-                }
-            };
-            pane_rt.tick_forming_trades = update.forming_trades;
-            pane_rt.tick_history_trades =
-                pane_rt.tick_history_trades.saturating_add(update.accepted);
-            Some(update)
-        })();
-        let Some(update) = applied else {
-            return;
-        };
-        let mut updates: Vec<BarUpdate> = update
-            .closed
-            .iter()
-            .map(|bar| BarUpdate::Closed(series.clone(), *bar))
-            .collect();
-        if let Some(forming) = update.forming {
-            updates.push(BarUpdate::Forming(series.clone(), forming));
-        }
-        if !updates.is_empty() {
-            self.on_live_updates(pane, updates, &[]);
         }
     }
 
