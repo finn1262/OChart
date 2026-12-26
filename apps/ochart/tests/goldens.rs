@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use common::mocks::{RecordingNotifier, WebhookServer};
 use common::{TestApp, TestRoot};
+use ochart::chart_settings::BackgroundMode;
 use ochart::commands::{CMD_ALERTS, CMD_EXPORT, CMD_STUDIES_PANEL, study_add_command};
 use ochart::ids;
 use ochart::live_feed::AdapterProvider;
@@ -22,7 +23,7 @@ use ochart_alerts::AlertLogKind;
 use ochart_core::ClosedBar;
 use ochart_platform::{ImageCodec, ImageData, InputEvent, Key, Modifiers, MouseButton};
 use ochart_platform_windows::WicCodec;
-use ochart_render::RgbaImage;
+use ochart_render::{Color, RgbaImage};
 
 const BARS: usize = 500;
 
@@ -541,6 +542,73 @@ fn golden_live_feed_error_state() {
 }
 
 #[test]
+fn golden_chart_settings_modal() {
+    let root = TestRoot::new();
+    let mut t = TestApp::launch(&root, BARS);
+    t.click_id(ids::top_chart_settings());
+    assert_eq!(t.app.dialog(), Some(Dialog::ChartSettings));
+    t.mouse_move(8.0, 880.0);
+    t.frame();
+    t.frame();
+    let text = t.semantics_text();
+    assert!(
+        text.contains("Candles") && text.contains("Watermark"),
+        "{text}"
+    );
+    assert_golden("chart_settings_modal", &t.render());
+}
+
+#[test]
+fn golden_custom_chart_style_with_countdown_watermark_and_status() {
+    let root = TestRoot::new();
+    let mut t = TestApp::launch(&root, BARS);
+    t.app.update_chart_settings(|chart| {
+        chart.background_mode = BackgroundMode::Gradient;
+        chart.gradient_top = Some(Color::rgb(0x1A, 0x27, 0x3A));
+        chart.gradient_bottom = Some(Color::rgb(0x08, 0x0C, 0x12));
+        chart.candle_body_up = Some(Color::rgb(0x1B, 0x3A, 0x6B));
+        chart.candle_body_down = Some(Color::rgb(0x5A, 0x1F, 0x2A));
+        chart.candle_border_up = Some(Color::rgb(0x7C, 0xC4, 0xFF));
+        chart.candle_border_down = Some(Color::rgb(0xFF, 0x8A, 0x9B));
+        chart.wick_up = Some(Color::rgb(0x9A, 0xD8, 0xFF));
+        chart.wick_down = Some(Color::rgb(0xFF, 0xB3, 0xBF));
+        chart.grid_color = Some(Color::rgb(0x2A, 0x3B, 0x52));
+        chart.crosshair_color = Some(Color::rgb(0x9F, 0xB4, 0xD0));
+        chart.axis_text_color = Some(Color::rgb(0xD0, 0xD8, 0xE2));
+        chart.price_line_color = Some(Color::rgb(0xFF, 0xC8, 0x57));
+        chart.show_watermark = true;
+        chart.watermark_text = String::from("OCHART PRO");
+        chart.watermark_color = Some(Color::rgba(0x8F, 0xB8, 0xE8, 0x48));
+    });
+    t.mouse_move(8.0, 880.0);
+    t.frame();
+    t.frame();
+    let chart = t.app.pane_chart(0).unwrap();
+    assert!(chart.theme.pane_gradient.is_some());
+    assert!(chart.watermark.is_some());
+    assert!(chart.countdown.is_some());
+    finish(&mut t);
+    let text = t.semantics_text();
+    assert!(text.contains("O "), "{text}");
+    assert_golden("custom_chart_style", &t.render());
+}
+
+#[test]
+fn golden_layout_1024x640() {
+    let root = TestRoot::new();
+    let mut t = TestApp::launch(&root, BARS);
+    t.app.set_viewport(1024, 640, 1.0);
+    t.mouse_move(8.0, 620.0);
+    t.frame();
+    t.frame();
+    finish(&mut t);
+    assert_eq!(t.output().size, (1024, 640));
+    let image = t.render();
+    assert_eq!((image.width, image.height), (1024, 640));
+    assert_golden("layout_1024x640", &image);
+}
+
+#[test]
 fn goldens_exist_and_are_decodable_png() {
     // Non-bless runs must still see every committed golden on disk.
     for name in [
@@ -563,6 +631,9 @@ fn goldens_exist_and_are_decodable_png() {
         "notification_center",
         "replay_active",
         "live_feed_error_state",
+        "chart_settings_modal",
+        "custom_chart_style",
+        "layout_1024x640",
     ] {
         let path = golden_path(name);
         if std::env::var("OCHART_BLESS_GOLDENS").as_deref() == Ok("1") {

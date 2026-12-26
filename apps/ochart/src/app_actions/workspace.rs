@@ -227,9 +227,7 @@ impl App {
             &pane.chart,
             pane.chart_rect,
             self.data.viewport.dpi_scale,
-            self.data.settings.theme.chart_kind(),
-            &self.data.settings.timezone,
-            self.data.settings.magnet,
+            &self.data.settings,
             scale,
             include_drawings,
         );

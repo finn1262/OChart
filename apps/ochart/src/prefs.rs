@@ -3,8 +3,9 @@
 //! The workspace document carries the standard preferences (theme, timezone, magnet, watchlist,
 //! layouts and pane series). The app also persists UI-only switches that have no slot in the
 //! merged workspace schema (reduced motion, sound, local webhook opt-in, swarm execution
-//! settings and export defaults) in a `key=value` sidecar written atomically (temp file,
-//! `sync_all`, rename) beside the workspace store. Writes run on the persistence worker thread.
+//! settings, export defaults and the chart appearance settings under `chart.*` keys) in a
+//! `key=value` sidecar written atomically (temp file, `sync_all`, rename) beside the workspace
+//! store. Writes run on the persistence worker thread.
 //!
 //! Theme mapping between the workspace document and the sidecar:
 //!
@@ -21,6 +22,10 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
 
+use crate::chart_settings::{
+    BackgroundMode, ChartColorField, ChartSettings, clean_watermark_text, format_hex_color,
+    parse_hex_color,
+};
 use crate::state::{AppSettings, AppThemeKind};
 
 /// File name of the preferences sidecar inside the workspace directory.
@@ -49,6 +54,9 @@ pub struct StoredPrefs {
     pub export_scale_2x: bool,
     /// PNG exports include drawings.
     pub export_include_drawings: bool,
+    /// Chart appearance settings when the sidecar contains at least one `chart.*` key; `None`
+    /// keeps the workspace preferences (`show_grid`, `show_crosshair`) for old sidecars.
+    pub chart: Option<ChartSettings>,
 }
 
 impl Default for StoredPrefs {
@@ -65,6 +73,7 @@ impl Default for StoredPrefs {
             study_swarm: defaults.study_swarm_enabled,
             export_scale_2x: defaults.export_scale_2x,
             export_include_drawings: defaults.export_include_drawings,
+            chart: None,
         }
     }
 }
@@ -83,6 +92,8 @@ pub fn load_prefs(workspace_dir: &Path) -> StoredPrefs {
     let Ok(text) = fs::read_to_string(workspace_dir.join(PREFS_FILE_NAME)) else {
         return prefs;
     };
+    let mut chart = ChartSettings::default();
+    let mut saw_chart = false;
     for line in text.lines().map(str::trim) {
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -143,15 +154,117 @@ pub fn load_prefs(workspace_dir: &Path) -> StoredPrefs {
                     prefs.export_include_drawings = flag;
                 }
             }
+            other if other.starts_with("chart.") => {
+                // Unknown chart keys, invalid colours and malformed values are ignored so a
+                // corrupt sidecar line never blocks the rest of the preferences.
+                let key = &other["chart.".len()..];
+                if key == "watermark_text" {
+                    let cleaned = clean_watermark_text(value);
+                    if !cleaned.is_empty() {
+                        chart.watermark_text = cleaned;
+                    }
+                    saw_chart = true;
+                } else if let Some(field) = ChartColorField::from_key(key) {
+                    if value.is_empty() {
+                        chart.set_color(field, None);
+                        saw_chart = true;
+                    } else if let Ok(color) = parse_hex_color(value) {
+                        chart.set_color(field, Some(color));
+                        saw_chart = true;
+                    }
+                } else if key == "background_mode" {
+                    if let Some(mode) = BackgroundMode::from_id(value) {
+                        chart.background_mode = mode;
+                        saw_chart = true;
+                    }
+                } else if let Some(flag) = parse_bool(value) {
+                    match key {
+                        "show_grid" => {
+                            chart.show_grid = flag;
+                            saw_chart = true;
+                        }
+                        "show_crosshair" => {
+                            chart.show_crosshair = flag;
+                            saw_chart = true;
+                        }
+                        "show_price_scale" => {
+                            chart.show_price_scale = flag;
+                            saw_chart = true;
+                        }
+                        "show_time_scale" => {
+                            chart.show_time_scale = flag;
+                            saw_chart = true;
+                        }
+                        "show_price_line" => {
+                            chart.show_price_line = flag;
+                            saw_chart = true;
+                        }
+                        "show_countdown" => {
+                            chart.show_countdown = flag;
+                            saw_chart = true;
+                        }
+                        "show_status_ohlc" => {
+                            chart.show_status_ohlc = flag;
+                            saw_chart = true;
+                        }
+                        "show_watermark" => {
+                            chart.show_watermark = flag;
+                            saw_chart = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
             _ => {}
         }
+    }
+    if saw_chart {
+        prefs.chart = Some(chart);
     }
     prefs
 }
 
+/// Serializes the chart appearance settings as `chart.<key>=<value>` sidecar lines.
+pub fn format_chart_settings(chart: &ChartSettings) -> String {
+    let mut out = String::new();
+    for field in ChartColorField::ALL {
+        let value = chart.color(field).map(format_hex_color).unwrap_or_default();
+        out.push_str(&format!(
+            "chart.{}={}
+",
+            field.key(),
+            value
+        ));
+    }
+    out.push_str(&format!(
+        "chart.background_mode={}
+chart.show_grid={}
+chart.show_crosshair={}
+chart.show_price_scale={}
+chart.show_time_scale={}
+chart.show_price_line={}
+chart.show_countdown={}
+chart.show_status_ohlc={}
+chart.show_watermark={}
+chart.watermark_text={}
+",
+        chart.background_mode.id(),
+        u8::from(chart.show_grid),
+        u8::from(chart.show_crosshair),
+        u8::from(chart.show_price_scale),
+        u8::from(chart.show_time_scale),
+        u8::from(chart.show_price_line),
+        u8::from(chart.show_countdown),
+        u8::from(chart.show_status_ohlc),
+        u8::from(chart.show_watermark),
+        clean_watermark_text(&chart.watermark_text),
+    ));
+    out
+}
+
 /// Serializes the preferences sidecar text.
 pub fn format_prefs(settings: &AppSettings, show_watchlist: bool) -> String {
-    format!(
+    let mut out = format!(
         "# OChart app preferences (generated)\ntheme={}\nreduced_motion={}\nsound={}\nlocal_webhook={}\nswarm_workers={}\nswarm_budget={}\nshow_watchlist={}\nstudy_swarm={}\nexport_scale_2x={}\nexport_include_drawings={}\n",
         settings.theme.id(),
         u8::from(settings.reduced_motion),
@@ -163,7 +276,9 @@ pub fn format_prefs(settings: &AppSettings, show_watchlist: bool) -> String {
         u8::from(settings.study_swarm_enabled),
         u8::from(settings.export_scale_2x),
         u8::from(settings.export_include_drawings),
-    )
+    );
+    out.push_str(&format_chart_settings(&settings.chart));
+    out
 }
 
 /// Writes the sidecar atomically (temp file, `sync_all`, rename) next to the workspace,

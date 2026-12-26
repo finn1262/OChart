@@ -14,6 +14,7 @@ use ochart_ui::{StatusKind, UiAction};
 
 use super::*;
 use crate::alerts_ui::AlertEditorState;
+use crate::chart_settings::{BackgroundMode, ChartColorField};
 use crate::commands::*;
 use crate::drawings_ui;
 use crate::export::{self, ExportJobState, ExportRequest, WorkspaceImportMode};
@@ -52,6 +53,7 @@ impl App {
             CMD_PALETTE => self.ui.open_command_palette(),
             CMD_IMPORT => self.open_dialog(Dialog::Import),
             CMD_SETTINGS => self.open_dialog(Dialog::Settings),
+            CMD_CHART_SETTINGS => self.open_dialog(Dialog::ChartSettings),
             CMD_ABOUT => self.open_dialog(Dialog::About),
             CMD_ALERTS => self.open_alerts_tab(crate::alerts_ui::TAB_RULES),
             CMD_NOTIFICATIONS => self.open_notifications_center(),
@@ -228,6 +230,8 @@ impl App {
             self.ui.open_command_palette();
         } else if widget == ids::top_settings() {
             self.open_dialog(Dialog::Settings);
+        } else if widget == ids::top_chart_settings() || widget == ids::settings_chart_settings() {
+            self.open_dialog(Dialog::ChartSettings);
         } else if widget == ids::top_alerts() {
             self.open_alerts_tab(crate::alerts_ui::TAB_RULES);
         } else if widget == ids::top_notifications() {
@@ -303,7 +307,10 @@ impl App {
             }
         } else if widget == ids::notice_dismiss() {
             self.data.recovery_notice = None;
-        } else if widget == ids::settings_done()
+        } else if widget == ids::chart_settings_reset() {
+            self.reset_chart_settings();
+        } else if widget == ids::chart_settings_done()
+            || widget == ids::settings_done()
             || widget == ids::about_close()
             || widget == ids::alerts_close()
             || widget == ids::recovery_close()
@@ -534,6 +541,24 @@ impl App {
             }
             return;
         }
+        for (toggle_id, which) in [
+            (ids::chart_settings_grid(), ChartToggle::Grid),
+            (ids::chart_settings_crosshair(), ChartToggle::Crosshair),
+            (ids::chart_settings_price_scale(), ChartToggle::PriceScale),
+            (ids::chart_settings_time_scale(), ChartToggle::TimeScale),
+            (ids::chart_settings_price_line(), ChartToggle::PriceLine),
+            (ids::chart_settings_countdown(), ChartToggle::Countdown),
+            (ids::chart_settings_status_ohlc(), ChartToggle::StatusOhlc),
+            (
+                ids::chart_settings_watermark_visible(),
+                ChartToggle::Watermark,
+            ),
+        ] {
+            if widget == toggle_id {
+                self.set_chart_toggle(which, value);
+                return;
+            }
+        }
         if widget == ids::settings_magnet() || widget == ids::rail_magnet() {
             self.set_magnet(value);
         } else if widget == ids::settings_reduced_motion() {
@@ -639,6 +664,13 @@ impl App {
             self.data.replay_ui.start_error = None;
         } else if widget == ids::replay_jump_input() {
             self.data.replay_ui.jump_input = text.to_owned();
+        } else if let Some(field) = ChartColorField::ALL
+            .into_iter()
+            .find(|field| widget == ids::chart_color_input(field.key()))
+        {
+            self.apply_chart_color_text(field, text);
+        } else if widget == ids::chart_settings_watermark_text() {
+            self.apply_chart_watermark_text(text);
         }
     }
 
@@ -742,9 +774,16 @@ impl App {
                 let pane_index = self.data.active_index();
                 self.set_pane_timeframe_impl(pane_index, timeframe, "Change timeframe");
             }
-        } else if widget == ids::status_timezone() || widget == ids::settings_timezone() {
+        } else if widget == ids::status_timezone()
+            || widget == ids::settings_timezone()
+            || widget == ids::chart_settings_timezone()
+        {
             if let Some(zone) = TimeZone::available().get(index).copied() {
                 self.set_timezone(zone);
+            }
+        } else if widget == ids::chart_settings_bg_mode() {
+            if let Some(mode) = BackgroundMode::ALL.get(index).copied() {
+                self.update_chart_settings(|chart| chart.background_mode = mode);
             }
         } else if widget == ids::settings_theme() {
             if let Some(kind) = AppThemeKind::ALL.get(index).copied() {

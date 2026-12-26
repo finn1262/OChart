@@ -28,8 +28,8 @@ impl App {
         };
         doc.preferences.timezone = self.data.settings.timezone.clone();
         doc.preferences.snap_to_ohlc = self.data.settings.magnet;
-        doc.preferences.show_grid = true;
-        doc.preferences.show_crosshair = true;
+        doc.preferences.show_grid = self.data.settings.chart.show_grid;
+        doc.preferences.show_crosshair = self.data.settings.chart.show_crosshair;
         doc.preferences.default_timeframe = self.data.panes[self.data.active_index()]
             .config
             .timeframe
@@ -308,6 +308,10 @@ pub(super) fn hydrate_document(
     warnings: &mut Vec<String>,
 ) {
     data.settings.magnet = document.preferences.snap_to_ohlc;
+    // Grid/crosshair visibility mirrors the workspace preferences; the sidecar `chart.*` block
+    // (written by this app version) overrides them when present.
+    data.settings.chart.show_grid = document.preferences.show_grid;
+    data.settings.chart.show_crosshair = document.preferences.show_crosshair;
     if TimeZone::bundled(&document.preferences.timezone).is_some() {
         data.settings.timezone = document.preferences.timezone.clone();
     } else {
@@ -615,4 +619,7 @@ pub(super) fn apply_loaded_prefs(data: &mut AppData, stored: &crate::prefs::Stor
     data.settings.study_swarm_enabled = stored.study_swarm;
     data.settings.export_scale_2x = stored.export_scale_2x;
     data.settings.export_include_drawings = stored.export_include_drawings;
+    if let Some(chart) = &stored.chart {
+        data.settings.chart = chart.clone().sanitized();
+    }
 }

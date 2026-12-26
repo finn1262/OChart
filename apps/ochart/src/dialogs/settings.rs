@@ -41,6 +41,13 @@ pub(super) fn settings_dialog(ui: &mut UiFrame<'_>, data: &AppData) {
                         .label("Display timezone"),
                 );
             });
+            ui.row_centered(id("settings.row.chart"), 8.0, |ui| {
+                ui.caption(
+                    "Chart colours, background, grid, crosshair, scales, countdown, watermark",
+                );
+                ui.spacer();
+                ui.button(ids::settings_chart_settings(), "Chart settings...");
+            });
             ui.toggle(
                 ids::settings_magnet(),
                 data.settings.magnet,

@@ -25,6 +25,7 @@ use crate::state::{
 };
 mod about;
 mod alerts;
+mod chart_settings;
 mod export;
 mod import;
 mod misc;
@@ -34,6 +35,7 @@ mod studies;
 
 use about::about_dialog;
 use alerts::{alert_editor_dialog, alerts_dialog};
+use chart_settings::chart_settings_dialog;
 use export::export_dialog;
 use import::import_dialog;
 use misc::{drawing_text_dialog, recovery_dialog, workspace_import_confirm_dialog};
@@ -50,6 +52,7 @@ pub(crate) fn build(
 ) {
     match data.dialog {
         Some(Dialog::Settings) => settings_dialog(ui, data),
+        Some(Dialog::ChartSettings) => chart_settings_dialog(ui, data),
         Some(Dialog::About) => about_dialog(ui, data),
         Some(Dialog::Import) => import_dialog(ui, data),
         Some(Dialog::Alerts) => alerts_dialog(ui, data, alerts, replay),

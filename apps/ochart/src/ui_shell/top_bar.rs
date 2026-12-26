@@ -28,6 +28,14 @@ pub(super) fn top_bar(
     replay: &ReplayController,
 ) {
     let theme = ui.theme().clone();
+    // Compact control widths on narrow windows keep the toolbar (including the chart settings
+    // entry) inside 1024 logical pixels; 1440-wide windows keep the full widths.
+    let dpi = data.viewport.dpi_scale.max(0.5);
+    let compact = data.viewport.width_px as f32 / dpi < 1180.0;
+    let search_w = if compact { 88.0 } else { 158.0 };
+    let venue_w = if compact { 84.0 } else { 104.0 };
+    let symbol_w = if compact { 92.0 } else { 112.0 };
+    let timeframe_w = if compact { 56.0 } else { 62.0 };
     let active = &data.panes[data.active_index()].config;
     // While the active pane is replaying its source pickers are disabled; the replayed pane's
     // series must stay intact until replay exits (App methods refuse those resets as well).
@@ -53,7 +61,7 @@ pub(super) fn top_bar(
                     ids::top_search(),
                     TextInputOptions::new("Search symbol")
                         .label("Search symbols")
-                        .width(158.0),
+                        .width(search_w),
                 );
             },
         );
@@ -68,7 +76,7 @@ pub(super) fn top_bar(
                     ids::top_venue(),
                     &venue_codes,
                     venue_selected,
-                    DropdownOptions::new().width(104.0).label("Venue"),
+                    DropdownOptions::new().width(venue_w).label("Venue"),
                 );
             });
         });
@@ -97,7 +105,7 @@ pub(super) fn top_bar(
                     ids::top_symbol(),
                     &options,
                     selected,
-                    DropdownOptions::new().width(112.0).label("Symbol"),
+                    DropdownOptions::new().width(symbol_w).label("Symbol"),
                 );
             });
         });
@@ -112,7 +120,7 @@ pub(super) fn top_bar(
                     ids::top_timeframe(),
                     &tf_labels,
                     tf_selected,
-                    DropdownOptions::new().width(62.0).label("Timeframe"),
+                    DropdownOptions::new().width(timeframe_w).label("Timeframe"),
                 );
             });
         });
@@ -172,6 +180,16 @@ pub(super) fn top_bar(
         ui.tooltip("Export and import", |ui| {
             ui.icon_button(ids::top_export(), BuiltinIcon::Folder, "Export and import");
         });
+        ui.tooltip(
+            "Chart settings: candles, background, grid, scales, countdown, watermark",
+            |ui| {
+                ui.icon_button(
+                    ids::top_chart_settings(),
+                    BuiltinIcon::Chart,
+                    "Chart settings",
+                );
+            },
+        );
         ui.spacer();
         ui.tooltip("Command palette (Ctrl+K)", |ui| {
             ui.icon_button(ids::top_palette(), BuiltinIcon::Search, "Command palette");

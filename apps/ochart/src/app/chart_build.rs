@@ -3,6 +3,12 @@
 
 use super::*;
 
+use crate::chart_settings::{ChartSettings, clean_watermark_text};
+use ochart_engine::Watermark;
+
+/// Alpha applied to the theme's muted text colour for the default watermark.
+const DEFAULT_WATERMARK_ALPHA: u8 = 0x59;
+
 pub(crate) fn chart_theme(kind: ChartThemeKind, dpi: f32, active: bool) -> ChartTheme {
     let mut theme = ChartTheme::from_kind(kind);
     let scale = dpi.clamp(0.5, 4.0);
@@ -21,6 +27,34 @@ pub(crate) fn chart_theme(kind: ChartThemeKind, dpi: f32, active: bool) -> Chart
     theme
 }
 
+/// DPI-scaled base palette for the active theme kind plus every chart settings override
+/// (candle colours, gradient background, grid/crosshair/price-line/scale switches, axis text).
+/// Resolved fresh every frame so dialog edits apply instantly without resetting chart state.
+pub(crate) fn resolved_chart_theme(settings: &AppSettings, dpi: f32, active: bool) -> ChartTheme {
+    let mut theme = chart_theme(settings.theme.chart_kind(), dpi, active);
+    settings.chart.apply_to_theme(&mut theme);
+    if !active {
+        theme.selection = Color::TRANSPARENT;
+    }
+    theme
+}
+
+/// Resolved watermark for the current settings: `None` when hidden or when the sanitized text is
+/// empty; otherwise the sanitized text (at most 40 characters) and resolved colour.
+pub(crate) fn chart_watermark(settings: &ChartSettings, base: &ChartTheme) -> Option<Watermark> {
+    if !settings.show_watermark {
+        return None;
+    }
+    let text = clean_watermark_text(&settings.watermark_text);
+    if text.is_empty() {
+        return None;
+    }
+    let color = settings
+        .watermark_color
+        .unwrap_or_else(|| base.text_muted.with_alpha(DEFAULT_WATERMARK_ALPHA));
+    Some(Watermark::new(text, color))
+}
+
 pub(super) fn build_chart(
     settings: &AppSettings,
     config: &PaneConfig,
@@ -34,7 +68,9 @@ pub(super) fn build_chart(
         .with_volume(true)
         .with_forming(forming);
     let mut chart = Chart::new(area, series);
-    chart.set_theme(chart_theme(settings.theme.chart_kind(), dpi, true));
+    let base_theme = chart_theme(settings.theme.chart_kind(), dpi, true);
+    chart.set_theme(resolved_chart_theme(settings, dpi, true));
+    chart.watermark = chart_watermark(&settings.chart, &base_theme);
     let _ = chart.set_timezone(&settings.timezone);
     chart.magnet = settings.magnet;
     for pane in &mut chart.panes {
@@ -65,10 +101,24 @@ impl App {
         }
         let mut lists: Vec<Option<ochart_render::DisplayList>> = vec![None; MAX_PANES];
         let active_index = self.data.active_index();
-        let theme_kind = self.data.settings.theme.chart_kind();
         let timezone = self.data.settings.timezone.clone();
         let magnet = self.data.settings.magnet;
         let visible = self.data.visible_panes();
+        let active_theme = resolved_chart_theme(&self.data.settings, dpi, true);
+        let inactive_theme = resolved_chart_theme(&self.data.settings, dpi, false);
+        let base_theme = chart_theme(self.data.settings.theme.chart_kind(), dpi, true);
+        let watermark = chart_watermark(&self.data.settings.chart, &base_theme);
+        let countdowns: [Option<i64>; MAX_PANES] = std::array::from_fn(|index| {
+            if index < visible {
+                self.countdown_for_pane(index)
+            } else {
+                None
+            }
+        });
+        for pane in &mut self.data.panes {
+            pane.chart.watermark = watermark.clone();
+            pane.chart.countdown = None;
+        }
         let catalog = &self.data.catalog;
         for index in 0..visible.min(MAX_PANES) {
             let Some(rect) = marker_rects[index] else {
@@ -83,10 +133,15 @@ impl App {
             if pane.chart.area != rect {
                 pane.chart.set_area(rect);
             }
-            let theme = chart_theme(theme_kind, dpi, index == active_index);
+            let theme = if index == active_index {
+                active_theme.clone()
+            } else {
+                inactive_theme.clone()
+            };
             pane.chart.set_theme(theme.clone());
             let _ = pane.chart.set_timezone(&timezone);
             pane.chart.magnet = magnet;
+            pane.chart.countdown = countdowns[index];
             let mut list = pane.chart.build_display_list();
             let decimals = pane_decimals(pane);
             crate::studies::append_legend_to_list(&mut list, pane, catalog, decimals, &theme);

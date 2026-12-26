@@ -8,6 +8,8 @@ impl App {
         self.pump_feed();
         self.pump_live_feed();
         self.pump_symbol_catalog();
+        self.pump_source_clock();
+        self.ensure_source_clocks();
         self.pump_alerts();
         self.pump_persist();
         self.pump_studies();

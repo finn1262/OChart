@@ -19,6 +19,8 @@ pub const CMD_PALETTE: &str = "app.palette";
 pub const CMD_IMPORT: &str = "app.import";
 /// Command id: open the Settings dialog.
 pub const CMD_SETTINGS: &str = "app.settings";
+/// Command id: open the Chart settings dialog.
+pub const CMD_CHART_SETTINGS: &str = "app.chart_settings";
 /// Command id: open the About dialog.
 pub const CMD_ABOUT: &str = "app.about";
 /// Command id: save a workspace snapshot now.
@@ -330,6 +332,7 @@ pub fn command_specs() -> Vec<CommandSpec> {
         spec(CMD_IMPORT, "Import data...", Some("Ctrl+O")),
         spec(CMD_EXPORT, "Export and import...", Some("Ctrl+Shift+E")),
         spec(CMD_SETTINGS, "Open Settings", Some("Ctrl+,")),
+        spec(CMD_CHART_SETTINGS, "Open chart settings", None),
         spec(CMD_ABOUT, "About OChart", Some("F1")),
         spec(CMD_SAVE_SNAPSHOT, "Save workspace snapshot", Some("Ctrl+S")),
         spec(CMD_UNDO, "Undo", Some("Ctrl+Z")),

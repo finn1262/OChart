@@ -9,6 +9,7 @@
 pub mod alerts_ui;
 pub mod app;
 pub mod bench_app;
+pub mod chart_settings;
 pub mod cli;
 pub mod commands;
 pub mod crashlog;
@@ -25,6 +26,7 @@ pub mod persist;
 pub mod prefs;
 pub mod probe;
 pub mod replay_ui;
+pub mod source_clock;
 pub mod spike_a;
 pub mod state;
 pub mod studies;

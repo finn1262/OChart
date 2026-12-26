@@ -1,4 +1,4 @@
-//! Right tool rail: drawing tool buttons, magnet/hide/lock toggles, undo/redo and delete.
+//! Left drawing toolbar: drawing tool buttons, magnet/hide/lock toggles, undo/redo and delete.
 
 use super::*;
 

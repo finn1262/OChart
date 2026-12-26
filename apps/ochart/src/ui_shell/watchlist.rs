@@ -1,4 +1,4 @@
-//! Left watchlist panel: add/remove controls and the virtual quote list.
+//! Right watchlist panel: add/remove controls and the virtual quote list.
 
 use super::*;
 
