@@ -645,7 +645,8 @@ fn reorder_and_undo_studies_and_swarm_execution_with_diagnostics() {
     assert!(text.contains("producer"));
     assert!(text.contains("reviewer"));
     t.click_id(ids::diagnostics_compare());
-    assert!(t.app.swarm_compare_result().is_none());
+    // The background compare worker can finish before click_id's two frames return, so wait
+    // deterministically for the result instead of asserting an immediate None.
     t.wait_until(Duration::from_secs(30), |app| {
         app.app.swarm_compare_result().is_some()
     });

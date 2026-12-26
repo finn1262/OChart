@@ -1461,8 +1461,27 @@ fn early_live_then_disconnect_before_delayed_history_never_shows_live() {
         );
         std::thread::sleep(Duration::from_millis(1));
     }
-    // By now the first socket dropped and at least one reconnect attempt was made (the mock
-    // rejects every later handshake), so the latest socket state is RECONNECTING.
+    // Pump frames until the first reconnect attempt has reached the server (the mock rejects
+    // every later handshake); under load the attempt may register after history lands. The
+    // pane stays RECONNECTING throughout and must never show LIVE.
+    let reconnect_deadline = Instant::now() + Duration::from_secs(10);
+    while ws.connection_count() < 2 {
+        t.frame();
+        let state = t.app.pane_feed_state(0).cloned();
+        assert!(
+            matches!(
+                state,
+                Some(PaneFeedState::Connecting | PaneFeedState::Reconnecting { .. })
+            ),
+            "pane stays Connecting/RECONNECTING and never LIVE while waiting for the reconnect attempt: {state:?}"
+        );
+        assert!(
+            Instant::now() < reconnect_deadline,
+            "reconnect attempt never reached the server: connections={} state={state:?}",
+            ws.connection_count()
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
     assert!(ws.connection_count() >= 2, "reconnect attempts ran");
     // Sample frames across the backoff window: the latest socket state (RECONNECTING) must win
     // over both the stale pending LIVE and the Connecting reset from applying history.
