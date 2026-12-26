@@ -19,7 +19,9 @@ use common::{START_TIME_MS, TestApp, TestRoot};
 use ochart::app::App;
 use ochart::commands::{CMD_ABOUT, study_add_command};
 use ochart::ids;
-use ochart::live_feed::{AdapterProvider, LIVE_INITIAL_HISTORY_BARS, LiveFeedOptions};
+use ochart::live_feed::{
+    AdapterProvider, LIVE_INITIAL_HISTORY_BARS, LIVE_OLDER_HISTORY_BARS, LiveFeedOptions,
+};
 use ochart::probe::BlockingProbe;
 use ochart::state::{AppOptions, FeedState, LayoutMode, PaneFeedState, PaneLoadState};
 use ochart::studies::StudyStatus;
@@ -1232,7 +1234,9 @@ fn live_reconnect_refetches_rest_history_and_heals_bars_closed_during_outage() {
 fn live_initial_history_is_small_and_scroll_left_pages_older_bars_until_exhausted() {
     let root = TestRoot::new();
     let floor = floor_minute(START_TIME_MS);
-    let total_rows = 2500usize;
+    // Initial batch + four full older-history pages: the fourth page fills the fixture exactly,
+    // so one further pan issues a single exhausted-history probe.
+    let total_rows = LIVE_INITIAL_HISTORY_BARS + 4 * LIVE_OLDER_HISTORY_BARS;
     let start = floor - (total_rows as i64 - 1) * MINUTE;
     // Slow older pages (endTime requests) prove the first paint never waits for them.
     let older_delay_ms = 700;
@@ -1340,7 +1344,7 @@ fn live_initial_history_is_small_and_scroll_left_pages_older_bars_until_exhauste
                 "loading-older status is visible: {text}"
             );
         }
-        let new_total = expected_total + LIVE_INITIAL_HISTORY_BARS;
+        let new_total = expected_total + LIVE_OLDER_HISTORY_BARS;
         // The page arrives, the pane is recomputed (SMA Ready over the new bar count with the
         // value for the prepended series), and the forming bar survives unchanged.
         wait_live_condition(&mut t, Duration::from_secs(25), |app| {
@@ -1377,7 +1381,7 @@ fn live_initial_history_is_small_and_scroll_left_pages_older_bars_until_exhauste
         let oldest = t.app.pane_chart(0).expect("chart").panes[0].series.bars[0].time();
         assert_eq!(
             oldest,
-            first_time - (page as i64 + 1) * (LIVE_INITIAL_HISTORY_BARS as i64) * MINUTE
+            first_time - (page as i64 + 1) * (LIVE_OLDER_HISTORY_BARS as i64) * MINUTE
         );
         let text = t.semantics_text();
         assert!(
@@ -1465,8 +1469,8 @@ fn live_initial_history_is_small_and_scroll_left_pages_older_bars_until_exhauste
 ///
 /// Run with `OCHART_LIVE_SMOKE=1 cargo test -p ochart --test live_feed_flows
 /// live_first_batch_real_venues_timing -- --ignored --nocapture`. Fetches Binance BTCUSDT 1m
-/// 500 bars (the live initial batch) twice through the production adapter and prints only
-/// counts and timings - never prices, payloads or files.
+/// and Coinbase BTC-USD 1m `LIVE_INITIAL_HISTORY_BARS` bars twice through the production
+/// adapters and prints only counts and timings - never prices, payloads or files.
 #[test]
 #[ignore = "contacts public venue endpoints; run with OCHART_LIVE_SMOKE=1 --ignored --nocapture"]
 fn live_first_batch_real_venues_timing() {
@@ -1613,14 +1617,14 @@ fn older_history_failure_backs_off_exponentially_and_recovers() {
     assert_eq!(requests(&server), 4, "5 s is still inside the 8 s backoff");
     t.advance_ms(3_200); // 8.2 s after the third failure
     wait_live_condition(&mut t, Duration::from_secs(10), |app| {
-        app.app.pane_bar_count(0) == 2 * LIVE_INITIAL_HISTORY_BARS
+        app.app.pane_bar_count(0) == LIVE_INITIAL_HISTORY_BARS + LIVE_OLDER_HISTORY_BARS
             && app.app.pane_feed_error(0).is_none()
     });
     assert_eq!(requests(&server), 5, "recovered page used one request");
     // A successful page resets the backoff; the next pan retries immediately.
     drag_chart_by(&mut t, 4000.0);
     wait_live_condition(&mut t, Duration::from_secs(10), |app| {
-        app.app.pane_bar_count(0) == 3 * LIVE_INITIAL_HISTORY_BARS
+        app.app.pane_bar_count(0) == LIVE_INITIAL_HISTORY_BARS + 2 * LIVE_OLDER_HISTORY_BARS
     });
     assert_eq!(requests(&server), 6);
 }

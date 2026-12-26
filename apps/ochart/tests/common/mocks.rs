@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -351,6 +351,11 @@ pub struct RangeHistoryServer {
     /// When true, older-history page requests (endTime at or before the newest row) are
     /// recorded and answered with HTTP 500 to exercise pagination failure/backoff paths.
     pub fail_older: Arc<AtomicBool>,
+    /// Artificial network latency in milliseconds applied to every history response (set after
+    /// start; 0 = no added delay). Used by the live latency harness to emulate a real link.
+    pub latency_ms: Arc<AtomicU64>,
+    /// When true every history request is answered with HTTP 500 (refresh failure tests).
+    pub fail_all: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     addr: SocketAddr,
     handle: Option<JoinHandle<()>>,
@@ -382,10 +387,14 @@ impl RangeHistoryServer {
         let rows = Arc::new(Mutex::new(rows));
         let requests = Arc::new(Mutex::new(Vec::new()));
         let fail_older = Arc::new(AtomicBool::new(false));
+        let latency_ms = Arc::new(AtomicU64::new(0));
+        let fail_all = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
         let shared_rows = Arc::clone(&rows);
         let shared_requests = Arc::clone(&requests);
         let shared_fail_older = Arc::clone(&fail_older);
+        let shared_fail_all = Arc::clone(&fail_all);
+        let shared_latency_ms = Arc::clone(&latency_ms);
         let handle = thread::Builder::new()
             .name(String::from("mock-range-history"))
             .spawn(move || {
@@ -440,12 +449,19 @@ impl RangeHistoryServer {
                                 let newest = rows.last().map(|row| row.0).unwrap_or(i64::MIN);
                                 end_time.is_some_and(|end| end <= newest)
                             };
+                            let latency = shared_latency_ms.load(Ordering::SeqCst);
+                            if latency > 0 {
+                                // Emulated link latency applies to every response, including
+                                // the first history batch (outside the rows lock).
+                                thread::sleep(Duration::from_millis(latency));
+                            }
                             if is_older_page && older_delay_ms > 0 {
                                 // Delay outside the rows lock so gap refetches are not blocked.
                                 thread::sleep(Duration::from_millis(older_delay_ms));
                             }
-                            let response = if is_older_page
-                                && shared_fail_older.load(Ordering::SeqCst)
+                            let response = if (is_older_page
+                                && shared_fail_older.load(Ordering::SeqCst))
+                                || shared_fail_all.load(Ordering::SeqCst)
                             {
                                 let payload = "{\"code\":-1000,\"msg\":\"mock older-history failure\"}";
                                 format!(
@@ -479,6 +495,8 @@ impl RangeHistoryServer {
             rows,
             requests,
             fail_older,
+            latency_ms,
+            fail_all,
             stop,
             addr,
             handle: Some(handle),
