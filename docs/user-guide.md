@@ -98,9 +98,19 @@ together so the licence and notice files travel with the executable.
 | `ochart` (no arguments) | Opens the native Windows window (Win32 window + Direct3D 11 flip-model swap chain, vsync present) and runs the OChart shell against `%LOCALAPPDATA%\OChart`. |
 | `ochart --smoke [--frames N] [--screenshot <png>] [--size WxH]` | Opens the real window, waits for the deterministic demo data, renders `N` frames (default 30), optionally saves the last frame as PNG, prints a marker line starting with `OCHART_SMOKE_OK frames=30 size=1440x900 ...` and exits 0. Used by the packaging smoke test. |
 | `ochart --version` | Prints `OChart <version>` (`0.1.0-beta.1`). |
-| `ochart --help` | Prints usage for the GUI, smoke mode, `fetch` and `spike-a`. |
+| `ochart --help` | Prints usage for the GUI, smoke mode, `fetch`, `spike-a` and `--bench-app`. |
 | `ochart fetch [OPTIONS]` | M0 placeholder fetcher: prints closed demo bars plus one forming row as CSV (`--bars 0` prints only the header). |
 | `ochart spike-a [OPTIONS]` | M0 100k-candle Direct3D 11 feasibility renderer (kept intact; `--benchmark`, `--simulate-device-loss-at`). |
+| `ochart --bench-app [--bars N] [--panes 1\|4] [--frames N] [--size WxH] [--vsync] [--screenshot <png>]` | App-level release benchmark: real window + Direct3D 11 + full `App` with deterministic demo bars (default 100,000 single pane + 3 overlay studies, or 4 panes x 10,000), a fixed pan/zoom sequence and a timing/memory report (`OCHART_BENCH_APP_OK ...`; see [docs/benchmarks.md](benchmarks.md)). |
+
+**Console behavior (release builds):** release `ochart.exe` is a Windows GUI-subsystem
+executable, so launching it with no arguments (double-click, Start menu, PowerShell) never
+opens a black console window. Any command-line mode (`--version`, `--help`, `--smoke`,
+`--bench-app`, `fetch`, `spike-a`) attaches to the parent PowerShell/cmd
+console before printing, and falls back to opening `CONOUT$`/`CONIN$` when no standard handles
+were inherited. Output that is redirected to a pipe or file (`ochart.exe --smoke | Out-File
+log.txt`, or a test harness capturing stdout) keeps its redirected handles untouched. Debug
+builds (`cargo run`, tests) remain console-subsystem executables.
 
 The window runs at per-monitor DPI: layout uses logical DIPs scaled by the window DPI and chart
 canvas geometry is physical pixels. Resize, DPI changes, minimize/restore, focus loss and close
@@ -419,8 +429,18 @@ rule.
     logs, notifications, toasts or error messages. Editing in the masked field (typing,
     backspace, paste, select-all replace, UIA `SetValue`) updates the real draft; the draft is
     cleared when the editor closes. When editing a rule, leave the secret blank to keep the
-    stored one. The URL is validated with the SSRF policy; loopback/private targets are accepted
-    only while Settings > **Allow local/private webhook endpoints** is on.
+    stored one when the rule already references a secret id; the worker checks that the blob
+    exists and reports a missing secret as a disabled-webhook error. **Saving is non-blocking:**
+    the rule is saved immediately (shown with `Webhook: validating...` for a moment) and the
+    full SSRF resolve-then-check validation (DNS), the secret-existence check and any DPAPI
+    secret write/removal run on the background `ochart-alert-save` worker - the UI thread never
+    touches DNS, DPAPI or files. Only cheap in-memory URL syntax checks happen before saving.
+    If validation or the secret check fails, the rule stays saved and active for chart alerts,
+    its webhook is disabled (`Webhook disabled: <reason>`), and a warning toast plus
+    notification-center entry explain why; the reason never includes the URL path/query or the
+    secret. Results from an older save (or for a deleted rule) are ignored. Loopback/private
+    targets are accepted only while Settings > **Allow local/private webhook endpoints** is
+    on (IP literals are checked immediately; host names by the worker).
 - Each rule row has an enable switch, **Edit**, **Delete** and a status line: `Armed - waiting
   for a closed-bar crossing`, `Armed - triggered N time(s)`, `Once triggered - re-arm to use
   again` or `Disabled - baseline stays warm; crossings are logged, not triggered`.
@@ -548,20 +568,40 @@ While replay is active a **REPLAY bar** appears above the chart column:
 Choose a venue in the top bar (or a venue's symbol in the Symbol dropdown) to switch the active
 pane from `DEMO` to that venue:
 
-- **History:** the pane shows a loading state while a named worker thread (`ochart-live-hist-<pane>`)
-  fetches bounded history from the venue's public REST endpoint and normalizes it through
-  `ochart-data`'s `SeriesStore`. History size is the demo bar count capped by the venue's
-  documented depth.
+- **History and scroll-left older bars:** the pane shows a loading state while a named worker
+  thread (`ochart-live-hist-<pane>`) fetches a small **first batch of about 500 recent closed
+  bars** (`LIVE_INITIAL_HISTORY_BARS`, capped by the venue's documented depth) from the venue's
+  public REST endpoint and normalizes it through `ochart-data`'s `SeriesStore`, so the first
+  candles paint as soon as that single batch arrives. When you pan or zoom the chart so its
+  leftmost visible bar reaches the oldest loaded bar, an `ochart-live-older-<pane>` worker
+  requests the next **500 older bars** (as-of cutoff = the oldest loaded bar), and they are
+  merged ahead of the existing history without duplicates, rewrites or reordering while
+  keeping your viewport, right edge and the current forming bar. The pane header shows
+  `Loading older...` while a page is in flight; paging stops when the venue returns fewer
+  bars or nothing, adds no new bars, or reaches its depth cap (for example Kraken's 720 bars or
+  Hyperliquid's 5,000). A failed older-history page shows `older history fetch failed` and backs
+  off exponentially (2 s, doubling to 30 s) instead of retrying every frame; the retry succeeds
+  normally once the venue recovers. Changing source cancels pagination.
 - **Live stream:** once history is loaded a dedicated I/O thread (`ochart-live-ws-<pane>`)
   opens the venue's public WebSocket candle stream, sends any subscribe frames, decodes each
-  text message with the adapter and posts validated bar updates to the UI thread. Forming
-  updates render as a provisional bar; a closed update for the same bucket replaces it exactly
-  once, duplicate/out-of-order/non-finite updates are rejected by `SeriesStore`, and each newly
-  closed bar updates studies and alerts. Malformed messages are ignored, counted and recorded as
-  the pane's last feed error (visible in the pane header tooltip) without breaking the stream.
-- **Reconnect and Retry:** when the socket drops or the venue closes it, the pane switches to
-  `RECONNECTING` and the thread reconnects with exponential backoff (base 250 ms, cap 5 s),
-  re-sending the subscription each time. After 5 consecutive failed attempts it reports
+  text message with the adapter and posts validated bar updates to the UI thread. Venue pings
+  are answered automatically, and for venues that need client keepalive text (Bybit, OKX,
+  Kraken, Hyperliquid, Deribit) the worker sends the adapter's keepalive message at the
+  subscription interval whenever the socket has been idle; any received traffic resets the
+  timer. Forming updates render as a provisional bar; a closed update for the same bucket
+  replaces it exactly once, duplicate/out-of-order/non-finite updates are rejected by
+  `SeriesStore`, and each newly closed bar updates studies and alerts. Malformed messages are
+  ignored, counted and recorded as the pane's last feed error (visible in the pane header
+  tooltip) without breaking the stream.
+- **Reconnect, gap healing and Retry:** when the socket drops or the venue closes it, the pane
+  switches to `RECONNECTING` and the thread reconnects with exponential backoff (base 250 ms,
+  cap 5 s), re-sending the subscription each time. On every reconnect - and on the first socket
+  open when at least one bar should already have closed since the initial history fetch - the
+  worker first refetches recent REST history covering the bars that closed while disconnected
+  (limit = bars expected since the last closed bar plus a small margin, capped by venue depth),
+  merges it into the pane with `merge_history(KeepExisting)` (no duplicates, no rewrites of
+  existing closed bars, conflicts reported in the pane's feed error), and re-establishes the
+  forming bar before the stream resumes. After 5 consecutive failed attempts it reports
   `OFFLINE` and stops; cached bars stay on the chart and are never shown as live. An `OFFLINE`
   pane shows a **Retry** button in its header: Retry cancels any old feed work, resets the pane,
   fetches history again, moves the chip to `CONNECTING` and resumes `LIVE` streaming once the
@@ -590,9 +630,11 @@ pane from `DEMO` to that venue:
   attribution and rate limits apply (About shows the attribution, terms class, terms snapshot
   date and rate-limit summary per venue; the Venue picker tooltip shows them for the active
   venue). Respect each venue's terms and do not redistribute the data.
-- **Limitations:** a 1-hour live soak test is a manual release check; the client does not send
-  venue-specific keepalive text (venue pings are answered by the WebSocket client), and live
-  feeds require network access, so the demo workspace and `--smoke` stay completely offline.
+- **Limitations:** a 1-hour real-endpoint live soak test remains a manual release check;
+  keepalive text, reconnect gap refetch and scroll-left pagination are verified against local
+  mock HTTP/WebSocket servers in the automated suite (not yet against every real venue
+  endpoint), and live feeds require network access, so the demo workspace and `--smoke` stay
+  completely offline.
 
 ## 11. Importing data
 
@@ -861,10 +903,10 @@ equivalent is described in [docs/accessibility.md](accessibility.md).
   (see section 10); replay alerts are sandbox previews only and are never persisted or
   delivered.
 - **Live feeds:** a 1-hour live soak across venues is a manual release check (not automated in
-  CI); the client does not send venue keepalive text (venue pings are answered by the WebSocket
-  client); rate-limit budgets follow each adapter's descriptor. Live feeds were verified against
-  local mock HTTP/WebSocket servers in the automated suite; real-endpoint smoke runs are opt-in
-  and outside the gate.
+  CI); keepalive text, reconnect gap refetch and older-history pagination are verified against
+  local mock HTTP/WebSocket servers in the automated suite (not yet re-run against every real
+  venue endpoint with the new keepalive/refetch path); rate-limit budgets follow each adapter's
+  descriptor. Real-endpoint smoke runs are opt-in and outside the gate.
 - **Studies/drawings follow-ups:** per-drawing colour/width/fill/text style editor UI,
   own-pane title formatting (currently the engine renders the study instance id as the sub-plot
   title), storing the full storage drawing style DTO fields, study visibility toggles in the

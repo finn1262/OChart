@@ -26,6 +26,8 @@ pub enum Command {
     Fetch(FetchArgs),
     /// Run the M0 spike A Direct3D 11 candle renderer.
     SpikeA(SpikeAArgs),
+    /// Run the app-level release benchmark (real window + Direct3D 11 + full App).
+    BenchApp(BenchAppArgs),
 }
 
 /// Arguments for `ochart --smoke`.
@@ -133,6 +135,55 @@ impl SpikeAArgs {
     }
 }
 
+/// Arguments for `ochart --bench-app`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BenchAppArgs {
+    bars: usize,
+    panes: usize,
+    frames: usize,
+    width: u32,
+    height: u32,
+    vsync: bool,
+    screenshot: Option<String>,
+}
+
+impl BenchAppArgs {
+    /// Closed demo bars loaded per visible pane (default 100000 for one pane, 10000 for four).
+    pub const fn bars(&self) -> usize {
+        self.bars
+    }
+
+    /// Number of visible panes: `1` (single chart) or `4` (four-pane grid).
+    pub const fn panes(&self) -> usize {
+        self.panes
+    }
+
+    /// Measured frame count (warm-up frames are additional).
+    pub const fn frames(&self) -> usize {
+        self.frames
+    }
+
+    /// Window client width in physical pixels.
+    pub const fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Window client height in physical pixels.
+    pub const fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Whether frames present with vsync (sync interval 1) instead of uncapped (0).
+    pub const fn vsync(&self) -> bool {
+        self.vsync
+    }
+
+    /// Optional PNG path for the final frame (captured before the GPU-completion readback).
+    pub fn screenshot(&self) -> Option<&str> {
+        self.screenshot.as_deref()
+    }
+}
+
 /// Error returned when command-line arguments are invalid.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliError {
@@ -169,6 +220,7 @@ USAGE:
     ochart --smoke [OPTIONS]     Open the real window, render N frames and exit 0
     ochart fetch [OPTIONS]       Fetch bars and print CSV (placeholder fetcher)
     ochart spike-a [OPTIONS]     M0 Direct3D 11 100k-candle renderer spike
+    ochart --bench-app [OPTIONS] App-level release benchmark (App + D3D11 + demo data)
     ochart --version             Print the version
     ochart --help                Show this help
 
@@ -198,8 +250,22 @@ SPIKE-A OPTIONS (Direct3D 11 100k-candle renderer):
                          Rebuild device, swap chain and pipelines at zero-based frame index
     -h, --help           Show this help
 
+BENCH-APP OPTIONS (app-level release benchmark):
+    --bars <count>       Demo closed bars per pane, 1..=1000000
+                         [default: 100000 with 1 pane, 10000 with 4 panes]
+    --panes <1|4>        Single chart or four-pane grid [default: 1]
+    --frames <count>     Measured pan/zoom frames after warm-up, 1..=1000000 [default: 240]
+    --size <WxH>         Window client size in pixels [default: 1920x1080]
+    --vsync              Present with sync interval 1 (default: uncapped sync interval 0)
+    --screenshot <path>  Save the final frame before the GPU-completion readback
+    -h, --help           Show this help
+
 OUTPUT:
     --smoke: prints `OCHART_SMOKE_OK frames=N size=WxH ...` after rendering; exit code 0.
+    --bench-app: prints `OCHART_BENCH_APP_OK ...` with p50/p95/p99/max timings, working set
+           and cold-start milliseconds.
+    Command-line modes print to the parent console in release builds; no-argument launches
+    open the desktop GUI without a console window.
     fetch: CSV to stdout: time,open,high,low,close,volume,state
            Closed history rows are followed by one provisional forming row.
     spike-a: interactive window until Esc/close, or benchmark timing report on stdout.
@@ -219,6 +285,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, Cli
         "gui" => Ok(Command::Gui),
         "fetch" => parse_fetch(&args),
         "spike-a" => parse_spike_a(&args),
+        "--bench-app" => parse_bench_app(&args),
         other if other.starts_with('-') => Err(CliError::new(format!(
             "unknown option '{other}'; run 'ochart --help'"
         ))),
@@ -430,6 +497,97 @@ fn parse_spike_a(args: &[String]) -> Result<Command, CliError> {
     }))
 }
 
+fn parse_bench_app(args: &[String]) -> Result<Command, CliError> {
+    let mut bars: Option<usize> = None;
+    let mut panes = 1usize;
+    let mut frames = 240usize;
+    let mut size = (1920u32, 1080u32);
+    let mut vsync = false;
+    let mut screenshot = None;
+    let mut index = 1usize;
+    while index < args.len() {
+        let flag = args[index].as_str();
+        match flag {
+            "-h" | "--help" => return Ok(Command::Help),
+            "--vsync" => {
+                vsync = true;
+                index += 1;
+            }
+            "--bars" => {
+                let value = option_value(args, index, flag)?;
+                let parsed = value.parse::<usize>().map_err(|_| {
+                    CliError::new(format!(
+                        "invalid value '{value}' for --bars: expected a positive integer"
+                    ))
+                })?;
+                if parsed == 0 || parsed > MAX_BENCHMARK_FRAMES {
+                    return Err(CliError::new(format!(
+                        "--bars must be between 1 and {MAX_BENCHMARK_FRAMES}, got {parsed}"
+                    )));
+                }
+                bars = Some(parsed);
+                index += 2;
+            }
+            "--panes" => {
+                let value = option_value(args, index, flag)?;
+                panes = match value {
+                    "1" => 1,
+                    "4" => 4,
+                    other => {
+                        return Err(CliError::new(format!(
+                            "invalid value '{other}' for --panes: expected 1 or 4"
+                        )));
+                    }
+                };
+                index += 2;
+            }
+            "--frames" => {
+                let value = option_value(args, index, flag)?;
+                let parsed = value.parse::<usize>().map_err(|_| {
+                    CliError::new(format!(
+                        "invalid value '{value}' for --frames: expected a positive integer"
+                    ))
+                })?;
+                if parsed == 0 || parsed > MAX_BENCHMARK_FRAMES {
+                    return Err(CliError::new(format!(
+                        "--frames must be between 1 and {MAX_BENCHMARK_FRAMES}, got {parsed}"
+                    )));
+                }
+                frames = parsed;
+                index += 2;
+            }
+            "--size" => {
+                let value = option_value(args, index, flag)?;
+                size = parse_size(value)?;
+                index += 2;
+            }
+            "--screenshot" => {
+                let value = option_value(args, index, flag)?;
+                if value.trim().is_empty() {
+                    return Err(CliError::new("--screenshot path must not be empty"));
+                }
+                screenshot = Some(value.to_owned());
+                index += 2;
+            }
+            other => {
+                return Err(CliError::new(format!(
+                    "unknown option '{other}' for --bench-app; run 'ochart --help'"
+                )));
+            }
+        }
+    }
+    let bars = bars.unwrap_or(if panes == 4 { 10_000 } else { 100_000 });
+    Ok(Command::BenchApp(BenchAppArgs {
+        bars,
+        panes,
+        frames,
+        width: size.0,
+        height: size.1,
+        vsync,
+        screenshot,
+    }))
+}
+
 fn option_value<'a>(args: &'a [String], index: usize, flag: &str) -> Result<&'a str, CliError> {
     args.get(index + 1)
         .map(String::as_str)
@@ -633,5 +791,58 @@ mod tests {
             .is_err()
         );
         assert!(parse(&["spike-a", "--bogus"]).is_err());
+    }
+
+    #[test]
+    fn bench_app_defaults_and_options_parse() {
+        let Command::BenchApp(one) = parse(&["--bench-app"]).expect("defaults parse") else {
+            panic!("expected bench-app");
+        };
+        assert_eq!(one.panes(), 1);
+        assert_eq!(one.bars(), 100_000);
+        assert_eq!(one.frames(), 240);
+        assert_eq!((one.width(), one.height()), (1920, 1080));
+        assert!(!one.vsync());
+        assert_eq!(one.screenshot(), None);
+
+        let Command::BenchApp(four) =
+            parse(&["--bench-app", "--panes", "4"]).expect("four panes parse")
+        else {
+            panic!("expected bench-app");
+        };
+        assert_eq!(four.panes(), 4);
+        assert_eq!(four.bars(), 10_000);
+
+        let Command::BenchApp(args) = parse(&[
+            "--bench-app",
+            "--bars",
+            "2500",
+            "--panes",
+            "4",
+            "--frames",
+            "120",
+            "--size",
+            "1600x900",
+            "--vsync",
+            "--screenshot",
+            "bench.png",
+        ])
+        .expect("options parse") else {
+            panic!("expected bench-app");
+        };
+        assert_eq!(args.bars(), 2500);
+        assert_eq!(args.panes(), 4);
+        assert_eq!(args.frames(), 120);
+        assert_eq!((args.width(), args.height()), (1600, 900));
+        assert!(args.vsync());
+        assert_eq!(args.screenshot(), Some("bench.png"));
+
+        assert!(parse(&["--bench-app", "--panes", "2"]).is_err());
+        assert!(parse(&["--bench-app", "--bars", "0"]).is_err());
+        assert!(parse(&["--bench-app", "--frames", "0"]).is_err());
+        assert!(parse(&["--bench-app", "--size", "10x10"]).is_err());
+        assert!(parse(&["--bench-app", "--bogus"]).is_err());
+        assert_eq!(parse(&["--bench-app", "--help"]), Ok(Command::Help));
+        assert!(help_text().contains("ochart --bench-app [OPTIONS]"));
     }
 }

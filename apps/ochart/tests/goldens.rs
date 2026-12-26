@@ -361,6 +361,13 @@ fn golden_alerts_history() {
     t.click_id(ids::alert_editor_save());
     t.frame();
     assert_eq!(t.app.dialog(), Some(Dialog::Alerts));
+    // Webhook validation + DPAPI storage run asynchronously on ochart-alert-save; wait for the
+    // rule's webhook to be enabled before triggering so the delivery is not blocked as pending.
+    t.wait_until(Duration::from_secs(10), |app| {
+        app.app.alert_webhook_state("rule-1")
+            == Some(&ochart::alerts_ui::WebhookValidationState::Valid)
+    });
+    t.frame();
     t.click_id(ids::alerts_close());
     t.frame();
     append_rule_bars(&mut t, &[100.0]);

@@ -7,9 +7,12 @@
 //! message size caps. Extensions (`permessage-deflate`) and subprotocols are
 //! not negotiated. There is no implicit read timeout: [`WebSocket::read_message`]
 //! blocks until a frame arrives, the peer closes, or the [`CancelToken`] passed
-//! to [`connect_websocket`] is cancelled.
+//! to [`connect_websocket`] is cancelled. Callers that must wake periodically
+//! (for example to send venue keepalive text on an idle socket) use
+//! [`WebSocket::read_message_timeout`], which returns `Ok(None)` when no frame
+//! started within the caller's timeout.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::base64;
 use crate::cancel::CancelToken;
@@ -439,6 +442,81 @@ impl WebSocket {
                     return Err(protocol(format!("unexpected WebSocket opcode 0x{other:X}")));
                 }
             }
+        }
+    }
+
+    /// Reads the next message, returning `Ok(None)` when no frame started within `timeout`.
+    ///
+    /// This is a thin waiting wrapper around [`WebSocket::read_message`] for callers that must
+    /// wake periodically (for example to send venue keepalive text on an idle socket). While the
+    /// connection is idle it waits up to `timeout` for the first byte of the next frame; a
+    /// zero timeout polls without blocking. Once the first byte of a frame has arrived, the
+    /// remainder of that frame (and any continuation frames) is read exactly like
+    /// [`WebSocket::read_message`], so a timeout never tears or corrupts a partially received
+    /// frame. A timeout is reported only as `Ok(None)`; cancellation with the token passed to
+    /// [`connect_websocket`] and every protocol/I/O error are returned as `Err`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`WebSocket::read_message`], except that an idle expiry of
+    /// `timeout` is `Ok(None)` instead of [`NetErrorKind::Timeout`](crate::NetErrorKind::Timeout).
+    pub fn read_message_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<WsMessage>, NetError> {
+        if self.close_received {
+            return Err(NetError::new(
+                NetErrorKind::Closed,
+                "websocket close frame was already received",
+            ));
+        }
+        if self.buffered_len() == 0 {
+            let deadline = Instant::now().checked_add(timeout);
+            if !self.wait_for_first_byte(deadline)? {
+                return Ok(None);
+            }
+        }
+        self.read_message().map(Some)
+    }
+
+    /// Bytes already buffered for the next frame.
+    fn buffered_len(&self) -> usize {
+        self.read_buf.len().saturating_sub(self.read_pos)
+    }
+
+    /// Waits until at least one byte is buffered or `deadline` passes.
+    ///
+    /// Returns `Ok(true)` once data is buffered, `Ok(false)` when the deadline expired with no
+    /// bytes received, and an error on close, cancellation, I/O failure or protocol-independent
+    /// TLS failure.
+    fn wait_for_first_byte(&mut self, deadline: Option<Instant>) -> Result<bool, NetError> {
+        if self.buffered_len() > 0 {
+            return Ok(true);
+        }
+        if self.read_pos > 0 {
+            self.read_buf.drain(..self.read_pos);
+            self.read_pos = 0;
+        }
+        let mut chunk = [0u8; READ_CHUNK_BYTES];
+        match self.conn.read(&mut chunk, deadline, &self.cancel) {
+            Ok(0) => Err(NetError::new(
+                NetErrorKind::Closed,
+                "websocket connection closed unexpectedly",
+            )),
+            Ok(count) => {
+                self.read_buf.extend_from_slice(&chunk[..count]);
+                Ok(true)
+            }
+            Err(error) if error.kind() == NetErrorKind::Timeout => {
+                if deadline.is_none() {
+                    return Err(error);
+                }
+                if self.cancel.is_cancelled() {
+                    return Err(NetError::cancelled());
+                }
+                Ok(false)
+            }
+            Err(error) => Err(error),
         }
     }
 

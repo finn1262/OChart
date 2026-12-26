@@ -741,3 +741,154 @@ fn large_text_payload_roundtrips_with_masking() {
     assert_eq!(ws.read_message().expect("echo"), WsMessage::Text(expected));
     ws.close().expect("close");
 }
+
+#[test]
+fn read_message_timeout_reports_idle_then_reads_later_messages() {
+    let server = TestServer::start(|mut stream, handle| {
+        if accept_ws_handshake(&mut stream).is_none() {
+            return;
+        }
+        if handle.wait_or_stop(180) {
+            return;
+        }
+        if !write_all(&mut stream, &server_frame(true, 1, b"late one")) {
+            return;
+        }
+        if handle.wait_or_stop(60) {
+            return;
+        }
+        if !write_all(&mut stream, &server_frame(true, 1, b"late two")) {
+            return;
+        }
+        if let Some(close) = read_client_frame(&mut stream) {
+            let _ = write_all(&mut stream, &server_frame(true, 8, &close.payload));
+        }
+        handle.wait_or_stop(100);
+    });
+    let cancel = CancelToken::new();
+    let mut ws = connect_websocket(&ws_url(&server, "/"), &[], 3000, &cancel).expect("connect");
+    let started = Instant::now();
+    assert_eq!(
+        ws.read_message_timeout(Duration::from_millis(30))
+            .expect("idle timeout is Ok(None), not an error"),
+        None
+    );
+    let idle = started.elapsed();
+    assert!(
+        idle >= Duration::from_millis(25),
+        "waited for the idle timeout: {idle:?}"
+    );
+    assert!(
+        idle < Duration::from_millis(250),
+        "idle timeout returned promptly: {idle:?}"
+    );
+    assert!(!ws.is_closed(), "an idle timeout never closes the socket");
+    // Repeated idle polls on the same untouched socket are fine.
+    assert_eq!(
+        ws.read_message_timeout(Duration::from_millis(20))
+            .expect("second idle poll"),
+        None
+    );
+    // The delayed frame arrives later and is read without corruption.
+    let mut got = None;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        match ws
+            .read_message_timeout(Duration::from_millis(40))
+            .expect("poll for delayed frame")
+        {
+            Some(WsMessage::Text(text)) => {
+                got = Some(text);
+                break;
+            }
+            Some(other) => panic!("unexpected frame {other:?}"),
+            None => {}
+        }
+    }
+    assert_eq!(got.as_deref(), Some("late one"));
+    assert_eq!(
+        ws.read_message_timeout(Duration::from_millis(1000))
+            .expect("second buffered-or-delayed frame"),
+        Some(WsMessage::Text("late two".to_owned()))
+    );
+    // A zero timeout polls without blocking and never consumes partial data.
+    assert_eq!(
+        ws.read_message_timeout(Duration::ZERO).expect("zero poll"),
+        None
+    );
+    ws.close().expect("close");
+    assert_eq!(
+        ws.read_message_timeout(Duration::from_millis(1000))
+            .expect("server close echo"),
+        Some(WsMessage::Close {
+            code: Some(1000),
+            reason: String::new()
+        })
+    );
+    assert_eq!(
+        ws.read_message_timeout(Duration::from_millis(5))
+            .expect_err("closed after close")
+            .kind(),
+        NetErrorKind::Closed
+    );
+}
+
+#[test]
+fn read_message_timeout_does_not_tear_partially_received_frames() {
+    let server = TestServer::start(|mut stream, handle| {
+        if accept_ws_handshake(&mut stream).is_none() {
+            return;
+        }
+        let frame = server_frame(true, 1, b"trickle");
+        for (index, byte) in frame.iter().enumerate() {
+            if !write_all(&mut stream, &[*byte]) {
+                return;
+            }
+            let pause = if index == 0 { 2 } else { 14 };
+            if handle.wait_or_stop(pause) {
+                return;
+            }
+        }
+        if let Some(close) = read_client_frame(&mut stream) {
+            let _ = write_all(&mut stream, &server_frame(true, 8, &close.payload));
+        }
+        handle.wait_or_stop(100);
+    });
+    let mut ws =
+        connect_websocket(&ws_url(&server, "/"), &[], 3000, &CancelToken::new()).expect("connect");
+    // The frame takes about 100 ms in total, far longer than the 5 ms timeout, but its first
+    // byte arrives immediately: the timeout only bounds the idle wait before a frame starts.
+    assert_eq!(
+        ws.read_message_timeout(Duration::from_millis(5))
+            .expect("partial frame completes"),
+        Some(WsMessage::Text("trickle".to_owned()))
+    );
+    ws.close().expect("close");
+}
+
+#[test]
+fn read_message_timeout_honours_cancellation_while_idle() {
+    let server = TestServer::start(|mut stream, handle| {
+        if accept_ws_handshake(&mut stream).is_some() {
+            handle.wait_or_stop(5000);
+        }
+    });
+    let cancel = CancelToken::new();
+    let mut ws = connect_websocket(&ws_url(&server, "/"), &[], 3000, &cancel).expect("connect");
+    let trigger = cancel.clone();
+    let canceller = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(60));
+        trigger.cancel();
+    });
+    let started = Instant::now();
+    let error = ws
+        .read_message_timeout(Duration::from_secs(10))
+        .expect_err("cancelled while idle");
+    canceller.join().expect("canceller thread");
+    assert_eq!(error.kind(), NetErrorKind::Cancelled);
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "cancel wakes an idle timeout wait promptly: {:?}",
+        started.elapsed()
+    );
+}

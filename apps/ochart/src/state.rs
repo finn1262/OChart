@@ -430,6 +430,16 @@ pub struct PaneRuntime {
     pub feed_error: Option<String>,
     /// Number of malformed WebSocket messages ignored for this pane.
     pub feed_malformed: u64,
+    /// True while an older-history pagination fetch is in flight for this pane.
+    pub older_loading: bool,
+    /// Number of older bars requested by the in-flight pagination fetch.
+    pub older_requested: usize,
+    /// True when the venue returned no more older history (pagination stops).
+    pub history_exhausted: bool,
+    /// Consecutive failed older-history page fetches (drives retry backoff).
+    pub older_retries: u32,
+    /// App-clock timestamp (ms) before which a failed older-history page is not retried.
+    pub older_retry_after_ms: i64,
 }
 
 impl PaneRuntime {
@@ -452,6 +462,11 @@ impl PaneRuntime {
             feed_last_message_ms: None,
             feed_error: None,
             feed_malformed: 0,
+            older_loading: false,
+            older_requested: 0,
+            history_exhausted: false,
+            older_retries: 0,
+            older_retry_after_ms: 0,
         }
     }
 
@@ -1031,6 +1046,12 @@ pub struct AppOptions {
     pub notifier: Option<Box<dyn crate::alerts_ui::AlertNotifier>>,
     /// Webhook retry/timing configuration.
     pub webhook: crate::alerts_ui::AlertWebhookOptions,
+    /// Optional override for the alert save worker's webhook URL validator (tests inject a
+    /// slow/recording validator); `None` uses the system DNS resolve-then-check validator.
+    pub webhook_validator: Option<Arc<dyn crate::alerts_ui::WebhookValidator>>,
+    /// Optional override for the alert save worker's secret store (tests inject a
+    /// slow/recording store); `None` uses the DPAPI secret store under the app data root.
+    pub alert_secret_store: Option<Arc<dyn crate::alerts_ui::AlertSecretStore>>,
     /// Replay pace: milliseconds between reveals at 1x.
     pub replay_base_interval_ms: u64,
 }
@@ -1053,6 +1074,8 @@ impl AppOptions {
             live_feed: crate::live_feed::LiveFeedOptions::default(),
             notifier: None,
             webhook: crate::alerts_ui::AlertWebhookOptions::default(),
+            webhook_validator: None,
+            alert_secret_store: None,
             replay_base_interval_ms: ochart_replay::DEFAULT_BASE_INTERVAL_MS,
         }
     }
@@ -1111,6 +1134,26 @@ impl AppOptions {
     /// Overrides webhook retry/timing options.
     pub fn with_webhook_options(mut self, options: crate::alerts_ui::AlertWebhookOptions) -> Self {
         self.webhook = options;
+        self
+    }
+
+    /// Installs a webhook URL validator for the alert save worker (tests use a slow/recording
+    /// validator to prove validation runs off the UI thread).
+    pub fn with_webhook_validator(
+        mut self,
+        validator: Arc<dyn crate::alerts_ui::WebhookValidator>,
+    ) -> Self {
+        self.webhook_validator = Some(validator);
+        self
+    }
+
+    /// Installs a secret store backend for the alert save worker (tests use a slow/recording
+    /// store to prove DPAPI writes run off the UI thread).
+    pub fn with_alert_secret_store(
+        mut self,
+        store: Arc<dyn crate::alerts_ui::AlertSecretStore>,
+    ) -> Self {
+        self.alert_secret_store = Some(store);
         self
     }
 

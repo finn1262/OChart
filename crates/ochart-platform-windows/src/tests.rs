@@ -558,6 +558,49 @@ fn native_window_keeps_spike_a_vocabulary() {
 }
 
 #[test]
+fn console_attach_is_idempotent_and_preserves_valid_std_handles() {
+    use windows::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+    use windows::Win32::System::Console::{GetStdHandle, STD_OUTPUT_HANDLE};
+
+    // A test harness captures stdout through a pipe/file handle, which is valid. Attaching the
+    // parent console must never replace an already valid (redirected) standard handle.
+    // SAFETY: GetStdHandle takes a constant selector and no pointers; it only queries this
+    // process's standard handle and does not transfer ownership.
+    let before = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) }
+        .ok()
+        .filter(|handle| crate::console::handle_is_valid(*handle));
+    let _ = crate::attach_parent_console();
+    let _ = crate::attach_parent_console();
+    // SAFETY: GetStdHandle takes a constant selector and no pointers; it only queries this
+    // process's standard handle and does not transfer ownership.
+    let after = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) }.ok();
+    if let Some(before) = before {
+        assert_eq!(
+            after,
+            Some(before),
+            "a valid/redirected stdout handle must be preserved"
+        );
+    }
+    assert!(!crate::console::handle_is_valid(HANDLE(
+        std::ptr::null_mut()
+    )));
+    assert!(!crate::console::handle_is_valid(INVALID_HANDLE_VALUE));
+    assert!(crate::console::handle_is_valid(HANDLE(
+        0x1234usize as *mut _
+    )));
+}
+
+#[test]
+fn process_memory_counters_report_current_working_set() {
+    let memory = crate::process_memory_counters().expect("K32GetProcessMemoryInfo succeeds");
+    assert!(memory.working_set_bytes > 0);
+    assert!(memory.peak_working_set_bytes >= memory.working_set_bytes);
+    assert!(memory.pagefile_bytes > 0);
+    assert!(memory.peak_pagefile_bytes >= memory.pagefile_bytes);
+    assert!(crate::process_working_set_bytes().is_some_and(|bytes| bytes > 0));
+}
+
+#[test]
 #[ignore = "shows a desktop notification; run with --ignored --nocapture"]
 fn show_notification_delivers_without_blocking() {
     let started = std::time::Instant::now();

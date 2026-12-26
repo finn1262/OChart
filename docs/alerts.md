@@ -400,6 +400,53 @@ redirect and never re-issues the request on a fresh pool; the local test server 
 to prove it (one request per successful delivery, one per 4xx, one per refused redirect, three
 for an exhausted 5xx/transport delivery).
 
+### App-side rule save: async validation and secret writes
+
+Saving an alert rule never blocks the UI thread and performs **zero DNS, file-system or DPAPI
+work on it**. The editor's Save handler performs only in-memory checks: trigger level parsing,
+rule construction, URL syntax (`http`/`https` only, no userinfo, bounded length, syntactically
+valid host, and SSRF range classification for IP-literal hosts unless local endpoints are opted
+in) and whether the draft or existing rule carries a signing-secret id. The rule is then saved
+immediately as enabled. For a rule with a webhook URL the app marks it `Pending` with a fresh
+per-rule save-generation token and queues
+`ValidateWebhook { rule_id, generation, url, secret_id, new_secret, allow_local }` to the named
+`ochart-alert-save` worker. That worker runs the full `validate_webhook_url` resolve-then-check
+first; only on success it either DPAPI-`store`s a new/changed secret or, when no new secret was
+entered, calls `contains(secret_id)` to confirm the referenced blob still exists (a missing blob
+reports the sanitized failure "webhook signing secret is missing; enter the secret again to save
+this webhook" and disables the webhook). Secret removals queued by rule deletion or replacement
+run on the same worker. Results return over a channel with the generation token and are applied
+on the next app tick only when the token still matches the rule's latest save generation, the
+rule still exists, and its webhook is still `Pending`; results from an earlier save/edit or for
+a deleted rule are dropped silently (no state overwrite, toast, notification or error-log entry):
+
+- **Valid:** the webhook is enabled (the rule list shows `Webhook: signed POST`).
+- **Invalid:** the rule stays saved and active for chart alerts, the webhook is disabled (the
+  rule list shows `Webhook disabled: <reason>`), and a warning toast plus notification-center
+  entry are raised. Reasons are sanitized (host/scheme/range only - never URL path or query
+  string, userinfo or secrets) and also written to the local error log. Triggers while the
+  webhook is `Pending` or `Invalid` are not delivered; the alert log records
+  `Blocked("webhook validation is pending")` or
+  `Blocked("webhook disabled after URL validation failed")`.
+- Rules loaded from disk at startup have no session validation entry and keep their saved
+  webhook enabled; the delivery worker still re-validates the URL immediately before every
+  attempt.
+
+On shutdown the save worker is signalled and waited on for at most
+`SAVE_WORKER_SHUTDOWN_WAIT_MS` = 500 ms; if an uncancellable system DNS lookup (or an injected
+slow validator) is still blocked when that grace period expires, the worker thread is detached
+and exits as soon as the call returns, so application exit never hangs on the lookup. Queued
+jobs behind a shutdown signal are discarded.
+
+Tests inject slow/recording `WebhookValidator` and `AlertSecretStore` implementations
+(`AppOptions::with_webhook_validator` / `with_alert_secret_store`). They prove that saving,
+ticking and drawing frames continue on the UI thread while DNS/DPAPI work is blocked on the
+`ochart-alert-save` worker; that `validate`, `contains`, `store` and `remove` are all recorded
+with thread ids and none runs on the UI thread; that a trigger while the webhook is `Pending`
+records `Blocked("webhook validation is pending")`; that stale results from an earlier save or
+for a deleted rule are ignored without phantom toasts/notifications; and that `App::shutdown`
+returns within a bounded time while a validator is still blocked.
+
 ### Secret handling and redaction
 
 - `SecretStore::get_secret(id) -> Option<String>` is the contract the application implements;
@@ -442,8 +489,11 @@ for an exhausted 5xx/transport delivery).
    UI thread).
 2. For each returned event the app raises the in-app notification / native toast and plays the
    rule's sound when `event.sound` is true.
-3. If `event.webhook_url.is_some()`, the app queues a job for an I/O worker that calls
-   `WebhookSender::deliver(event, &secrets, &clock, &cancel)` and returns the attempts.
+3. If `event.webhook_url.is_some()`, the app checks the rule's session validation status:
+   while it is `Pending` or `Invalid` no delivery is attempted and a `Blocked` attempt is
+   applied to the log; otherwise the app queues a job for the `ochart-alert-webhook` worker
+   that calls `WebhookSender::deliver(event, &secrets, &clock, &cancel)` and returns the
+   attempts.
 4. The app calls `engine.record_delivery(...)` (or `apply_delivery`) with the attempts and
    persists `engine.to_json()` through its own state file/workspace sidecar.
 5. On restart the app loads the state with `AlertEngine::from_json`; duplicate closed bars are

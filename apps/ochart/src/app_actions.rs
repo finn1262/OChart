@@ -2112,6 +2112,37 @@ impl App {
             .editing_id
             .as_deref()
             .and_then(|id| self.alerts.engine.rule(id).cloned());
+        let url = draft.webhook_url.trim().to_owned();
+        let secret_draft = draft
+            .webhook_secret
+            .trim_end_matches(['\r', '\n'])
+            .to_owned();
+        let existing_secret_id = existing
+            .as_ref()
+            .and_then(|rule| rule.webhook_secret_id.clone());
+        // Cheap UI-thread checks only (no DNS, no DPAPI, no file access): URL syntax, scheme,
+        // userinfo, IP-literal SSRF policy, and whether the draft/rule carries a signing-secret
+        // id. Whether that secret blob actually exists, the full resolve-then-check SSRF
+        // validation, and every DPAPI/file secret operation run on `ochart-alert-save`.
+        if !url.is_empty()
+            && let Err(error) = crate::alerts_ui::validate_webhook_url_syntax(
+                &url,
+                self.data.settings.local_webhook_opt_in,
+            )
+        {
+            self.editor_error(format!("Webhook URL rejected: {error}"));
+            return;
+        }
+        if url.is_empty() && !secret_draft.trim().is_empty() {
+            self.editor_error("Enter a webhook URL or clear the webhook secret.");
+            return;
+        }
+        if !url.is_empty() && secret_draft.trim().is_empty() && existing_secret_id.is_none() {
+            self.editor_error("Enter the webhook signing secret (stored encrypted with DPAPI).");
+            return;
+        }
+        // Rule ids are only consumed once the cheap checks above pass (a rejected draft never
+        // skips a sequence number).
         let id = match &draft.editing_id {
             Some(id) => id.clone(),
             None => loop {
@@ -2123,48 +2154,17 @@ impl App {
                 }
             },
         };
-        let url = draft.webhook_url.trim().to_owned();
-        let secret_draft = draft
-            .webhook_secret
-            .trim_end_matches(['\r', '\n'])
-            .to_owned();
-        let existing_secret_id = existing
-            .as_ref()
-            .and_then(|rule| rule.webhook_secret_id.clone())
-            .filter(|secret_id| self.alerts.secrets.contains(secret_id));
-        let mut stored_secret: Option<String> = None;
-        let webhook: Option<(String, String)> = if url.is_empty() {
-            if !secret_draft.trim().is_empty() {
-                self.editor_error("Enter a webhook URL or clear the webhook secret.");
-                return;
-            }
+        let webhook: Option<(String, String, Option<String>)> = if url.is_empty() {
             None
+        } else if secret_draft.trim().is_empty() {
+            existing_secret_id
+                .clone()
+                .map(|secret_id| (url.clone(), secret_id, None))
         } else {
-            if let Err(error) =
-                ochart_alerts::validate_webhook_url(&url, self.data.settings.local_webhook_opt_in)
-            {
-                self.editor_error(format!("Webhook URL rejected: {error}"));
-                return;
-            }
-            if secret_draft.trim().is_empty() {
-                match existing_secret_id {
-                    Some(secret_id) => Some((url, secret_id)),
-                    None => {
-                        self.editor_error(
-                            "Enter the webhook signing secret (stored encrypted with DPAPI).",
-                        );
-                        return;
-                    }
-                }
-            } else {
-                let secret_id = existing_secret_id.unwrap_or_else(|| format!("{id}-webhook"));
-                if let Err(error) = self.alerts.secrets.store(&secret_id, &secret_draft) {
-                    self.editor_error(format!("Could not store webhook secret: {error}"));
-                    return;
-                }
-                stored_secret = Some(secret_id.clone());
-                Some((url, secret_id))
-            }
+            let secret_id = existing_secret_id
+                .clone()
+                .unwrap_or_else(|| format!("{id}-webhook"));
+            Some((url.clone(), secret_id, Some(secret_draft)))
         };
         let created_ms = existing
             .as_ref()
@@ -2181,15 +2181,16 @@ impl App {
         let mut rule = match built {
             Ok(rule) => rule,
             Err(error) => {
-                if let Some(secret_id) = &stored_secret {
-                    self.alerts.secrets.remove(secret_id);
-                }
                 self.editor_error(format!("Invalid rule: {error}"));
                 return;
             }
         };
+        let mut pending_validation: Option<(String, String, Option<String>)> = None;
         rule = match webhook {
-            Some((url, secret_id)) => rule.with_webhook(url, secret_id),
+            Some((url, secret_id, new_secret)) => {
+                pending_validation = Some((url.clone(), secret_id.clone(), new_secret));
+                rule.with_webhook(url, secret_id)
+            }
             None => rule.without_webhook(),
         };
         let outcome = match &draft.editing_id {
@@ -2197,12 +2198,53 @@ impl App {
             None => self.alerts.engine.add_rule(rule),
         };
         if let Err(error) = outcome {
-            if let Some(secret_id) = &stored_secret {
-                self.alerts.secrets.remove(secret_id);
-            }
             self.editor_error(format!("Could not save rule: {error}"));
             return;
         }
+        // The rule is saved immediately. Full webhook validation (+ DPAPI secret write) is
+        // queued on the `ochart-alert-save` worker; until it succeeds the rule's webhook shows
+        // as validating and webhook deliveries are skipped (the alert itself stays active).
+        let mut validation_note = None;
+        match pending_validation {
+            Some((url, secret_id, new_secret)) => {
+                let generation = self.data.alert_ui.next_webhook_generation.max(1);
+                self.data.alert_ui.next_webhook_generation = generation.wrapping_add(1).max(1);
+                self.data
+                    .alert_ui
+                    .webhook_generations
+                    .insert(id.clone(), generation);
+                self.data.alert_ui.webhook_validation.insert(
+                    id.clone(),
+                    crate::alerts_ui::WebhookValidationState::Pending,
+                );
+                let allow_local = self.data.settings.local_webhook_opt_in;
+                if self.alerts.queue_webhook_validation(
+                    &id,
+                    generation,
+                    &url,
+                    &secret_id,
+                    new_secret,
+                    allow_local,
+                ) {
+                    validation_note = Some(String::from(" Validating the webhook URL..."));
+                } else {
+                    self.data.alert_ui.webhook_validation.insert(
+                        id.clone(),
+                        crate::alerts_ui::WebhookValidationState::Invalid(String::from(
+                            "validation worker is not running",
+                        )),
+                    );
+                    validation_note = Some(String::from(
+                        " Webhook validation worker is not running; webhook disabled.",
+                    ));
+                }
+            }
+            None => {
+                self.data.alert_ui.webhook_validation.remove(&id);
+                self.data.alert_ui.webhook_generations.remove(&id);
+            }
+        }
+        // Old secrets are removed on the worker when no remaining rule references them.
         if let Some(old_secret) = existing
             .as_ref()
             .and_then(|rule| rule.webhook_secret_id.clone())
@@ -2213,7 +2255,7 @@ impl App {
                 .rule(&id)
                 .and_then(|rule| rule.webhook_secret_id.as_deref())
                 == Some(old_secret.as_str());
-            if !still_used && Some(&old_secret) != stored_secret.as_ref() {
+            if !still_used {
                 self.alerts.prune_secret(&old_secret);
             }
         }
@@ -2227,7 +2269,10 @@ impl App {
         let _ = self.push_toast(
             StatusKind::Success,
             "Alert rule saved",
-            format!("Rule {id} is evaluated on closed bars only."),
+            format!(
+                "Rule {id} is evaluated on closed bars only.{}",
+                validation_note.unwrap_or_default()
+            ),
             None,
         );
     }
@@ -2240,6 +2285,10 @@ impl App {
             .rule(rule_id)
             .and_then(|rule| rule.webhook_secret_id.clone());
         if self.alerts.engine.remove_rule(rule_id) {
+            // Forget the rule's webhook validation state/generation so an in-flight save result
+            // for the deleted rule is ignored (no state entry, toast or notification).
+            self.data.alert_ui.webhook_validation.remove(rule_id);
+            self.data.alert_ui.webhook_generations.remove(rule_id);
             if let Some(secret_id) = secret_id {
                 self.alerts.prune_secret(&secret_id);
             }

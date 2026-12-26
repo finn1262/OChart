@@ -4,17 +4,33 @@
 //! and an injectable adapter provider so tests can point adapters at local mock servers.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ochart_adapters::{AdapterRegistry, VenueAdapter};
 use ochart_core::{BarUpdate, ClosedBar, FormingBar, SeriesKey};
-use ochart_data::{ApplyOutcome, RejectReason, SeriesStore};
+use ochart_data::{ApplyOutcome, MergePolicy, RejectReason, SeriesStore, merge_history};
 use ochart_net::{CancelToken, HttpClient, WsMessage};
 
 use crate::probe::{WorkHook, WorkKind};
 use crate::state::{MAX_PANES, PaneFeedState, VenueInfo};
+
+/// Number of closed bars requested for the first live history batch so the pane paints
+/// quickly (time-to-first-candle budget); older bars load on demand when panned left.
+pub const LIVE_INITIAL_HISTORY_BARS: usize = 500;
+/// Number of older closed bars requested per scroll-left pagination page.
+pub const LIVE_OLDER_HISTORY_BARS: usize = 500;
+/// Extra bars requested on reconnect beyond the count of bars that should have closed.
+pub(crate) const GAP_REFETCH_MARGIN_BARS: usize = 3;
+/// Cooldown after a failed older-history page fetch before the same pane retries, in
+/// milliseconds; doubles per consecutive failure up to [`OLDER_HISTORY_RETRY_MAX_MS`].
+pub const OLDER_HISTORY_RETRY_BASE_MS: i64 = 2_000;
+/// Maximum cooldown between failed older-history page retries, in milliseconds.
+pub const OLDER_HISTORY_RETRY_MAX_MS: i64 = 30_000;
+/// Idle read wait for venues that do not use client keepalive text.
+const IDLE_READ_WAIT: Duration = Duration::from_secs(3600);
 
 /// Resolves venue adapters for live feeds. The production implementation returns the wave-1
 /// keyless adapters; tests inject adapters pointed at local mock servers.
@@ -48,6 +64,9 @@ pub struct LiveFeedOptions {
     pub max_attempts: u32,
     /// WebSocket connect + handshake timeout in milliseconds.
     pub connect_timeout_ms: u64,
+    /// Test/diagnostic override for the keepalive interval of adapters that publish a
+    /// keepalive message; `None` uses `LiveSubscription::keepalive_interval_ms`.
+    pub keepalive_override_ms: Option<u64>,
 }
 
 impl Default for LiveFeedOptions {
@@ -59,6 +78,7 @@ impl Default for LiveFeedOptions {
             backoff_max_ms: 5_000,
             max_attempts: 5,
             connect_timeout_ms: 10_000,
+            keepalive_override_ms: None,
         }
     }
 }
@@ -183,6 +203,59 @@ pub enum LiveMessage {
         /// Last error text.
         detail: String,
     },
+    /// REST history fetched on the socket worker right after a (re)connect to heal bars that
+    /// closed during a disconnect or while the initial history was loading.
+    GapHistory {
+        /// Connection identifier.
+        conn_id: u64,
+        /// Target pane slot.
+        pane: usize,
+        /// Bar updates from `fetch_history` (closed bars history plus a possible forming bar).
+        updates: Vec<BarUpdate>,
+        /// Fetch failure text when the refetch failed (the live socket continues regardless).
+        error: Option<String>,
+        /// Worker elapsed milliseconds.
+        elapsed_ms: u128,
+    },
+    /// Older history page fetched for scroll-left pagination.
+    OlderHistory {
+        /// Connection identifier.
+        conn_id: u64,
+        /// Target pane slot.
+        pane: usize,
+        /// Pane request id the pagination was issued for.
+        job_id: u64,
+        /// Series that was fetched.
+        series: SeriesKey,
+        /// Oldest closed bar time before this page was requested (cutoff passed to the adapter).
+        before_time: i64,
+        /// Bar updates returned by `fetch_history`.
+        result: Result<Vec<BarUpdate>, String>,
+        /// Worker elapsed milliseconds.
+        elapsed_ms: u128,
+    },
+}
+
+/// Result of merging REST gap history into a pane's live series on the UI thread.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GapHeal {
+    /// What changed in the pane's series (closed snapshot, or duplicate when nothing changed).
+    pub apply: LiveApply,
+    /// New closed bars added by the merge.
+    pub added: usize,
+    /// Overlapping timestamps whose fetched values differed from stored history (kept existing).
+    pub conflicts: usize,
+}
+
+/// Result of merging an older fetched history page before the pane's live series.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OlderHeal {
+    /// Full merged closed history in ascending order.
+    pub bars: Vec<ClosedBar>,
+    /// Older closed bars added in front of the existing history.
+    pub added: usize,
+    /// Overlapping timestamps whose fetched values differed (existing bars kept).
+    pub conflicts: usize,
 }
 
 /// Outcome of applying one live update through the per-pane `SeriesStore`.
@@ -244,6 +317,12 @@ pub struct LiveFeedManager {
     active_conns: [Option<u64>; MAX_PANES],
     cancels: [Option<CancelToken>; MAX_PANES],
     stores: [Option<PaneSeries>; MAX_PANES],
+    /// Last closed bar open time per pane, shared with the socket worker for gap sizing.
+    last_closed: [Arc<AtomicI64>; MAX_PANES],
+    /// Latest app tick timestamp, shared with socket workers to size reconnect gap refetches.
+    clock_ms: Arc<AtomicI64>,
+    /// In-flight older-history pagination request id per pane.
+    older_pending: [Option<u64>; MAX_PANES],
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -266,7 +345,27 @@ impl LiveFeedManager {
             active_conns: [None; MAX_PANES],
             cancels: std::array::from_fn(|_| None),
             stores: std::array::from_fn(|_| None),
+            last_closed: std::array::from_fn(|_| Arc::new(AtomicI64::new(i64::MIN))),
+            clock_ms: Arc::new(AtomicI64::new(0)),
+            older_pending: [None; MAX_PANES],
             threads: Vec::new(),
+        }
+    }
+
+    /// Publishes the app tick clock used to size reconnect gap refetches.
+    pub fn set_clock_ms(&self, now_ms: i64) {
+        self.clock_ms.store(now_ms, Ordering::Relaxed);
+    }
+
+    /// Last closed bar open time known for `pane` (shared with the socket worker).
+    pub fn last_closed_time(&self, pane: usize) -> Option<i64> {
+        let value = self.last_closed.get(pane)?.load(Ordering::Relaxed);
+        (value != i64::MIN).then_some(value)
+    }
+
+    fn set_last_closed(&self, pane: usize, time: Option<i64>) {
+        if let Some(slot) = self.last_closed.get(pane) {
+            slot.store(time.unwrap_or(i64::MIN), Ordering::Relaxed);
         }
     }
 
@@ -301,6 +400,10 @@ impl LiveFeedManager {
             *slot = None;
         }
         if let Some(slot) = self.stores.get_mut(pane) {
+            *slot = None;
+        }
+        self.set_last_closed(pane, None);
+        if let Some(slot) = self.older_pending.get_mut(pane) {
             *slot = None;
         }
         self.prune_threads();
@@ -343,6 +446,8 @@ impl LiveFeedManager {
         self.cancels[pane] = Some(token.clone());
         self.active_conns[pane] = Some(conn_id);
         self.stores[pane] = None;
+        self.set_last_closed(pane, None);
+        self.older_pending[pane] = None;
         let sender = self.sender.clone();
         let hook = Arc::clone(&self.hook);
         let venue_owned = venue.to_owned();
@@ -395,6 +500,8 @@ impl LiveFeedManager {
             .map_err(|error| error.message().to_owned())?;
         let sender = self.sender.clone();
         let options = self.options;
+        let last_closed = Arc::clone(&self.last_closed[pane]);
+        let clock_ms = Arc::clone(&self.clock_ms);
         let handle = thread::Builder::new()
             .name(format!("ochart-live-ws-{pane}"))
             .spawn(move || {
@@ -407,6 +514,8 @@ impl LiveFeedManager {
                     conn_id,
                     options,
                     token,
+                    last_closed,
+                    clock_ms,
                 );
             })
             .map_err(|error| format!("failed to spawn live socket worker: {error}"))?;
@@ -458,7 +567,9 @@ impl LiveFeedManager {
             forming: snapshot.forming,
         };
         let _ = outcome;
+        let last = snapshot.bars.last().map(ClosedBar::time);
         self.stores[pane] = Some(PaneSeries { series, store });
+        self.set_last_closed(pane, last);
         Ok(history)
     }
 
@@ -484,6 +595,7 @@ impl LiveFeedManager {
                 let Some(snapshot) = entry.store.snapshot(&entry.series) else {
                     return LiveApply::NoSeries;
                 };
+                self.set_last_closed(pane, snapshot.last_closed().map(|bar| bar.time()));
                 if is_forming {
                     match snapshot.forming {
                         Some(bar) => LiveApply::Forming(bar),
@@ -525,15 +637,224 @@ impl LiveFeedManager {
         if let Some(bar) = forming {
             let _ = store.apply_update(&BarUpdate::Forming(series.clone(), bar));
         }
+        let last = store
+            .snapshot(&series)
+            .and_then(|snapshot| snapshot.last_closed().map(|bar| bar.time()));
         self.stores[pane] = Some(PaneSeries { series, store });
+        self.set_last_closed(pane, last);
+    }
+
+    /// Merges REST history fetched after a reconnect (or initial-open gap) into the pane's
+    /// live series without rewriting existing closed bars.
+    ///
+    /// Uses `ochart_data::merge_history` with [`MergePolicy::KeepExisting`]: bars already in
+    /// the series are never replaced (conflicts are reported), missing bars closed during the
+    /// disconnect are inserted in timestamp order through a fresh [`SeriesStore`], and the
+    /// newest forming bar (existing or fetched) is re-established when it is newer than the
+    /// last closed bar.
+    pub fn apply_gap_history(&mut self, pane: usize, updates: Vec<BarUpdate>) -> GapHeal {
+        let none = GapHeal {
+            apply: LiveApply::NoSeries,
+            added: 0,
+            conflicts: 0,
+        };
+        let Some(entry) = self.stores.get_mut(pane).and_then(|slot| slot.as_mut()) else {
+            return none;
+        };
+        let series = entry.series.clone();
+        let mut fetched_closed: Vec<ClosedBar> = Vec::new();
+        let mut fetched_forming: Option<FormingBar> = None;
+        for update in updates {
+            if update.series() != &series {
+                continue;
+            }
+            match update {
+                BarUpdate::Closed(_, bar) => fetched_closed.push(bar),
+                BarUpdate::Forming(_, bar) => {
+                    if fetched_forming
+                        .as_ref()
+                        .is_none_or(|current| current.time() <= bar.time())
+                    {
+                        fetched_forming = Some(bar);
+                    }
+                }
+            }
+        }
+        let Some(existing) = entry.store.snapshot(&series) else {
+            return none;
+        };
+        let old_last = existing.last_closed().map(|bar| bar.time());
+        let merged = merge_history(&existing.bars, &fetched_closed, MergePolicy::KeepExisting);
+        let forming = match (existing.forming, fetched_forming) {
+            (Some(old), Some(fetched)) => {
+                if fetched.time() >= old.time() {
+                    Some(fetched)
+                } else {
+                    Some(old)
+                }
+            }
+            (None, fetched) => fetched,
+            (old, None) => old,
+        };
+        let mut store = SeriesStore::new();
+        store.insert_history(series.clone(), merged.bars.clone());
+        if let Some(bar) = forming {
+            let _ = store.apply_update(&BarUpdate::Forming(series.clone(), bar));
+        }
+        let Some(snapshot) = store.snapshot(&series) else {
+            return none;
+        };
+        let changed = snapshot.bars != existing.bars || snapshot.forming != existing.forming;
+        let newly_closed: Vec<ClosedBar> = snapshot
+            .bars
+            .iter()
+            .filter(|bar| old_last.is_none_or(|last| bar.time() > last))
+            .cloned()
+            .collect();
+        let apply = if changed {
+            LiveApply::Closed {
+                bars: snapshot.bars.clone(),
+                forming: snapshot.forming,
+                newly_closed,
+            }
+        } else {
+            LiveApply::Duplicate
+        };
+        let last = snapshot.bars.last().map(ClosedBar::time);
+        entry.store = store;
+        self.set_last_closed(pane, last);
+        GapHeal {
+            apply,
+            added: merged.added,
+            conflicts: merged.conflicts.len(),
+        }
+    }
+
+    /// Merges an older fetched page in front of the pane's live series, keeping existing bars
+    /// and the current forming bar unchanged. Returns the merged history for the caller's chart
+    /// rebuild; closed history is never rewritten (`MergePolicy::KeepExisting`).
+    pub fn apply_older_history(
+        &mut self,
+        pane: usize,
+        fetched_closed: Vec<ClosedBar>,
+    ) -> Result<OlderHeal, String> {
+        let Some(entry) = self.stores.get_mut(pane).and_then(|slot| slot.as_mut()) else {
+            return Err(String::from("live series is not available"));
+        };
+        let series = entry.series.clone();
+        let Some(snapshot) = entry.store.snapshot(&series) else {
+            return Err(String::from("live series is not available"));
+        };
+        let merged = merge_history(&snapshot.bars, &fetched_closed, MergePolicy::KeepExisting);
+        if merged.added == 0 {
+            return Ok(OlderHeal {
+                bars: snapshot.bars,
+                added: 0,
+                conflicts: merged.conflicts.len(),
+            });
+        }
+        let mut store = SeriesStore::new();
+        store.insert_history(series.clone(), merged.bars.clone());
+        if let Some(bar) = snapshot.forming {
+            let _ = store.apply_update(&BarUpdate::Forming(series, bar));
+        }
+        let last = merged.bars.last().map(ClosedBar::time);
+        entry.store = store;
+        self.set_last_closed(pane, last);
+        Ok(OlderHeal {
+            bars: merged.bars,
+            added: merged.added,
+            conflicts: merged.conflicts.len(),
+        })
+    }
+
+    /// Starts an older-history pagination fetch for `pane` on a named worker thread.
+    ///
+    /// `before_time` is the oldest closed bar currently held; it is passed as the adapter's
+    /// as-of cutoff so the venue returns bars strictly older than it. At most one pagination
+    /// fetch per pane runs at a time; cancelling the feed cancels it through the pane token.
+    pub fn request_older_history(
+        &mut self,
+        pane: usize,
+        job_id: u64,
+        series: &SeriesKey,
+        venue: &str,
+        before_time: i64,
+        limit: usize,
+    ) -> Result<(), String> {
+        if pane >= MAX_PANES {
+            return Err(String::from("pane index out of range"));
+        }
+        let Some(conn_id) = self.active_conns[pane] else {
+            return Err(String::from("live feed is not active"));
+        };
+        if self.older_pending[pane].is_some() {
+            return Err(String::from("older history fetch already in flight"));
+        }
+        let Some(token) = self.cancels[pane].clone() else {
+            return Err(String::from("live feed was cancelled"));
+        };
+        let adapter = self
+            .provider
+            .adapter(venue)
+            .ok_or_else(|| format!("Venue {venue} adapter is not available."))?;
+        let cap = adapter.max_history_bars(series.timeframe()).max(1);
+        let limit = limit.clamp(1, cap);
+        self.older_pending[pane] = Some(job_id);
+        let sender = self.sender.clone();
+        let hook = Arc::clone(&self.hook);
+        let worker_series = series.clone();
+        let handle = thread::Builder::new()
+            .name(format!("ochart-live-older-{pane}"))
+            .spawn(move || {
+                hook.on_work(WorkKind::LiveHistory);
+                let started = Instant::now();
+                let client = HttpClient::new();
+                let result = adapter
+                    .fetch_history(&client, &worker_series, limit, Some(before_time), &token)
+                    .map_err(|error| error.message().to_owned());
+                let _ = sender.send(LiveMessage::OlderHistory {
+                    conn_id,
+                    pane,
+                    job_id,
+                    series: worker_series,
+                    before_time,
+                    result,
+                    elapsed_ms: started.elapsed().as_millis(),
+                });
+            })
+            .map_err(|error| format!("failed to spawn older-history worker: {error}"))?;
+        self.threads.push(handle);
+        Ok(())
+    }
+
+    /// True while an older-history pagination fetch is in flight for `pane`.
+    pub fn older_pending(&self, pane: usize) -> bool {
+        self.older_pending.get(pane).copied().flatten().is_some()
     }
 
     /// Drains finished live-feed messages without blocking.
     pub fn poll(&mut self) -> Vec<LiveMessage> {
         let messages: Vec<LiveMessage> = self.receiver.try_iter().collect();
         for message in &messages {
-            if matches!(message, LiveMessage::History { .. }) {
-                self.pending_history = self.pending_history.saturating_sub(1);
+            match message {
+                LiveMessage::History { .. } => {
+                    self.pending_history = self.pending_history.saturating_sub(1);
+                }
+                LiveMessage::OlderHistory {
+                    pane,
+                    job_id,
+                    before_time,
+                    ..
+                } => {
+                    let _ = before_time;
+                    if let Some(slot) = self.older_pending.get_mut(*pane)
+                        && *slot == Some(*job_id)
+                    {
+                        *slot = None;
+                    }
+                }
+                _ => {}
             }
         }
         self.prune_threads();
@@ -574,10 +895,27 @@ fn live_socket_loop(
     conn_id: u64,
     options: LiveFeedOptions,
     token: CancelToken,
+    last_closed: Arc<AtomicI64>,
+    clock_ms: Arc<AtomicI64>,
 ) {
     let mut failures: u32 = 0;
+    let mut ever_connected = false;
     #[allow(unused_assignments)]
     let mut last_error = String::from("connection closed");
+    // Venue keepalive text (for example Bybit {"op":"ping"}) sent at the subscription interval
+    // whenever the socket has been idle. The interval can be overridden in tests.
+    let keepalive_interval = options
+        .keepalive_override_ms
+        .filter(|ms| *ms > 0)
+        .map(Duration::from_millis)
+        .or_else(|| {
+            subscription
+                .keepalive_interval_ms
+                .filter(|ms| *ms > 0)
+                .map(Duration::from_millis)
+        });
+    let keepalive: Option<(&'static str, Duration)> =
+        adapter.keepalive_message().zip(keepalive_interval);
     loop {
         if token.is_cancelled() {
             return;
@@ -600,6 +938,45 @@ fn live_socket_loop(
         match subscription.open(options.connect_timeout_ms, &token) {
             Ok(mut socket) => {
                 failures = 0;
+                let reconnected = ever_connected;
+                ever_connected = true;
+                // Heal bars closed while disconnected (or between the initial history fetch and
+                // the first live frame) before resuming the stream: the REST refetch runs on
+                // this worker thread and its result is queued ahead of any WebSocket update
+                // read from the reconnected socket.
+                if let Some((result, elapsed_ms)) = refetch_gap_history(
+                    adapter.as_ref(),
+                    &series,
+                    reconnected,
+                    &last_closed,
+                    &clock_ms,
+                    &token,
+                ) {
+                    if token.is_cancelled() {
+                        let _ = socket.close();
+                        return;
+                    }
+                    let (updates, error) = match result {
+                        Ok(updates) => (updates, None),
+                        Err(error) => (Vec::new(), Some(truncate_detail(&error))),
+                    };
+                    if sender
+                        .send(LiveMessage::GapHistory {
+                            conn_id,
+                            pane,
+                            updates,
+                            error,
+                            elapsed_ms,
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                if token.is_cancelled() {
+                    let _ = socket.close();
+                    return;
+                }
                 if sender
                     .send(LiveMessage::State {
                         conn_id,
@@ -610,13 +987,37 @@ fn live_socket_loop(
                 {
                     return;
                 }
+                let idle_wait = keepalive.map_or(IDLE_READ_WAIT, |(_, interval)| interval);
+                let mut next_keepalive = Instant::now() + idle_wait;
                 loop {
                     if token.is_cancelled() {
                         let _ = socket.close();
                         return;
                     }
-                    match socket.read_message() {
-                        Ok(WsMessage::Text(text)) => {
+                    let wait = if keepalive.is_some() {
+                        let now = Instant::now();
+                        if now >= next_keepalive {
+                            if let Some((text, interval)) = keepalive {
+                                if let Err(error) = socket.send_text(text) {
+                                    if token.is_cancelled() {
+                                        return;
+                                    }
+                                    last_error = format!("keepalive send failed: {error}");
+                                    break;
+                                }
+                                next_keepalive = Instant::now() + interval;
+                            }
+                            continue;
+                        }
+                        next_keepalive.saturating_duration_since(now)
+                    } else {
+                        IDLE_READ_WAIT
+                    };
+                    match socket.read_message_timeout(wait) {
+                        Ok(Some(WsMessage::Text(text))) => {
+                            if let Some((_, interval)) = keepalive {
+                                next_keepalive = Instant::now() + interval;
+                            }
                             match adapter.handle_ws_message(&series, &text) {
                                 Ok(updates) => {
                                     if !updates.is_empty()
@@ -646,7 +1047,7 @@ fn live_socket_loop(
                                 }
                             }
                         }
-                        Ok(WsMessage::Close { code, reason }) => {
+                        Ok(Some(WsMessage::Close { code, reason })) => {
                             last_error = match code {
                                 Some(code) => {
                                     format!("venue closed the stream (code {code} {reason})")
@@ -655,9 +1056,17 @@ fn live_socket_loop(
                             };
                             break;
                         }
-                        Ok(WsMessage::Ping(_))
-                        | Ok(WsMessage::Pong(_))
-                        | Ok(WsMessage::Binary(_)) => {}
+                        Ok(Some(WsMessage::Ping(_)))
+                        | Ok(Some(WsMessage::Pong(_)))
+                        | Ok(Some(WsMessage::Binary(_))) => {
+                            // Any traffic resets the idle keepalive timer.
+                            if let Some((_, interval)) = keepalive {
+                                next_keepalive = Instant::now() + interval;
+                            }
+                        }
+                        Ok(None) => {
+                            // Idle read timeout: loop to send due keepalive text or notice cancel.
+                        }
                         Err(error) => {
                             if token.is_cancelled() {
                                 return;
@@ -698,8 +1107,57 @@ fn live_socket_loop(
                 return;
             }
             let step = 20u64.min(delay - slept);
-            thread::sleep(std::time::Duration::from_millis(step));
+            thread::sleep(Duration::from_millis(step));
             slept += step;
         }
     }
+}
+
+/// Fetches recent REST history when a live socket (re)connects and may have missed bars.
+///
+/// Runs on the WebSocket worker thread. On a reconnect the fetch always runs; on the first
+/// connection it runs only when at least one bar should already have closed since the last
+/// known closed bar (gap between the initial history fetch and the first live frame). The
+/// requested limit covers the bars that should have closed since the last closed bar plus a
+/// small margin, clamped to the adapter's history depth.
+///
+/// Returns `None` when no refetch is needed or the fetch was cancelled, otherwise the fetch
+/// result (updates or error text) and elapsed milliseconds.
+fn refetch_gap_history(
+    adapter: &dyn VenueAdapter,
+    series: &SeriesKey,
+    reconnected: bool,
+    last_closed: &AtomicI64,
+    clock_ms: &AtomicI64,
+    token: &CancelToken,
+) -> Option<(Result<Vec<BarUpdate>, String>, u128)> {
+    let timeframe = series.timeframe();
+    let duration = timeframe.duration_ms().max(1);
+    let now = clock_ms.load(Ordering::Relaxed);
+    let last = last_closed.load(Ordering::Relaxed);
+    let has_last = last != i64::MIN;
+    let gap_exists = has_last && now.saturating_sub(last) >= duration.saturating_mul(2);
+    if !reconnected && !gap_exists {
+        return None;
+    }
+    let cap = adapter.max_history_bars(timeframe).max(1);
+    let limit = if has_last && now > last {
+        let elapsed = i128::from(now) - i128::from(last);
+        let missing = usize::try_from(elapsed / i128::from(duration)).unwrap_or(usize::MAX);
+        missing
+            .saturating_add(GAP_REFETCH_MARGIN_BARS)
+            .max(2)
+            .min(cap)
+    } else {
+        GAP_REFETCH_MARGIN_BARS.max(2).min(cap)
+    };
+    let started = Instant::now();
+    let client = HttpClient::new();
+    let result = adapter
+        .fetch_history(&client, series, limit, None, token)
+        .map_err(|error| error.message().to_owned());
+    if token.is_cancelled() {
+        return None;
+    }
+    Some((result, started.elapsed().as_millis()))
 }

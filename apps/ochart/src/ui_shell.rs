@@ -1100,7 +1100,9 @@ fn pane_header(
                 }
                 match &pane.load {
                     PaneLoadState::Loaded => {
-                        if !readout.is_empty() {
+                        if pane.older_loading {
+                            ui.caption("Loading older...");
+                        } else if !readout.is_empty() {
                             let _ = ui.label_ellipsis(&readout);
                         }
                     }
