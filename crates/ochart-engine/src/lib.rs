@@ -46,6 +46,7 @@
 #![forbid(unsafe_code)]
 
 pub mod chart;
+pub mod countdown;
 pub mod drawing;
 pub mod layout;
 pub mod model;
@@ -53,8 +54,10 @@ mod render;
 pub mod scale;
 pub mod theme;
 pub mod ticks;
+pub mod watermark;
 
 pub use chart::{Chart, ChartEvent, CrosshairInfo, InputModifiers, LegendInfo, LegendPlot};
+pub use countdown::format_countdown;
 pub use drawing::{
     ANGLE_SNAP_STEP_DEGREES, DEFAULT_HIT_TOLERANCE, DataAnchor, Drawing, DrawingHit, DrawingId,
     DrawingStyle, DrawingTool, FIBONACCI_LEVELS, HANDLE_HIT_TOLERANCE, HANDLE_RADIUS, MeasureStats,
@@ -69,3 +72,4 @@ pub use model::{
 pub use scale::{PriceScale, TimeScale};
 pub use theme::{ChartTheme, ThemeKind};
 pub use ticks::{PriceTick, TimeGranularity, TimeTick, nice_step, price_ticks, time_ticks};
+pub use watermark::{WATERMARK_MAX_CHARS, Watermark, sanitize_watermark_text};

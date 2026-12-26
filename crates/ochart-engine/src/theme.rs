@@ -93,6 +93,15 @@ pub struct ChartTheme {
     pub wick_up: Color,
     /// Lower wick color.
     pub wick_down: Color,
+    /// Fill color of bullish candle bodies. `Color::TRANSPARENT` keeps bodies hollow so the
+    /// plot background (solid or gradient) shows through.
+    pub candle_body_up: Color,
+    /// Fill color of bearish candle bodies.
+    pub candle_body_down: Color,
+    /// Border color of bullish candle bodies.
+    pub candle_border_up: Color,
+    /// Border color of bearish candle bodies.
+    pub candle_border_down: Color,
     /// Up volume column color.
     pub volume_up: Color,
     /// Down volume column color.
@@ -135,6 +144,27 @@ pub struct ChartTheme {
     pub grid_width: f32,
     /// Crosshair line width.
     pub crosshair_width: f32,
+    /// Whether the horizontal price grid and vertical time grid are drawn.
+    pub show_grid: bool,
+    /// Optional single color for horizontal and vertical grid lines; `None` uses
+    /// `grid_major` and `grid_minor`.
+    pub grid_color: Option<Color>,
+    /// Whether the crosshair lines and axis tags are drawn.
+    pub show_crosshair: bool,
+    /// Whether the right price axis column is reserved and drawn.
+    pub show_price_axis: bool,
+    /// Whether the shared bottom time axis strip is reserved and drawn.
+    pub show_time_axis: bool,
+    /// Optional color for price/time axis tick labels; `None` uses `axis_text`.
+    pub axis_text_color: Option<Color>,
+    /// Whether the dashed last-price line, its tag and the candle-close countdown are drawn.
+    pub show_price_line: bool,
+    /// Optional color for the last-price line and tag fill; `None` derives the line and tag
+    /// fill from the last bar direction and palette.
+    pub price_line_color: Option<Color>,
+    /// Optional plot background gradient `(top, bottom)` drawn as horizontal bands; `None`
+    /// fills the plot with `pane_background`.
+    pub pane_gradient: Option<(Color, Color)>,
 }
 
 impl ChartTheme {
@@ -161,6 +191,10 @@ impl ChartTheme {
             bearish_label: Color::rgb(0x23, 0x05, 0x07),
             wick_up: Color::rgb(0x2F, 0xBF, 0x8F),
             wick_down: Color::rgb(0xF0, 0x61, 0x6D),
+            candle_body_up: Color::TRANSPARENT,
+            candle_body_down: Color::rgb(0xF0, 0x61, 0x6D),
+            candle_border_up: Color::rgb(0x2F, 0xBF, 0x8F),
+            candle_border_down: Color::rgb(0xF0, 0x61, 0x6D),
             volume_up: Color::rgba(0x2F, 0xBF, 0x8F, 0x73),
             volume_down: Color::rgba(0xF0, 0x61, 0x6D, 0x73),
             crosshair: Color::rgb(0x8F, 0xA0, 0xB3),
@@ -191,6 +225,15 @@ impl ChartTheme {
             candle_stroke_width: 1.0,
             grid_width: 1.0,
             crosshair_width: 1.0,
+            show_grid: true,
+            grid_color: None,
+            show_crosshair: true,
+            show_price_axis: true,
+            show_time_axis: true,
+            axis_text_color: None,
+            show_price_line: true,
+            price_line_color: None,
+            pane_gradient: None,
         }
     }
 
@@ -217,6 +260,10 @@ impl ChartTheme {
             bearish_label: Color::rgb(0xFF, 0xFF, 0xFF),
             wick_up: Color::rgb(0x0B, 0x7C, 0x57),
             wick_down: Color::rgb(0xC4, 0x2B, 0x3A),
+            candle_body_up: Color::TRANSPARENT,
+            candle_body_down: Color::rgb(0xC4, 0x2B, 0x3A),
+            candle_border_up: Color::rgb(0x0B, 0x7C, 0x57),
+            candle_border_down: Color::rgb(0xC4, 0x2B, 0x3A),
             volume_up: Color::rgba(0x0B, 0x7C, 0x57, 0x73),
             volume_down: Color::rgba(0xC4, 0x2B, 0x3A, 0x73),
             crosshair: Color::rgb(0x5F, 0x6F, 0x82),
@@ -247,6 +294,15 @@ impl ChartTheme {
             candle_stroke_width: 1.0,
             grid_width: 1.0,
             crosshair_width: 1.0,
+            show_grid: true,
+            grid_color: None,
+            show_crosshair: true,
+            show_price_axis: true,
+            show_time_axis: true,
+            axis_text_color: None,
+            show_price_line: true,
+            price_line_color: None,
+            pane_gradient: None,
         }
     }
 
@@ -273,6 +329,10 @@ impl ChartTheme {
             bearish_label: Color::rgb(0x29, 0x05, 0x05),
             wick_up: Color::rgb(0x3D, 0xFF, 0xA8),
             wick_down: Color::rgb(0xFF, 0x7A, 0x7A),
+            candle_body_up: Color::TRANSPARENT,
+            candle_body_down: Color::rgb(0xFF, 0x7A, 0x7A),
+            candle_border_up: Color::rgb(0x3D, 0xFF, 0xA8),
+            candle_border_down: Color::rgb(0xFF, 0x7A, 0x7A),
             volume_up: Color::rgba(0x3D, 0xFF, 0xA8, 0x80),
             volume_down: Color::rgba(0xFF, 0x7A, 0x7A, 0x80),
             crosshair: Color::rgb(0xFF, 0xFF, 0xFF),
@@ -303,6 +363,15 @@ impl ChartTheme {
             candle_stroke_width: 2.0,
             grid_width: 1.0,
             crosshair_width: 1.0,
+            show_grid: true,
+            grid_color: None,
+            show_crosshair: true,
+            show_price_axis: true,
+            show_time_axis: true,
+            axis_text_color: None,
+            show_price_line: true,
+            price_line_color: None,
+            pane_gradient: None,
         }
     }
 
@@ -329,6 +398,10 @@ impl ChartTheme {
             bearish_label: Color::rgb(0xFF, 0xFF, 0xFF),
             wick_up: Color::rgb(0x00, 0x6B, 0x3C),
             wick_down: Color::rgb(0xB3, 0x00, 0x1B),
+            candle_body_up: Color::TRANSPARENT,
+            candle_body_down: Color::rgb(0xB3, 0x00, 0x1B),
+            candle_border_up: Color::rgb(0x00, 0x6B, 0x3C),
+            candle_border_down: Color::rgb(0xB3, 0x00, 0x1B),
             volume_up: Color::rgba(0x00, 0x6B, 0x3C, 0x80),
             volume_down: Color::rgba(0xB3, 0x00, 0x1B, 0x80),
             crosshair: Color::rgb(0x00, 0x00, 0x00),
@@ -359,6 +432,15 @@ impl ChartTheme {
             candle_stroke_width: 2.0,
             grid_width: 1.0,
             crosshair_width: 1.0,
+            show_grid: true,
+            grid_color: None,
+            show_crosshair: true,
+            show_price_axis: true,
+            show_time_axis: true,
+            axis_text_color: None,
+            show_price_line: true,
+            price_line_color: None,
+            pane_gradient: None,
         }
     }
 
@@ -375,6 +457,21 @@ impl ChartTheme {
     /// Study or overlay series color for a palette slot (wraps every eight slots).
     pub const fn series_color(&self, slot: usize) -> Color {
         self.series[slot % 8]
+    }
+
+    /// Effective color for price/time axis tick labels (override or palette default).
+    pub fn axis_text_color(&self) -> Color {
+        self.axis_text_color.unwrap_or(self.axis_text)
+    }
+
+    /// Effective color for horizontal price grid lines (override or palette default).
+    pub fn grid_major_color(&self) -> Color {
+        self.grid_color.unwrap_or(self.grid_major)
+    }
+
+    /// Effective color for vertical time grid lines (override or palette default).
+    pub fn grid_minor_color(&self) -> Color {
+        self.grid_color.unwrap_or(self.grid_minor)
     }
 
     /// Text style used for axis labels.

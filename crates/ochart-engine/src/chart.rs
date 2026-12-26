@@ -21,6 +21,7 @@ use crate::layout::{ChartLayout, MIN_PANE_HEIGHT, compute_layout, effective_pric
 use crate::model::{BarData, PaneId, PaneModel, PlotKind, PlotPlacement, SeriesData};
 use crate::scale::series_bar_step_ms;
 use crate::theme::{ChartTheme, ThemeKind};
+use crate::watermark::Watermark;
 
 /// Modifier keys passed to pointer and wheel methods.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -195,6 +196,14 @@ pub struct Chart {
     /// When true (default), pan/zoom applies to every pane's time scale and new panes copy the
     /// primary pane's time scale.
     pub sync_time: bool,
+    /// Optional watermark drawn centered in the primary pane's plot behind the grid and series.
+    pub watermark: Option<Watermark>,
+    /// Remaining milliseconds until the current candle closes, supplied by the app clock.
+    ///
+    /// The engine never reads a clock: the app sets this every frame (already adjusted for the
+    /// data source's server clock). Rendered beneath the last-price tag on the price axis while
+    /// the last-price label is visible.
+    pub countdown: Option<i64>,
     pub(crate) crosshair: Option<CrosshairState>,
     pub(crate) pending: Option<PendingCreate>,
     drag: Option<DragState>,
@@ -242,6 +251,8 @@ impl Chart {
             magnet: false,
             timezone: String::from("UTC"),
             sync_time: true,
+            watermark: None,
+            countdown: None,
             crosshair: None,
             pending: None,
             drag: None,

@@ -9,6 +9,7 @@ use ochart_core::format::{decimals_for_range, format_price};
 use ochart_render::{Border, Color, DisplayList, Point, Rect, TextAlign, TextStyle};
 
 use crate::chart::{Chart, CrosshairState, PendingCreate};
+use crate::countdown::format_countdown;
 use crate::drawing::{
     Drawing, DrawingTool, FIBONACCI_LEVELS, HANDLE_RADIUS, PlotTransform, fibonacci_level_label,
     fibonacci_level_price, handle_positions, ray_endpoint, text_bounds,
@@ -22,17 +23,21 @@ use crate::model::{
 use crate::scale::PriceScale;
 use crate::theme::ChartTheme;
 use crate::ticks::{TimeTick, price_ticks, time_ticks};
+use crate::watermark::Watermark;
 
 const AXIS_TAG_HEIGHT: f32 = 18.0;
+/// Number of horizontal bands used to paint a gradient plot background.
+pub(crate) const GRADIENT_BANDS: usize = 32;
 const HANDLE_SIZE: f32 = HANDLE_RADIUS * 2.0;
 
 impl Chart {
     /// Builds the display list for the current chart state in window physical pixels.
     ///
-    /// The output is deterministic for identical state: pane backgrounds, grid, series, overlay
-    /// and own-pane study plots, last-price line and tag, drawings (bodies clipped to the primary
-    /// pane's main plot, selection handles on top), crosshair with axis tags, active tool
-    /// preview, pane splitters and the active pane outline. Text is never measured here.
+    /// The output is deterministic for identical state: pane backgrounds (solid or gradient
+    /// bands), optional watermark behind the grid, grid, series, overlay and own-pane study
+    /// plots, last-price line, tag and candle-close countdown, drawings (bodies clipped to the
+    /// primary pane's main plot, selection handles on top), crosshair with axis tags, active
+    /// tool preview, pane splitters and the active pane outline. Text is never measured here.
     pub fn build_display_list(&self) -> DisplayList {
         build_display_list(self)
     }
@@ -78,6 +83,12 @@ pub(crate) fn build_display_list(chart: &Chart) -> DisplayList {
             theme,
             &axis_style,
             &label_style,
+            if index == 0 {
+                chart.watermark.as_ref()
+            } else {
+                None
+            },
+            chart.countdown,
         );
         pane_scales.push(scale);
         pane_ticks.push(ticks);
@@ -107,7 +118,8 @@ pub(crate) fn build_display_list(chart: &Chart) -> DisplayList {
         }
     }
 
-    if let Some(crosshair) = &chart.crosshair
+    if theme.show_crosshair
+        && let Some(crosshair) = &chart.crosshair
         && let (Some(pane), Some(pane_layout)) = (
             chart.panes.get(crosshair.pane),
             layout.plots.get(crosshair.pane),
@@ -161,6 +173,9 @@ fn snap_half(value: f32) -> f32 {
 }
 
 fn last_price_color(bar: BarData, theme: &ChartTheme) -> Color {
+    if let Some(color) = theme.price_line_color {
+        return color;
+    }
     if bar.close > bar.open {
         theme.bullish
     } else if bar.close < bar.open {
@@ -171,12 +186,27 @@ fn last_price_color(bar: BarData, theme: &ChartTheme) -> Color {
 }
 
 fn last_price_label_color(bar: BarData, theme: &ChartTheme) -> Color {
+    if let Some(fill) = theme.price_line_color {
+        return contrast_label_color(fill);
+    }
     if bar.close > bar.open {
         theme.bullish_label
     } else if bar.close < bar.open {
         theme.bearish_label
     } else {
         theme.crosshair_label_text
+    }
+}
+
+/// Readable label color (dark or white) for an arbitrary last-price tag fill.
+fn contrast_label_color(fill: Color) -> Color {
+    let luminance =
+        (0.2126 * f32::from(fill.r) + 0.7152 * f32::from(fill.g) + 0.0722 * f32::from(fill.b))
+            / 255.0;
+    if luminance > 0.58 {
+        Color::rgb(0x0D, 0x11, 0x17)
+    } else {
+        Color::WHITE
     }
 }
 
@@ -263,10 +293,95 @@ fn axis_tag_rect(price_axis: Rect, plot: Rect, y: f32) -> Rect {
     Rect::new(price_axis.x, top, price_axis.w, height)
 }
 
+/// Fills a plot rectangle with the solid `pane_background` or, when the theme defines a
+/// gradient, with [`GRADIENT_BANDS`] horizontal bands interpolated top-to-bottom.
+fn fill_plot_background(list: &mut DisplayList, rect: Rect, theme: &ChartTheme) {
+    if !rect.is_finite_non_empty() {
+        return;
+    }
+    match theme.pane_gradient {
+        Some((top, bottom)) => {
+            let band_h = rect.h / GRADIENT_BANDS as f32;
+            for band in 0..GRADIENT_BANDS {
+                let t = band as f32 / (GRADIENT_BANDS - 1) as f32;
+                let y = rect.y + band as f32 * band_h;
+                let h = if band + 1 == GRADIENT_BANDS {
+                    rect.bottom() - y
+                } else {
+                    band_h
+                };
+                list.fill_rect(
+                    Rect::new(rect.x, y, rect.w, h.max(0.0)),
+                    top.lerp(bottom, t),
+                );
+            }
+        }
+        None => list.fill_rect(rect, theme.pane_background),
+    }
+}
+
+/// Draws the sanitized watermark centered in `plot`. The font size is derived from the plot
+/// and text length (never measured) so it scales with DPI and pane size.
+fn render_watermark(list: &mut DisplayList, watermark: &Watermark, plot: Rect) {
+    if !plot.is_finite_non_empty() {
+        return;
+    }
+    let text = watermark.sanitized_text();
+    if text.is_empty() {
+        return;
+    }
+    let chars = text.chars().count().max(1) as f32;
+    let by_width = plot.w * 0.86 / (chars * 0.62);
+    let by_height = plot.h * 0.26;
+    let size = by_width.min(by_height).clamp(12.0, 120.0);
+    let style = TextStyle::new("Segoe UI", size, 700, false);
+    let y = plot.y + (plot.h - size * 1.25) * 0.5;
+    list.text_with(
+        plot.x,
+        y,
+        Some(plot.w),
+        text,
+        style,
+        watermark.color,
+        TextAlign::Center,
+        false,
+        false,
+    );
+}
+
+/// Places the countdown label directly beneath the last-price tag, flipping above the tag and
+/// clamping inside the plot when the tag sits near the bottom edge. Returns `None` when the
+/// plot is too short to hold tag plus countdown without overlap.
+fn countdown_placement(
+    tag_rect: Rect,
+    plot: Rect,
+    theme: &ChartTheme,
+    countdown: Option<i64>,
+) -> Option<(Rect, String)> {
+    let remaining = countdown?;
+    if !tag_rect.is_finite_non_empty() || !plot.is_finite_non_empty() {
+        return None;
+    }
+    let height = (theme.axis_font_px * 1.45).clamp(12.0, 28.0);
+    if plot.h < tag_rect.h + height + 4.0 {
+        return None;
+    }
+    let mut top = tag_rect.bottom() + 2.0;
+    if top + height > plot.bottom() + 0.5 {
+        top = tag_rect.y - height - 2.0;
+    }
+    if top < plot.y - 0.5 || top + height > plot.bottom() + 0.5 {
+        return None;
+    }
+    let rect = Rect::new(tag_rect.x, top, tag_rect.w, height);
+    rect.is_finite_non_empty()
+        .then(|| (rect, format_countdown(remaining)))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_pane(
     list: &mut DisplayList,
-    _index: usize,
+    index: usize,
     pane: &PaneModel,
     pane_layout: &PaneLayout,
     scale: &PriceScale,
@@ -274,6 +389,8 @@ fn render_pane(
     theme: &ChartTheme,
     axis_style: &TextStyle,
     label_style: &TextStyle,
+    watermark: Option<&Watermark>,
+    countdown: Option<i64>,
 ) {
     let bounds = pane_layout.bounds;
     let plot = pane_layout.main_plot;
@@ -291,7 +408,12 @@ fn render_pane(
             theme.axis_background,
         );
     }
-    list.fill_rect(plot, theme.pane_background);
+    fill_plot_background(list, plot, theme);
+    if index == 0
+        && let Some(watermark) = watermark
+    {
+        render_watermark(list, watermark, plot);
+    }
 
     let total = pane.series.total_slots();
     let has_series = !pane.series.is_empty() || pane.series.forming.is_some();
@@ -316,30 +438,33 @@ fn render_pane(
 
     if has_data && plot.is_finite_non_empty() {
         let price_tick_list = price_ticks(scale, plot.y, plot.h, max_price_ticks(plot.h));
-        // Vertical time grid.
-        if theme.grid_minor != theme.pane_background {
-            for tick in time_tick_list {
-                if tick.x >= plot.x && tick.x <= plot.right() {
-                    let x = snap_half(tick.x);
+        if theme.show_grid {
+            // Vertical time grid.
+            let minor = theme.grid_minor_color();
+            if minor != theme.pane_background {
+                for tick in time_tick_list {
+                    if tick.x >= plot.x && tick.x <= plot.right() {
+                        let x = snap_half(tick.x);
+                        list.line(
+                            Point::new(x, plot.y),
+                            Point::new(x, plot.bottom()),
+                            minor,
+                            theme.grid_width,
+                        );
+                    }
+                }
+            }
+            // Horizontal price grid.
+            for tick in &price_tick_list {
+                if tick.y >= plot.y - 0.5 && tick.y <= plot.bottom() + 0.5 {
+                    let y = snap_half(tick.y);
                     list.line(
-                        Point::new(x, plot.y),
-                        Point::new(x, plot.bottom()),
-                        theme.grid_minor,
+                        Point::new(plot.x, y),
+                        Point::new(plot.right(), y),
+                        theme.grid_major_color(),
                         theme.grid_width,
                     );
                 }
-            }
-        }
-        // Horizontal price grid.
-        for tick in &price_tick_list {
-            if tick.y >= plot.y - 0.5 && tick.y <= plot.bottom() + 0.5 {
-                let y = snap_half(tick.y);
-                list.line(
-                    Point::new(plot.x, y),
-                    Point::new(plot.right(), y),
-                    theme.grid_major,
-                    theme.grid_width,
-                );
             }
         }
 
@@ -373,7 +498,9 @@ fn render_pane(
                 }
             }
         }
-        if let Some(bar) = last_bar {
+        if theme.show_price_line
+            && let Some(bar) = last_bar
+        {
             let y = scale.price_to_y(bar.close, plot.y, plot.h);
             if y.is_finite() && y >= plot.y - 0.5 && y <= plot.bottom() + 0.5 {
                 let y = snap_half(y);
@@ -391,13 +518,29 @@ fn render_pane(
         list.pop_clip();
 
         let decimals = decimals_for_range(scale.sanitized().0, scale.sanitized().1);
-        let tag_position = last_bar.map(|bar| (bar, scale.price_to_y(bar.close, plot.y, plot.h)));
+        let tag_position = if theme.show_price_line {
+            last_bar.map(|bar| (bar, scale.price_to_y(bar.close, plot.y, plot.h)))
+        } else {
+            None
+        };
+        let tag_rect = tag_position
+            .filter(|(_, tag_y)| tag_y.is_finite())
+            .map(|(_, tag_y)| axis_tag_rect(pane_layout.price_axis, plot, tag_y))
+            .filter(|rect| rect.is_finite_non_empty());
+        let countdown_plan =
+            tag_rect.and_then(|tag| countdown_placement(tag, plot, theme, countdown));
         for tick in &price_tick_list {
             if tick.y < plot.y - 2.0 || tick.y > plot.bottom() + 2.0 || !tick.y.is_finite() {
                 continue;
             }
             if let Some((_, tag_y)) = tag_position
                 && (tick.y - tag_y).abs() < 13.0
+            {
+                continue;
+            }
+            if let Some((rect, _)) = &countdown_plan
+                && tick.y + 8.0 > rect.y - 1.0
+                && tick.y - 8.0 < rect.bottom() + 1.0
             {
                 continue;
             }
@@ -408,28 +551,35 @@ fn render_pane(
                 16.0,
                 &tick.label,
                 axis_style,
-                theme.axis_text,
+                theme.axis_text_color(),
                 TextAlign::Right,
             );
         }
-        if let Some((bar, tag_y)) = tag_position
-            && tag_y.is_finite()
-        {
-            let tag_rect = axis_tag_rect(pane_layout.price_axis, plot, tag_y);
-            if tag_rect.is_finite_non_empty() {
-                list.rounded_rect(tag_rect, 2.0, Some(last_price_color(bar, theme)), None);
-                let label = format_price(bar.close, decimals);
-                push_label(
-                    list,
-                    tag_rect,
-                    tag_rect.y + 1.0,
-                    (tag_rect.h - 2.0).max(0.0),
-                    &label,
-                    axis_style,
-                    last_price_label_color(bar, theme),
-                    TextAlign::Right,
-                );
-            }
+        if let (Some((bar, _)), Some(tag_rect)) = (tag_position, tag_rect) {
+            list.rounded_rect(tag_rect, 2.0, Some(last_price_color(bar, theme)), None);
+            let label = format_price(bar.close, decimals);
+            push_label(
+                list,
+                tag_rect,
+                tag_rect.y + 1.0,
+                (tag_rect.h - 2.0).max(0.0),
+                &label,
+                axis_style,
+                last_price_label_color(bar, theme),
+                TextAlign::Right,
+            );
+        }
+        if let Some((rect, text)) = countdown_plan {
+            push_label(
+                list,
+                rect,
+                rect.y,
+                rect.h,
+                &text,
+                axis_style,
+                theme.axis_text_color(),
+                TextAlign::Right,
+            );
         }
     }
 
@@ -481,19 +631,21 @@ fn render_sub_plot(
     if axis_rect.is_finite_non_empty() {
         list.fill_rect(axis_rect, theme.axis_background);
     }
-    list.fill_rect(rect, theme.pane_background);
+    fill_plot_background(list, rect, theme);
     let total = pane.series.total_slots();
     let ticks = price_ticks(&sub.scale, rect.y, rect.h, max_price_ticks(rect.h).min(4));
     list.push_clip(rect);
-    for tick in &ticks {
-        if tick.y >= rect.y - 0.5 && tick.y <= rect.bottom() + 0.5 {
-            let y = snap_half(tick.y);
-            list.line(
-                Point::new(rect.x, y),
-                Point::new(rect.right(), y),
-                theme.grid_major,
-                theme.grid_width,
-            );
+    if theme.show_grid {
+        for tick in &ticks {
+            if tick.y >= rect.y - 0.5 && tick.y <= rect.bottom() + 0.5 {
+                let y = snap_half(tick.y);
+                list.line(
+                    Point::new(rect.x, y),
+                    Point::new(rect.right(), y),
+                    theme.grid_major_color(),
+                    theme.grid_width,
+                );
+            }
         }
     }
     if let Some((first, last)) = pane
@@ -552,7 +704,7 @@ fn render_sub_plot(
             14.0,
             &tick.label,
             axis_style,
-            theme.axis_text,
+            theme.axis_text_color(),
             TextAlign::Right,
         );
     }
@@ -615,7 +767,7 @@ fn render_time_axis(
             Some(label_width),
             tick.label.clone(),
             axis_style.clone(),
-            theme.axis_text,
+            theme.axis_text_color(),
             TextAlign::Center,
             false,
             true,
@@ -811,9 +963,13 @@ fn draw_candles(
         }
         let up = bar.close > bar.open;
         let (wick_color, fill_color, border_color) = if up {
-            (theme.wick_up, theme.pane_background, theme.bullish)
+            (theme.wick_up, theme.candle_body_up, theme.candle_border_up)
         } else {
-            (theme.wick_down, theme.bearish, theme.bearish)
+            (
+                theme.wick_down,
+                theme.candle_body_down,
+                theme.candle_border_down,
+            )
         };
         list.line(
             Point::new(center_x, y_high.floor()),
@@ -830,11 +986,17 @@ fn draw_candles(
             body_width.max(1.0),
             height,
         );
-        list.rect(
-            body,
-            Some(fill_color),
-            Some(Border::new(stroke, border_color)),
-        );
+        // A transparent body fill keeps hollow candles hollow: on a solid background the body
+        // is filled with the plot background (covering grid lines exactly like the classic
+        // hollow candle), while a gradient background lets the gradient bands show through.
+        let fill = if fill_color.a > 0 {
+            Some(fill_color)
+        } else if theme.pane_gradient.is_some() {
+            None
+        } else {
+            Some(theme.pane_background)
+        };
+        list.rect(body, fill, Some(Border::new(stroke, border_color)));
     }
 }
 
@@ -876,9 +1038,9 @@ fn draw_ohlc_bars(
             continue;
         }
         let color = if bar.close > bar.open {
-            theme.bullish
+            theme.candle_border_up
         } else if bar.close < bar.open {
-            theme.bearish
+            theme.candle_border_down
         } else {
             theme.neutral
         };
