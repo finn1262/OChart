@@ -22,7 +22,7 @@ use crate::model::{
 };
 use crate::scale::PriceScale;
 use crate::theme::ChartTheme;
-use crate::ticks::{TimeTick, price_ticks, time_ticks};
+use crate::ticks::{TimeTick, max_price_ticks, price_ticks, time_ticks};
 use crate::watermark::Watermark;
 
 const AXIS_TAG_HEIGHT: f32 = 18.0;
@@ -155,13 +155,6 @@ pub(crate) fn build_display_list(chart: &Chart) -> DisplayList {
         );
     }
     list
-}
-
-fn max_price_ticks(height: f32) -> usize {
-    if !height.is_finite() || height <= 0.0 {
-        return 2;
-    }
-    ((height / 28.0).floor() as i32).clamp(2, 10) as usize
 }
 
 fn snap_half(value: f32) -> f32 {

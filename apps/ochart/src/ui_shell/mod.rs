@@ -7,7 +7,7 @@
 use ochart_alerts::AlertEngine;
 use ochart_core::Timeframe;
 use ochart_core::civil::TimeZone;
-use ochart_core::format::{decimals_for_range, format_price, format_time_short};
+use ochart_core::format::{format_price, format_time_short};
 use ochart_engine::DrawingTool;
 use ochart_render::Color;
 use ochart_ui::painter::paint_icon;

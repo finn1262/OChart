@@ -7,6 +7,18 @@ use ochart_core::format::{decimals_for_step, format_price};
 use crate::model::SeriesData;
 use crate::scale::{PriceScale, TimeScale, series_bar_step_ms};
 
+/// Upper bound on price-axis ticks drawn in one pane.
+pub(crate) const MAX_PRICE_TICKS: usize = 10;
+
+/// Maximum number of price ticks that fit a plot of `height` pixels (at least 28 px apart,
+/// clamped to 2..=10). Degenerate heights fall back to 2.
+pub(crate) fn max_price_ticks(height: f32) -> usize {
+    if !height.is_finite() || height <= 0.0 {
+        return 2;
+    }
+    ((height / 28.0).floor() as i32).clamp(2, MAX_PRICE_TICKS as i32) as usize
+}
+
 /// One price-axis tick with its pixel position.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PriceTick {
@@ -527,6 +539,69 @@ mod tests {
         let prices: Vec<f64> = ticks.iter().map(|tick| tick.price).collect();
         assert_eq!(prices, vec![0.0, 2.5, 5.0, 7.5, 10.0]);
         assert_eq!(ticks[1].label, "2.5");
+    }
+
+    #[test]
+    fn micro_price_ticks_are_nonzero_exact_and_distinct() {
+        let mut scale = PriceScale::new();
+        assert!(scale.set_manual(0.00000370, 0.00000410));
+        let ticks = price_ticks(&scale, 0.0, 200.0, 10);
+        assert!(ticks.len() >= 4, "expected micro ticks: {ticks:?}");
+        let labels: Vec<&str> = ticks.iter().map(|tick| tick.label.as_str()).collect();
+        assert!(
+            labels.iter().all(|label| label.starts_with("0.00000")),
+            "{labels:?}"
+        );
+        assert!(
+            labels.iter().all(|label| label.len() <= 10),
+            "labels must fit the 68 px axis: {labels:?}"
+        );
+        let mut parsed = Vec::new();
+        for tick in &ticks {
+            let value: f64 = tick.label.replace(',', "").parse().expect("numeric label");
+            assert!(
+                value > 0.0,
+                "tick label {label:?} must not collapse to zero",
+                label = tick.label
+            );
+            // The label is the tick price rounded to the label precision (8 decimals here).
+            assert!(
+                (value - tick.price).abs() <= 5e-9,
+                "label {} does not match price {}",
+                tick.label,
+                tick.price
+            );
+            assert!(tick.price >= 0.00000370 - 1e-12 && tick.price <= 0.00000410 + 1e-12);
+            parsed.push(value);
+        }
+        parsed.sort_by(|a, b| a.total_cmp(b));
+        parsed.dedup();
+        assert_eq!(
+            parsed.len(),
+            ticks.len(),
+            "tick labels must stay distinct: {labels:?}"
+        );
+        // Tiny steps keep their exact precision instead of collapsing to 0-decimal labels.
+        assert!(ticks.iter().any(|tick| tick.label.contains('.')));
+        // SHIB/BONK-like prices also get non-zero labels.
+        let mut shib = PriceScale::new();
+        assert!(shib.set_manual(0.00001198, 0.00001235));
+        let ticks = price_ticks(&shib, 0.0, 200.0, 10);
+        assert!(ticks.iter().all(|tick| tick.label.starts_with("0.0000")));
+        assert!(
+            ticks
+                .iter()
+                .all(|tick| tick.label.parse::<f64>().is_ok_and(|v| v > 0.0))
+        );
+    }
+
+    #[test]
+    fn max_price_ticks_scales_with_height() {
+        assert_eq!(max_price_ticks(0.0), 2);
+        assert_eq!(max_price_ticks(f32::NAN), 2);
+        assert_eq!(max_price_ticks(100.0), 3);
+        assert_eq!(max_price_ticks(280.0), 10);
+        assert_eq!(max_price_ticks(10_000.0), 10);
     }
 
     #[test]

@@ -75,8 +75,10 @@ pub(super) fn chart_settings_dialog(ui: &mut UiFrame<'_>, data: &AppData) {
             );
             ui.grid(id("chart_settings.columns"), 2, 16.0, |ui| {
                 ui.column_gap(id("chart_settings.col.left"), 4.0, |ui| {
-                    // The first focusable control is the grid toggle (not a text input) so
-                    // Escape closes the dialog; inputs only consume Escape while focused.
+                    // The first focusable control is the grid toggle (not a text input), so
+                    // opening the dialog with any entry point lands focus on a non-input control
+                    // and the first Escape closes it (a stale UIA focus request is dropped once
+                    // the modal replaces the base tree).
                     ui.label_secondary("Grid and crosshair");
                     ui.tooltip("Draw horizontal price and vertical time grid lines", |ui| {
                         ui.toggle(ids::chart_settings_grid(), chart.show_grid, "Show grid");

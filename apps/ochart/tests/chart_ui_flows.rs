@@ -28,7 +28,8 @@ use ochart::studies::StudyStatus;
 use ochart_adapters::{BinanceAdapter, VenueAdapter};
 use ochart_core::Timeframe;
 use ochart_core::format::{decimals_for_range, format_price};
-use ochart_engine::Chart;
+use ochart_engine::{Chart, price_ticks};
+use ochart_platform::uia::{UiaAction, UiaActionRequest};
 use ochart_platform::{Key, Modifiers};
 use ochart_render::{Color, DisplayItem, Rect};
 use ochart_ui::SemanticsNode;
@@ -150,10 +151,17 @@ fn pane_decimals_series(chart: &Chart) -> u32 {
         high = high.max(bar.high());
     }
     if low.is_finite() && high.is_finite() {
-        decimals_for_range(low, high).clamp(2, 4)
+        decimals_for_range(low, high)
     } else {
         2
     }
+}
+
+fn node_text(t: &mut TestApp, widget: ochart_ui::Id) -> String {
+    let node = t.ensure_node(widget);
+    let mut names = Vec::new();
+    semantics_names(&node, &mut names);
+    names.join("\n")
 }
 
 fn expected_ohlc(open: f64, high: f64, low: f64, close: f64, decimals: u32) -> String {
@@ -312,6 +320,15 @@ fn chart_settings_dialog_covers_every_field_and_entries() {
     t.click_id(ids::top_chart_settings());
     assert_eq!(t.app.dialog(), Some(Dialog::ChartSettings));
     t.frame();
+    // Post-layout initial focus is the Show grid toggle (a non-input control), so the first
+    // Escape closes the dialog instead of reverting a text field.
+    assert_eq!(
+        t.app.focused_widget(),
+        Some(ids::chart_settings_grid()),
+        "Chart settings must open with focus on the Show grid toggle after layout"
+    );
+    let focused = t.ensure_node(ids::chart_settings_grid());
+    assert_eq!(focused.role, ochart_ui::Role::CheckBox);
 
     let text = t.semantics_text();
     for needle in [
@@ -384,6 +401,8 @@ fn chart_settings_dialog_covers_every_field_and_entries() {
     assert_eq!(t.app.dialog(), Some(Dialog::Settings));
     t.click_id(ids::settings_chart_settings());
     assert_eq!(t.app.dialog(), Some(Dialog::ChartSettings));
+    t.frame();
+    assert_eq!(t.app.focused_widget(), Some(ids::chart_settings_grid()));
     t.key(Key::Escape);
     assert_eq!(t.app.dialog(), None);
 
@@ -393,10 +412,20 @@ fn chart_settings_dialog_covers_every_field_and_entries() {
     t.type_text("chart settings");
     t.key(Key::Enter);
     assert_eq!(t.app.dialog(), Some(Dialog::ChartSettings));
+    t.frame();
+    assert_eq!(t.app.focused_widget(), Some(ids::chart_settings_grid()));
     t.key(Key::Escape);
     assert_eq!(t.app.dialog(), None);
     assert!(t.app.run_command(CMD_CHART_SETTINGS));
     assert_eq!(t.app.dialog(), Some(Dialog::ChartSettings));
+    t.frame();
+    assert_eq!(t.app.focused_widget(), Some(ids::chart_settings_grid()));
+    // Close before the compact-layout checks below; the next open is tested from the command.
+    t.key(Key::Escape);
+    assert_eq!(t.app.dialog(), None);
+    assert!(t.app.run_command(CMD_CHART_SETTINGS));
+    assert_eq!(t.app.dialog(), Some(Dialog::ChartSettings));
+    t.frame();
 
     // At 1024x640 the modal fits horizontally inside the window and scrolls vertically.
     t.app.set_viewport(1024, 640, 1.0);
@@ -1798,4 +1827,218 @@ fn layout_left_rail_center_chart_right_watchlist_scales_and_toolbar_fit() {
         assert!(t.app.watchlist_visible());
         t.ensure_node(ids::wl_frame());
     }
+}
+
+// ----- tests: micro-priced instruments and Chart settings focus/Esc regressions (issue #64) ---
+
+#[test]
+fn micro_priced_pane_shows_nonzero_header_status_and_axis_ticks() {
+    // Values shaped like BINANCE PEPEUSDT (~0.0000037-0.0000039) in the mock live feed.
+    let root = TestRoot::new();
+    let base = floor_minute(START_TIME_MS) - 4 * MINUTE;
+    let rows = vec![
+        (
+            base, 0.00000370, 0.00000375, 0.00000368, 0.00000373, 1_000.0,
+        ),
+        (
+            base + MINUTE,
+            0.00000373,
+            0.00000380,
+            0.00000371,
+            0.00000378,
+            1_001.0,
+        ),
+        (
+            base + 2 * MINUTE,
+            0.00000378,
+            0.00000385,
+            0.00000376,
+            0.00000382,
+            1_002.0,
+        ),
+        (
+            base + 3 * MINUTE,
+            0.00000382,
+            0.00000388,
+            0.00000380,
+            0.00000386,
+            1_003.0,
+        ),
+    ];
+    let klines = binance_kline_history(&rows);
+    let server = binance_dynamic_server(klines, 0);
+    let forming_time = floor_minute(START_TIME_MS);
+    let ws = MockWsServer::start(vec![vec![
+        WsStep::Text(binance_ws_kline(
+            "BTCUSDT",
+            "1m",
+            forming_time,
+            0.00000386,
+            0.00000394,
+            0.00000385,
+            0.00000391,
+            1_500.0,
+            false,
+        )),
+        WsStep::Sleep(20_000),
+    ]]);
+    let provider = BinanceMockProvider {
+        rest: server.base_url.clone(),
+        ws: ws.url.clone(),
+    };
+    let mut t = launch_live(&root, provider, live_options(60_000));
+    t.choose_dropdown(ids::top_venue(), 1);
+    wait_for(&mut t, Duration::from_secs(15), |app| {
+        app.app.pane_feed_state(0) == Some(&PaneFeedState::Live)
+            && app.app.pane_load_state(0) == Some(&PaneLoadState::Loaded)
+            && app
+                .app
+                .pane_forming(0)
+                .is_some_and(|bar| (bar.close() - 0.00000391).abs() < 1e-12)
+    });
+    // The 4-bar mock history sits at the left edge, so the app may kick off one
+    // automatic older-history page fetch; wait for that to finish (or stay idle) so the
+    // header shows the OHLC readout instead of the transient "Loading older..." caption.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let header = loop {
+        t.frame();
+        let text = node_text(&mut t, ids::pane_header(0));
+        if text.contains("O ") && !text.contains("Loading older") {
+            break text;
+        }
+        assert!(
+            std::time::Instant::now() <= deadline,
+            "pane header never settled to OHLC readout: {text}"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    t.frame();
+
+    let open = 0.00000386;
+    let high = 0.00000394;
+    let low = 0.00000385;
+    let close = 0.00000391;
+    let decimals = pane_decimals_series(t.app.pane_chart(0).unwrap());
+    assert_eq!(decimals, 8, "micro-priced pane should keep 8 decimals");
+
+    // Pane header OHLC readout: non-zero, correctly rounded, no clamped 0.0000.
+    let expected_header = format!(
+        "O {} H {} L {} C {}",
+        format_price(open, decimals),
+        format_price(high, decimals),
+        format_price(low, decimals),
+        format_price(close, decimals)
+    );
+    assert!(
+        header.contains(&expected_header),
+        "pane header OHLC: {header} (expected {expected_header})"
+    );
+    assert!(
+        !header.contains("O 0.0000 "),
+        "header collapsed to zeros: {header}"
+    );
+
+    // Bottom status strip OHLC + signed change uses the same decimals as the tag.
+    let status = status_strip_text(&mut t);
+    let expected_status = expected_ohlc(open, high, low, close, decimals);
+    assert!(
+        status.contains(&expected_status),
+        "status OHLC: {status} (expected {expected_status})"
+    );
+    assert!(
+        !status.contains("O 0.0000 "),
+        "status collapsed to zeros: {status}"
+    );
+
+    // Engine price-axis tick labels are non-zero, exact and fit inside the price axis.
+    let chart = t.app.pane_chart(0).unwrap();
+    let tf = chart.transform(0).expect("transform");
+    let layout = chart.layout();
+    let axis = layout.plots[0].price_axis;
+    let expected_ticks = price_ticks(&tf.price, tf.plot.y, tf.plot.h, 10);
+    let expected_labels: Vec<String> = expected_ticks
+        .iter()
+        .map(|tick| tick.label.clone())
+        .collect();
+    assert!(
+        expected_labels.len() >= 2,
+        "expected micro tick labels: {expected_labels:?}"
+    );
+    assert!(
+        expected_labels
+            .iter()
+            .all(|label| label.parse::<f64>().is_ok_and(|value| value > 0.0)),
+        "engine tick labels must not be zero: {expected_labels:?}"
+    );
+    let mut axis_texts: Vec<(String, Option<f32>)> = Vec::new();
+    for item in chart.build_display_list().items {
+        if let DisplayItem::Text {
+            x, max_width, text, ..
+        } = item
+            && x >= axis.x - 0.5
+            && x <= axis.right() + 0.5
+        {
+            axis_texts.push((text, max_width));
+        }
+    }
+    let shown_ticks = axis_texts
+        .iter()
+        .filter(|(text, _)| expected_labels.contains(text))
+        .count();
+    assert!(
+        shown_ticks >= 2,
+        "axis should show non-zero engine tick labels {expected_labels:?}; got {axis_texts:?}"
+    );
+    let tag = format_price(close, decimals);
+    assert!(
+        axis_texts.iter().any(|(text, _)| *text == tag),
+        "last-price tag {tag:?} missing from axis texts: {axis_texts:?}"
+    );
+    for (text, max_width) in &axis_texts {
+        if text.contains(':') {
+            continue; // countdown label
+        }
+        let value: f64 = text
+            .replace(',', "")
+            .parse()
+            .unwrap_or_else(|_| panic!("non-numeric price-axis text {text:?}"));
+        assert!(value > 0.0, "price-axis label collapsed to zero: {text:?}");
+        let fit = max_width.expect("axis labels carry a max width");
+        assert!(
+            text.chars().count() as f32 * 6.0 <= fit + 0.01,
+            "label {text:?} overflows its {fit} px box"
+        );
+    }
+}
+
+#[test]
+fn chart_settings_esc_closes_once_after_uia_focus_then_invoke() {
+    // Real UI Automation sequence: InvokePattern.Invoke on the toolbar Chart settings button is
+    // preceded by a Focus request on that base-layer button. The dialog is opened by the Invoke;
+    // the stale Focus request must not cycle focus through the modal afterwards.
+    let root = TestRoot::new();
+    let mut t = TestApp::launch(&root, 300);
+    assert_eq!(t.app.dialog(), None);
+    let button = ids::top_chart_settings();
+    assert!(
+        t.app
+            .dispatch_uia_request(UiaActionRequest::new(button.raw(), UiaAction::Focus))
+    );
+    assert!(
+        t.app
+            .dispatch_uia_request(UiaActionRequest::new(button.raw(), UiaAction::Invoke))
+    );
+    assert_eq!(t.app.dialog(), Some(Dialog::ChartSettings));
+    t.frame();
+    assert_eq!(
+        t.app.focused_widget(),
+        Some(ids::chart_settings_grid()),
+        "post-layout focus must stay on the non-input Show grid toggle"
+    );
+    t.key(Key::Escape);
+    assert_eq!(
+        t.app.dialog(),
+        None,
+        "the first Escape must close Chart settings after opening via UIA"
+    );
 }

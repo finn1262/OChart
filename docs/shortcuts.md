@@ -1,7 +1,8 @@
 # OChart keyboard shortcuts (Phase B2 app: shell, studies, drawings, exports, alerts, replay, live feeds)
 
-> Status: matches the merged M0-M8 desktop app (Phase A shell + Phase B2 integration, issue #23
-> parts 2a/2b, PRs #49/#50). This file separates what the
+> Status: matches the merged desktop app at workspace version `0.1.0-beta.1`: M0-M8 plus the
+> merged upgrade run (issues #54-#58, PRs #59-#63) and the issue #64 QA follow-up (micro-price
+> display, Chart settings focus/Esc, packaging target dir, docs truth pass). This file separates what the
 > `ochart-ui` toolkit implements for every widget from the commands the app registers in the
 > command registry (`ochart::commands::command_specs`), which are the commands shown in the
 > command palette (`Ctrl+K`), and the context-sensitive replay keys handled by the app while
@@ -202,7 +203,8 @@ secret), the replay start dialog (date/bar input) and the replay bar (jump input
 editing keys are the toolkit keys listed at the top, so `Delete` and `Backspace` edit the field
 and never delete drawings while that field is focused. In the Import dialog the file path is the
 first focus stop, so the first `Esc` reverts that field and a second `Esc` closes the dialog.
-`Enter` in the top symbol search opens the first matching symbol for the active venue; `Enter`
+`Enter` in the top symbol search opens the first matching symbol for the active venue, while
+an empty or whitespace-only query is a no-op (the active symbol stays selected); `Enter`
 in the import file path or dataset name runs the import; `Enter` in the replay start/jump
 inputs starts/jumps; `Enter` in the webhook URL or secret field does not save the rule
 (`Tab` to **Save rule** and press `Enter`/`Space`). The webhook secret never appears in

@@ -1463,6 +1463,121 @@ mod tests {
         assert!((back.price - anchor.price).abs() < 0.5);
     }
 
+    fn micro_series(base: f64, step: f64) -> SeriesData {
+        let bars: Vec<ClosedBar> = (0..60)
+            .map(|index| {
+                let open = base + index as f64 * step;
+                let close = open + step * 0.5;
+                let high = open.max(close) + step * 0.25;
+                let low = open.min(close) - step * 0.25;
+                bar(index as i64 * 60_000, open, high, low, close, 1000.0)
+            })
+            .collect();
+        SeriesData::new("BINANCE:PEPEUSDT", SeriesKind::Candles, bars)
+    }
+
+    fn price_axis_texts(chart: &Chart) -> Vec<(String, Option<f32>)> {
+        let layout = chart.layout();
+        let axis = layout.plots[0].price_axis;
+        chart
+            .build_display_list()
+            .items
+            .into_iter()
+            .filter_map(|item| match item {
+                DisplayItem::Text {
+                    x, max_width, text, ..
+                } if x >= axis.x - 0.5 && x <= axis.right() + 0.5 => Some((text, max_width)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn micro_priced_chart_labels_are_nonzero_and_fit_the_price_axis() {
+        // PEPE/SHIB-like micro prices keep the default 68 px axis (10-character labels fit).
+        let mut chart = Chart::new(
+            Rect::new(0.0, 0.0, 800.0, 500.0),
+            micro_series(0.00000370, 0.000000005),
+        );
+        chart.panes[0].time_scale = TimeScale::with_bar_width(8.0);
+        chart.refresh_scales();
+        let layout = chart.layout();
+        assert_eq!(layout.plots[0].price_axis.w, 68.0);
+        let texts = price_axis_texts(&chart);
+        let numeric: Vec<&(String, Option<f32>)> = texts
+            .iter()
+            .filter(|(text, _)| text.replace(',', "").parse::<f64>().is_ok())
+            .collect();
+        assert!(
+            numeric.len() >= 3,
+            "expected tick labels and tag: {texts:?}"
+        );
+        assert!(
+            numeric
+                .iter()
+                .all(|(text, _)| text.replace(',', "").parse::<f64>().is_ok_and(|v| v > 0.0)),
+            "no price label may collapse to zero: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|(text, _)| text == "0.00000400"),
+            "tag: {texts:?}"
+        );
+        for (text, max_width) in &texts {
+            if text.contains(':') {
+                continue; // countdown label
+            }
+            assert!(
+                text.chars().count() <= 10,
+                "label {text:?} too long for the default axis"
+            );
+            let fit = max_width.expect("axis labels carry a max width");
+            assert!(
+                text.chars().count() as f32 * 6.0 <= fit + 0.01,
+                "{text:?} exceeds {fit}"
+            );
+        }
+
+        // Ultra-tiny prices need more than 8 decimals; the axis widens so labels still fit.
+        let mut tiny = Chart::new(
+            Rect::new(0.0, 0.0, 800.0, 500.0),
+            micro_series(0.00000000123, 0.000000000005),
+        );
+        tiny.panes[0].time_scale = TimeScale::with_bar_width(8.0);
+        tiny.refresh_scales();
+        let layout = tiny.layout();
+        let axis_w = layout.plots[0].price_axis.w;
+        assert!(axis_w > 68.0, "tiny price axis should widen, got {axis_w}");
+        assert!(
+            (layout.plots[0].main_plot.w - (800.0 - axis_w)).abs() < 1e-3,
+            "plot shrinks by the widened axis"
+        );
+        let texts = price_axis_texts(&tiny);
+        let numeric: Vec<&(String, Option<f32>)> = texts
+            .iter()
+            .filter(|(text, _)| text.replace(',', "").parse::<f64>().is_ok())
+            .collect();
+        assert!(
+            numeric.len() >= 3,
+            "expected tick labels and tag: {texts:?}"
+        );
+        assert!(
+            numeric
+                .iter()
+                .all(|(text, _)| text.replace(',', "").parse::<f64>().is_ok_and(|v| v > 0.0)),
+            "no tiny price label may collapse to zero: {texts:?}"
+        );
+        for (text, max_width) in &texts {
+            if text.contains(':') {
+                continue;
+            }
+            let fit = max_width.expect("axis labels carry a max width");
+            assert!(
+                text.chars().count() as f32 * 6.0 <= fit + 0.01,
+                "tiny label {text:?} exceeds widened width {fit}"
+            );
+        }
+    }
+
     #[test]
     fn multi_pane_layout_splits_heights_and_supports_own_pane_subplots() {
         let mut chart = Chart::empty(Rect::new(0.0, 0.0, 900.0, 600.0), ChartTheme::dark());

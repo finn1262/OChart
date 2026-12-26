@@ -387,7 +387,7 @@ impl App {
         let Some(pane) = self.data.panes.get(index) else {
             return Vec::new();
         };
-        studies::legend_lines(pane, &self.data.catalog, pane_legend_decimals(pane))
+        studies::legend_lines(pane, &self.data.catalog, pane.price_decimals())
     }
 
     /// Geometry-only legend lines without the pane header readout; same as [`Self::legend_lines`].
@@ -621,15 +621,16 @@ impl App {
     /// Builds one frame: pumps workers, runs the UI toolkit, applies actions, routes chart
     /// input and splices engine chart display lists (plus study legends) into the shell list.
     ///
-    /// Also refreshes the projected UI Automation tree for the rendered frame.
+    /// Also refreshes the projected UI Automation tree for the rendered frame and resolves a
+    /// pending UI Automation focus request against that freshly laid-out tree.
     pub fn frame(
         &mut self,
         events: &[InputEvent],
         now_ms: i64,
         text: &mut dyn TextRasterizer,
     ) -> UiOutput {
-        self.run_pending_uia_focus(now_ms, text);
-        self.frame_inner(events, now_ms, text)
+        let output = self.frame_inner(events, now_ms, text);
+        self.resolve_pending_uia_focus(output, now_ms, text)
     }
 
     fn frame_inner(
@@ -683,14 +684,33 @@ impl App {
         out
     }
 
-    /// Moves keyboard focus to `pending_uia_focus` by cycling the toolkit's focus order with
-    /// synthetic Tab keys (the toolkit has no public focus setter).
-    fn run_pending_uia_focus(&mut self, now_ms: i64, text: &mut dyn TextRasterizer) {
+    /// Resolves a pending UI Automation focus request against the tree that was just laid out.
+    ///
+    /// The toolkit has no public focus setter, so keyboard focus is moved by cycling its focus
+    /// order with synthetic Tab frames. The request is only honoured when the target is enabled
+    /// and focusable in the active semantics tree (base layer, or the open modal); a request for
+    /// a widget that vanished or was covered by a modal - for example UIA `SetFocus` on the
+    /// toolbar Chart settings button followed by `Invoke` opening the Chart settings dialog -
+    /// is dropped instead of cycling focus through the new modal. That keeps the modal's initial
+    /// focus on its first non-input control so the first Escape closes it.
+    fn resolve_pending_uia_focus(
+        &mut self,
+        mut output: UiOutput,
+        now_ms: i64,
+        text: &mut dyn TextRasterizer,
+    ) -> UiOutput {
         let Some(target) = self.pending_uia_focus.take() else {
-            return;
+            return output;
         };
         if self.ui.focused() == Some(target) {
-            return;
+            return output;
+        }
+        let reachable = self.last_uia_tree.as_ref().is_some_and(|tree| {
+            tree.node(target.raw())
+                .is_some_and(|node| node.enabled && node.focusable)
+        });
+        if !reachable {
+            return output;
         }
         let mut first_seen: Option<Id> = None;
         for step in 0..256 {
@@ -705,17 +725,18 @@ impl App {
                     modifiers: Modifiers::NONE,
                 },
             ];
-            let _ = self.frame_inner(&tab, now_ms, text);
+            output = self.frame_inner(&tab, now_ms, text);
             let focused = self.ui.focused();
             if focused == Some(target) {
-                return;
+                return output;
             }
             match first_seen {
                 None => first_seen = focused,
-                Some(first) if step > 0 && focused == Some(first) => return,
+                Some(first) if step > 0 && focused == Some(first) => return output,
                 _ => {}
             }
         }
+        output
     }
 
     fn apply_viewport_events(&mut self, events: &[InputEvent]) {
@@ -1357,20 +1378,5 @@ impl App {
                 true
             }
         }
-    }
-}
-
-fn pane_legend_decimals(pane: &PaneRuntime) -> u32 {
-    let start = pane.bars.len().saturating_sub(120);
-    let mut low = f64::INFINITY;
-    let mut high = f64::NEG_INFINITY;
-    for bar in &pane.bars[start..] {
-        low = low.min(bar.low());
-        high = high.max(bar.high());
-    }
-    if low.is_finite() && high.is_finite() {
-        ochart_core::format::decimals_for_range(low, high).clamp(2, 4)
-    } else {
-        2
     }
 }

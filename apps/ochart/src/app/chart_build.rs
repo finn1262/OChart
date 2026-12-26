@@ -143,7 +143,7 @@ impl App {
             pane.chart.magnet = magnet;
             pane.chart.countdown = countdowns[index];
             let mut list = pane.chart.build_display_list();
-            let decimals = pane_decimals(pane);
+            let decimals = pane.price_decimals();
             crate::studies::append_legend_to_list(&mut list, pane, catalog, decimals, &theme);
             crate::alerts_ui::append_alert_lines(
                 &mut list,
@@ -198,20 +198,5 @@ impl App {
             }
         }
         self.mark_dirty();
-    }
-}
-
-fn pane_decimals(pane: &PaneRuntime) -> u32 {
-    let start = pane.bars.len().saturating_sub(120);
-    let mut low = f64::INFINITY;
-    let mut high = f64::NEG_INFINITY;
-    for bar in &pane.bars[start..] {
-        low = low.min(bar.low());
-        high = high.max(bar.high());
-    }
-    if low.is_finite() && high.is_finite() {
-        ochart_core::format::decimals_for_range(low, high).clamp(2, 4)
-    } else {
-        2
     }
 }
