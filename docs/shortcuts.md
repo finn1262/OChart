@@ -14,7 +14,7 @@ These keys are handled by the toolkit itself and apply to every app dialog and w
 | Key | Built-in behaviour |
 |---|---|
 | `Ctrl+K` | Open or close the command palette (closes the palette when already open; ignored while another modal is open). |
-| `Esc` | Close the command palette, dropdown, menu or (dismissible) modal; revert the focused text/numeric field first; in the chart area cancel a pending drawing preview and return the active tool to Select. `Esc` never closes the main window. |
+| `Esc` | Close the command palette, dropdown, menu, context menu or (dismissible) modal; revert the focused text/numeric field first; in the chart area cancel a pending drawing preview and return the active tool to Select. `Esc` never closes the main window. |
 | Menu / dropdown keys | `Space`/`Enter`/`Down` opens a popup; `Up`/`Down`/`Home`/`End` navigate; `Enter`/`Space` activates; `Esc` closes without choosing; `Tab` leaves and closes it. |
 | Text field keys | `Left`/`Right` (with `Ctrl`: by word), `Home`/`End`, `Shift`+arrows or click-drag selects, `Ctrl+A` select all, `Ctrl+C`/`Ctrl+X`/`Ctrl+V` copy/cut/paste, `Backspace`/`Delete` (with `Ctrl`: by word), `Ctrl+Z`/`Ctrl+Y` text undo/redo, `Enter` submits, `Esc` reverts the buffer to its value on focus. |
 | Numeric input keys | `Up`/`Down` step (`Shift`: x10), `+`/`-` buttons step, `Enter` commits (clamped to range), `Esc` reverts. |
@@ -133,7 +133,7 @@ and its **Run comparison** button.
 | `Ctrl+X` | `drawing.cut` | Cut the selected drawing(s). |
 | `Ctrl+V` | `drawing.paste` | Paste copied drawings into the active pane shifted one bar later; pasted drawings become the selection. |
 | `Ctrl+D` | `drawing.duplicate` | Duplicate the selected drawing(s) one bar later (unlocked, on top). |
-| `Delete` | `drawing.delete` | Delete the selected drawing(s). |
+| `Delete` / `Backspace` | `drawing.delete` | Delete the selected drawing(s) when no text/numeric field is focused. |
 | `F2` | `drawing.edit_text` | Edit the text of the selected Text drawing (dialog; `Enter` applies). |
 | `Ctrl+L` | `drawing.lock` | Lock or unlock the selected drawing(s). |
 | `Ctrl+Shift+]` | `drawing.bring_front` | Bring the selection to the front (top of z-order). |
@@ -141,11 +141,28 @@ and its **Run comparison** button.
 | — | `drawing.raise`, `drawing.lower` | Raise / lower the selection one z-order step (palette). |
 | — | `drawing.hide` | Hide the selected drawing(s) and clear the selection. |
 | — | `drawing.show_all` | Show every drawing on the active pane again. |
-| — | `drawing.unlock_all` | Unlock every drawing on the active pane. |
+| - | `drawing.unlock_all` | Unlock every drawing on the active pane. |
+| - | `drawing.delete_all` | Remove all drawings on the active pane (palette **Drawing: remove all on pane**, or the chart context menu); one undoable edit. |
 | — | `tool.select`, `tool.trend_line`, `tool.ray`, `tool.horizontal_line`, `tool.vertical_line`, `tool.rectangle`, `tool.fibonacci`, `tool.text`, `tool.measure` | Select a drawing tool (same as the right tool-rail buttons). |
 
 Locked drawings and hidden drawings cannot be hit-tested or edited; use **Unlock all** /
 **Show all** (or the rail toggles) to make them editable again.
+
+**Delete / Backspace / context menu rules:** both `Delete` and `Backspace` are shortcuts of
+`drawing.delete`. They only remove drawings when the command fires at the top level: while any
+text or numeric field is focused (top-bar symbol search, drawing text dialog, alert/study/import/
+export/settings fields) those keys edit the field, and while a modal dialog, the command palette,
+a dropdown/menu popup or the chart context menu is open global shortcuts are suppressed. Clicking
+the chart clears focus from a previously focused field, so `Delete`/`Backspace` then remove the
+selected drawing(s).
+
+Right-click on a chart pane: right-clicking a visible, unlocked drawing (front-to-back hit-test
+with tolerance) selects it and opens the chart context menu with **Delete drawing** (`Del`) and
+**Remove all drawings**; right-clicking empty chart canvas offers **Remove all drawings** (Delete
+drawing disabled) when the active pane has drawings, and right-clicking a pane with no drawings
+does nothing. `Esc` or a left click away closes the menu without changing the chart; clicking
+**Remove all drawings** clears every drawing on the active pane (locked/hidden included) as one
+undoable edit and shows a toast with **Undo**.
 
 ## Export and import commands
 
@@ -180,7 +197,8 @@ Text fields appear in: top-bar symbol search, Import dialog (file path, dataset 
 optional column-mapping fields), Export and import dialog (PNG/CSV/workspace paths), the
 drawing text dialog, the alert rule editor (trigger level, webhook URL, webhook signing
 secret), the replay start dialog (date/bar input) and the replay bar (jump input). Their
-editing keys are the toolkit keys listed at the top. In the Import dialog the file path is the
+editing keys are the toolkit keys listed at the top, so `Delete` and `Backspace` edit the field
+and never delete drawings while that field is focused. In the Import dialog the file path is the
 first focus stop, so the first `Esc` reverts that field and a second `Esc` closes the dialog.
 `Enter` in the top symbol search opens the first matching symbol for the active venue; `Enter`
 in the import file path or dataset name runs the import; `Enter` in the replay start/jump
@@ -205,7 +223,8 @@ reverts; changing a study input revalidates the draft immediately.
 | Left drag on empty plot (Select tool) | Pan the visible bars. |
 | Click a pane body or header | Activate that pane. |
 | Tool + clicks/drag | Trend line, Ray, Horizontal line, Vertical line, Rectangle, Fibonacci, Text and Measure create data-space drawings on the primary pane (two-click tools arm a preview; `Shift` constrains trend line/ray angles to 45 degrees; the Text tool opens the text dialog; the tool returns to Select after placing). `Esc` cancels a pending preview and returns to Select. |
-| Click a drawing (Select tool) | Select it; its anchor handles (8x8 squares) appear. |
+| Click a drawing (Select tool) | Select it; its anchor handles (8x8 squares) appear. Clicking the chart also clears keyboard focus from any text/numeric field. |
+| Right-click a drawing | Select it and open the context menu: **Delete drawing**, **Remove all drawings**. Right-click empty canvas offers **Remove all drawings** when the drawing set is non-empty. `Esc` or a left click away closes the menu; the right-click never starts a drag or creates a drawing. |
 | `Ctrl` + click a drawing | Toggle it in the multi-selection without starting a drag. |
 | Drag a drawing body | Move the drawing (or the whole multi-selection by the same data-space delta); one undo step per drag. |
 | Drag an anchor handle | Resize that anchor (`Shift` keeps the 45-degree constraint for lines/rays). |

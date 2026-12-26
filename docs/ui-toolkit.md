@@ -209,7 +209,7 @@ Application patterns:
 | `text_value(id) -> Option<&str>`, `set_text(id, &str)`, `ensure_text(id, &str)` | Text/numeric edit buffers. `set_text` is a no-op when the text is unchanged. |
 | `scroll_offset(id)`, `set_scroll_offset(id, f32)` | Scroll areas and virtual lists. |
 | `splitter_size(id)`, `slider_value(id)`, `numeric_value(id)`, `list_selected(id)` | Effective widget values. |
-| `focused()`, `focus_visible()`, `palette_open()` | Focus and palette state. |
+| `focused()`, `focus_visible()`, `clear_focus()`, `palette_open()` | Focus and palette state; `clear_focus()` moves keyboard focus off any widget (for example after a canvas right-click) so single-key shortcuts fire again. |
 | `open_command_palette()`, `close_command_palette()`, `open_context_menu(id, x, y)`, `close_popup()` | Overlay control. |
 
 ### 3.2 `FrameInput`, `UiOutput`, `UiAction`
@@ -382,7 +382,11 @@ scroll/modal clips. `painter.size()` returns `(width, height)` (the area size).
 - **Shortcuts**: `Shortcut::parse("Ctrl+Shift+Z")` accepts `Ctrl`/`Control`, `Shift`, `Alt` and a
   final single character or named key (`Enter`, `Esc`, `Tab`, `Space`, `Backspace`, `Delete`,
   `Insert`, arrows, `Home`, `End`, `PageUp`, `PageDown`, `F1`–`F12`). Matching is exact on
-  modifiers. Disabled commands neither match shortcuts nor appear in the palette. While a text or
+  modifiers. A `CommandSpec` may carry alternative bindings for the same command via
+  `with_extra_shortcut` / `with_extra_shortcut_str` (duplicates are ignored); the registry matches
+  the primary or any alternative, `shortcut_for` reports the primary and `shortcut_hint()` joins
+  all hints for the palette (`Del / Backspace`). Disabled commands neither match shortcuts nor
+  appear in the palette. While a text or
   numeric input is focused only shortcuts with Ctrl, Alt or an F-key fire (single-key shortcuts are
   suppressed); editing chords (Ctrl+A/C/X/V/Z/Y) are consumed by the field first.
 - **Tooltip**: shown for the first wrapper whose 400 ms dwell elapsed while hovered (pointer inside
@@ -553,7 +557,7 @@ bridge, painter, theme tokens/contrast and semantics helpers.
   `>`/`@`/`#` prefix modes yet; those belong to the app round, which can register symbol/setting
   entries as commands or extend the palette).
 - **Context menus** open via `Ui::open_context_menu(id, x, y)`; right-click is not auto-wired to a
-  menu. Submenus, mnemonics (`Alt+F`), checkable toolbar toggles and IME candidate-window placement
+  menu (the OChart app wires chart right-click to its drawing context menu itself). Submenus, mnemonics (`Alt+F`), checkable toolbar toggles and IME candidate-window placement
   are not implemented (IME text commits through `TextInput` work).
 - **Not in `ochart-ui`**: window chrome/caption hit zones and snap behaviour (platform/app), drag
   and drop, tree/list sections, colour/style pickers, damage-aware repaint (a full display list is

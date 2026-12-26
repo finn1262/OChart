@@ -138,6 +138,7 @@ impl App {
             CMD_DRAW_PASTE => self.paste_drawings_clipboard(),
             CMD_DRAW_DUPLICATE => self.duplicate_selected_drawings(),
             CMD_DRAW_DELETE => self.delete_selected_drawings(),
+            CMD_DRAW_DELETE_ALL => self.remove_all_drawings(),
             CMD_DRAW_EDIT_TEXT => self.open_drawing_text_editor(),
             CMD_DRAW_LOCK => self.toggle_lock_selected_drawings(),
             CMD_DRAW_UNLOCK_ALL => self.unlock_all_drawings(),
@@ -191,6 +192,9 @@ impl App {
                     if self.data.dialog.map(Dialog::modal_id) == Some(*modal) {
                         self.close_dialog();
                     }
+                }
+                UiAction::MenuClosed(owner) if *owner == ids::chart_context_menu() => {
+                    self.data.context_menu = None;
                 }
                 UiAction::ToastDismissed(toast_id) => {
                     self.data.toasts.retain(|toast| toast.id != *toast_id);
@@ -405,6 +409,10 @@ impl App {
             self.redo();
         } else if widget == ids::rail_delete() {
             self.delete_selected_drawings();
+        } else if widget == ids::ctx_delete_drawing() {
+            self.delete_context_menu_drawing();
+        } else if widget == ids::ctx_remove_all_drawings() {
+            self.remove_all_drawings();
         } else if !(self.try_alert_row_click(widget)
             || self.try_study_row_click(widget)
             || self.try_indicator_menu_click(widget)

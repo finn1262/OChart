@@ -20,7 +20,7 @@ use ochart::studies::StudyStatus;
 use ochart_adapters::VenueAdapter;
 use ochart_alerts::AlertLogKind;
 use ochart_core::ClosedBar;
-use ochart_platform::{ImageCodec, ImageData, Key};
+use ochart_platform::{ImageCodec, ImageData, InputEvent, Key, Modifiers, MouseButton};
 use ochart_platform_windows::WicCodec;
 use ochart_render::RgbaImage;
 
@@ -281,6 +281,51 @@ fn golden_drawing_fib_measure_handles() {
 }
 
 #[test]
+fn golden_drawing_context_menu() {
+    let root = TestRoot::new();
+    let mut t = TestApp::launch(&root, BARS);
+    let rect = t.app.pane_chart_rect(0).expect("chart rect");
+    let p1 = (rect.x + rect.w * 0.24, rect.y + rect.h * 0.22);
+    let p2 = (rect.x + rect.w * 0.52, rect.y + rect.h * 0.44);
+    t.click_id(ids::rail_tool(5));
+    t.click_at(p1.0, p1.1);
+    t.click_at(p2.0, p2.1);
+    let (id, center) = {
+        let chart = t.app.pane_chart(0).unwrap();
+        let drawing = chart.drawings.first().expect("rectangle").clone();
+        let first = chart
+            .data_to_pixel(0, drawing.anchors[0].time, drawing.anchors[0].price)
+            .expect("anchor 0");
+        let second = chart
+            .data_to_pixel(0, drawing.anchors[1].time, drawing.anchors[1].price)
+            .expect("anchor 1");
+        (
+            drawing.id,
+            ((first.x + second.x) * 0.5, (first.y + second.y) * 0.5),
+        )
+    };
+    finish(&mut t);
+    t.mouse_move(center.0, center.1);
+    t.events.push(InputEvent::MouseDown {
+        button: MouseButton::Right,
+        x: center.0,
+        y: center.1,
+        modifiers: Modifiers::NONE,
+    });
+    t.events.push(InputEvent::MouseUp {
+        button: MouseButton::Right,
+        x: center.0,
+        y: center.1,
+        modifiers: Modifiers::NONE,
+    });
+    t.frame();
+    t.frame();
+    assert!(t.node(ids::chart_context_menu().child("popup")).is_some());
+    assert_eq!(t.app.selected_drawings(), &[id]);
+    assert_golden("drawing_context_menu", &t.render());
+}
+
+#[test]
 fn golden_export_dialog() {
     let root = TestRoot::new();
     let mut t = TestApp::launch(&root, BARS);
@@ -511,6 +556,7 @@ fn goldens_exist_and_are_decodable_png() {
         "studies_pane_legend",
         "study_settings_modal",
         "drawing_fib_measure_handles",
+        "drawing_context_menu",
         "export_dialog",
         "alerts_editor",
         "alerts_history",

@@ -93,6 +93,8 @@ pub const CMD_DRAW_PASTE: &str = "drawing.paste";
 pub const CMD_DRAW_DUPLICATE: &str = "drawing.duplicate";
 /// Command id: delete the selected drawings.
 pub const CMD_DRAW_DELETE: &str = "drawing.delete";
+/// Command id: remove every drawing on the active pane.
+pub const CMD_DRAW_DELETE_ALL: &str = "drawing.delete_all";
 /// Command id: edit the text of the selected text drawing.
 pub const CMD_DRAW_EDIT_TEXT: &str = "drawing.edit_text";
 /// Command id: lock or unlock the selected drawings.
@@ -308,6 +310,17 @@ fn spec(id: &str, label: &str, shortcut: Option<&str>) -> CommandSpec {
     spec
 }
 
+/// Builds a command spec with a primary shortcut plus alternative shortcut strings.
+fn spec_with_extras(id: &str, label: &str, shortcut: Option<&str>, extras: &[&str]) -> CommandSpec {
+    let mut spec = spec(id, label, shortcut);
+    for text in extras {
+        if let Ok(parsed) = Shortcut::parse(text) {
+            spec = spec.with_extra_shortcut(parsed);
+        }
+    }
+    spec
+}
+
 /// Returns every command registered in the toolkit command registry.
 ///
 /// Shortcuts are documented in `docs/shortcuts.md`; the command palette lists these labels.
@@ -384,7 +397,13 @@ pub fn command_specs() -> Vec<CommandSpec> {
         spec(CMD_DRAW_CUT, "Drawing: cut", Some("Ctrl+X")),
         spec(CMD_DRAW_PASTE, "Drawing: paste", Some("Ctrl+V")),
         spec(CMD_DRAW_DUPLICATE, "Drawing: duplicate", Some("Ctrl+D")),
-        spec(CMD_DRAW_DELETE, "Drawing: delete", Some("Delete")),
+        spec_with_extras(
+            CMD_DRAW_DELETE,
+            "Drawing: delete",
+            Some("Delete"),
+            &["Backspace"],
+        ),
+        spec(CMD_DRAW_DELETE_ALL, "Drawing: remove all on pane", None),
         spec(CMD_DRAW_EDIT_TEXT, "Drawing: edit text", Some("F2")),
         spec(
             CMD_DRAW_LOCK,

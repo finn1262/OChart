@@ -7,9 +7,9 @@ mod common;
 use common::{Harness, ctrl, shift};
 use ochart_platform::{Key, Modifiers};
 use ochart_ui::{
-    BuiltinIcon, EmptyStateOptions, FrameStyle, MenuItemOptions, Role, SemanticsAction,
-    SliderOptions, StateFlags, StatusKind, Theme, ThemeKind, ToastOptions, UiAction, UiFrame,
-    VirtualListConfig, id,
+    BuiltinIcon, CommandSpec, EmptyStateOptions, FrameStyle, MenuItemOptions, Role,
+    SemanticsAction, SliderOptions, StateFlags, StatusKind, Theme, ThemeKind, ToastOptions,
+    UiAction, UiFrame, VirtualListConfig, id,
 };
 
 fn center(rect: ochart_render::Rect) -> (f32, f32) {
@@ -1428,4 +1428,59 @@ fn styled_frame_and_fill_containers_fill_available_space() {
     // Buttons hug their natural width (min 72 DIP) inside the 194.67 DIP cells.
     assert_eq!(g1.w, 72.0);
     assert_eq!(grid.h, 28.0 + 8.0 + 28.0);
+}
+
+#[test]
+fn alternative_shortcut_fires_and_clear_focus_restores_it() {
+    let mut h = Harness::new(560.0, 320.0);
+    h.ui.register_command(
+        CommandSpec::new("draw.delete", "Delete drawing")
+            .with_shortcut_str("Delete")
+            .expect("shortcut")
+            .with_extra_shortcut_str("Backspace")
+            .expect("shortcut"),
+    );
+    let build = |ui: &mut UiFrame<'_>| {
+        ui.panel(id("p"), |ui| {
+            ui.text_input(id("search"), "Search");
+            ui.label("canvas");
+        });
+    };
+    let _ = h.frame(build);
+    // With no focused field both Delete and Backspace fire the command.
+    h.key(Key::Delete, Modifiers::NONE);
+    let out = h.frame(build);
+    assert_eq!(
+        out.actions,
+        vec![UiAction::Command(String::from("draw.delete"))]
+    );
+    h.key(Key::Backspace, Modifiers::NONE);
+    let out = h.frame(build);
+    assert_eq!(
+        out.actions,
+        vec![UiAction::Command(String::from("draw.delete"))]
+    );
+    // A focused text input consumes both keys as editing keys instead of firing the command.
+    let search = out.find(id("search")).expect("search").bounds;
+    h.click_at(search.x + 10.0, search.y + search.h * 0.5);
+    let _ = h.frame(build);
+    h.text("ab");
+    let _ = h.frame(build);
+    assert_eq!(h.ui.text_value(id("search")), Some("ab"));
+    h.key(Key::Backspace, Modifiers::NONE);
+    let out = h.frame(build);
+    assert!(!out.has_action(|action| matches!(action, UiAction::Command(_))));
+    assert_eq!(h.ui.text_value(id("search")), Some("a"));
+    h.key(Key::Delete, Modifiers::NONE);
+    let out = h.frame(build);
+    assert!(!out.has_action(|action| matches!(action, UiAction::Command(_))));
+    // Clearing focus restores single-key shortcuts (app calls this on canvas right-click).
+    h.ui.clear_focus();
+    h.key(Key::Backspace, Modifiers::NONE);
+    let out = h.frame(build);
+    assert_eq!(
+        out.actions,
+        vec![UiAction::Command(String::from("draw.delete"))]
+    );
+    assert_eq!(h.ui.focused(), None);
 }

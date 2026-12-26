@@ -37,6 +37,21 @@ pub fn rail_delete() -> Id {
     ochart_ui::id("rail.delete")
 }
 
+/// Chart right-click context menu id (declared with `UiFrame::context_menu`).
+pub fn chart_context_menu() -> Id {
+    ochart_ui::id("ctx.chart")
+}
+
+/// Context menu item: delete the drawing targeted by the right-click.
+pub fn ctx_delete_drawing() -> Id {
+    ochart_ui::id("ctx.chart.delete")
+}
+
+/// Context menu item: remove all drawings on the active pane.
+pub fn ctx_remove_all_drawings() -> Id {
+    ochart_ui::id("ctx.chart.remove_all")
+}
+
 /// Drawing text editor modal id.
 pub fn dlg_drawing_text() -> Id {
     ochart_ui::id("dlg.drawing_text")

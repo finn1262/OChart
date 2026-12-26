@@ -135,6 +135,51 @@ impl App {
         );
     }
 
+    /// Deletes the drawing targeted by the open chart context menu (the drawing selected by
+    /// the right-click), independent of any later selection change elsewhere.
+    pub(crate) fn delete_context_menu_drawing(&mut self) {
+        let Some(menu) = self.data.context_menu.take() else {
+            return;
+        };
+        let pane = self.data.active_index();
+        if menu.pane != pane {
+            return;
+        }
+        let Some(target) = menu.target else {
+            return;
+        };
+        if self.data.panes[pane].chart.drawing(target).is_none() {
+            return;
+        }
+        self.data.selected_drawings = vec![target];
+        let _ = self.data.panes[pane].chart.select_drawing(Some(target));
+        self.delete_selected_drawings();
+    }
+
+    /// Removes every drawing on the active pane as one undoable edit (context menu or palette
+    /// command `drawing.delete_all`). Locked and hidden drawings are removed too; undo restores
+    /// the whole set with its original ids, flags and z-order.
+    pub(crate) fn remove_all_drawings(&mut self) {
+        self.data.context_menu = None;
+        let pane = self.data.active_index();
+        let removed = self.data.panes[pane].chart.drawings.len();
+        if removed == 0 {
+            return;
+        }
+        let before = self.capture_edit();
+        self.data.panes[pane].chart.restore_drawings(Vec::new());
+        self.data.selected_drawings.clear();
+        self.drawing_drag = None;
+        self.interaction_pane = None;
+        self.record_edit("Remove all drawings", before);
+        self.push_toast(
+            StatusKind::Info,
+            "All drawings removed",
+            format!("{removed} drawing(s) removed from the active pane."),
+            Some((ids::toast_action_undo(), String::from("Undo"))),
+        );
+    }
+
     pub(crate) fn toggle_lock_selected_drawings(&mut self) {
         let pane = self.data.active_index();
         let ids = self.selected_ids();

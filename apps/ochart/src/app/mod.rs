@@ -840,6 +840,7 @@ impl App {
 
     /// Opens a modal dialog.
     pub fn open_dialog(&mut self, dialog: Dialog) {
+        self.data.context_menu = None;
         self.data.dialog = Some(dialog);
     }
 
