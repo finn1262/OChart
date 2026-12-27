@@ -27,7 +27,9 @@ pub fn demo_bars(key: &SeriesKey, count: usize, end_time: Time) -> Vec<ClosedBar
         return Vec::new();
     }
     let timeframe = key.timeframe();
-    let duration = timeframe.duration_ms();
+    let Some(duration) = timeframe.duration_ms() else {
+        return Vec::new();
+    };
     let Some(forming_bucket) = timeframe.bucket_start(end_time) else {
         return Vec::new();
     };
@@ -128,7 +130,8 @@ fn seed_for(key: &SeriesKey, salt: u64) -> u64 {
     const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
     const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
     let mut hash = FNV_OFFSET_BASIS ^ salt;
-    for part in [key.venue(), key.symbol(), key.timeframe().code()] {
+    let code = key.timeframe().code();
+    for part in [key.venue(), key.symbol(), code.as_str()] {
         for byte in part.as_bytes() {
             hash ^= u64::from(*byte);
             hash = hash.wrapping_mul(FNV_PRIME);
@@ -181,7 +184,10 @@ mod tests {
     fn assert_valid_bar(bar: &ClosedBar, timeframe: Timeframe, previous_time: Option<Time>) {
         assert_eq!(timeframe.bucket_start(bar.time()), Some(bar.time()));
         if let Some(previous) = previous_time {
-            assert_eq!(bar.time(), previous + timeframe.duration_ms());
+            assert_eq!(
+                bar.time(),
+                previous + timeframe.duration_ms().expect("time timeframe")
+            );
         }
         assert!(bar.open().is_finite() && bar.high().is_finite());
         assert!(bar.low().is_finite() && bar.close().is_finite());
@@ -204,10 +210,10 @@ mod tests {
     fn demo_bars_end_before_the_bucket_containing_end_time() {
         for timeframe in Timeframe::ALL {
             let series = key("BTCUSD", timeframe);
-            let end_time = EPOCH_2026 + timeframe.duration_ms() / 2;
+            let duration = timeframe.duration_ms().expect("time timeframe");
+            let end_time = EPOCH_2026 + duration / 2;
             let bars = demo_bars(&series, 12, end_time);
             assert_eq!(bars.len(), 12);
-            let duration = timeframe.duration_ms();
             let forming_bucket = timeframe.bucket_start(end_time).expect("bucket");
             assert_eq!(bars.last().expect("bar").time(), forming_bucket - duration);
             assert!(bars.last().expect("bar").time() + duration <= end_time);
@@ -245,7 +251,7 @@ mod tests {
         let bars = demo_bars(&series, usize::MAX, EPOCH_2026);
         // Near the epoch only a bounded number of weekly bars fit above i64::MIN.
         let available = (i128::from(EPOCH_2026 - 7 * 86_400_000) - i128::from(i64::MIN))
-            / i128::from(Timeframe::W1.duration_ms())
+            / i128::from(Timeframe::W1.duration_ms().expect("week"))
             + 1;
         let expected = usize::try_from(available.min(DEMO_MAX_BARS as i128)).expect("fits");
         assert_eq!(bars.len(), expected);
@@ -280,7 +286,7 @@ mod tests {
     fn demo_forming_is_deterministic_and_bucket_aligned() {
         for timeframe in Timeframe::ALL {
             let series = key("ETHUSD", timeframe);
-            let end_time = EPOCH_2026 + timeframe.duration_ms() * 3 + 17;
+            let end_time = EPOCH_2026 + timeframe.duration_ms().expect("time timeframe") * 3 + 17;
             let first = demo_forming(&series, end_time).expect("forming");
             let second = demo_forming(&series, end_time).expect("forming");
             assert_eq!(first, second);

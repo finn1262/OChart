@@ -2291,6 +2291,13 @@ impl<'a> UiFrame<'a> {
         let natural_w = max_w + 34.0;
         let width = extra.width.max(48.0);
         let rect = self.alloc_leaf(SizeReq::Fixed(width), SizeReq::Auto, natural_w, |_| height);
+        let mut disabled: Vec<usize> = extra
+            .disabled
+            .into_iter()
+            .filter(|index| *index < options.len())
+            .collect();
+        disabled.sort_unstable();
+        disabled.dedup();
         let mut node = Node::new(
             id,
             NodeKind::Dropdown {
@@ -2298,6 +2305,7 @@ impl<'a> UiFrame<'a> {
                 selected,
                 label: extra.label.map(str::to_owned),
                 natural_w,
+                disabled,
             },
             rect,
         );

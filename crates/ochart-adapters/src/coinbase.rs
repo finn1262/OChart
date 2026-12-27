@@ -1,6 +1,8 @@
 //! Coinbase keyless public market-data adapter (Advanced Trade market endpoints).
 //!
 //! History: GET https://api.coinbase.com/api/v3/brokerage/market/products/{id}/candles.
+//! Trade history: GET /api/v3/brokerage/market/products/{id}/ticker?limit=<N> (public snapshot,
+//! capped by the live endpoint at 100 trades per response; treated as recent-only).
 //! Live: wss://advanced-trade-ws.coinbase.com market_trades channel. No API key, account or
 //! signature is used. Coinbase's WebSocket candles channel uses 5-minute buckets only, so
 //! OChart builds live bars directly from public trades; see the descriptor payload notes and
@@ -9,14 +11,15 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 
-use ochart_core::{BarUpdate, ClosedBar, FormingBar, SeriesKey, Time, Timeframe};
+use ochart_core::{BarUpdate, ClosedBar, FormingBar, SeriesKey, Time, Timeframe, Trade, TradeSide};
 use ochart_net::{CancelToken, HttpClient, HttpRequest, HttpResponse, Url};
 use ochart_sdk::AdapterError;
 use serde_json::{Map, Value};
 
-use crate::adapter::{VenueAdapter, history_cap_for, plan_series};
+use crate::adapter::{VenueAdapter, history_cap_for, plan_series, plan_trade_series};
 use crate::descriptor::{
-    AssetClass, IntervalMode, RateLimitSpec, VenueDescriptor, VenueDescriptorBuilder,
+    AssetClass, IntervalMode, RateLimitSpec, TradeHistorySupport, VenueDescriptor,
+    VenueDescriptorBuilder,
 };
 use crate::discovery::{
     MAX_SERVER_TIME_BODY_BYTES, MAX_SYMBOL_PAGES, MAX_SYMBOLS, MAX_SYMBOLS_PAGE_BYTES,
@@ -24,13 +27,14 @@ use crate::discovery::{
     send_symbols_request, server_time_get, symbols_get,
 };
 use crate::history::{
-    HistoryThrottle, endpoint_url, fetch_history as fetch_history_shared, history_get,
-    page_base_count, validate_rest_base, validate_ws_base,
+    HistoryThrottle, endpoint_url, fetch_history as fetch_history_shared,
+    fetch_trade_history as fetch_trade_history_shared, history_get, page_base_count,
+    validate_rest_base, validate_ws_base,
 };
 use crate::parse::{
     BarStatus, RawBar, as_array, as_object, field, parse_json_limited, parse_json_text,
-    parse_json_value, parse_rfc3339_ms, raw_bar_from_fields, seconds_to_ms, updates_from_base,
-    value_bool, value_f64, value_i64, value_str,
+    parse_json_value, parse_rfc3339_ms, raw_bar_from_fields, seconds_to_ms, trade_from_values,
+    updates_from_base, value_bool, value_f64, value_i64, value_str,
 };
 use crate::subscription::LiveSubscription;
 use crate::symbol::{
@@ -45,6 +49,8 @@ const WS_BASE: &str = "wss://advanced-trade-ws.coinbase.com";
 const PAGE_MAX: usize = 350;
 const BASE_BAR_BUDGET: usize = 10_000;
 const MAX_SNAPSHOT_TRADES: usize = 500;
+const TRADE_PAGE_MAX: usize = 100;
+const MAX_TRADE_BATCH: usize = 1_000;
 
 const DEFAULT_SYMBOLS: &[(&str, &str, &str, &str, &str)] = &[
     ("BTC-USD", "BTC-USD", "BTC/USD", "BTC", "USD"),
@@ -95,6 +101,10 @@ fn build_descriptor() -> Result<VenueDescriptor, AdapterError> {
         )
         .history_note(
             "Advanced Trade GET /api/v3/brokerage/market/products/{id}/candles: up to 350 candles per request (newest first) with granularity ONE_MINUTE..ONE_DAY. H4 is aggregated from native H1 candles and W1 from native D1 candles (epoch-aligned OChart weekly buckets); 10,000 base bars allow at most 2,500 H4 bars or 1,428 W1 bars per fetch. Coinbase Exchange candles are not used.",
+        )
+        .trade_feed(
+            TradeHistorySupport::Recent { max_trades: 100 },
+            "Advanced Trade public GET /api/v3/brokerage/market/products/{id}/ticker?limit=<N>: returns a snapshot of the newest trades (the live public endpoint caps a response at 100 trades); OChart treats it as a recent-only snapshot and does not page older tick history. WS market_trades events carry product_id, trade_id, price, size, time (RFC3339) and side (BUY/SELL).",
         )
         .rate_limit(rate)
         .terms_class(
@@ -374,11 +384,17 @@ impl CoinbaseAdapter {
         }
         let time = parse_rfc3339_ms(time_text, ID, "trade time")?;
         let trade_id = trade_id.to_owned();
+        let side = match object.get("side").and_then(Value::as_str) {
+            Some(text) if text.eq_ignore_ascii_case("BUY") => Some(TradeSide::Buy),
+            Some(text) if text.eq_ignore_ascii_case("SELL") => Some(TradeSide::Sell),
+            _ => None,
+        };
         Ok(Some(ParsedTrade {
             time,
             price,
             size,
             trade_id,
+            side,
         }))
     }
 
@@ -445,6 +461,7 @@ struct ParsedTrade {
     price: f64,
     size: f64,
     trade_id: String,
+    side: Option<TradeSide>,
 }
 
 fn sort_trades(trades: &mut [ParsedTrade]) {
@@ -618,7 +635,11 @@ impl VenueAdapter for CoinbaseAdapter {
         );
         if let Some(end_ms) = end_time {
             let end_sec = end_ms.div_euclid(1_000);
-            let base_secs = plan.base_timeframe.duration_ms() / 1_000;
+            let base_secs = plan
+                .base_timeframe
+                .duration_ms()
+                .ok_or_else(|| err("tick timeframes are not supported by candle history"))?
+                / 1_000;
             let span = i64::try_from(count.max(1) - 1)
                 .unwrap_or(i64::MAX)
                 .saturating_mul(base_secs);
@@ -785,6 +806,154 @@ impl VenueAdapter for CoinbaseAdapter {
         Ok(updates)
     }
 
+    fn trade_subscription(&self, series: &SeriesKey) -> Result<LiveSubscription, AdapterError> {
+        let canonical = plan_trade_series(self, series)?;
+        let url = endpoint_url(self.ws_base.clone(), ID, "trade ws")?;
+        let subscribe = format!(
+            "{{\"type\":\"subscribe\",\"product_ids\":[\"{}\"],\"channel\":\"market_trades\"}}",
+            canonical.venue_symbol()
+        );
+        Ok(LiveSubscription::new(
+            url,
+            Vec::new(),
+            vec![subscribe],
+            None,
+        ))
+    }
+
+    fn parse_ws_trades(
+        &self,
+        series: &SeriesKey,
+        message: &str,
+    ) -> Result<Vec<Trade>, AdapterError> {
+        let canonical = plan_trade_series(self, series)?;
+        let value = parse_json_text(message, ID, "ws trade")?;
+        let object = as_object(&value, ID, "ws trade")?;
+        if object.get("type").and_then(Value::as_str) == Some("error")
+            || object.get("channel").and_then(Value::as_str) == Some("error")
+        {
+            let detail = object
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown error");
+            return Err(err(format!("Coinbase error frame: {detail}")));
+        }
+        match object.get("channel").and_then(Value::as_str) {
+            Some("market_trades") => {}
+            Some(_) => return Ok(Vec::new()),
+            None => {
+                if object.contains_key("type") {
+                    return Ok(Vec::new());
+                }
+                return Err(err("ws trade frame is missing a channel"));
+            }
+        }
+        let expected_product = canonical.venue_symbol();
+        let events = as_array(
+            field(object, "events", ID, "ws trade")?,
+            ID,
+            "ws trade events",
+        )?;
+        let mut trades = Vec::new();
+        for event in events {
+            let event = as_object(event, ID, "ws trade event")?;
+            let Some(trades_value) = event.get("trades") else {
+                continue;
+            };
+            let rows = as_array(trades_value, ID, "ws trade rows")?;
+            if rows.len() > MAX_TRADE_BATCH {
+                return Err(err(format!(
+                    "trade batch of {} entries exceeds the {MAX_TRADE_BATCH} entry limit",
+                    rows.len()
+                )));
+            }
+            for row in rows {
+                let Some(parsed) = Self::parse_trade(row, expected_product)? else {
+                    continue;
+                };
+                let id = if parsed.trade_id.is_empty() {
+                    None
+                } else {
+                    Some(parsed.trade_id)
+                };
+                trades.push(trade_from_values(
+                    ID,
+                    parsed.time,
+                    parsed.price,
+                    parsed.size,
+                    parsed.side,
+                    id,
+                )?);
+            }
+        }
+        Ok(trades)
+    }
+
+    fn trade_history_request(
+        &self,
+        series: &SeriesKey,
+        limit: usize,
+        end_time: Option<Time>,
+    ) -> Result<HttpRequest, AdapterError> {
+        let canonical = plan_trade_series(self, series)?;
+        if limit == 0 {
+            return Err(err("trade-history limit must be at least 1"));
+        }
+        if limit > TRADE_PAGE_MAX {
+            return Err(err(format!(
+                "requested {limit} trades but the Coinbase public market ticker returns at most {TRADE_PAGE_MAX} trades per request"
+            )));
+        }
+        if end_time.is_some() {
+            return Err(err(
+                "OChart uses the Coinbase public market ticker as a recent-trades snapshot and does not page older history",
+            ));
+        }
+        let url = format!(
+            "{}/api/v3/brokerage/market/products/{}/ticker?limit={limit}",
+            self.rest_base,
+            canonical.venue_symbol()
+        );
+        let url: Url = endpoint_url(url, ID, "trades")?;
+        Ok(history_get(url, ID))
+    }
+
+    fn parse_trade_history(
+        &self,
+        series: &SeriesKey,
+        body: &[u8],
+    ) -> Result<Vec<Trade>, AdapterError> {
+        let canonical = plan_trade_series(self, series)?;
+        let value = parse_json_value(body, ID, "trades")?;
+        let object = as_object(&value, ID, "trades")?;
+        if let Some(detail) = object.get("error").and_then(Value::as_str)
+            && !detail.is_empty()
+        {
+            return Err(err(format!("Coinbase returned an error: {detail}")));
+        }
+        let rows = as_array(field(object, "trades", ID, "trades")?, ID, "trades")?;
+        let mut trades = Vec::with_capacity(rows.len());
+        for row in rows {
+            let Some(parsed) = Self::parse_trade(row, canonical.venue_symbol())? else {
+                continue;
+            };
+            let id = if parsed.trade_id.is_empty() {
+                None
+            } else {
+                Some(parsed.trade_id)
+            };
+            trades.push(trade_from_values(
+                ID,
+                parsed.time,
+                parsed.price,
+                parsed.size,
+                parsed.side,
+                id,
+            )?);
+        }
+        Ok(trades)
+    }
+
     fn throttle_history_request(&self, cancel: &CancelToken) -> Result<(), AdapterError> {
         self.throttle.acquire(cancel)
     }
@@ -798,6 +967,17 @@ impl VenueAdapter for CoinbaseAdapter {
         cancel: &CancelToken,
     ) -> Result<Vec<BarUpdate>, AdapterError> {
         fetch_history_shared(self, client, series, limit, end_time, cancel)
+    }
+
+    fn fetch_trade_history(
+        &self,
+        client: &HttpClient,
+        series: &SeriesKey,
+        limit: usize,
+        end_time: Option<Time>,
+        cancel: &CancelToken,
+    ) -> Result<Vec<Trade>, AdapterError> {
+        fetch_trade_history_shared(self, client, series, limit, end_time, cancel)
     }
 }
 
@@ -1201,5 +1381,69 @@ mod tests {
             vec![r#"{"type":"subscribe","product_ids":["BTC-USD"],"channel":"market_trades"}"#]
         );
         assert_eq!(subscription.keepalive_interval_ms, None);
+    }
+
+    #[test]
+    fn trade_feed_subscription_parsers_and_recent_snapshot_request() {
+        let adapter = CoinbaseAdapter::with_endpoints("http://127.0.0.1:9", "ws://127.0.0.1:9")
+            .expect("endpoints");
+        let series = key(Timeframe::Ticks(10));
+        adapter.validate_series(&series).expect("tick series");
+        let sub = adapter.trade_subscription(&series).expect("trade sub");
+        assert_eq!(sub.ws_url.to_string(), "ws://127.0.0.1:9/");
+        assert_eq!(
+            sub.subscribe_messages,
+            vec![r#"{"type":"subscribe","product_ids":["BTC-USD"],"channel":"market_trades"}"#]
+        );
+        let trades = adapter
+            .parse_ws_trades(&series, ws_trade_fixture())
+            .expect("ws trade fixture");
+        assert_eq!(trades.len(), 1);
+        assert_eq!(trades[0].time(), T0 + 9 * MINUTE + 30_000);
+        assert_eq!(trades[0].price(), 110.0);
+        assert_eq!(trades[0].quantity(), 1.0);
+        assert_eq!(trades[0].side(), Some(TradeSide::Buy));
+        assert_eq!(trades[0].id(), Some("103"));
+        let batch = adapter
+            .parse_ws_trades(&series, ws_kline_fixture())
+            .expect("ws trade batch");
+        assert_eq!(batch.len(), 3);
+        assert_eq!(batch[0].id(), Some("102"));
+        assert_eq!(batch[0].side(), Some(TradeSide::Sell));
+        assert_eq!(batch[0].time(), T0 + 9 * MINUTE + 25_000);
+        assert_eq!(batch[2].id(), Some("100"));
+        assert!(
+            adapter
+                .parse_ws_trades(&series, r#"{"channel":"subscriptions","events":[]}"#)
+                .expect("subscriptions ack")
+                .is_empty()
+        );
+        let history = adapter
+            .parse_trade_history(
+                &series,
+                include_str!("../../../fixtures/providers/coinbase/trade_history.json").as_bytes(),
+            )
+            .expect("trade history");
+        assert_eq!(history.len(), 4);
+        assert_eq!(history[0].id(), Some("4"));
+        assert_eq!(history[0].side(), Some(TradeSide::Sell));
+        assert_eq!(history[3].time(), T0 + 9 * MINUTE + 1_000);
+        let request = adapter
+            .trade_history_request(&series, 100, None)
+            .expect("request");
+        assert_eq!(
+            request.url().to_string(),
+            "http://127.0.0.1:9/api/v3/brokerage/market/products/BTC-USD/ticker?limit=100"
+        );
+        assert!(
+            adapter
+                .trade_history_request(&series, 100, Some(1))
+                .is_err()
+        );
+        assert!(adapter.trade_history_request(&series, 101, None).is_err());
+        assert_eq!(
+            adapter.descriptor().trade_history(),
+            TradeHistorySupport::Recent { max_trades: 100 }
+        );
     }
 }

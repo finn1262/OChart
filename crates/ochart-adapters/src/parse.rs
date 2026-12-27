@@ -272,6 +272,19 @@ pub(crate) fn seconds_to_ms(
     })
 }
 
+/// Builds a validated core trade from already-parsed venue fields.
+pub(crate) fn trade_from_values(
+    adapter: &str,
+    time: Time,
+    price: f64,
+    quantity: f64,
+    side: Option<ochart_core::TradeSide>,
+    id: Option<String>,
+) -> Result<ochart_core::Trade, AdapterError> {
+    ochart_core::Trade::new(time, price, quantity, side, id)
+        .map_err(|error| adapter_error(adapter, format!("invalid trade: {error}")))
+}
+
 pub(crate) fn raw_bar_from_fields(
     time: Time,
     values: [f64; 5],

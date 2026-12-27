@@ -15,8 +15,9 @@ mod common;
 use common::*;
 use ochart_core::ClosedBar;
 use ochart_engine::{
-    Chart, ChartTheme, DataAnchor, DrawingStyle, DrawingTool, InputModifiers, LineStyle, PaneId,
-    PaneModel, PlotKind, SeriesData, SeriesKind, StudyPlot, ThemeKind, TimeScale,
+    Chart, ChartTheme, DataAnchor, DrawingStyle, DrawingTool, HistoryStart, InputModifiers,
+    LineStyle, PaneId, PaneModel, PlotKind, SeriesData, SeriesKind, StudyPlot, ThemeKind,
+    TimeScale,
 };
 use ochart_render::{Point, Rect};
 
@@ -478,6 +479,48 @@ fn golden_own_pane_oscillators_light() {
     ));
     chart.refresh_scales();
     golden("own_pane_oscillators.png", &chart);
+}
+
+#[test]
+fn golden_tick_history_start_marker() {
+    // Irregular tick-bar times (uneven millisecond gaps) with a history-start marker.
+    const BASE: i64 = 1_767_225_600_000;
+    let offsets = [
+        0i64, 1_000, 1_003, 1_100, 1_101, 5_000, 9_000, 9_100, 15_000, 20_000,
+    ];
+    let bars: Vec<ClosedBar> = offsets
+        .iter()
+        .enumerate()
+        .map(|(index, offset)| {
+            let open = 100.0 + index as f64 * 0.75;
+            let close = if index % 2 == 0 {
+                open + 0.5
+            } else {
+                open - 0.25
+            };
+            ClosedBar::new(
+                BASE + offset,
+                open,
+                open.max(close) + 0.4,
+                open.min(close) - 0.4,
+                close,
+                2.0 + index as f64,
+            )
+            .expect("valid tick bar")
+        })
+        .collect();
+    let series =
+        SeriesData::new("BINANCE:BTCUSDT 10T", SeriesKind::Candles, bars).with_irregular_time(true);
+    let mut chart = Chart::new(AREA, series);
+    chart.panes[0].time_scale = TimeScale::with_bar_width(28.0);
+    chart.refresh_scales();
+    chart.set_history_start(Some(
+        HistoryStart::new(BASE, "History begins")
+            .with_detail("Tick history starts 2026-01-01 00:00 UTC"),
+    ));
+    let (_, image) = render_chart(&chart, WIDTH, HEIGHT);
+    assert_eq!(image.width, WIDTH);
+    golden("tick_history_start.png", &chart);
 }
 
 #[test]

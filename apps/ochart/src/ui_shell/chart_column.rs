@@ -362,6 +362,28 @@ fn pane_header(
                     pane.config.venue,
                     pane.config.timeframe.code()
                 ));
+                if let Some(ticks) = pane.config.timeframe.tick_count() {
+                    let forming = if pane.forming.is_some() {
+                        pane.tick_forming_trades
+                    } else {
+                        0
+                    };
+                    let mut caption = format!("Tick {forming}/{ticks}");
+                    if let Some(start) = pane.tick_history_start_ms {
+                        caption.push_str(&format!(
+                            " · {}",
+                            TimeZone::utc().format(start, "%Y-%m-%d %H:%M UTC")
+                        ));
+                    }
+                    let tip = pane.tick_history_note.clone().unwrap_or_else(|| {
+                        String::from(
+                            "Tick bars build from venue trades; there is no fixed-time candle countdown.",
+                        )
+                    });
+                    ui.tooltip(&tip, |ui| {
+                        ui.caption(&caption);
+                    });
+                }
                 ui.spacer();
                 if let Some((label, icon, color)) = &chip {
                     if let Some(detail) = pane.feed_state.detail() {

@@ -414,6 +414,10 @@ impl App {
             return None;
         }
         let pane = self.data.panes.get(index)?;
+        // Tick bars close on trade count, not elapsed time: there is no candle countdown.
+        if pane.config.timeframe.is_tick() {
+            return None;
+        }
         if pane.load != PaneLoadState::Loaded || (pane.bars.is_empty() && pane.forming.is_none()) {
             return None;
         }

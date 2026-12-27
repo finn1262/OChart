@@ -1238,14 +1238,11 @@ impl Route<'_, '_> {
                 }
             }
             KindTag::Dropdown => {
-                let selected = match &self.frame.nodes[idx].kind {
-                    NodeKind::Dropdown { selected, .. } => *selected,
-                    _ => 0,
-                };
                 if self.state.popup.as_ref().is_some_and(|p| p.owner == id) {
                     self.close_popup(true);
                 } else {
-                    self.open_popup(id, PopupKind::Dropdown, selected);
+                    let highlight = self.dropdown_initial_highlight(idx);
+                    self.open_popup(id, PopupKind::Dropdown, highlight);
                 }
             }
             KindTag::MenuButton => {
@@ -1311,6 +1308,38 @@ impl Route<'_, '_> {
 
     // ----- popup activation/navigation --------------------------------------------------
 
+    fn dropdown_enabled_options(&self, owner_idx: usize) -> Vec<usize> {
+        match &self.frame.nodes[owner_idx].kind {
+            NodeKind::Dropdown {
+                options, disabled, ..
+            } => (0..options.len())
+                .filter(|index| !disabled.contains(index))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn dropdown_initial_highlight(&self, owner_idx: usize) -> usize {
+        let (selected, disabled, count) = match &self.frame.nodes[owner_idx].kind {
+            NodeKind::Dropdown {
+                options,
+                selected,
+                disabled,
+                ..
+            } => (*selected, disabled, options.len()),
+            _ => return 0,
+        };
+        if count == 0 {
+            return 0;
+        }
+        if !disabled.contains(&selected) {
+            return selected;
+        }
+        (0..count)
+            .find(|index| !disabled.contains(index))
+            .unwrap_or(0)
+    }
+
     fn activate_popup_item(&mut self, index: usize) {
         let Some(info) = self.frame.popup.clone() else {
             return;
@@ -1318,6 +1347,12 @@ impl Route<'_, '_> {
         match info.kind {
             PopupKind::Dropdown => {
                 if index >= info.option_count {
+                    return;
+                }
+                if let Some(node) = self.frame.nodes.get(info.owner)
+                    && let NodeKind::Dropdown { disabled, .. } = &node.kind
+                    && disabled.contains(&index)
+                {
                     return;
                 }
                 self.close_popup(false);
@@ -1356,16 +1391,33 @@ impl Route<'_, '_> {
         let Some(info) = self.frame.popup.clone() else {
             return;
         };
+        let dropdown_selectable = if info.kind == PopupKind::Dropdown {
+            self.dropdown_enabled_options(info.owner)
+        } else {
+            Vec::new()
+        };
         let Some(popup) = self.state.popup.as_mut() else {
             return;
         };
         match info.kind {
             PopupKind::Dropdown => {
-                let total = info.option_count as i32;
-                if total <= 0 {
+                let selectable = dropdown_selectable;
+                if selectable.is_empty() {
                     return;
                 }
-                popup.highlight = (popup.highlight as i32 + delta).rem_euclid(total) as usize;
+                let current = selectable.iter().position(|&i| i == popup.highlight);
+                let len = selectable.len() as i32;
+                let next = match current {
+                    Some(pos) => (pos as i32 + delta).rem_euclid(len),
+                    None => {
+                        if delta >= 0 {
+                            0
+                        } else {
+                            len - 1
+                        }
+                    }
+                };
+                popup.highlight = selectable[next as usize];
             }
             PopupKind::Menu => {
                 let selectable: Vec<usize> = info
@@ -1399,13 +1451,23 @@ impl Route<'_, '_> {
         let Some(info) = self.frame.popup.clone() else {
             return;
         };
+        let dropdown_chosen = if info.kind == PopupKind::Dropdown {
+            let selectable = self.dropdown_enabled_options(info.owner);
+            if last {
+                selectable.last().copied()
+            } else {
+                selectable.first().copied()
+            }
+        } else {
+            None
+        };
         let Some(popup) = self.state.popup.as_mut() else {
             return;
         };
         match info.kind {
             PopupKind::Dropdown => {
-                if info.option_count > 0 {
-                    popup.highlight = if last { info.option_count - 1 } else { 0 };
+                if let Some(index) = dropdown_chosen {
+                    popup.highlight = index;
                 }
             }
             PopupKind::Menu => {
@@ -1453,7 +1515,12 @@ impl Route<'_, '_> {
                     return;
                 };
                 let enabled = match info.kind {
-                    PopupKind::Dropdown => highlight < info.option_count,
+                    PopupKind::Dropdown => {
+                        highlight < info.option_count
+                            && self
+                                .dropdown_enabled_options(info.owner)
+                                .contains(&highlight)
+                    }
                     PopupKind::Menu => info
                         .items
                         .iter()
@@ -1814,12 +1881,9 @@ impl Route<'_, '_> {
                 }
             }
             KindTag::Dropdown => {
-                let selected = match &self.frame.nodes[idx].kind {
-                    NodeKind::Dropdown { selected, .. } => *selected,
-                    _ => 0,
-                };
                 if matches!(key, Key::Space | Key::Enter | Key::Down | Key::Up) && !repeat {
-                    self.open_popup(id, PopupKind::Dropdown, selected);
+                    let highlight = self.dropdown_initial_highlight(idx);
+                    self.open_popup(id, PopupKind::Dropdown, highlight);
                     true
                 } else {
                     false

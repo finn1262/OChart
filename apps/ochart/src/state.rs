@@ -469,6 +469,19 @@ pub struct PaneRuntime {
     /// instead of cloning the full history on the UI thread; `None` forces a full snapshot
     /// (history load, refetch, older-history prepend, gap heal, replay or series change).
     pub study_worker_bars: Option<(SeriesKey, usize)>,
+    /// Incremental N-trade bar builder for tick timeframes (`None` for time timeframes and
+    /// before the tick history snapshot arrives).
+    pub tick_builder: Option<ochart_data::TickBarBuilder>,
+    /// Trades accumulated in the current forming tick bar (0 when none is open).
+    pub tick_forming_trades: u32,
+    /// UTC epoch milliseconds where the loaded tick history begins (marker position).
+    pub tick_history_start_ms: Option<i64>,
+    /// Trades loaded in the initial tick-history snapshot (diagnostic/caption detail).
+    pub tick_history_trades: usize,
+    /// True when the venue streams live trades only (no public REST trade history).
+    pub tick_stream_only: bool,
+    /// Honest plain-language note about the tick history boundary, limits or gaps.
+    pub tick_history_note: Option<String>,
 }
 
 impl PaneRuntime {
@@ -519,7 +532,23 @@ impl PaneRuntime {
             older_retries: 0,
             older_retry_after_ms: 0,
             study_worker_bars: None,
+            tick_builder: None,
+            tick_forming_trades: 0,
+            tick_history_start_ms: None,
+            tick_history_trades: 0,
+            tick_stream_only: false,
+            tick_history_note: None,
         }
+    }
+
+    /// Clears tick-bar state when the pane source, timeframe or history is reset.
+    pub fn clear_tick_state(&mut self) {
+        self.tick_builder = None;
+        self.tick_forming_trades = 0;
+        self.tick_history_start_ms = None;
+        self.tick_history_trades = 0;
+        self.tick_stream_only = false;
+        self.tick_history_note = None;
     }
 
     /// True when the pane has bars ready to draw.
@@ -606,6 +635,8 @@ pub enum Dialog {
     AlertEditor,
     /// Replay start modal (start position choice).
     ReplayStart,
+    /// Custom tick bar size dialog (trades per bar, 1..=1,000,000).
+    TickCount,
 }
 
 impl Dialog {
@@ -627,6 +658,7 @@ impl Dialog {
             Self::WorkspaceImportConfirm => id("dlg.ws_import"),
             Self::AlertEditor => id("dlg.alert_editor"),
             Self::ReplayStart => id("dlg.replay_start"),
+            Self::TickCount => id("dlg.tick_count"),
         }
     }
 
@@ -648,6 +680,7 @@ impl Dialog {
             Self::WorkspaceImportConfirm => "Import workspace",
             Self::AlertEditor => "Alert rule",
             Self::ReplayStart => "Start replay",
+            Self::TickCount => "Custom tick bar size",
         }
     }
 }
@@ -765,6 +798,10 @@ pub struct VenueInfo {
     pub supports_history: bool,
     /// Whether the adapter supports live updates.
     pub supports_live: bool,
+    /// Whether the venue publishes a trade feed usable for tick timeframes.
+    pub supports_trades: bool,
+    /// Honest trade-feed coverage and paging note from the venue descriptor.
+    pub trade_history_note: String,
 }
 
 /// Import format override selected in the Import dialog.
@@ -1496,6 +1533,10 @@ pub(crate) struct AppData {
     pub inactive_drawings: Vec<ochart_storage::Drawing>,
     /// Draft state of the Drawing properties dialog while open.
     pub drawing_properties: Option<DrawingPropertiesForm>,
+    /// Draft text of the Custom tick bar size dialog.
+    pub tick_count_draft: String,
+    /// Validation error shown inside the Custom tick bar size dialog.
+    pub tick_count_error: Option<String>,
     pub export: ExportDialogState,
     // Persistence worker bookkeeping (UI thread only).
     pub persist_in_flight: bool,
@@ -1625,6 +1666,8 @@ impl AppData {
             drawing_text_target: None,
             inactive_drawings: Vec::new(),
             drawing_properties: None,
+            tick_count_draft: String::new(),
+            tick_count_error: None,
             export: ExportDialogState::default(),
             persist_in_flight: false,
             persist_seq: 0,

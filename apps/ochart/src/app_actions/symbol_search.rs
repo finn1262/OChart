@@ -284,6 +284,10 @@ impl App {
             self.ensure_symbol_catalog(&target, true, false);
             return true;
         }
+        let target_supports_trades = self
+            .adapter_provider
+            .adapter(&target)
+            .is_some_and(|adapter| adapter.descriptor().supports_trades());
         let before = self.capture_edit();
         self.live_feed.cancel_pane(index);
         let Some(pane) = self.data.panes.get_mut(index) else {
@@ -292,6 +296,9 @@ impl App {
         pane.config.venue = target.clone();
         pane.config.symbol = symbol.to_owned();
         pane.config.dataset = None;
+        if pane.config.timeframe.is_tick() && !target_supports_trades {
+            pane.config.timeframe = Timeframe::M1;
+        }
         self.reset_pane_runtime(index);
         self.ensure_symbol_catalog(&target, true, false);
         if index < self.data.visible_panes() {

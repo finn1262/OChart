@@ -4,14 +4,15 @@
 //! wss://api.hyperliquid.xyz/ws candle subscription. No API key, account or signature is
 //! used. Only the most recent 5,000 candles per interval are available.
 
-use ochart_core::{BarUpdate, SeriesKey, Time, Timeframe};
+use ochart_core::{BarUpdate, SeriesKey, Time, Timeframe, Trade, TradeSide};
 use ochart_net::{CancelToken, HttpClient, HttpRequest, HttpResponse, Url};
 use ochart_sdk::AdapterError;
 use serde_json::{Value, json};
 
-use crate::adapter::{VenueAdapter, plan_series};
+use crate::adapter::{VenueAdapter, plan_series, plan_trade_series};
 use crate::descriptor::{
-    AssetClass, IntervalMode, RateLimitSpec, VenueDescriptor, VenueDescriptorBuilder,
+    AssetClass, IntervalMode, RateLimitSpec, TradeHistorySupport, VenueDescriptor,
+    VenueDescriptorBuilder,
 };
 use crate::discovery::{
     MAX_SERVER_TIME_BODY_BYTES, MAX_SYMBOLS_PAGE_BYTES, finalize_symbols, parse_http_date_ms,
@@ -24,7 +25,8 @@ use crate::history::{
 use crate::live::{RolloverStore, outcome_to_updates};
 use crate::parse::{
     BarStatus, RawBar, as_array, as_object, field, now_ms, parse_json_limited, parse_json_text,
-    parse_json_value, raw_bar_from_fields, updates_from_base, value_f64, value_i64, value_str,
+    parse_json_value, raw_bar_from_fields, trade_from_values, updates_from_base, value_f64,
+    value_i64, value_str,
 };
 use crate::subscription::LiveSubscription;
 use crate::symbol::{
@@ -80,6 +82,10 @@ fn build_descriptor() -> Result<VenueDescriptor, AdapterError> {
         .interval(Timeframe::W1, "1w", IntervalMode::Native)
         .history_note(
             "POST /info candleSnapshot returns at most the most recent 5,000 candles per interval (M1 about 3.5 days, H1 about 208 days). Every timeframe is capped at 5,000 bars per fetch and larger requests are rejected explicitly. All eight OChart timeframes are native; the 1w interval opens Thursday 00:00 UTC and aligns with OChart epoch weekly buckets.",
+        )
+        .trade_feed(
+            TradeHistorySupport::StreamOnly,
+            "Live trades stream over WS channel trades (subscription type trades, coin); the public REST /info API exposes no trade-history endpoint. Tick bars therefore start from the first live trade observed, and trades missed while disconnected cannot be backfilled.",
         )
         .rate_limit(rate)
         .terms_class(
@@ -304,7 +310,10 @@ impl VenueAdapter for HyperliquidAdapter {
             )));
         }
         let count = page_base_count(limit, plan.base_timeframe, plan.target_timeframe, DEPTH_CAP);
-        let duration = series.timeframe().duration_ms();
+        let duration = series
+            .timeframe()
+            .duration_ms()
+            .ok_or_else(|| err("tick timeframes are not supported by candle history"))?;
         let end = end_time.unwrap_or_else(now_ms);
         let span = i64::try_from(count)
             .unwrap_or(i64::MAX)
@@ -407,6 +416,96 @@ impl VenueAdapter for HyperliquidAdapter {
 
     fn keepalive_message(&self) -> Option<&'static str> {
         Some(KEEPALIVE_TEXT)
+    }
+
+    fn trade_subscription(&self, series: &SeriesKey) -> Result<LiveSubscription, AdapterError> {
+        let canonical = plan_trade_series(self, series)?;
+        let url = endpoint_url(self.ws_base.clone(), ID, "trade ws")?;
+        let subscribe = json!({
+            "method": "subscribe",
+            "subscription": {
+                "type": "trades",
+                "coin": canonical.venue_symbol()
+            }
+        })
+        .to_string();
+        Ok(LiveSubscription::new(
+            url,
+            Vec::new(),
+            vec![subscribe],
+            Some(KEEPALIVE_MS),
+        ))
+    }
+
+    fn parse_ws_trades(
+        &self,
+        series: &SeriesKey,
+        message: &str,
+    ) -> Result<Vec<Trade>, AdapterError> {
+        let canonical = plan_trade_series(self, series)?;
+        let value = parse_json_text(message, ID, "ws trade")?;
+        let object = as_object(&value, ID, "ws trade")?;
+        match object.get("channel").and_then(Value::as_str) {
+            Some("trades") => {}
+            Some("error") => {
+                let detail = object
+                    .get("data")
+                    .map(Value::to_string)
+                    .unwrap_or_else(|| "unknown error".to_owned());
+                return Err(err(format!("Hyperliquid error frame: {detail}")));
+            }
+            Some(_) => return Ok(Vec::new()),
+            None => return Err(err("ws trade frame is missing a channel")),
+        }
+        let data = as_array(field(object, "data", ID, "ws trade")?, ID, "ws trade data")?;
+        let mut trades = Vec::with_capacity(data.len());
+        for item in data {
+            let entry = as_object(item, ID, "ws trade item")?;
+            let coin = value_str(
+                field(entry, "coin", ID, "ws trade item")?,
+                ID,
+                "ws trade coin",
+            )?;
+            if coin != canonical.venue_symbol() {
+                continue;
+            }
+            let side = value_str(
+                field(entry, "side", ID, "ws trade item")?,
+                ID,
+                "ws trade side",
+            )?;
+            let side = match side {
+                "B" | "buy" | "Buy" => TradeSide::Buy,
+                "A" | "sell" | "Sell" => TradeSide::Sell,
+                other => {
+                    return Err(err(format!(
+                        "unexpected Hyperliquid trade side '{other}' (expected B or A)"
+                    )));
+                }
+            };
+            let price = value_f64(field(entry, "px", ID, "ws trade item")?, ID, "ws trade px")?;
+            let quantity = value_f64(field(entry, "sz", ID, "ws trade item")?, ID, "ws trade sz")?;
+            let time = value_i64(
+                field(entry, "time", ID, "ws trade item")?,
+                ID,
+                "ws trade time",
+            )?;
+            let id = value_i64(
+                field(entry, "tid", ID, "ws trade item")?,
+                ID,
+                "ws trade tid",
+            )?
+            .to_string();
+            trades.push(trade_from_values(
+                ID,
+                time,
+                price,
+                quantity,
+                Some(side),
+                Some(id),
+            )?);
+        }
+        Ok(trades)
     }
 
     fn throttle_history_request(&self, cancel: &CancelToken) -> Result<(), AdapterError> {
@@ -681,5 +780,61 @@ mod tests {
             ]
         );
         assert_eq!(subscription.keepalive_interval_ms, Some(50_000));
+    }
+
+    #[test]
+    fn trade_feed_is_stream_only_and_parses_ws_trade_fixture() {
+        let adapter =
+            HyperliquidAdapter::with_endpoints("http://127.0.0.1:9", "ws://127.0.0.1:9/ws")
+                .expect("endpoints");
+        let series = key(Timeframe::Ticks(10));
+        adapter.validate_series(&series).expect("tick series");
+        assert_eq!(
+            adapter.descriptor().trade_history(),
+            TradeHistorySupport::StreamOnly
+        );
+        assert!(adapter.descriptor().supports_trades());
+        assert!(!adapter.descriptor().trade_history().supports_history());
+        let sub = adapter.trade_subscription(&series).expect("trade sub");
+        assert_eq!(sub.ws_url.to_string(), "ws://127.0.0.1:9/ws");
+        assert_eq!(
+            sub.subscribe_messages,
+            vec![
+                json!({
+                    "method": "subscribe",
+                    "subscription": {"type": "trades", "coin": "BTC"}
+                })
+                .to_string()
+            ]
+        );
+        let trades = adapter
+            .parse_ws_trades(&series, ws_trade_fixture())
+            .expect("ws trades");
+        assert_eq!(trades.len(), 1);
+        assert_eq!(trades[0].time(), 1_767_226_141_000);
+        assert_eq!(trades[0].price(), 109.5);
+        assert_eq!(trades[0].quantity(), 0.1);
+        assert_eq!(trades[0].side(), Some(TradeSide::Buy));
+        assert_eq!(trades[0].id(), Some("1"));
+        let error = adapter
+            .trade_history_request(&series, 10, None)
+            .expect_err("stream only");
+        assert!(
+            error.message().contains("no public REST trade history"),
+            "{}",
+            error.message()
+        );
+        let other_coin = ws_trade_fixture().replace("\"BTC\"", "\"ETH\"");
+        assert!(
+            adapter
+                .parse_ws_trades(&series, &other_coin)
+                .expect("other coin")
+                .is_empty()
+        );
+        assert!(
+            adapter
+                .parse_ws_trades(&series, r#"{"channel":"error","data":"bad"}"#)
+                .is_err()
+        );
     }
 }

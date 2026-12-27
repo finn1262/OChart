@@ -104,6 +104,67 @@ impl IntervalSupport {
     }
 }
 
+/// How a venue exposes raw trades for tick bars (1T, 10T, custom <N>T).
+///
+/// Tick bars are built from individual trades, not candles, so tick timeframes are available
+/// only for venues whose descriptor declares a supported trade feed. The variant records
+/// honestly what history is reachable: none, live stream only, recent trades without paging,
+/// or time-ranged history that can be paged backwards with an end-time cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TradeHistorySupport {
+    /// The venue has no public trade feed; tick timeframes are disabled for it.
+    None,
+    /// Live trades stream over WebSocket, but no public REST trade history is available.
+    StreamOnly,
+    /// REST recent-trades endpoint returning the newest up to max_trades trades only;
+    /// older history cannot be paged.
+    Recent {
+        /// Maximum trades accepted per request.
+        max_trades: u32,
+    },
+    /// REST trade-history endpoint accepting an end-time cursor, returning up to
+    /// max_trades trades per request and pageable backwards.
+    TimeRange {
+        /// Maximum trades accepted per request.
+        max_trades: u32,
+    },
+}
+
+impl TradeHistorySupport {
+    /// Returns true when the venue publishes any trade feed (live stream or history).
+    pub const fn is_supported(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// Returns true when the venue has a public REST trade-history endpoint.
+    pub const fn supports_history(self) -> bool {
+        matches!(self, Self::Recent { .. } | Self::TimeRange { .. })
+    }
+
+    /// Maximum trades accepted per history request, or None when history is unavailable.
+    pub const fn max_trades(self) -> Option<u32> {
+        match self {
+            Self::Recent { max_trades } | Self::TimeRange { max_trades } => Some(max_trades),
+            Self::None | Self::StreamOnly => None,
+        }
+    }
+
+    /// Returns true when older trade history can be requested with an end-time cursor.
+    pub const fn paginates(self) -> bool {
+        matches!(self, Self::TimeRange { .. })
+    }
+
+    /// Short stable code used in docs and diagnostics.
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::StreamOnly => "stream-only",
+            Self::Recent { .. } => "recent",
+            Self::TimeRange { .. } => "time-range",
+        }
+    }
+}
+
 /// Source of the request budget recorded in a [RateLimitSpec].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RateLimitBasis {
@@ -371,6 +432,8 @@ pub struct VenueDescriptor {
     supports_live: bool,
     intervals: Vec<IntervalSupport>,
     history_note: String,
+    trade_history: TradeHistorySupport,
+    trade_history_note: String,
     rate_limits: Vec<RateLimitSpec>,
     terms_class: String,
     attribution_text: String,
@@ -400,6 +463,8 @@ impl VenueDescriptor {
             supports_live: true,
             intervals: Vec::new(),
             history_note: String::new(),
+            trade_history: TradeHistorySupport::None,
+            trade_history_note: String::new(),
             rate_limits: Vec::new(),
             terms_class: String::new(),
             attribution_text: String::new(),
@@ -455,6 +520,22 @@ impl VenueDescriptor {
     /// Human-readable description of history depth, paging and hard caps.
     pub fn history_note(&self) -> &str {
         &self.history_note
+    }
+
+    /// How the venue exposes raw trades for tick bars; TradeHistorySupport::None when tick
+    /// timeframes are disabled for the venue.
+    pub const fn trade_history(&self) -> TradeHistorySupport {
+        self.trade_history
+    }
+
+    /// Human-readable description of the venue trade feed, history depth and paging limits.
+    pub fn trade_history_note(&self) -> &str {
+        &self.trade_history_note
+    }
+
+    /// Whether the venue publishes a trade feed that can build tick bars.
+    pub const fn supports_trades(&self) -> bool {
+        self.trade_history.is_supported()
     }
 
     /// Documented and self-imposed rate-limit budgets.
@@ -518,6 +599,8 @@ pub struct VenueDescriptorBuilder {
     supports_live: bool,
     intervals: Vec<IntervalSupport>,
     history_note: String,
+    trade_history: TradeHistorySupport,
+    trade_history_note: String,
     rate_limits: Vec<RateLimitSpec>,
     terms_class: String,
     attribution_text: String,
@@ -558,6 +641,15 @@ impl VenueDescriptorBuilder {
     /// Sets the history depth, paging and cap notes.
     pub fn history_note(mut self, note: impl Into<String>) -> Self {
         self.history_note = note.into();
+        self
+    }
+
+    /// Declares the venue trade feed used for tick timeframes and records its honest
+    /// coverage, limits and paging behaviour. Defaults to TradeHistorySupport::None with
+    /// no note.
+    pub fn trade_feed(mut self, support: TradeHistorySupport, note: impl Into<String>) -> Self {
+        self.trade_history = support;
+        self.trade_history_note = note.into();
         self
     }
 
@@ -659,6 +751,24 @@ impl VenueDescriptorBuilder {
         for spec in &self.rate_limits {
             spec.validate()?;
         }
+        match self.trade_history {
+            TradeHistorySupport::None | TradeHistorySupport::StreamOnly => {}
+            TradeHistorySupport::Recent { max_trades }
+            | TradeHistorySupport::TimeRange { max_trades } => {
+                if max_trades == 0 || max_trades > 10_000 {
+                    return Err(AdapterError::new(format!(
+                        "{}: trade-history max_trades must be between 1 and 10,000",
+                        self.id
+                    )));
+                }
+            }
+        }
+        if self.trade_history.is_supported() && self.trade_history_note.trim().is_empty() {
+            return Err(AdapterError::new(format!(
+                "{}: trade-history note must not be empty when a trade feed is declared",
+                self.id
+            )));
+        }
         validate_intervals(&self.id, &mut self.intervals)?;
         let mut intervals = self.intervals;
         intervals.sort_by_key(|support| support.timeframe);
@@ -671,6 +781,8 @@ impl VenueDescriptorBuilder {
             supports_live: self.supports_live,
             intervals,
             history_note: self.history_note,
+            trade_history: self.trade_history,
+            trade_history_note: self.trade_history_note,
             rate_limits: self.rate_limits,
             terms_class: self.terms_class,
             attribution_text: self.attribution_text,
@@ -748,8 +860,13 @@ fn validate_intervals(id: &str, intervals: &mut [IntervalSupport]) -> Result<(),
             )));
         }
         if let IntervalMode::Derived { base } = support.mode {
-            let base_duration = base.duration_ms();
-            let target_duration = support.timeframe.duration_ms();
+            let (Some(base_duration), Some(target_duration)) =
+                (base.duration_ms(), support.timeframe.duration_ms())
+            else {
+                return Err(AdapterError::new(format!(
+                    "{id}: tick timeframes cannot be derived from candle timeframes"
+                )));
+            };
             if base_duration >= target_duration || target_duration % base_duration != 0 {
                 return Err(AdapterError::new(format!(
                     "{id}: {} cannot be derived from {}",
@@ -995,5 +1112,74 @@ mod tests {
         };
         assert!(!derived.is_native());
         assert_eq!(derived.base_timeframe(Timeframe::H4), Timeframe::H1);
+    }
+
+    #[test]
+    fn trade_feed_builder_records_support_and_requires_note() {
+        let descriptor = full_builder()
+            .trade_feed(
+                TradeHistorySupport::TimeRange { max_trades: 1_000 },
+                "aggTrades paged by endTime",
+            )
+            .build()
+            .expect("trade descriptor");
+        assert_eq!(
+            descriptor.trade_history(),
+            TradeHistorySupport::TimeRange { max_trades: 1_000 }
+        );
+        assert!(descriptor.supports_trades());
+        assert_eq!(
+            descriptor.trade_history_note(),
+            "aggTrades paged by endTime"
+        );
+        let plain = full_builder().build().expect("plain descriptor");
+        assert_eq!(plain.trade_history(), TradeHistorySupport::None);
+        assert!(!plain.supports_trades());
+        assert_eq!(plain.trade_history_note(), "");
+        assert!(
+            full_builder()
+                .trade_feed(TradeHistorySupport::StreamOnly, "  ")
+                .build()
+                .expect_err("empty note")
+                .message()
+                .contains("trade-history note")
+        );
+        assert!(
+            full_builder()
+                .trade_feed(TradeHistorySupport::Recent { max_trades: 0 }, "x")
+                .build()
+                .expect_err("zero cap")
+                .message()
+                .contains("max_trades")
+        );
+        assert!(
+            full_builder()
+                .trade_feed(TradeHistorySupport::TimeRange { max_trades: 10_001 }, "x")
+                .build()
+                .expect_err("too large")
+                .message()
+                .contains("max_trades")
+        );
+        assert_eq!(TradeHistorySupport::None.code(), "none");
+        assert_eq!(TradeHistorySupport::StreamOnly.code(), "stream-only");
+        assert_eq!(
+            TradeHistorySupport::Recent { max_trades: 5 }.code(),
+            "recent"
+        );
+        assert_eq!(
+            TradeHistorySupport::TimeRange { max_trades: 5 }.code(),
+            "time-range"
+        );
+        assert!(!TradeHistorySupport::None.is_supported());
+        assert!(!TradeHistorySupport::StreamOnly.supports_history());
+        assert!(!TradeHistorySupport::StreamOnly.paginates());
+        assert!(!TradeHistorySupport::Recent { max_trades: 5 }.paginates());
+        assert!(TradeHistorySupport::Recent { max_trades: 5 }.supports_history());
+        assert!(TradeHistorySupport::TimeRange { max_trades: 5 }.paginates());
+        assert_eq!(TradeHistorySupport::StreamOnly.max_trades(), None);
+        assert_eq!(
+            TradeHistorySupport::Recent { max_trades: 5 }.max_trades(),
+            Some(5)
+        );
     }
 }

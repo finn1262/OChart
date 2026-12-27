@@ -473,6 +473,10 @@ impl App {
             self.apply_drawing_text();
         } else if widget == ids::drawing_text_cancel() {
             self.close_dialog();
+        } else if widget == ids::tick_count_apply() {
+            self.apply_tick_count();
+        } else if widget == ids::tick_count_cancel() {
+            self.close_dialog();
         } else if widget == ids::rail_undo() {
             self.undo();
         } else if widget == ids::rail_redo() {
@@ -765,6 +769,9 @@ impl App {
                 form.text = text.to_owned();
                 form.error = None;
             }
+        } else if widget == ids::tick_count_input() {
+            self.data.tick_count_draft = text.to_owned();
+            self.data.tick_count_error = None;
         } else if widget == ids::alert_editor_level() {
             if let Some(editor) = self.data.alert_ui.editor.as_mut() {
                 editor.level_text = text.to_owned();
@@ -851,6 +858,8 @@ impl App {
             || widget == ids::drawing_prop_text()
         {
             self.apply_drawing_properties();
+        } else if widget == ids::tick_count_input() {
+            self.apply_tick_count();
         } else if widget == ids::import_path() || widget == ids::import_dataset() {
             self.start_import(now_ms);
         } else if widget == ids::replay_start_input() {
@@ -935,7 +944,9 @@ impl App {
                 self.data.replay_ui.start_error = None;
             }
         } else if widget == ids::top_timeframe() {
-            if let Some(timeframe) = Timeframe::ALL.get(index).copied() {
+            if index == crate::ui_shell::TF_CUSTOM_INDEX {
+                self.open_tick_count_dialog();
+            } else if let Some(timeframe) = crate::ui_shell::timeframe_for_dropdown_index(index) {
                 let pane_index = self.data.active_index();
                 self.set_pane_timeframe_impl(pane_index, timeframe, "Change timeframe");
             }
@@ -997,6 +1008,79 @@ impl App {
             }
         }
         None
+    }
+
+    /// Opens the Custom tick bar size dialog prefilled with the active tick bar size (or 10).
+    pub(crate) fn open_tick_count_dialog(&mut self) {
+        let pane = &self.data.panes[self.data.active_index()];
+        let draft = pane
+            .config
+            .timeframe
+            .tick_count()
+            .map(|count| count.to_string())
+            .unwrap_or_else(|| String::from("10"));
+        self.data.tick_count_draft = draft;
+        self.data.tick_count_error = None;
+        self.open_dialog(Dialog::TickCount);
+    }
+
+    /// Validates and applies the Custom tick bar size dialog draft (1..=1,000,000 trades per
+    /// bar on a live venue pane with a trade feed). Invalid input keeps the dialog open with
+    /// an explicit error message.
+    pub(crate) fn apply_tick_count(&mut self) {
+        let trimmed = self.data.tick_count_draft.trim();
+        let parsed = if !trimmed.is_empty() && trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+            trimmed.parse::<u32>().ok().and_then(Timeframe::ticks)
+        } else {
+            None
+        };
+        let Some(timeframe) = parsed else {
+            self.data.tick_count_error = Some(String::from(
+                "Enter a whole number of trades per bar from 1 to 1,000,000.",
+            ));
+            return;
+        };
+        let pane_index = self.data.active_index();
+        let Some(pane) = self.data.panes.get(pane_index) else {
+            return;
+        };
+        let venue = pane.config.venue.clone();
+        let is_live = !pane.config.is_dataset()
+            && !venue.eq_ignore_ascii_case(DEMO_VENUE)
+            && !venue.eq_ignore_ascii_case(crate::state::DATASET_VENUE);
+        if !is_live {
+            self.data.tick_count_error = Some(String::from(
+                "Tick bars need a live venue trade feed. Select a live venue pane (Binance, Bybit, OKX, Coinbase, Kraken, Hyperliquid or Deribit).",
+            ));
+            return;
+        }
+        let valid = pane.config.series_key().map(|current| {
+            SeriesKey::new(current.venue(), current.symbol(), timeframe)
+                .ok()
+                .is_some_and(|key| {
+                    self.adapter_provider
+                        .adapter(&venue)
+                        .is_some_and(|adapter| adapter.validate_series(&key).is_ok())
+                })
+        });
+        if valid == Some(false) {
+            let note = self
+                .adapter_provider
+                .adapter(&venue)
+                .map(|adapter| adapter.descriptor().trade_history_note().to_owned())
+                .unwrap_or_default();
+            self.data.tick_count_error = Some(format!(
+                "{venue} cannot build {} tick bars. {note}",
+                timeframe.code()
+            ));
+            return;
+        }
+        self.data.tick_count_error = None;
+        self.data.tick_count_draft.clear();
+        if self.data.dialog == Some(Dialog::TickCount) {
+            self.data.dialog = None;
+        }
+        self.set_pane_timeframe_impl(pane_index, timeframe, "Change timeframe");
     }
 
     fn handle_slider(&mut self, widget: Id, value: f32) {

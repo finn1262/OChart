@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use ochart_core::{BarUpdate, SeriesKey, Time, Timeframe};
+use ochart_core::{BarUpdate, SeriesKey, Time, Timeframe, Trade};
 use ochart_net::{CancelToken, HttpClient, HttpRequest, HttpResponse};
 use ochart_sdk::AdapterError;
 
@@ -12,6 +12,7 @@ use crate::coinbase::CoinbaseAdapter;
 use crate::deribit::DeribitAdapter;
 use crate::descriptor::{IntervalSupport, VenueDescriptor};
 use crate::discovery::send_symbols_request;
+use crate::history::fetch_trade_history as fetch_trade_history_shared;
 use crate::hyperliquid::HyperliquidAdapter;
 use crate::kraken::KrakenAdapter;
 use crate::okx::OkxAdapter;
@@ -27,12 +28,75 @@ pub(crate) struct SeriesPlan {
     pub target_timeframe: Timeframe,
 }
 
+/// Validates a tick series against an adapter's trade feed and resolves its canonical symbol.
+pub(crate) fn plan_trade_series<A: VenueAdapter + ?Sized>(
+    adapter: &A,
+    series: &SeriesKey,
+) -> Result<CanonicalSymbol, AdapterError> {
+    let descriptor = adapter.descriptor();
+    if series.venue() != descriptor.venue_code() {
+        return Err(AdapterError::new(format!(
+            "{}: series venue '{}' does not belong to this adapter (expected '{}')",
+            descriptor.id(),
+            series.venue(),
+            descriptor.venue_code()
+        )));
+    }
+    let canonical = adapter.canonical_symbol(series.symbol()).ok_or_else(|| {
+        AdapterError::new(format!(
+            "{}: unsupported symbol '{}'",
+            descriptor.id(),
+            series.symbol()
+        ))
+    })?;
+    if canonical.symbol() != series.symbol() {
+        return Err(AdapterError::new(format!(
+            "{}: symbol '{}' is not canonical; use '{}'",
+            descriptor.id(),
+            series.symbol(),
+            canonical.symbol()
+        )));
+    }
+    if !series.timeframe().is_tick() {
+        return Err(AdapterError::new(format!(
+            "{}: trade feeds are requested with tick timeframes (for example 10T), not {}",
+            descriptor.id(),
+            series.timeframe().code()
+        )));
+    }
+    let tick_count = series.timeframe().tick_count().unwrap_or(0);
+    if !(ochart_core::MIN_TICKS_PER_BAR..=ochart_core::MAX_TICKS_PER_BAR).contains(&tick_count) {
+        return Err(AdapterError::new(format!(
+            "{}: tick bar size must be between {} and {} trades (got {tick_count})",
+            descriptor.id(),
+            ochart_core::MIN_TICKS_PER_BAR,
+            ochart_core::MAX_TICKS_PER_BAR
+        )));
+    }
+    if !descriptor.supports_trades() {
+        return Err(AdapterError::new(format!(
+            "{}: tick timeframe {} is unavailable because this venue has no public trade feed ({})",
+            descriptor.id(),
+            series.timeframe().code(),
+            descriptor.trade_history_note()
+        )));
+    }
+    Ok(canonical)
+}
+
 /// Validates a series against an adapter and resolves its mapping.
 pub(crate) fn plan_series<A: VenueAdapter + ?Sized>(
     adapter: &A,
     series: &SeriesKey,
 ) -> Result<SeriesPlan, AdapterError> {
     let descriptor = adapter.descriptor();
+    if series.timeframe().is_tick() {
+        return Err(AdapterError::new(format!(
+            "{}: timeframe {} is a tick interval, not a candle interval; use trade_subscription, parse_ws_trades and fetch_trade_history",
+            descriptor.id(),
+            series.timeframe().code()
+        )));
+    }
     if series.venue() != descriptor.venue_code() {
         return Err(AdapterError::new(format!(
             "{}: series venue '{}' does not belong to this adapter (expected '{}')",
@@ -77,8 +141,9 @@ pub(crate) fn plan_series<A: VenueAdapter + ?Sized>(
 
 /// Computes the maximum fetchable target bars for a base-bar budget.
 pub(crate) fn history_cap_for(base_cap: usize, base_tf: Timeframe, target_tf: Timeframe) -> usize {
-    let base_ms = base_tf.duration_ms();
-    let target_ms = target_tf.duration_ms();
+    let (Some(base_ms), Some(target_ms)) = (base_tf.duration_ms(), target_tf.duration_ms()) else {
+        return 0;
+    };
     if base_ms <= 0 || target_ms < base_ms {
         return 0;
     }
@@ -133,11 +198,19 @@ pub trait VenueAdapter: Send + Sync {
 
     /// Validates that a series belongs to this adapter with a canonical symbol and mapped timeframe.
     ///
+    /// Tick timeframes (1T, 10T, custom <N>T) are validated against the venue's trade feed
+    /// instead of the candle interval map and are rejected when the descriptor declares no
+    /// trade feed.
+    ///
     /// # Errors
     ///
     /// Returns an adapter error when the venue, symbol or timeframe is not supported.
     fn validate_series(&self, series: &SeriesKey) -> Result<(), AdapterError> {
-        plan_series(self, series).map(|_| ())
+        if series.timeframe().is_tick() {
+            plan_trade_series(self, series).map(|_| ())
+        } else {
+            plan_series(self, series).map(|_| ())
+        }
     }
 
     /// Hard cap on closed bars fetch_history accepts for a timeframe.
@@ -330,12 +403,128 @@ pub trait VenueAdapter: Send + Sync {
         self.parse_server_time_response(&response)
     }
 
+    /// Builds the live WebSocket trade subscription used for tick timeframes.
+    ///
+    /// Tick bars are built by the application from the raw trades emitted by
+    /// [VenueAdapter::parse_ws_trades]; venues without a trade feed keep the default
+    /// implementation and return an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns an adapter error when the series is not a supported tick series or the venue
+    /// has no trade stream.
+    fn trade_subscription(&self, series: &SeriesKey) -> Result<LiveSubscription, AdapterError> {
+        plan_trade_series(self, series).map(|_| ())?;
+        Err(AdapterError::new(format!(
+            "{}: trade stream is not supported",
+            self.descriptor().id()
+        )))
+    }
+
+    /// Parses one WebSocket text message from a trade subscription and returns the raw trades
+    /// it carries, in payload order.
+    ///
+    /// Unrelated channels, acknowledgements, heartbeats and trades for other symbols return
+    /// an empty vector. Malformed messages or venue error frames produce an adapter error.
+    ///
+    /// # Errors
+    ///
+    /// Returns an adapter error for malformed or invalid payloads and venue error frames, or
+    /// when the venue has no trade stream.
+    fn parse_ws_trades(
+        &self,
+        _series: &SeriesKey,
+        _message: &str,
+    ) -> Result<Vec<Trade>, AdapterError> {
+        Err(AdapterError::new(format!(
+            "{}: trade stream is not supported",
+            self.descriptor().id()
+        )))
+    }
+
+    /// Builds one bounded REST request for trade history used to seed or page tick bars.
+    ///
+    /// end_time requests trades at or before that UTC epoch millisecond cursor and is only
+    /// accepted by venues whose descriptor declares
+    /// [crate::TradeHistorySupport::TimeRange].
+    ///
+    /// # Errors
+    ///
+    /// Returns an adapter error for unsupported or non-tick series, zero or over-limit
+    /// counts, an end-time cursor on a non-pageable feed, or an invalid endpoint.
+    fn trade_history_request(
+        &self,
+        series: &SeriesKey,
+        limit: usize,
+        end_time: Option<Time>,
+    ) -> Result<HttpRequest, AdapterError> {
+        let _ = (series, limit, end_time);
+        let id = self.descriptor().id();
+        match self.descriptor().trade_history() {
+            crate::TradeHistorySupport::None => Err(AdapterError::new(format!(
+                "{id}: trade history is not supported because this venue has no public trade feed"
+            ))),
+            crate::TradeHistorySupport::StreamOnly => Err(AdapterError::new(format!(
+                "{id}: this venue streams live trades only and has no public REST trade history"
+            ))),
+            _ => Err(AdapterError::new(format!(
+                "{id}: trade history is not supported"
+            ))),
+        }
+    }
+
+    /// Parses one trade-history response body into validated raw trades.
+    ///
+    /// Trades may be returned in payload order; callers sort and deduplicate them. The
+    /// returned trades are validated against the core trade invariants.
+    ///
+    /// # Errors
+    ///
+    /// Returns an adapter error for malformed, oversized or venue-error payloads, or when
+    /// trade history is unavailable.
+    fn parse_trade_history(
+        &self,
+        series: &SeriesKey,
+        body: &[u8],
+    ) -> Result<Vec<Trade>, AdapterError> {
+        let _ = (series, body);
+        Err(AdapterError::new(format!(
+            "{}: trade history is not supported",
+            self.descriptor().id()
+        )))
+    }
+
     /// Blocks until the adapter's history rate-limit budget allows one request.
     ///
     /// # Errors
     ///
     /// Returns an adapter error when the wait is cancelled.
     fn throttle_history_request(&self, cancel: &CancelToken) -> Result<(), AdapterError>;
+
+    /// Fetches one page of raw trades for a tick series, newest-first venues resolved to
+    /// ascending time order with duplicates removed.
+    ///
+    /// The default implementation validates the tick series, enforces the descriptor's
+    /// per-request cap and paging capability, waits for the history throttle, requires an
+    /// HTTP 2xx response capped to max_trades trades at or before end_time, and delegates
+    /// parsing to [VenueAdapter::parse_trade_history]. Cancellation is honoured before the
+    /// throttle and before sending.
+    ///
+    /// # Errors
+    ///
+    /// Returns an adapter error for invalid series, limits above the venue cap, paging on a
+    /// venue without a time-range trade feed, network or HTTP failures, cancellation and
+    /// malformed payloads.
+    fn fetch_trade_history(
+        &self,
+        client: &HttpClient,
+        series: &SeriesKey,
+        limit: usize,
+        end_time: Option<Time>,
+        cancel: &CancelToken,
+    ) -> Result<Vec<Trade>, AdapterError> {
+        fetch_trade_history_shared(self, client, series, limit, end_time, cancel)
+    }
 
     /// Fetches up to limit closed bars ending at end_time (or now), plus a forming update
     /// for the bucket containing the cutoff when the venue provides it.
@@ -514,7 +703,7 @@ pub fn adapter_for_venue(venue_or_id: &str) -> Option<Arc<dyn VenueAdapter>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::descriptor::RateLimitBasis;
+    use crate::descriptor::{RateLimitBasis, TradeHistorySupport};
     use crate::placeholder::PlaceholderAdapter;
 
     #[test]
@@ -625,7 +814,10 @@ mod tests {
                 assert!(support.timeframe() == timeframe);
                 let base = support.base_timeframe();
                 assert!(
-                    timeframe.duration_ms() % base.duration_ms() == 0,
+                    timeframe.duration_ms().unwrap_or(0) > 0
+                        && base.duration_ms().is_some_and(|base_ms| {
+                            timeframe.duration_ms().is_some_and(|ms| ms % base_ms == 0)
+                        }),
                     "{id} {timeframe}"
                 );
             }
@@ -957,5 +1149,92 @@ mod tests {
         assert_eq!(history_cap_for(720, Timeframe::M1, Timeframe::M1), 720);
         assert_eq!(history_cap_for(10, Timeframe::H4, Timeframe::M1), 0);
         assert_eq!(history_cap_for(1, Timeframe::H1, Timeframe::D1), 1);
+    }
+
+    #[test]
+    fn trade_feed_capabilities_are_honest_and_tick_series_validate() {
+        let expectations: &[(&str, TradeHistorySupport)] = &[
+            (
+                "binance",
+                TradeHistorySupport::TimeRange { max_trades: 1_000 },
+            ),
+            ("bybit", TradeHistorySupport::Recent { max_trades: 1_000 }),
+            ("okx", TradeHistorySupport::Recent { max_trades: 500 }),
+            ("coinbase", TradeHistorySupport::Recent { max_trades: 100 }),
+            ("kraken", TradeHistorySupport::Recent { max_trades: 1_000 }),
+            ("hyperliquid", TradeHistorySupport::StreamOnly),
+            (
+                "deribit",
+                TradeHistorySupport::TimeRange { max_trades: 1_000 },
+            ),
+        ];
+        for adapter in wave1_adapters() {
+            let descriptor = adapter.descriptor();
+            let (_, expected) = expectations
+                .iter()
+                .find(|(id, _)| *id == descriptor.id())
+                .expect("capability expectation");
+            assert_eq!(descriptor.trade_history(), *expected, "{}", descriptor.id());
+            assert!(descriptor.supports_trades(), "{}", descriptor.id());
+            assert!(
+                !descriptor.trade_history_note().is_empty(),
+                "{}",
+                descriptor.id()
+            );
+            let symbol = adapter.default_symbols()[0].clone();
+            for timeframe in [
+                Timeframe::Ticks(1),
+                Timeframe::Ticks(3),
+                Timeframe::Ticks(10),
+                Timeframe::Ticks(1_000),
+            ] {
+                let key = symbol.series_key(timeframe).expect("tick key");
+                adapter.validate_series(&key).unwrap_or_else(|error| {
+                    panic!("{} {}: {error}", descriptor.id(), timeframe.code())
+                });
+                assert!(
+                    descriptor.interval(timeframe).is_none(),
+                    "{}",
+                    descriptor.id()
+                );
+                assert!(
+                    adapter.history_request(&key, 1, None).is_err(),
+                    "{} {} must not build candle requests",
+                    descriptor.id(),
+                    timeframe.code()
+                );
+                assert!(
+                    adapter.live_subscription(&key).is_err(),
+                    "{}",
+                    descriptor.id()
+                );
+                let sub = adapter
+                    .trade_subscription(&key)
+                    .expect("trade subscription");
+                assert!(!sub.ws_url.to_string().is_empty(), "{}", descriptor.id());
+            }
+            let bad = SeriesKey::new(
+                descriptor.venue_code(),
+                symbol.symbol(),
+                Timeframe::Ticks(0),
+            )
+            .expect("key");
+            assert!(
+                adapter.validate_series(&bad).is_err(),
+                "{}",
+                descriptor.id()
+            );
+            let too_many = SeriesKey::new(
+                descriptor.venue_code(),
+                symbol.symbol(),
+                Timeframe::Ticks(1_000_001),
+            )
+            .expect("key");
+            assert!(
+                adapter.validate_series(&too_many).is_err(),
+                "{}",
+                descriptor.id()
+            );
+        }
     }
 }

@@ -14,6 +14,7 @@ pub mod civil;
 pub mod format;
 mod series;
 mod timeframe;
+mod trade;
 
 pub use bar::{BarError, BarUpdate, ClosedBar, FormingBar, Time};
 pub use civil::{
@@ -21,4 +22,5 @@ pub use civil::{
     utc_parts, weekday_from_days,
 };
 pub use series::{SeriesKey, SeriesKeyError};
-pub use timeframe::{Timeframe, TimeframeParseError};
+pub use timeframe::{MAX_TICKS_PER_BAR, MIN_TICKS_PER_BAR, Timeframe, TimeframeParseError};
+pub use trade::{Trade, TradeError, TradeSide};

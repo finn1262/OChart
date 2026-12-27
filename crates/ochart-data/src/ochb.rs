@@ -1371,7 +1371,7 @@ mod tests {
     fn timeframe_bars_are_agnostic_to_the_file_format() {
         // The format stores raw timestamps; any timeframe-aligned series round-trips.
         let file = TempFile::new("timeframes");
-        let duration = Timeframe::H4.duration_ms();
+        let duration = Timeframe::H4.duration_ms().expect("4 hours");
         let input: Vec<ClosedBar> = (0..12)
             .map(|index| ClosedBar::new(index * duration, 10.0, 11.0, 9.0, 10.5, 1.0).expect("bar"))
             .collect();

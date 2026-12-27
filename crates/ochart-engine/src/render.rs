@@ -8,7 +8,7 @@ use ochart_core::civil::TimeZone;
 use ochart_core::format::{decimals_for_range, format_price};
 use ochart_render::{Border, Color, DisplayList, Point, Rect, TextAlign, TextStyle};
 
-use crate::chart::{Chart, CrosshairState, PendingCreate};
+use crate::chart::{Chart, CrosshairState, HistoryStart, PendingCreate};
 use crate::countdown::format_countdown;
 use crate::drawing::{
     Drawing, DrawingId, DrawingStyle, DrawingTool, ELLIPSE_SEGMENTS, FIBONACCI_LEVELS,
@@ -93,6 +93,17 @@ pub(crate) fn build_display_list(chart: &Chart) -> DisplayList {
         );
         pane_scales.push(scale);
         pane_ticks.push(ticks);
+    }
+
+    if let Some(marker) = &chart.history_start
+        && let (Some(pane), Some(pane_layout)) = (chart.panes.first(), layout.plots.first())
+    {
+        let scale = pane_scales
+            .first()
+            .cloned()
+            .unwrap_or_else(|| effective_price_scale(pane, pane_layout.main_plot));
+        let tf = PlotTransform::new(pane_layout.main_plot, pane.time_scale, scale, &pane.series);
+        render_history_start(&mut list, marker, &tf, theme);
     }
 
     // The shared time axis uses the bottom-most pane that actually has bars, so an empty bottom
@@ -606,6 +617,87 @@ fn render_pane(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn render_history_start(
+    list: &mut DisplayList,
+    marker: &HistoryStart,
+    tf: &PlotTransform,
+    theme: &ChartTheme,
+) {
+    let plot = tf.plot;
+    if !plot.is_finite_non_empty() || tf.total_bars == 0 {
+        return;
+    }
+    let x = tf.time_to_x(marker.time);
+    if !x.is_finite() || x < plot.x - 0.5 || x > plot.right() + 0.5 {
+        return;
+    }
+    let x = snap_half(x.clamp(plot.x, plot.right()));
+    dash_line(
+        list,
+        Point::new(x, plot.y),
+        Point::new(x, plot.bottom()),
+        theme.alert,
+        1.0,
+        5.0,
+        4.0,
+    );
+    let label = marker.label.trim();
+    if label.is_empty() {
+        return;
+    }
+    let detail = marker
+        .detail
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    let style = theme.axis_style();
+    let line_height = style.size_px + 4.0;
+    let text_width = |text: &str| text.chars().count() as f32 * style.size_px * 0.85;
+    let widest = std::iter::once(label)
+        .chain(detail)
+        .map(text_width)
+        .fold(0.0f32, f32::max);
+    let max_width = (plot.w - 8.0).max(40.0);
+    let width = (widest + 14.0).clamp(40.0, max_width);
+    let height = if detail.is_some() {
+        line_height * 2.0 + 4.0
+    } else {
+        line_height + 4.0
+    };
+    let mut tag_x = x + 6.0;
+    if tag_x + width > plot.right() - 4.0 {
+        tag_x = (x - 6.0 - width).max(plot.x + 4.0);
+    }
+    let available = (plot.right() - 4.0 - tag_x).max(0.0);
+    let tag_rect = Rect::new(tag_x, plot.y + 6.0, width.min(available), height);
+    if !tag_rect.is_finite_non_empty() {
+        return;
+    }
+    list.rounded_rect(tag_rect, 3.0, Some(theme.alert), None);
+    push_label(
+        list,
+        tag_rect,
+        tag_rect.y + 2.0,
+        line_height,
+        label,
+        &style,
+        theme.alert_label,
+        TextAlign::Left,
+    );
+    if let Some(detail) = detail {
+        push_label(
+            list,
+            tag_rect,
+            tag_rect.y + 2.0 + line_height,
+            line_height,
+            detail,
+            &style,
+            theme.alert_label,
+            TextAlign::Left,
+        );
+    }
+}
+
 fn render_sub_plot(
     list: &mut DisplayList,
     pane: &PaneModel,

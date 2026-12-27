@@ -43,7 +43,12 @@ impl Rollover {
             .map_err(|error| {
                 adapter_error(adapter, format!("invalid live candle at {time}: {error}"))
             })?;
-        let duration = timeframe.duration_ms();
+        let Some(duration) = timeframe.duration_ms() else {
+            return Err(adapter_error(
+                adapter,
+                format!("tick timeframe {timeframe} is not supported by candle rollover"),
+            ));
+        };
         let next = match &self.current {
             None => RolloverOutcome::Forming(bar),
             Some((previous_time, previous_bar)) => {
@@ -228,7 +233,12 @@ impl LiveAggregator {
         target_tf: Timeframe,
         update: BaseUpdate,
     ) -> Result<Vec<BarUpdate>, AdapterError> {
-        let duration = target_tf.duration_ms();
+        let Some(duration) = target_tf.duration_ms() else {
+            return Err(adapter_error(
+                self.adapter,
+                format!("tick timeframe {target_tf} is not supported by candle aggregation"),
+            ));
+        };
         let mut guard = self
             .states
             .lock()

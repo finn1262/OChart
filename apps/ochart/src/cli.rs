@@ -235,6 +235,7 @@ FETCH OPTIONS:
     --venue <name>       Venue identifier [default: DEMO]
     --symbol <name>      Symbol identifier [default: BTCUSD]
     --timeframe <tf>     One of: 1m, 5m, 15m, 30m, 1h, 4h, 1d, 1w [default: 1m]
+                         (tick <N>T bars need a live venue trade feed and are not fetchable here)
     --bars <count>       Closed history bars, 0..=100000 [default: 120]
     --end-time-ms <ms>   As-of cutoff in UTC epoch milliseconds [default: 2026-01-01T00:00:00Z]
     -h, --help           Show this help
@@ -369,9 +370,15 @@ fn parse_fetch(args: &[String]) -> Result<Command, CliError> {
             "--venue" => venue = value.clone(),
             "--symbol" => symbol = value.clone(),
             "--timeframe" => {
-                timeframe = value
+                let parsed = value
                     .parse::<Timeframe>()
                     .map_err(|error| CliError::new(error.to_string()))?;
+                if parsed.is_tick() {
+                    return Err(CliError::new(format!(
+                        "timeframe '{value}': tick bars need a live venue trade feed; the offline fetch command only supports time timeframes"
+                    )));
+                }
+                timeframe = parsed;
             }
             "--bars" => {
                 let parsed = value.parse::<usize>().map_err(|_| {
@@ -728,6 +735,13 @@ mod tests {
         assert!(parse(&["fetch", "--bars", "100001"]).is_err());
         assert!(parse(&["fetch", "--bars", "100000"]).is_ok());
         assert!(parse(&["fetch", "--timeframe", "2h"]).is_err());
+        let tick_error =
+            parse(&["fetch", "--timeframe", "10T"]).expect_err("offline fetch rejects tick");
+        assert!(
+            tick_error.message().contains("live venue trade feed"),
+            "{}",
+            tick_error.message()
+        );
         assert!(parse(&["fetch", "--symbol", "BAD SYMBOL"]).is_err());
         assert!(parse(&["fetch", "--end-time-ms", "soon"]).is_err());
     }

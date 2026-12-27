@@ -1340,6 +1340,8 @@ mod tests {
             symbols: Vec::new(),
             supports_history: true,
             supports_live: true,
+            supports_trades: true,
+            trade_history_note: String::new(),
         }
     }
 
@@ -1592,6 +1594,8 @@ mod tests {
             symbols: vec![String::from("BTCUSDT")],
             supports_history: true,
             supports_live: true,
+            supports_trades: true,
+            trade_history_note: String::new(),
         }];
         let dir = std::env::temp_dir().join(format!(
             "ochart-symbol-cache-test-{}-{}",
@@ -1647,6 +1651,8 @@ mod tests {
             symbols: vec![String::from("BTCUSDT")],
             supports_history: true,
             supports_live: true,
+            supports_trades: true,
+            trade_history_note: String::new(),
         }];
         let dir = std::env::temp_dir().join(format!(
             "ochart-symbol-cache-temp-test-{}-{}",
@@ -1710,6 +1716,8 @@ mod tests {
             symbols: vec![String::from("BTCUSDT"), String::from("ETHUSDT")],
             supports_history: true,
             supports_live: true,
+            supports_trades: true,
+            trade_history_note: String::new(),
         }];
         let mut store = SymbolCatalogStore::from_venue_info(&info);
         let entry = store.get("binance").expect("entry");

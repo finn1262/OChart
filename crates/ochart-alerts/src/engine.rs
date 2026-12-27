@@ -322,8 +322,10 @@ impl AlertEngine {
             if !rule.series.matches_series(series) {
                 continue;
             }
-            let Ok(interval_ms) = rule.series.timeframe_duration_ms() else {
-                continue;
+            let interval_ms = match rule.series.timeframe_duration_ms() {
+                Ok(Some(interval_ms)) => interval_ms,
+                Ok(None) => 0,
+                Err(_) => continue,
             };
             let status = statuses.entry(rule.id.clone()).or_default();
             if let Some(event) =
@@ -440,9 +442,10 @@ fn evaluate_rule(
         return None;
     }
 
-    let gap = prev_time
-        .checked_add(interval_ms)
-        .is_none_or(|next_bar_time| bar_time > next_bar_time);
+    let gap = interval_ms > 0
+        && prev_time
+            .checked_add(interval_ms)
+            .is_none_or(|next_bar_time| bar_time > next_bar_time);
     if gap && rule.missed_policy == MissedPolicy::IgnoreMissed {
         status.last_bar_time = Some(bar_time);
         status.last_close = Some(close);

@@ -269,6 +269,8 @@ pub(crate) enum NodeKind {
         selected: usize,
         label: Option<String>,
         natural_w: f32,
+        /// Option indices that are disabled (dimmed, skipped by activation and navigation).
+        disabled: Vec<usize>,
     },
     Slider {
         min: f32,
@@ -627,12 +629,21 @@ fn build_dropdown_popup(
     highlight: usize,
     theme: &Theme,
 ) -> Option<PopupInfo> {
-    let (anchor, count, owner_id, natural_w) = {
+    let (anchor, count, owner_id, natural_w, disabled) = {
         let node = &frame.nodes[owner];
         match &node.kind {
             NodeKind::Dropdown {
-                options, natural_w, ..
-            } => (node.rect, options.len(), node.id, *natural_w),
+                options,
+                natural_w,
+                disabled,
+                ..
+            } => (
+                node.rect,
+                options.len(),
+                node.id,
+                *natural_w,
+                disabled.clone(),
+            ),
             _ => return None,
         }
     };
@@ -673,7 +684,7 @@ fn build_dropdown_popup(
             node: None,
             index,
             rect: item_rect,
-            enabled: true,
+            enabled: !disabled.contains(&index),
         });
     }
     Some(PopupInfo {

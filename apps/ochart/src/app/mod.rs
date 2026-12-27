@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use ochart_alerts::{AlertEvent, DeliveryAttempt, DeliveryOutcome};
 use ochart_core::civil::TimeZone;
-use ochart_core::{BarUpdate, ClosedBar, FormingBar, SeriesKey, Timeframe};
+use ochart_core::{BarUpdate, ClosedBar, FormingBar, SeriesKey, Timeframe, Trade};
 use ochart_engine::{
     Chart, ChartTheme, Drawing, DrawingId, DrawingTool, InputModifiers, SeriesData, SeriesKind,
     ThemeKind as ChartThemeKind, TimeScale,
@@ -168,6 +168,17 @@ pub struct App {
     pub(crate) live_history_conn: [Option<u64>; MAX_PANES],
     /// Live updates received for a pane whose history refresh is still in flight.
     pub(crate) live_early_updates: [Vec<BarUpdate>; MAX_PANES],
+    /// Raw tick trades received for a pane whose tick history refresh is still in flight.
+    pub(crate) live_early_trades: [Vec<Trade>; MAX_PANES],
+    /// Pending tick gap refetch barrier per pane: `(conn_id, gap_id)` announced by the socket
+    /// worker before post-reconnect trade frames. While set, live trades are buffered.
+    pub(crate) tick_gap_pending: [Option<(u64, u64)>; MAX_PANES],
+    /// Completed tick gap refetch waiting for the pane's tick builder / merge: `(conn_id,
+    /// gap_id, trades)`.
+    pub(crate) tick_gap_ready: [Option<(u64, u64, Vec<Trade>)>; MAX_PANES],
+    /// Live trades received while a tick gap refetch barrier is pending; merged with the gap
+    /// refetch trades in one chronologically sorted, deduplicated batch.
+    pub(crate) tick_gap_buffer: [Vec<Trade>; MAX_PANES],
     /// Latest non-Connecting socket state received before the history refresh completed.
     pub(crate) live_pending_state: [Option<(u64, PaneFeedState)>; MAX_PANES],
     /// Cumulative live-update coalescing counters (diagnostics and tests).
@@ -312,6 +323,10 @@ impl App {
             history_cache,
             live_history_conn: [None; MAX_PANES],
             live_early_updates: std::array::from_fn(|_| Vec::new()),
+            live_early_trades: std::array::from_fn(|_| Vec::new()),
+            tick_gap_pending: [None; MAX_PANES],
+            tick_gap_ready: std::array::from_fn(|_| None),
+            tick_gap_buffer: std::array::from_fn(|_| Vec::new()),
             live_pending_state: [const { None }; MAX_PANES],
             live_stats: LiveUpdateStats::default(),
             live_latency_samples: Vec::new(),
@@ -875,6 +890,10 @@ impl App {
             self.ui.set_text(ids::drawing_prop_width(), &form.width);
             self.ui.set_text(ids::drawing_prop_text(), &form.text);
         }
+        if self.data.dialog == Some(Dialog::TickCount) {
+            self.ui
+                .set_text(ids::tick_count_input(), &self.data.tick_count_draft);
+        }
         if self.data.dialog == Some(Dialog::AlertEditor)
             && let Some(editor) = &self.data.alert_ui.editor
         {
@@ -1046,6 +1065,10 @@ impl App {
         }
         if self.data.dialog == Some(Dialog::DrawingProperties) {
             self.data.drawing_properties = None;
+        }
+        if self.data.dialog == Some(Dialog::TickCount) {
+            self.data.tick_count_draft.clear();
+            self.data.tick_count_error = None;
         }
         if self.data.dialog == Some(Dialog::WorkspaceImportConfirm) {
             self.data.export.pending_workspace = None;
@@ -1313,6 +1336,72 @@ impl App {
             .panes
             .get(index)
             .and_then(|pane| pane.forming.as_ref())
+    }
+
+    /// Trades accumulated in the forming tick bar of pane `index` (0 when none is open).
+    pub fn pane_tick_forming_trades(&self, index: usize) -> u32 {
+        self.data
+            .panes
+            .get(index)
+            .map_or(0, |pane| pane.tick_forming_trades)
+    }
+
+    /// UTC epoch milliseconds where the loaded tick history of pane `index` begins.
+    pub fn pane_tick_history_start_ms(&self, index: usize) -> Option<i64> {
+        self.data
+            .panes
+            .get(index)
+            .and_then(|pane| pane.tick_history_start_ms)
+    }
+
+    /// Honest plain-language tick-history note of pane `index`.
+    pub fn pane_tick_history_note(&self, index: usize) -> Option<&str> {
+        self.data
+            .panes
+            .get(index)
+            .and_then(|pane| pane.tick_history_note.as_deref())
+    }
+
+    /// True when tick pane `index` uses a live-stream-only venue trade feed.
+    pub fn pane_tick_stream_only(&self, index: usize) -> bool {
+        self.data
+            .panes
+            .get(index)
+            .is_some_and(|pane| pane.tick_stream_only)
+    }
+
+    /// Trades loaded for tick pane `index` (backfill plus accepted live trades).
+    pub fn pane_tick_history_trades(&self, index: usize) -> usize {
+        self.data
+            .panes
+            .get(index)
+            .map_or(0, |pane| pane.tick_history_trades)
+    }
+
+    /// History-start marker currently attached to pane `index`'s engine chart.
+    pub fn pane_history_start(&self, index: usize) -> Option<&ochart_engine::HistoryStart> {
+        self.data
+            .panes
+            .get(index)
+            .and_then(|pane| pane.chart.history_start.as_ref())
+    }
+
+    /// True when older-history paging for pane `index` is exhausted (or unavailable).
+    pub fn pane_history_exhausted(&self, index: usize) -> bool {
+        self.data
+            .panes
+            .get(index)
+            .is_some_and(|pane| pane.history_exhausted)
+    }
+
+    /// Current draft text of the Custom tick bar size dialog.
+    pub fn tick_count_dialog_draft(&self) -> &str {
+        &self.data.tick_count_draft
+    }
+
+    /// Current validation error of the Custom tick bar size dialog, when invalid.
+    pub fn tick_count_dialog_error(&self) -> Option<&str> {
+        self.data.tick_count_error.as_deref()
     }
 
     /// Cumulative coalescing counters for live WebSocket update batches.

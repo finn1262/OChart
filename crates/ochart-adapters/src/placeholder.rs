@@ -69,7 +69,11 @@ impl DataAdapter for PlaceholderAdapter {
 
         let series = request.series();
         let timeframe = series.timeframe();
-        let duration = timeframe.duration_ms();
+        let Some(duration) = timeframe.duration_ms() else {
+            return Err(AdapterError::new(
+                "tick timeframes are not supported by the placeholder adapter",
+            ));
+        };
         let as_of = request.end_time().unwrap_or(PLACEHOLDER_DEFAULT_END_TIME);
 
         let forming_start = timeframe
@@ -163,7 +167,8 @@ fn seed_for(series: &SeriesKey) -> u64 {
     const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
     const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
     let mut hash = FNV_OFFSET_BASIS;
-    for part in [series.venue(), series.symbol(), series.timeframe().code()] {
+    let code = series.timeframe().code();
+    for part in [series.venue(), series.symbol(), code.as_str()] {
         for byte in part.as_bytes() {
             hash ^= u64::from(*byte);
             hash = hash.wrapping_mul(FNV_PRIME);
@@ -253,7 +258,7 @@ mod tests {
         assert!(updates[5].is_forming());
         assert!(updates.iter().all(|update| update.series() == &key));
 
-        let duration = Timeframe::M1.duration_ms();
+        let duration = Timeframe::M1.duration_ms().expect("minute");
         let expected_forming_start = Timeframe::M1
             .bucket_start(PLACEHOLDER_DEFAULT_END_TIME)
             .expect("default end time buckets");
@@ -298,7 +303,7 @@ mod tests {
         for timeframe in Timeframe::ALL {
             let request = FetchRequest::new(series("BTCUSD", timeframe), 12);
             let updates = collect(&adapter, &request);
-            let duration = timeframe.duration_ms();
+            let duration = timeframe.duration_ms().expect("time timeframe");
             let mut previous_time: Option<Time> = None;
             for update in updates {
                 let (time, open, high, low, close, volume) = match update {
@@ -350,7 +355,7 @@ mod tests {
         let request = FetchRequest::new(key, 2).with_end_time(as_of);
         let updates = collect(&adapter, &request);
 
-        let duration = Timeframe::H1.duration_ms();
+        let duration = Timeframe::H1.duration_ms().expect("hour");
         let BarUpdate::Closed(_, first) = &updates[0] else {
             unreachable!("first update is closed");
         };

@@ -11,6 +11,13 @@ const MAX_LIVE_LATENCY_SAMPLES: usize = 512;
 /// One WebSocket update message waiting to be coalesced with the other messages drained in
 /// the same frame pump for a pane: (conn_id, updates, received_at).
 type PendingLiveUpdates = Vec<(u64, Vec<BarUpdate>, std::time::Instant)>;
+/// One WebSocket trade message waiting for the same pane frame pump: (conn_id, trades,
+/// received_at).
+type PendingLiveTrades = Vec<(u64, Vec<Trade>, std::time::Instant)>;
+/// Bound on tick trades buffered per pane while its tick history refresh is in flight.
+const MAX_EARLY_LIVE_TRADES: usize = 8192;
+/// Bound on live tick trades buffered per pane while a tick gap refetch is pending.
+const MAX_TICK_GAP_TRADES: usize = 16_384;
 
 fn quote_from_bars(bars: &[ClosedBar]) -> Option<Quote> {
     let last = bars.last()?;
@@ -46,6 +53,8 @@ impl App {
     pub(super) fn pump_live_feed(&mut self) {
         let messages = self.live_feed.poll();
         let mut pending: [PendingLiveUpdates; MAX_PANES] = std::array::from_fn(|_| Vec::new());
+        let mut pending_trades: [PendingLiveTrades; MAX_PANES] =
+            std::array::from_fn(|_| Vec::new());
         for message in messages {
             match message {
                 LiveMessage::Updates {
@@ -58,25 +67,86 @@ impl App {
                         pending[pane].push((conn_id, updates, received_at));
                     }
                 }
+                LiveMessage::Trades {
+                    conn_id,
+                    pane,
+                    trades,
+                    received_at,
+                } => {
+                    if pane < MAX_PANES {
+                        pending_trades[pane].push((conn_id, trades, received_at));
+                    }
+                }
                 other => {
                     let pane = match &other {
                         LiveMessage::History { pane, .. }
+                        | LiveMessage::TickHistory { pane, .. }
                         | LiveMessage::State { pane, .. }
                         | LiveMessage::ProtocolIssue { pane, .. }
                         | LiveMessage::Fatal { pane, .. }
                         | LiveMessage::GapHistory { pane, .. }
-                        | LiveMessage::OlderHistory { pane, .. } => *pane,
-                        LiveMessage::Updates { .. } => continue,
+                        | LiveMessage::TickGapStarted { pane, .. }
+                        | LiveMessage::TickGap { pane, .. }
+                        | LiveMessage::TickGapUnavailable { pane, .. }
+                        | LiveMessage::OlderHistory { pane, .. }
+                        | LiveMessage::OlderTickTrades { pane, .. } => *pane,
+                        LiveMessage::Updates { .. } | LiveMessage::Trades { .. } => continue,
                     };
                     if pane < MAX_PANES {
                         self.flush_pending_live_updates(pane, &mut pending[pane]);
+                        self.flush_pending_live_trades(pane, &mut pending_trades[pane]);
                     }
                     self.handle_live_message(other);
                 }
             }
         }
-        for (pane, slot) in pending.iter_mut().enumerate() {
-            self.flush_pending_live_updates(pane, slot);
+        for pane in 0..MAX_PANES {
+            self.flush_pending_live_updates(pane, &mut pending[pane]);
+            self.flush_pending_live_trades(pane, &mut pending_trades[pane]);
+        }
+    }
+
+    /// Flushes the WebSocket trade messages drained for `pane` in this frame pump as one
+    /// coalesced trade batch, or buffers them while the pane's tick history is still in flight.
+    fn flush_pending_live_trades(&mut self, pane: usize, pending: &mut PendingLiveTrades) {
+        if pending.is_empty() {
+            return;
+        }
+        let drained = std::mem::take(pending);
+        let Some(conn_id) = self.live_feed.active_conn(pane) else {
+            return;
+        };
+        let history_ready =
+            self.live_history_conn.get(pane).and_then(|conn| *conn) == Some(conn_id);
+        let replay_live = self.replay.is_active() && self.replay.pane() == pane;
+        let mut trades: Vec<Trade> = Vec::new();
+        let mut receipts: Vec<(std::time::Instant, usize)> = Vec::new();
+        for (message_conn, message_trades, received_at) in drained {
+            if message_conn != conn_id || message_trades.is_empty() {
+                continue;
+            }
+            if history_ready || replay_live {
+                receipts.push((received_at, message_trades.len()));
+                trades.extend(message_trades);
+            } else {
+                self.buffer_early_live_trades(pane, message_trades);
+            }
+        }
+        if !trades.is_empty() {
+            self.on_live_trades(pane, trades, &receipts);
+        }
+    }
+
+    /// Buffers tick trades received before the pane's tick history snapshot was applied.
+    fn buffer_early_live_trades(&mut self, pane: usize, trades: Vec<Trade>) {
+        let Some(buffer) = self.live_early_trades.get_mut(pane) else {
+            return;
+        };
+        for trade in trades {
+            if buffer.len() >= MAX_EARLY_LIVE_TRADES {
+                buffer.remove(0);
+            }
+            buffer.push(trade);
         }
     }
 
@@ -187,7 +257,114 @@ impl App {
                     self.apply_live_state(pane, state);
                 }
             }
-            LiveMessage::Updates { .. } => {}
+            LiveMessage::Updates { .. } | LiveMessage::Trades { .. } => {}
+            LiveMessage::TickHistory {
+                conn_id,
+                pane,
+                job_id,
+                series,
+                venue,
+                result,
+                elapsed_ms: _,
+            } => {
+                if self.live_feed.active_conn(pane) != Some(conn_id) {
+                    return;
+                }
+                let matches = self.data.panes.get(pane).is_some_and(|pane_rt| {
+                    pane_rt.request_id == job_id
+                        && pane_rt.config.series_key().as_ref() == Some(&series)
+                        && series.timeframe().is_tick()
+                });
+                if !matches {
+                    return;
+                }
+                match result {
+                    Ok(trades) => {
+                        self.apply_tick_history_to_pane(pane, conn_id, &series, &venue, trades)
+                    }
+                    Err(error) => self.fail_live_history(pane, &venue, &series, &error),
+                }
+            }
+            LiveMessage::TickGapStarted {
+                conn_id,
+                pane,
+                gap_id,
+            } => {
+                if self.live_feed.active_conn(pane) == Some(conn_id) && pane < MAX_PANES {
+                    let previous = self.tick_gap_pending[pane];
+                    self.tick_gap_pending[pane] = Some((conn_id, gap_id));
+                    if previous.is_some_and(|(_, previous_id)| previous_id != gap_id) {
+                        // A newer reconnect superseded the previous gap refetch; drop its
+                        // unmerged result but keep buffered live trades for the new merge.
+                        self.tick_gap_ready[pane] = None;
+                    }
+                }
+            }
+            LiveMessage::TickGap {
+                conn_id,
+                pane,
+                gap_id,
+                trades,
+                error,
+                elapsed_ms: _,
+            } => {
+                if self.live_feed.active_conn(pane) != Some(conn_id) || pane >= MAX_PANES {
+                    return;
+                }
+                if self.tick_gap_pending[pane] != Some((conn_id, gap_id)) {
+                    // Stale gap refetch (superseded by a newer reconnect): never apply it out
+                    // of order.
+                    return;
+                }
+                if let Some(detail) = error {
+                    if let Some(pane_rt) = self.data.panes.get_mut(pane) {
+                        pane_rt.feed_error = Some(format!(
+                            "trade history refetch after reconnect failed (retrying): {detail}"
+                        ));
+                    }
+                } else {
+                    let clear_issue = self.data.panes.get(pane).is_some_and(|pane_rt| {
+                        pane_rt.feed_error.as_deref().is_some_and(|error| {
+                            error.starts_with("trade history refetch after reconnect failed")
+                        })
+                    });
+                    if clear_issue && let Some(pane_rt) = self.data.panes.get_mut(pane) {
+                        pane_rt.feed_error = None;
+                    }
+                    self.tick_gap_ready[pane] = Some((conn_id, gap_id, trades));
+                    self.try_apply_tick_gap(pane);
+                }
+            }
+            LiveMessage::TickGapUnavailable {
+                conn_id,
+                pane,
+                detail,
+            } => {
+                if self.live_feed.active_conn(pane) == Some(conn_id)
+                    && let Some(pane_rt) = self.data.panes.get_mut(pane)
+                {
+                    let short: String = detail.chars().take(160).collect();
+                    // Keep the informative history-start note; surface the unrecoverable gap as
+                    // the pane's feed error detail instead of overwriting it.
+                    if pane_rt.tick_history_note.is_none() {
+                        pane_rt.tick_history_note = Some(detail);
+                    }
+                    pane_rt.feed_error = Some(format!("tick history gap unavailable: {short}"));
+                }
+            }
+            LiveMessage::OlderTickTrades {
+                conn_id,
+                pane,
+                job_id,
+                series,
+                before_time,
+                result,
+                elapsed_ms: _,
+            } => {
+                if self.live_feed.active_conn(pane) == Some(conn_id) {
+                    self.on_older_tick_trades(pane, job_id, &series, before_time, result);
+                }
+            }
             LiveMessage::ProtocolIssue {
                 conn_id,
                 pane,
@@ -287,6 +464,11 @@ impl App {
             if let Some(pane_rt) = self.data.panes.get_mut(pane) {
                 pane_rt.older_loading = false;
                 pane_rt.older_requested = 0;
+                if pane_rt.config.timeframe.is_tick() {
+                    pane_rt.tick_builder = None;
+                    pane_rt.tick_history_note =
+                        Some(format!("Showing cached tick bars while offline: {error}"));
+                }
             }
             self.apply_live_state(pane, PaneFeedState::Offline(error.to_owned()));
             return;
@@ -297,6 +479,7 @@ impl App {
             pane_rt.feed_error = Some(error.to_owned());
             pane_rt.bars.clear();
             pane_rt.forming = None;
+            pane_rt.clear_tick_state();
             pane_rt.invalidate_study_bars();
             pane_rt.older_loading = false;
             pane_rt.older_requested = 0;
@@ -330,7 +513,27 @@ impl App {
         if pane < MAX_PANES {
             self.live_history_conn[pane] = None;
             self.live_early_updates[pane].clear();
+            self.live_early_trades[pane].clear();
+            self.tick_gap_pending[pane] = None;
+            self.tick_gap_ready[pane] = None;
+            self.tick_gap_buffer[pane].clear();
             self.live_pending_state[pane] = None;
+        }
+    }
+
+    /// Drains buffered early tick trades once the tick history snapshot landed.
+    fn drain_early_tick_trades(&mut self, pane: usize, conn_id: u64) {
+        if self.live_history_conn.get(pane).and_then(|conn| *conn) != Some(conn_id)
+            || self.live_feed.active_conn(pane) != Some(conn_id)
+        {
+            return;
+        }
+        let Some(buffer) = self.live_early_trades.get_mut(pane) else {
+            return;
+        };
+        let trades = std::mem::take(buffer);
+        if !trades.is_empty() {
+            self.on_live_trades(pane, trades, &[]);
         }
     }
 
@@ -424,9 +627,10 @@ impl App {
         pane.series_revision = pane.series_revision.saturating_add(1);
         pane.study_job_id = 0;
         // History is loaded, but the feed stays CONNECTING until the socket worker reports
-        // LIVE (or a pending subscription error is drained right after this call).
+        // LIVE (or a pending subscription error is drained right after this call). Keep any
+        // malformed-message detail already recorded from this connection's socket before the
+        // history result landed (request_pane_history cleared stale errors for the new request).
         pane.feed_state = PaneFeedState::Connecting;
-        pane.feed_error = None;
         pane.feed_last_message_ms = Some(now);
         pane.older_loading = false;
         pane.older_requested = 0;
@@ -451,6 +655,421 @@ impl App {
             self.reconcile_alert_baselines(series, last);
         }
         self.refresh_status_if_pane(pane_index);
+    }
+
+    /// Applies the initial tick-history snapshot for `pane_index`: builds the N-trade bars
+    /// with [`ochart_data::TickBarBuilder`], registers the snapshot with the live feed, paints
+    /// the pane (empty snapshots are valid for stream-only venues), records the history-start
+    /// marker/note and drains early trades buffered while the snapshot was in flight.
+    fn apply_tick_history_to_pane(
+        &mut self,
+        pane_index: usize,
+        conn_id: u64,
+        series: &SeriesKey,
+        venue: &str,
+        trades: Vec<Trade>,
+    ) {
+        if self.replay_locked_pane_index(pane_index) {
+            return;
+        }
+        let Some(ticks_per_bar) = series.timeframe().tick_count() else {
+            return;
+        };
+        let (builder, history) =
+            match ochart_data::TickBarBuilder::from_history(ticks_per_bar, &trades) {
+                Ok(value) => value,
+                Err(error) => {
+                    self.fail_live_history(pane_index, venue, series, &error.to_string());
+                    return;
+                }
+            };
+        let live_history = match self.live_feed.insert_tick_history(
+            pane_index,
+            series.clone(),
+            history.closed.clone(),
+            history.forming,
+        ) {
+            Ok(history) => history,
+            Err(error) => {
+                self.fail_live_history(pane_index, venue, series, &error);
+                return;
+            }
+        };
+        let support = self
+            .adapter_provider
+            .adapter(venue)
+            .map(|adapter| adapter.descriptor().trade_history());
+        let stream_only = support.is_some_and(|support| !support.supports_history());
+        let can_page = support.is_some_and(|support| support.paginates());
+        let recent_cap = match support {
+            Some(ochart_adapters::TradeHistorySupport::Recent { max_trades }) => Some(max_trades),
+            _ => None,
+        };
+        self.apply_live_history_to_pane(pane_index, conn_id, series, venue, live_history);
+        let start_ms = history
+            .first_trade_time
+            .or_else(|| history.closed.first().map(ClosedBar::time));
+        let mut note = if history.trades == 0 {
+            if stream_only {
+                format!(
+                    "{venue} streams live trades only: no public trade history, so tick bars start from the first live trade."
+                )
+            } else {
+                format!(
+                    "{venue} returned no recent trades; tick bars will start from the next live trade."
+                )
+            }
+        } else if stream_only {
+            format!(
+                "Live trades only: no public trade history. Tick history starts at the first observed trade ({} loaded).",
+                history.trades
+            )
+        } else if history.closed.is_empty() && history.forming.is_some() {
+            format!(
+                "Recent trade backfill: forming bar has {}/{} trades.",
+                history.forming_trades, ticks_per_bar
+            )
+        } else {
+            format!(
+                "Tick history starts with the oldest loaded trade ({} trades loaded).",
+                history.trades
+            )
+        };
+        if let Some(cap) = recent_cap {
+            note.push_str(&format!(
+                " Older tick bars are unavailable: {venue} returns only the newest {cap} trades with no end-time cursor."
+            ));
+        }
+        if let Some(pane_rt) = self.data.panes.get_mut(pane_index) {
+            pane_rt.tick_builder = Some(builder);
+            pane_rt.tick_forming_trades = history.forming_trades;
+            pane_rt.tick_history_trades = history.trades;
+            pane_rt.tick_history_start_ms = start_ms;
+            pane_rt.tick_stream_only = stream_only;
+            pane_rt.tick_history_note = Some(note);
+            pane_rt.history_exhausted = !can_page;
+        }
+        // While a tick gap barrier is pending, early trades must wait for the refetch so
+        // missed trades between the snapshot and socket open are merged chronologically
+        // instead of being dropped as late behind a newer early live trade.
+        let pending_gap = self.tick_gap_pending[pane_index]
+            .is_some_and(|(conn, _)| self.live_feed.active_conn(pane_index) == Some(conn));
+        if pending_gap {
+            let early = std::mem::take(&mut self.live_early_trades[pane_index]);
+            if !early.is_empty() {
+                self.buffer_tick_gap_trades(pane_index, early);
+            }
+        } else {
+            self.drain_early_tick_trades(pane_index, conn_id);
+        }
+        self.try_apply_tick_gap(pane_index);
+        self.drain_early_live_messages(pane_index, conn_id);
+    }
+
+    /// Applies one coalesced batch of live trades to a tick pane, or buffers them while a tick
+    /// gap refetch barrier is pending so missed trades and post-reconnect live trades are merged
+    /// in one chronologically sorted, deduplicated batch.
+    fn on_live_trades(
+        &mut self,
+        pane: usize,
+        trades: Vec<Trade>,
+        receipts: &[(std::time::Instant, usize)],
+    ) {
+        if pane >= MAX_PANES {
+            return;
+        }
+        let pending = self.tick_gap_pending[pane]
+            .is_some_and(|(conn_id, _)| self.live_feed.active_conn(pane) == Some(conn_id));
+        if pending {
+            self.buffer_tick_gap_trades(pane, trades);
+            let now = self.data.now_ms;
+            if let Some(pane_rt) = self.data.panes.get_mut(pane) {
+                pane_rt.feed_last_message_ms = Some(now);
+            }
+            self.refresh_status_if_pane(pane);
+            return;
+        }
+        self.apply_tick_trades_now(pane, trades, receipts);
+    }
+
+    /// Buffers live tick trades received while the pane's tick gap refetch is pending.
+    fn buffer_tick_gap_trades(&mut self, pane: usize, trades: Vec<Trade>) {
+        let Some(buffer) = self.tick_gap_buffer.get_mut(pane) else {
+            return;
+        };
+        for trade in trades {
+            if buffer.len() >= MAX_TICK_GAP_TRADES {
+                buffer.remove(0);
+            }
+            buffer.push(trade);
+        }
+    }
+
+    /// Merges and applies a completed tick gap refetch together with any live trades buffered
+    /// while the barrier was pending. Does nothing until both the tick history builder exists
+    /// and the matching gap result has arrived.
+    fn try_apply_tick_gap(&mut self, pane: usize) {
+        if pane >= MAX_PANES {
+            return;
+        }
+        let Some((conn_id, gap_id)) = self.tick_gap_pending[pane] else {
+            return;
+        };
+        if self.live_feed.active_conn(pane) != Some(conn_id) {
+            self.tick_gap_pending[pane] = None;
+            self.tick_gap_ready[pane] = None;
+            self.tick_gap_buffer[pane].clear();
+            return;
+        }
+        let ready_matches =
+            self.tick_gap_ready[pane]
+                .as_ref()
+                .is_some_and(|(ready_conn, ready_gap, _)| {
+                    *ready_conn == conn_id && *ready_gap == gap_id
+                });
+        if !ready_matches
+            || !self
+                .data
+                .panes
+                .get(pane)
+                .is_some_and(|pane_rt| pane_rt.tick_builder.is_some())
+        {
+            return;
+        }
+        let Some((_, _, gap_trades)) = self.tick_gap_ready[pane].take() else {
+            return;
+        };
+        self.tick_gap_pending[pane] = None;
+        let mut combined = gap_trades;
+        combined.append(&mut self.tick_gap_buffer[pane]);
+        self.apply_tick_trades_now(pane, combined, &[]);
+    }
+
+    /// Applies one ordered batch of raw trades to a tick pane's [`ochart_data::TickBarBuilder`]
+    /// and feeds the resulting closed/forming bar updates through the normal live commit path.
+    fn apply_tick_trades_now(
+        &mut self,
+        pane: usize,
+        trades: Vec<Trade>,
+        receipts: &[(std::time::Instant, usize)],
+    ) {
+        let now = self.data.now_ms;
+        let Some(series) = self
+            .data
+            .panes
+            .get(pane)
+            .and_then(|pane_rt| pane_rt.config.series_key())
+        else {
+            return;
+        };
+        let applied = (|| {
+            let pane_rt = self.data.panes.get_mut(pane)?;
+            let builder = pane_rt.tick_builder.as_mut()?;
+            let update = match builder.apply_trades(&trades) {
+                Ok(update) => update,
+                Err(error) => {
+                    pane_rt.feed_error = Some(format!("tick bar build failed: {error}"));
+                    return None;
+                }
+            };
+            pane_rt.tick_forming_trades = update.forming_trades;
+            pane_rt.tick_history_trades =
+                pane_rt.tick_history_trades.saturating_add(update.accepted);
+            if update.late_dropped > 0 {
+                pane_rt.feed_error = Some(format!(
+                    "ignored {} late trade(s) older than the open forming or last closed tick bar",
+                    update.late_dropped
+                ));
+            } else if pane_rt
+                .feed_error
+                .as_deref()
+                .is_some_and(|error| error.starts_with("ignored "))
+            {
+                // A successful later batch clears a transient late-trade notice.
+                pane_rt.feed_error = None;
+            }
+            if pane_rt.tick_history_start_ms.is_none() {
+                pane_rt.tick_history_start_ms = builder.first_trade_time();
+            }
+            Some(update)
+        })();
+        let Some(update) = applied else {
+            return;
+        };
+        let mut updates: Vec<BarUpdate> = update
+            .closed
+            .iter()
+            .map(|bar| BarUpdate::Closed(series.clone(), *bar))
+            .collect();
+        if let Some(forming) = update.forming {
+            updates.push(BarUpdate::Forming(series.clone(), forming));
+        }
+        if updates.is_empty() {
+            // Duplicate-only or late-only batches still prove the feed delivered live data.
+            if let Some(pane_rt) = self.data.panes.get_mut(pane) {
+                pane_rt.feed_last_message_ms = Some(now);
+            }
+            self.refresh_status_if_pane(pane);
+        } else {
+            self.on_live_updates(pane, updates, receipts);
+        }
+        if let Some(pane_rt) = self.data.panes.get_mut(pane)
+            && pane_rt.tick_history_start_ms.is_none()
+            && let Some(first) = update.first_trade_time
+        {
+            pane_rt.tick_history_start_ms = Some(first);
+        }
+    }
+
+    /// Handles an older tick-trades page fetched for scroll-left pagination. The page is
+    /// aligned to complete N-trade bars ending at the current oldest bar and prepended through
+    /// the live feed's merge (existing history is never rewritten).
+    fn on_older_tick_trades(
+        &mut self,
+        pane: usize,
+        job_id: u64,
+        series: &SeriesKey,
+        before_time: i64,
+        result: Result<Vec<Trade>, String>,
+    ) {
+        let Some(pane_rt) = self.data.panes.get(pane) else {
+            return;
+        };
+        if pane_rt.request_id != job_id
+            || !pane_rt.is_loaded()
+            || pane_rt.config.series_key().as_ref() != Some(series)
+        {
+            return;
+        }
+        if pane_rt.bars.first().map(|bar| bar.time()) != Some(before_time) {
+            return;
+        }
+        let requested_trades = pane_rt.older_requested.max(1);
+        if let Some(pane_rt) = self.data.panes.get_mut(pane) {
+            pane_rt.older_loading = false;
+            pane_rt.older_requested = 0;
+        }
+        if self.replay_locked_pane_index(pane) {
+            return;
+        }
+        let trades = match result {
+            Ok(trades) => trades,
+            Err(error) => {
+                self.note_older_history_failure(
+                    pane,
+                    &format!("older tick history fetch failed: {error}"),
+                );
+                return;
+            }
+        };
+        let Some(ticks_per_bar) = series.timeframe().tick_count() else {
+            return;
+        };
+        let has_more_trades = trades.len() >= requested_trades;
+        let aligned = match ochart_data::build_aligned_tick_bars(ticks_per_bar, &trades) {
+            Ok(bars) => bars,
+            Err(error) => {
+                self.note_older_history_failure(
+                    pane,
+                    &format!("older tick history build failed: {error}"),
+                );
+                return;
+            }
+        };
+        let older_closed: Vec<ClosedBar> = aligned
+            .into_iter()
+            .filter(|bar| bar.time() < before_time)
+            .collect();
+        if older_closed.is_empty() {
+            if let Some(pane_rt) = self.data.panes.get_mut(pane) {
+                pane_rt.history_exhausted = true;
+                pane_rt.older_retries = 0;
+                pane_rt.older_retry_after_ms = 0;
+                if !trades.is_empty() {
+                    pane_rt.tick_history_note = Some(format!(
+                        "No older complete {ticks_per_bar}-trade bars are available from this venue."
+                    ));
+                }
+            }
+            return;
+        }
+        let heal = match self.live_feed.apply_older_history(pane, older_closed) {
+            Ok(heal) => heal,
+            Err(error) => {
+                self.note_older_history_failure(
+                    pane,
+                    &format!("older tick history merge failed: {error}"),
+                );
+                return;
+            }
+        };
+        if heal.added == 0 {
+            if let Some(pane_rt) = self.data.panes.get_mut(pane) {
+                pane_rt.history_exhausted = true;
+                pane_rt.older_retries = 0;
+                pane_rt.older_retry_after_ms = 0;
+            }
+            return;
+        }
+        let dpi = self.data.viewport.dpi_scale;
+        let settings = self.data.settings.clone();
+        let Some(pane_rt) = self.data.panes.get_mut(pane) else {
+            return;
+        };
+        let old_scale = pane_rt.chart.panes.first().map(|model| model.time_scale);
+        let old_forming = pane_rt.forming;
+        let mut chart = build_chart(
+            &settings,
+            &pane_rt.config,
+            &heal.bars,
+            old_forming,
+            pane_rt.chart_rect,
+            dpi,
+        );
+        let drawings = pane_rt.chart.snapshot_drawings();
+        let selection = pane_rt.chart.selection;
+        chart.restore_drawings(drawings);
+        if let Some(id) = selection {
+            let _ = chart.select_drawing(Some(id));
+        }
+        if let (Some(scale), Some(model)) = (old_scale, chart.panes.first_mut()) {
+            model.time_scale = scale;
+        }
+        chart.refresh_scales();
+        pane_rt.chart = chart;
+        pane_rt.bars = heal.bars;
+        pane_rt.tick_history_start_ms = pane_rt.bars.first().map(ClosedBar::time);
+        pane_rt.tick_history_note = Some(format!(
+            "Tick history paged back with {ticks_per_bar}-trade bars ({} older bars loaded).",
+            heal.added
+        ));
+        pane_rt.invalidate_study_bars();
+        pane_rt.series_revision = pane_rt.series_revision.saturating_add(1);
+        pane_rt.study_job_id = 0;
+        for study in &mut pane_rt.studies {
+            study.mark_calculating();
+        }
+        if !has_more_trades {
+            pane_rt.history_exhausted = true;
+        }
+        pane_rt.older_retries = 0;
+        pane_rt.older_retry_after_ms = 0;
+        if pane_rt
+            .feed_error
+            .as_deref()
+            .is_some_and(|error| error.starts_with("older tick history fetch failed"))
+        {
+            pane_rt.feed_error = None;
+        }
+        if heal.conflicts > 0 {
+            pane_rt.feed_error = Some(format!(
+                "older history conflicted with {} existing bar(s); kept existing bars",
+                heal.conflicts
+            ));
+        }
+        self.rebuild_pane_study_plots(pane);
+        self.submit_studies(pane);
+        self.cache_pane_history(pane, true);
     }
 
     /// Stores the pane's closed history in the live history cache (memory on this thread,
@@ -954,8 +1573,31 @@ impl App {
             let Some(adapter) = self.live_feed.adapter_for(&venue) else {
                 continue;
             };
-            let cap = adapter.max_history_bars(series.timeframe()).max(1);
-            let limit = crate::live_feed::LIVE_OLDER_HISTORY_BARS.min(cap).max(1);
+            let limit = if series.timeframe().is_tick() {
+                let support = adapter.descriptor().trade_history();
+                if !support.paginates() {
+                    let note = match support {
+                        ochart_adapters::TradeHistorySupport::StreamOnly => format!(
+                            "Older tick bars are unavailable: {venue} streams live trades only and has no public trade history."
+                        ),
+                        ochart_adapters::TradeHistorySupport::Recent { max_trades } => format!(
+                            "Older tick bars are unavailable: {venue} returns only the newest {max_trades} recent trades with no end-time cursor."
+                        ),
+                        _ => format!("Older tick bars are unavailable for {venue}."),
+                    };
+                    if let Some(pane_rt) = self.data.panes.get_mut(pane) {
+                        pane_rt.history_exhausted = true;
+                        pane_rt.tick_history_note = Some(note);
+                    }
+                    continue;
+                }
+                crate::live_feed::LIVE_OLDER_TICK_TRADES
+                    .min(support.max_trades().unwrap_or(1).max(1) as usize)
+                    .max(1)
+            } else {
+                let cap = adapter.max_history_bars(series.timeframe()).max(1);
+                crate::live_feed::LIVE_OLDER_HISTORY_BARS.min(cap).max(1)
+            };
             if self
                 .live_feed
                 .request_older_history(pane, job_id, &series, &venue, oldest, limit)
@@ -1285,6 +1927,7 @@ impl App {
         pane.load = PaneLoadState::Loading;
         pane.bars.clear();
         pane.forming = None;
+        pane.clear_tick_state();
         pane.invalidate_study_bars();
         pane.series_revision = pane.series_revision.saturating_add(1);
         pane.study_job_id = 0;
@@ -1522,6 +2165,7 @@ impl App {
         pane.request_id = job_id;
         pane.bars.clear();
         pane.forming = None;
+        pane.clear_tick_state();
         pane.invalidate_study_bars();
         pane.load = PaneLoadState::Loading;
         pane.series_revision = pane.series_revision.saturating_add(1);
@@ -1552,6 +2196,23 @@ impl App {
         pane.history_exhausted = false;
         pane.older_retries = 0;
         pane.older_retry_after_ms = 0;
+        if series.timeframe().is_tick()
+            && (dataset.is_some()
+                || venue.eq_ignore_ascii_case(DEMO_VENUE)
+                || venue.eq_ignore_ascii_case(crate::state::DATASET_VENUE))
+        {
+            let message = String::from(
+                "Tick bars need a live venue trade feed; choose a live venue pane or a time timeframe.",
+            );
+            if let Some(pane) = self.data.panes.get_mut(index) {
+                pane.load = PaneLoadState::Error(message.clone());
+                pane.feed_state = PaneFeedState::Error(message.clone());
+                pane.feed_error = Some(message);
+            }
+            self.rebuild_pane_study_plots(index);
+            self.refresh_status_if_pane(index);
+            return;
+        }
         let mut live_error: Option<String> = None;
         let sent = if let Some(dataset) = dataset.clone() {
             self.feed
@@ -1559,6 +2220,62 @@ impl App {
         } else if venue.eq_ignore_ascii_case(DEMO_VENUE) {
             self.feed
                 .request_history(job_id, index, series, demo_bars_count, end_time_ms)
+        } else if series.timeframe().is_tick() {
+            let validation = self
+                .adapter_provider
+                .adapter(&venue)
+                .ok_or_else(|| format!("Venue {venue} adapter is not available."))
+                .and_then(|adapter| {
+                    adapter
+                        .validate_series(&series)
+                        .map(|_| adapter)
+                        .map_err(|error| error.message().to_owned())
+                });
+            match validation {
+                Ok(adapter) => {
+                    let stream_only = !adapter.descriptor().trade_history().supports_history();
+                    if let Some(pane_rt) = self.data.panes.get_mut(index) {
+                        pane_rt.tick_stream_only = stream_only;
+                        pane_rt.tick_history_note = Some(if stream_only {
+                            format!(
+                                "{venue} streams live trades only: no public trade history. Tick bars start from the first live trade."
+                            )
+                        } else {
+                            format!("Loading recent {venue} trades for tick bars...")
+                        });
+                    }
+                    match self.live_feed.request_history(
+                        index,
+                        job_id,
+                        series.clone(),
+                        &venue,
+                        crate::live_feed::LIVE_INITIAL_HISTORY_BARS,
+                    ) {
+                        Ok(_) => {
+                            if let Some(cached) = self.history_cache.get(&series, self.data.now_ms)
+                            {
+                                self.paint_cached_history(index, cached, job_id);
+                                if let Some(pane_rt) = self.data.panes.get_mut(index) {
+                                    pane_rt.tick_history_start_ms =
+                                        pane_rt.bars.first().map(ClosedBar::time);
+                                    pane_rt.tick_history_note = Some(String::from(
+                                        "Showing cached tick bars while reconnecting...",
+                                    ));
+                                }
+                            }
+                            true
+                        }
+                        Err(error) => {
+                            live_error = Some(error);
+                            false
+                        }
+                    }
+                }
+                Err(error) => {
+                    live_error = Some(error);
+                    false
+                }
+            }
         } else {
             // Live panes request only a small first batch so the first candles paint quickly;
             // older bars page in on demand when the chart is panned/zoomed to its left edge.
@@ -1701,6 +2418,15 @@ impl App {
         } else if !DEMO_SYMBOLS.contains(&symbol) {
             return;
         }
+        let target_venue = if venue.eq_ignore_ascii_case(crate::state::DATASET_VENUE) {
+            String::from(DEMO_VENUE)
+        } else {
+            venue.clone()
+        };
+        let target_supports_trades = self
+            .adapter_provider
+            .adapter(&target_venue)
+            .is_some_and(|adapter| adapter.descriptor().supports_trades());
         let before = self.capture_edit();
         self.stash_pane_drawings(index);
         self.live_feed.cancel_pane(index);
@@ -1711,6 +2437,9 @@ impl App {
         pane.config.dataset = None;
         if pane.config.venue == crate::state::DATASET_VENUE {
             pane.config.venue = String::from(DEMO_VENUE);
+        }
+        if pane.config.timeframe.is_tick() && !target_supports_trades {
+            pane.config.timeframe = Timeframe::M1;
         }
         self.reset_pane_runtime(index);
         self.load_pane_series_drawings(index);
@@ -1754,18 +2483,48 @@ impl App {
                 })
             });
             if supported == Some(false) {
-                let _ = self.push_toast(
-                    ochart_ui::StatusKind::Warning,
-                    "Timeframe not supported",
+                let message = if timeframe.is_tick() {
+                    let supports_trades = self
+                        .adapter_provider
+                        .adapter(&venue)
+                        .is_some_and(|adapter| adapter.descriptor().supports_trades());
+                    if supports_trades {
+                        format!(
+                            "{venue} {} cannot build {} tick bars; tick bar size must be 1..=1,000,000 trades.",
+                            pane.config.symbol,
+                            timeframe.code()
+                        )
+                    } else {
+                        format!(
+                            "Tick bars need a live venue trade feed; {venue} does not publish one."
+                        )
+                    }
+                } else {
                     format!(
                         "{venue} {} does not offer {} live data.",
                         pane.config.symbol,
                         timeframe.code()
-                    ),
+                    )
+                };
+                let _ = self.push_toast(
+                    ochart_ui::StatusKind::Warning,
+                    "Timeframe not supported",
+                    message,
                     None,
                 );
                 return;
             }
+        } else if timeframe.is_tick() {
+            let _ = self.push_toast(
+                ochart_ui::StatusKind::Warning,
+                "Tick bars need a live venue trade feed",
+                format!(
+                    "{} is not a live venue source; tick timeframes need a venue with a trade feed.",
+                    pane.config.source_label()
+                ),
+                None,
+            );
+            return;
         }
         let before = self.capture_edit();
         self.live_feed.cancel_pane(index);
@@ -1803,6 +2562,9 @@ impl App {
                 pane.config.venue = String::from(DEMO_VENUE);
                 pane.config.dataset = None;
                 pane.config.symbol = symbol.to_owned();
+                if pane.config.timeframe.is_tick() {
+                    pane.config.timeframe = Timeframe::M1;
+                }
             }
             self.reset_pane_runtime(index);
             self.load_pane_series_drawings(index);
@@ -1893,7 +2655,9 @@ fn live_state_for_bar(
 ) -> PaneFeedState {
     match bar_time {
         Some(time) => {
-            let lag = now_ms.saturating_sub(time.saturating_add(timeframe.duration_ms()));
+            let lag = timeframe.duration_ms().map_or(0, |duration| {
+                now_ms.saturating_sub(time.saturating_add(duration))
+            });
             if lag > options.delayed_after_ms {
                 PaneFeedState::Delayed
             } else {

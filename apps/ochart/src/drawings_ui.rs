@@ -579,6 +579,7 @@ pub fn timeframe_ms(timeframe: Timeframe) -> i64 {
         Timeframe::H4 => 4 * 60 * 60_000,
         Timeframe::D1 => 24 * 60 * 60_000,
         Timeframe::W1 => 7 * 24 * 60 * 60_000,
+        Timeframe::Ticks(_) => 0,
     }
 }
 
