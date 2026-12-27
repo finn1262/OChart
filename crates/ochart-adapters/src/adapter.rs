@@ -1160,10 +1160,7 @@ mod tests {
             ),
             ("bybit", TradeHistorySupport::Recent { max_trades: 1_000 }),
             ("okx", TradeHistorySupport::Recent { max_trades: 500 }),
-            (
-                "coinbase",
-                TradeHistorySupport::Recent { max_trades: 1_000 },
-            ),
+            ("coinbase", TradeHistorySupport::Recent { max_trades: 100 }),
             ("kraken", TradeHistorySupport::Recent { max_trades: 1_000 }),
             ("hyperliquid", TradeHistorySupport::StreamOnly),
             (

@@ -1,6 +1,8 @@
 //! Coinbase keyless public market-data adapter (Advanced Trade market endpoints).
 //!
 //! History: GET https://api.coinbase.com/api/v3/brokerage/market/products/{id}/candles.
+//! Trade history: GET /api/v3/brokerage/market/products/{id}/ticker?limit=<N> (public snapshot,
+//! capped by the live endpoint at 100 trades per response; treated as recent-only).
 //! Live: wss://advanced-trade-ws.coinbase.com market_trades channel. No API key, account or
 //! signature is used. Coinbase's WebSocket candles channel uses 5-minute buckets only, so
 //! OChart builds live bars directly from public trades; see the descriptor payload notes and
@@ -47,7 +49,7 @@ const WS_BASE: &str = "wss://advanced-trade-ws.coinbase.com";
 const PAGE_MAX: usize = 350;
 const BASE_BAR_BUDGET: usize = 10_000;
 const MAX_SNAPSHOT_TRADES: usize = 500;
-const TRADE_PAGE_MAX: usize = 1_000;
+const TRADE_PAGE_MAX: usize = 100;
 const MAX_TRADE_BATCH: usize = 1_000;
 
 const DEFAULT_SYMBOLS: &[(&str, &str, &str, &str, &str)] = &[
@@ -101,8 +103,8 @@ fn build_descriptor() -> Result<VenueDescriptor, AdapterError> {
             "Advanced Trade GET /api/v3/brokerage/market/products/{id}/candles: up to 350 candles per request (newest first) with granularity ONE_MINUTE..ONE_DAY. H4 is aggregated from native H1 candles and W1 from native D1 candles (epoch-aligned OChart weekly buckets); 10,000 base bars allow at most 2,500 H4 bars or 1,428 W1 bars per fetch. Coinbase Exchange candles are not used.",
         )
         .trade_feed(
-            TradeHistorySupport::Recent { max_trades: 1_000 },
-            "Advanced Trade GET /api/v3/brokerage/market/products/{id}/trades?limit=<N>: newest up to 1,000 trades per request; there is no end-time cursor, so older tick history cannot be paged. WS market_trades events carry product_id, trade_id, price, size, time (RFC3339) and side (BUY/SELL).",
+            TradeHistorySupport::Recent { max_trades: 100 },
+            "Advanced Trade public GET /api/v3/brokerage/market/products/{id}/ticker?limit=<N>: returns a snapshot of the newest trades (the live public endpoint caps a response at 100 trades); OChart treats it as a recent-only snapshot and does not page older tick history. WS market_trades events carry product_id, trade_id, price, size, time (RFC3339) and side (BUY/SELL).",
         )
         .rate_limit(rate)
         .terms_class(
@@ -899,16 +901,16 @@ impl VenueAdapter for CoinbaseAdapter {
         }
         if limit > TRADE_PAGE_MAX {
             return Err(err(format!(
-                "requested {limit} trades but Coinbase product trades returns at most {TRADE_PAGE_MAX} trades per request"
+                "requested {limit} trades but the Coinbase public market ticker returns at most {TRADE_PAGE_MAX} trades per request"
             )));
         }
         if end_time.is_some() {
             return Err(err(
-                "Coinbase product trades returns only the newest trades and cannot page older history",
+                "OChart uses the Coinbase public market ticker as a recent-trades snapshot and does not page older history",
             ));
         }
         let url = format!(
-            "{}/api/v3/brokerage/market/products/{}/trades?limit={limit}",
+            "{}/api/v3/brokerage/market/products/{}/ticker?limit={limit}",
             self.rest_base,
             canonical.venue_symbol()
         );
@@ -1382,7 +1384,7 @@ mod tests {
     }
 
     #[test]
-    fn trade_feed_subscription_parsers_and_recent_only_request() {
+    fn trade_feed_subscription_parsers_and_recent_snapshot_request() {
         let adapter = CoinbaseAdapter::with_endpoints("http://127.0.0.1:9", "ws://127.0.0.1:9")
             .expect("endpoints");
         let series = key(Timeframe::Ticks(10));
@@ -1427,21 +1429,21 @@ mod tests {
         assert_eq!(history[0].side(), Some(TradeSide::Sell));
         assert_eq!(history[3].time(), T0 + 9 * MINUTE + 1_000);
         let request = adapter
-            .trade_history_request(&series, 1_000, None)
+            .trade_history_request(&series, 100, None)
             .expect("request");
         assert_eq!(
             request.url().to_string(),
-            "http://127.0.0.1:9/api/v3/brokerage/market/products/BTC-USD/trades?limit=1000"
+            "http://127.0.0.1:9/api/v3/brokerage/market/products/BTC-USD/ticker?limit=100"
         );
         assert!(
             adapter
-                .trade_history_request(&series, 1_000, Some(1))
+                .trade_history_request(&series, 100, Some(1))
                 .is_err()
         );
-        assert!(adapter.trade_history_request(&series, 1_001, None).is_err());
+        assert!(adapter.trade_history_request(&series, 101, None).is_err());
         assert_eq!(
             adapter.descriptor().trade_history(),
-            TradeHistorySupport::Recent { max_trades: 1_000 }
+            TradeHistorySupport::Recent { max_trades: 100 }
         );
     }
 }

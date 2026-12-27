@@ -223,8 +223,9 @@ fn live_smoke_deribit() {
 
 /// Opt-in live trade-feed smoke test for all seven venues: validates a 10T tick series, fetches
 /// one trade-history page when the venue has a public trade-history endpoint (the others are
-/// stream-only), subscribes to the trade WebSocket and parses at least one live trade. Prints
-/// counts only - never prices, payloads or files.
+/// stream-only), subscribes to the trade WebSocket and parses at least one live trade. Treats
+/// idle read timeouts (`Ok(None)`) as continue and waits up to 20 s per venue (bounded to 200
+/// text messages). Prints counts and timings only - never prices, payloads or files.
 ///
 /// Run with:
 ///   $env:OCHART_LIVE_SMOKE="1"
@@ -304,8 +305,16 @@ fn live_trade_smoke_all_venues() {
         let mut messages = 0usize;
         let mut live_trades = 0usize;
         let mut last_issue = String::new();
+        let live_started = Instant::now();
+        let deadline = live_started + Duration::from_secs(20);
+        // Idle read timeouts return Ok(None); keep reading until a trade parses, the socket
+        // closes/errors, the message bound is reached, or the overall per-venue deadline passes.
         while messages < 200 && live_trades == 0 {
-            match socket.read_message_timeout(Duration::from_millis(500)) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match socket.read_message_timeout(remaining.min(Duration::from_millis(500))) {
                 Ok(Some(WsMessage::Text(text))) => {
                     messages += 1;
                     match adapter.parse_ws_trades(&series, &text) {
@@ -316,22 +325,24 @@ fn live_trade_smoke_all_venues() {
                 Ok(Some(WsMessage::Ping(_)))
                 | Ok(Some(WsMessage::Pong(_)))
                 | Ok(Some(WsMessage::Binary(_))) => {}
-                Ok(Some(WsMessage::Close { .. })) | Ok(None) => break,
+                Ok(Some(WsMessage::Close { .. })) => break,
+                Ok(None) => continue,
                 Err(error) => {
                     last_issue = error.to_string();
                     break;
                 }
             }
         }
+        let live_elapsed_ms = live_started.elapsed().as_millis();
         cancel_ws.cancel();
         let _ = socket.close();
         let _ = guard.join();
         assert!(
             live_trades > 0,
-            "{id}: no live trades parsed after {messages} messages (last issue: {last_issue})"
+            "{id}: no live trades parsed after {messages} messages in {live_elapsed_ms} ms (last issue: {last_issue})"
         );
         println!(
-            "LIVE TRADE SMOKE OK {id}: history trades={history} | WS messages={messages} live trades={live_trades}"
+            "LIVE TRADE SMOKE OK {id}: history trades={history} | WS messages={messages} live trades={live_trades} elapsed_ms={live_elapsed_ms}"
         );
     }
 }

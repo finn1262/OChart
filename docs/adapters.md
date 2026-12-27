@@ -71,9 +71,11 @@ ochart-sdk DataAdapter):
   honest per-venue trade support — `TradeHistorySupport::{None, StreamOnly, Recent{max_trades},
   TimeRange{max_trades}}` — with a required `trade_history_note`. All seven wave-1 venues publish
   a trade stream; Binance and Deribit add a time-ranged REST history (paged backwards with an
-  end-time cursor), Bybit/OKX/Coinbase/Kraken expose a recent-trades endpoint only (no cursor, so
-  older tick bars are unavailable and the app marks pagination exhausted with an explicit note),
-  and Hyperliquid is stream-only (no public REST trade history; trades missed while disconnected
+  end-time cursor). Bybit, OKX and Kraken expose a recent-trades endpoint only, and OChart uses
+  Coinbase's public market ticker snapshot (capped by the live endpoint at 100 trades per
+  response) as recent-only too; older tick bars are unavailable on those four venues in OChart
+  and the app marks pagination exhausted with an explicit note. Hyperliquid is stream-only (no
+  public REST trade history; trades missed while disconnected
   cannot be backfilled and the app reports that gap honestly). `VenueAdapter` gained defaulted
   `trade_subscription`, `parse_ws_trades`, `trade_history_request`, `parse_trade_history` and
   `fetch_trade_history` methods; `validate_series` accepts tick timeframes (`1T`/`10T`/custom
@@ -283,14 +285,16 @@ contains at or before the requested cutoff.
 | Binance | TimeRange 1,000 | WS `<symbol>@trade` (event e=trade: t/p/q/T/m; m=true -> Sell) | GET `/api/v3/aggTrades?symbol=&limit=&endTime=` | Backfill pages backwards with endTime; older tick bars available |
 | Bybit | Recent 1,000 | WS `publicTrade.<SYMBOL>` (T/S/v/p/i) | GET `/v5/market/recent-trade?category=spot&symbol=&limit=` | Newest trades only, no end cursor |
 | OKX | Recent 500 | WS channel `trades` on /ws/v5/public (arg.instId; tradeId/px/sz/side/ts) | GET `/api/v5/market/trades?instType=SPOT&instId=&limit=` | Newest trades only, no end cursor |
-| Coinbase | Recent 1,000 | WS `market_trades` events (product_id/trade_id/price/size/time/side) | GET `/api/v3/brokerage/market/products/{id}/trades?limit=` | Newest trades only, no end cursor |
+| Coinbase | Recent 100 | WS `market_trades` events (product_id/trade_id/price/size/time/side) | GET `/api/v3/brokerage/market/products/{id}/ticker?limit=` | Public market ticker snapshot, capped at 100 trades per response; OChart pages no older Coinbase trades |
 | Kraken | Recent 1,000 | WS v2 `trade` channel (symbol/side/price/qty/trade_id/timestamp) | GET `/0/public/Trades?pair=&count=` | Newest trades only, no end cursor |
 | Hyperliquid | StreamOnly | WS `trades` channel (coin/side/px/sz/time/tid) | none | Starts from first live trade; disconnected trades cannot be backfilled |
 | Deribit | TimeRange 1,000 | WS `trades.<instrument>.100ms` notifications | GET `/api/v2/public/get_last_trades_by_instrument?instrument_name=&count=&end_timestamp=` | Backfill pages backwards with end_timestamp; older tick bars available |
 
 Trade-history shapes follow the venues' public API documentation and are exercised by synthetic
-payload fixtures, unit tests and local mock HTTP/WebSocket tests; they were not live-verified in
-issue #72. `fetch_trade_history` enforces the per-request cap and paging capability before sending,
+payload fixtures, unit tests and local mock HTTP/WebSocket tests; all seven trade streams and the
+six REST trade-history endpoints were also live-verified by the opt-in
+`live_trade_smoke_all_venues` smoke on 2026-12-27 (counts/timings only; see
+[docs/testing.md](testing.md) section 3.8). `fetch_trade_history` enforces the per-request cap and paging capability before sending,
 filters defensively to trades at or before `end_time` and returns chronologically sorted,
 deduplicated trades. Older tick pages are aligned by `ochart_data::build_aligned_tick_bars`, which
 drops the leading `len % n` trades so every page chunk is a complete N-trade bar ending at the
@@ -740,9 +744,13 @@ recorded here; no venue payloads or prices are committed.
 **Trade-feed smoke (issue #72):** `live_trade_smoke_all_venues` (ignored by default) validates a
 10T tick series for every venue, fetches one trade-history page where a REST endpoint exists
 (Hyperliquid is stream-only and skipped for history), opens the real trade WebSocket and parses at
-least one live trade. It prints counts only. In issue #72 this test was **not run** in this
-environment (no live-network run was performed), so the live trade endpoints and payloads remain
-unverified until it is run and recorded here:
+least one live trade (idle read timeouts continue; 20 s per-venue deadline, 200-message bound).
+It prints counts and timings only. A live run on 2026-12-27 passed across all seven venues
+(two consecutive full runs); the latest run recorded history trades / WS text messages / live
+trades / elapsed ms as Binance 50/1/1/273, Bybit 49/2/1/2155, OKX 50/2/1/5341,
+Coinbase 50/1/100/284, Kraken 50/8/1/4878, Hyperliquid 0/2/30/97, Deribit 48/2/1/2111 (see
+[docs/testing.md](testing.md) section 3.8). Only counts and timings are recorded; no venue prices,
+payloads or files are stored:
 
     cargo test -p ochart-adapters --test live_smoke live_trade_smoke_all_venues -- --ignored --nocapture
 
@@ -772,11 +780,15 @@ the check requires at least one closed bar.
 
 0. **Tick feeds (issue #72):** tick timeframes are available only on live wave-1 venue panes;
    DEMO, DATASET and placeholder sources have no trade feed and keep tick menu entries disabled.
-   Bybit, OKX (500/request), Coinbase and Kraken expose only recent trades without an end cursor,
-   so older tick bars cannot be paged and the pane reports that honestly; Hyperliquid has no
-   public REST trade history and reports every reconnect gap as unrecoverable instead of faking
-   a backfill. Trade-history endpoint shapes were implemented from the public API docs and
-   synthetic fixtures, not live-verified in this environment. Binance backfill uses aggregate
+   Bybit, OKX (500/request), Coinbase (public market ticker snapshot, capped at 100 trades per
+   response) and Kraken are used as recent-trade snapshots without older paging in OChart, so
+   older tick bars cannot be paged on those four venues and the pane reports that honestly;
+   Hyperliquid has no public REST trade history and reports every reconnect gap as unrecoverable
+   instead of faking a backfill. Trade-history shapes and trade streams were implemented from the
+   public API docs and synthetic fixtures, and live-smoke verified across all seven venues on
+   2026-12-27 (counts/timings only; docs/testing.md section 3.8); live smoke caught Coinbase's
+   documented `/trades` path returning HTTP 404 (corrected to the public `/ticker` snapshot
+   endpoint, capped at 100) and Kraken's fractional-second REST trade timestamps. Binance backfill uses aggregate
    trades (namespaced ids `a:<aggTradeId>`, fields p/q/T/m) while the live stream uses individual
    `@trade` events (namespaced ids `t:<tradeId>`). The tick builder checks both the venue id and
    the canonical `(time, price, quantity, side)` fingerprint for every trade, so single-fill

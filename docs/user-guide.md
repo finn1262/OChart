@@ -413,7 +413,8 @@ to the next candle's duration.
     carries the honest history note. A dashed vertical boundary with a **History begins** tag
     marks where loaded tick history starts (at the first loaded trade / oldest loaded tick bar).
   - A live venue pane loads a recent-trade snapshot first (up to the venue cap: 1,000 trades
-    for Binance/Bybit/Coinbase/Kraken/Deribit, 500 for OKX) and then builds bars live from the
+    for Binance/Bybit/Kraken/Deribit, 500 for OKX, 100 for Coinbase's public market ticker) and
+    then builds bars live from the
     venue's trade stream. Binance history uses aggregate-trade ids (`a:<id>`) and live streams
     use trade ids (`t:<id>`); every trade is deduplicated by id **and** exact
     `(time, price, quantity, side)` fingerprint, so identical fills are counted once across the
@@ -422,9 +423,10 @@ to the next candle's duration.
     while the trade-history gap refill is in flight and then merged with the refetched trades in
     chronological order, so a fast post-reconnect trade cannot open or close a bar before missed
     trades are applied. Binance and Deribit accept an end-time cursor, so panning/zooming to
-    the left edge pages older tick bars in (aligned to complete N-trade bars). Bybit, OKX,
-    Coinbase and Kraken expose only recent trades, so older tick bars are unavailable and the
-    pane stops pagination with a note instead of guessing. Hyperliquid has no public REST trade
+    the left edge pages older tick bars in (aligned to complete N-trade bars). Bybit, OKX and
+    Kraken expose only recent trades, and Coinbase's public market ticker returns a snapshot
+    capped at 100 trades; OChart does not page older tick bars on those four venues, so the pane
+    stops pagination with a note instead of guessing. Hyperliquid has no public REST trade
     history: its tick bars start from the first live trade, and trades missed while disconnected
     cannot be backfilled (the pane says so explicitly after a reconnect).
   - Tick bars close on trade count, not elapsed time, so the candle-close countdown is hidden on
@@ -968,10 +970,11 @@ pane from `DEMO` to that venue:
   keepalive text, reconnect gap refetch and scroll-left pagination are verified against local
   mock HTTP/WebSocket servers in the automated suite (not yet against every real venue
   endpoint), and live feeds require network access, so the demo workspace and `--smoke` stay
-  completely offline. Tick timeframes depend on each venue's public trade stream: trade-history
-  REST shapes were tested against synthetic fixtures and local mock servers, not yet verified
-  against live endpoints (the opt-in `live_trade_smoke_all_venues` test exists for that), and
-  only Binance and Deribit support older tick-bar paging today.
+  completely offline. Tick timeframes depend on each venue's public trade stream: the opt-in
+  `live_trade_smoke_all_venues` live smoke passed across all seven venues on 2026-12-27
+  (history fetch where available plus live trade stream parsing; counts/timings recorded in
+  [docs/testing.md](testing.md) section 3.8), while the automated suite uses synthetic fixtures
+  and local mock servers. Only Binance and Deribit support older tick-bar paging today.
 
 ## 11. Importing data
 

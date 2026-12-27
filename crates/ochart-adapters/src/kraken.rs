@@ -830,8 +830,15 @@ impl VenueAdapter for KrakenAdapter {
             };
             let price = value_f64(price, ID, "trade price")?;
             let quantity = value_f64(volume, ID, "trade volume")?;
-            let seconds = value_i64(time_seconds, ID, "trade time")?;
-            let time = seconds_to_ms(seconds, ID, "trade time")?;
+            // Kraken's public Trades rows carry epoch seconds as a JSON number with fractional
+            // sub-second digits (older fixtures used whole seconds); accept both and keep
+            // millisecond precision.
+            let seconds = value_f64(time_seconds, ID, "trade time")?;
+            let millis = (seconds * 1_000.0).round();
+            if !millis.is_finite() || millis < 0.0 || millis > i64::MAX as f64 {
+                return Err(err("trade time is out of range"));
+            }
+            let time = millis as i64;
             let side = value_str(side, ID, "trade side")?;
             let side = match side.to_ascii_lowercase().as_str() {
                 "b" | "buy" => TradeSide::Buy,
@@ -1249,6 +1256,15 @@ mod tests {
         assert_eq!(history[0].price(), 109.75);
         assert_eq!(history[0].quantity(), 0.25);
         assert_eq!(history[0].side(), Some(TradeSide::Sell));
+        // Live Trades rows return fractional epoch seconds; the synthetic fixture mirrors
+        // that provider shape with sub-second digits.
+        let fractional = br#"{"error":[],"result":{"XXBTZUSD":[["110.25","0.5",1767226144.9535625,"b","l","",123]]}}"#;
+        let parsed = adapter
+            .parse_trade_history(&series, fractional)
+            .expect("fractional trade time");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].time(), 1_767_226_144_954);
+        assert_eq!(parsed[0].id(), Some("123"));
         let request = adapter
             .trade_history_request(&series, 1_000, None)
             .expect("request");

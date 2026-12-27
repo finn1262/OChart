@@ -61,7 +61,7 @@ const CASES: &[TradeCase] = &[
         venue: "COINBASE",
         symbol: "BTC-USD",
         fixture: include_str!("../../../fixtures/providers/coinbase/trade_history.json"),
-        path: "/api/v3/brokerage/market/products/BTC-USD/trades",
+        path: "/api/v3/brokerage/market/products/BTC-USD/ticker",
         query_parts: &["limit=4"],
         ids: ["1", "2", "3", "4"],
     },

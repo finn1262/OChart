@@ -24,7 +24,7 @@ Trade-history fixtures (synthetic, provider-shaped; issue #72; four trades ids 1
 | Binance | trade_history.json | GET /api/v3/aggTrades array of `{a,p,q,f,l,T,m,M}` ascending | TimeRange (1,000/request, endTime paging) |
 | Bybit | trade_history.json | GET /v5/market/recent-trade `{retCode,retMsg,result:{category,list:[{execId,symbol,price,size,side,time}],nextPageCursor},time}` newest first | Recent (1,000/request, newest only) |
 | OKX | trade_history.json | GET /api/v5/market/trades `{code,msg,data:[{instId,tradeId,px,sz,side,ts}]}` newest first | Recent (500/request, newest only) |
-| Coinbase | trade_history.json | GET /api/v3/brokerage/market/products/{id}/trades `{trades:[{trade_id,product_id,price,size,time,side}]}` newest first | Recent (1,000/request, newest only) |
+| Coinbase | trade_history.json | GET /api/v3/brokerage/market/products/{id}/ticker?limit=<n> `{trades:[{trade_id,product_id,price,size,time,side}]}` newest first | Recent (public ticker snapshot, capped at 100/request; OChart recent-only) |
 | Kraken | trade_history.json | GET /0/public/Trades `{error:[],result:{XXBTZUSD:[[price,vol,timeSec,side,ordertype,misc,trade_id],...],last}}` newest first | Recent (1,000/request, newest only) |
 | Hyperliquid | (none) | No public REST trade-history endpoint exists | StreamOnly (live trades only; missed trades cannot be backfilled) |
 | Deribit | trade_history.json | GET /api/v2/public/get_last_trades_by_instrument `{jsonrpc,id,result:{trades:[{trade_id,instrument_name,timestamp,price,amount,direction}],has_more}}` newest first | TimeRange (1,000/request, end_timestamp paging) |
