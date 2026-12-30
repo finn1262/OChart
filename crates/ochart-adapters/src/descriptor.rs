@@ -39,6 +39,38 @@ impl fmt::Display for AssetClass {
     }
 }
 
+/// Venue execution/exchange type used by the symbol search exchange-type filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExchangeType {
+    /// Centralised exchange (order book operated by a company).
+    Centralized,
+    /// Decentralised on-chain venue.
+    Decentralized,
+}
+
+impl ExchangeType {
+    /// Short label shown in the symbol search filter and badge ("CEX", "DEX").
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Centralized => "CEX",
+            Self::Decentralized => "DEX",
+        }
+    }
+
+    /// Stable lowercase identifier.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Centralized => "cex",
+            Self::Decentralized => "dex",
+        }
+    }
+}
+
+impl fmt::Display for ExchangeType {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.label())
+    }
+}
 /// How an OChart timeframe is produced from a venue's history feed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IntervalMode {
@@ -428,6 +460,7 @@ pub struct VenueDescriptor {
     venue_code: String,
     display_name: String,
     asset_class: AssetClass,
+    exchange_type: ExchangeType,
     supports_history: bool,
     supports_live: bool,
     intervals: Vec<IntervalSupport>,
@@ -459,6 +492,7 @@ impl VenueDescriptor {
             venue_code: venue_code.into(),
             display_name: display_name.into(),
             asset_class,
+            exchange_type: ExchangeType::Centralized,
             supports_history: true,
             supports_live: true,
             intervals: Vec::new(),
@@ -493,6 +527,11 @@ impl VenueDescriptor {
     /// Asset class served by the venue.
     pub const fn asset_class(&self) -> AssetClass {
         self.asset_class
+    }
+
+    /// Exchange type (centralised or decentralised venue).
+    pub const fn exchange_type(&self) -> ExchangeType {
+        self.exchange_type
     }
 
     /// Whether the adapter fetches REST history.
@@ -595,6 +634,7 @@ pub struct VenueDescriptorBuilder {
     venue_code: String,
     display_name: String,
     asset_class: AssetClass,
+    exchange_type: ExchangeType,
     supports_history: bool,
     supports_live: bool,
     intervals: Vec<IntervalSupport>,
@@ -611,6 +651,12 @@ pub struct VenueDescriptorBuilder {
 }
 
 impl VenueDescriptorBuilder {
+    /// Sets the exchange type (defaults to [ExchangeType::Centralized]).
+    pub fn exchange_type(mut self, exchange_type: ExchangeType) -> Self {
+        self.exchange_type = exchange_type;
+        self
+    }
+
     /// Sets whether the adapter fetches history (defaults to true).
     pub fn supports_history(mut self, supports: bool) -> Self {
         self.supports_history = supports;
@@ -777,6 +823,7 @@ impl VenueDescriptorBuilder {
             venue_code: self.venue_code,
             display_name: self.display_name,
             asset_class: self.asset_class,
+            exchange_type: self.exchange_type,
             supports_history: self.supports_history,
             supports_live: self.supports_live,
             intervals,
@@ -1180,6 +1227,27 @@ mod tests {
         assert_eq!(
             TradeHistorySupport::Recent { max_trades: 5 }.max_trades(),
             Some(5)
+        );
+    }
+
+    #[test]
+    fn exchange_type_defaults_to_centralized_and_declares_dex_override() {
+        let centralized = VenueDescriptor::builder("test", "TEST", "Test", AssetClass::Crypto)
+            .exchange_type(ExchangeType::Centralized);
+        assert_eq!(ExchangeType::Centralized.label(), "CEX");
+        assert_eq!(ExchangeType::Decentralized.label(), "DEX");
+        assert_eq!(ExchangeType::Decentralized.id(), "dex");
+        assert_eq!(centralized.exchange_type, ExchangeType::Centralized);
+        let builder = VenueDescriptor::builder("test", "TEST", "Test", AssetClass::Crypto)
+            .exchange_type(ExchangeType::Decentralized);
+        assert_eq!(builder.exchange_type, ExchangeType::Decentralized);
+        use crate::adapter::VenueAdapter;
+        assert_eq!(
+            crate::hyperliquid::HyperliquidAdapter::new()
+                .expect("hyperliquid")
+                .descriptor()
+                .exchange_type(),
+            ExchangeType::Decentralized
         );
     }
 }

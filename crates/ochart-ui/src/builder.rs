@@ -1703,6 +1703,76 @@ impl<'a> UiFrame<'a> {
         self.label_impl(text, TypeToken::BodyStrong, self.theme.text.primary, true)
     }
 
+    /// Single-line label whose matched byte ranges are drawn in bold and a highlight colour.
+    ///
+    /// `ranges` are byte offsets in `text` (typically produced by the pure symbol search engine).
+    /// Invalid or overlapping ranges are ignored gracefully so untrusted descriptions never
+    /// panic the renderer. Used by the symbol search result rows to bold the matched text.
+    pub fn label_highlighted(
+        &mut self,
+        text: &str,
+        ranges: &[(usize, usize)],
+        normal: Color,
+        highlight: Color,
+    ) -> Id {
+        let segments = highlighted_segments(text, ranges);
+        let mut widths = Vec::with_capacity(segments.len());
+        let mut natural = 0.0_f32;
+        let mut height = 0.0_f32;
+        for (slice, bold) in &segments {
+            let token = if *bold {
+                TypeToken::BodyStrong
+            } else {
+                TypeToken::Body
+            };
+            let (width, _) = self.measure(slice, token);
+            widths.push(width);
+            natural += width;
+            height = height.max(self.theme.line_height(token, self.tree.text_scale));
+        }
+        let rect = self.alloc_leaf(SizeReq::Auto, SizeReq::Auto, natural, |_| height);
+        let mut items = Vec::new();
+        {
+            let mut painter = Painter::new(
+                &mut items,
+                0.0,
+                0.0,
+                rect.w,
+                rect.h,
+                safe_dpi(self.tree.dpi),
+                self.tree.text_scale,
+                self.theme,
+            );
+            let mut x = 0.0_f32;
+            for ((slice, bold), width) in segments.iter().zip(widths) {
+                let token = if *bold {
+                    TypeToken::BodyStrong
+                } else {
+                    TypeToken::Body
+                };
+                let color = if *bold { highlight } else { normal };
+                painter.text_with(
+                    x,
+                    0.0,
+                    None,
+                    slice,
+                    token,
+                    color,
+                    ochart_render::TextAlign::Left,
+                    false,
+                    false,
+                );
+                x += width;
+            }
+            painter.finish();
+        }
+        let id = self.auto_id("highlighted_label");
+        let mut node = Node::new(id, NodeKind::Custom { items }, rect);
+        node.interactive = false;
+        node.focusable = false;
+        self.attach_leaf(node);
+        id
+    }
     /// Single-line label that ellipsizes when constrained.
     pub fn label_ellipsis(&mut self, text: &str) -> Id {
         self.label_impl(text, TypeToken::Body, self.theme.text.primary, false)
@@ -2962,10 +3032,60 @@ impl<'a> UiFrame<'a> {
     }
 }
 
+/// Splits `text` into `(slice, bold)` segments for non-overlapping byte `ranges`.
+fn highlighted_segments<'a>(text: &'a str, ranges: &[(usize, usize)]) -> Vec<(&'a str, bool)> {
+    let mut boundaries = vec![0usize, text.len()];
+    for &(start, end) in ranges {
+        if start <= end
+            && end <= text.len()
+            && text.is_char_boundary(start)
+            && text.is_char_boundary(end)
+        {
+            boundaries.push(start);
+            boundaries.push(end);
+        }
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    let mut segments = Vec::new();
+    for pair in boundaries.windows(2) {
+        let (start, end) = (pair[0], pair[1]);
+        if start >= end {
+            continue;
+        }
+        let bold = ranges
+            .iter()
+            .any(|&(r_start, r_end)| r_start <= start && end <= r_end && r_start < r_end);
+        segments.push((&text[start..end], bold));
+    }
+    if segments.is_empty() && !text.is_empty() {
+        segments.push((text, false));
+    }
+    segments
+}
 fn clamp_f32(value: f32, min: f32, max: f32) -> f32 {
     if value.is_finite() {
         value.clamp(min, max)
     } else {
         min
+    }
+}
+
+#[cfg(test)]
+mod highlighted_tests {
+    use super::highlighted_segments;
+
+    #[test]
+    fn splits_on_char_boundaries_and_ignores_invalid_ranges() {
+        let text = "BTC / USDT";
+        assert_eq!(
+            highlighted_segments(text, &[(0, 3), (6, 10), (99, 101), (4, 2)]),
+            vec![("BTC", true), (" / ", false), ("USDT", true)]
+        );
+        assert_eq!(highlighted_segments(text, &[]), vec![(text, false)]);
+        assert_eq!(
+            highlighted_segments("₿USD", &[(0, 3)]),
+            vec![("₿", true), ("USD", false)]
+        );
     }
 }

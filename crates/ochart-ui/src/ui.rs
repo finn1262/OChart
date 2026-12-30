@@ -391,6 +391,13 @@ impl Ui {
         }
     }
 
+    /// Selects all text in an input buffer so typing replaces the current value.
+    pub fn select_text_all(&mut self, id: Id) {
+        if let Some(buffer) = self.state.nodes.entry(id).or_default().text.as_mut() {
+            buffer.select_all();
+        }
+    }
+
     /// Initialises a text input buffer only when it does not exist yet.
     pub fn ensure_text(&mut self, id: Id, text: &str) {
         let state = self.state.nodes.entry(id).or_default();
