@@ -14,13 +14,9 @@ use crate::state::DisplayRowRef;
 use crate::state::{AppData, SYMBOL_SEARCH_ROW_HEIGHT, symbol_search_list_height};
 use crate::ui_shell::venue_logo::paint_venue_badge;
 
-/// Market badge text shown on a result row.
+/// Market badge text shown on a result row ("Spot"/"Perp"/"Future").
 fn market_badge_label(kind: MarketType) -> &'static str {
-    match kind {
-        MarketType::Spot => "SPOT CRYPTO",
-        MarketType::Perpetual => "SPOT PERP",
-        MarketType::Future => "FUTURE",
-    }
+    kind.label()
 }
 
 /// Accent colour of a market-type badge.
@@ -84,6 +80,15 @@ fn render_hit(
                         theme.surfaces.input,
                         badge_color,
                     );
+                    if let Some(expiry) = hit.symbol.expiry() {
+                        ui.badge(
+                            id("symbol_search.row.expiry"),
+                            &expiry.to_string(),
+                            theme.text.secondary,
+                            theme.surfaces.input,
+                            theme.text.secondary,
+                        );
+                    }
                 });
                 ui.label_highlighted(
                     hit.symbol.description(),

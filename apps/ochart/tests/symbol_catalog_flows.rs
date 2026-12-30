@@ -24,9 +24,12 @@ use ochart::probe::BlockingProbe;
 use ochart::state::AppOptions;
 use ochart::symbol_catalog::{
     CatalogSource, CatalogStatus, SYMBOL_CATALOG_TTL_MS, SYMBOL_RESULT_LIMIT, cache_file_path,
-    parse_cache,
+    format_cache, parse_cache,
 };
-use ochart_adapters::{BinanceAdapter, BybitAdapter, CoinbaseAdapter, VenueAdapter};
+use ochart_adapters::{
+    BinanceAdapter, BybitAdapter, CanonicalSymbol, CoinbaseAdapter, ContractStyle, Expiry,
+    MarketType, VenueAdapter, VolumeUnit,
+};
 use ochart_platform::Key;
 
 const MINUTE: i64 = 60_000;
@@ -977,7 +980,7 @@ fn corrupt_cache_is_quarantined_with_warning_and_defaults_used() {
         "corrupt cache warning is visible: {warnings}"
     );
     // The corrupt file is quarantined (its bytes move to .corrupt); startup prewarm may
-    // already have fetched a fresh v2 catalog and rewritten symbols-binance.cache, so only
+    // already have fetched a fresh v3 catalog and rewritten symbols-binance.cache, so only
     // the quarantined copy and the catalog content are deterministic here.
     let quarantined = root.workspace_dir().join("symbols-binance.cache.corrupt");
     assert_eq!(
@@ -997,7 +1000,7 @@ fn corrupt_cache_is_quarantined_with_warning_and_defaults_used() {
     if catalog.source() == CatalogSource::Live {
         assert!(cache_path.exists(), "prewarmed fresh cache written");
         let text = std::fs::read_to_string(&cache_path).expect("fresh cache");
-        assert!(text.starts_with("ochart-symbol-cache\tv2\tBINANCE\t"));
+        assert!(text.starts_with("ochart-symbol-cache\tv3\tBINANCE\t"));
     }
     // Selecting the venue ensures a fresh discovery replaced the corrupt cache cleanly.
     t.choose_venue(1);
@@ -1006,7 +1009,7 @@ fn corrupt_cache_is_quarantined_with_warning_and_defaults_used() {
     });
     assert!(cache_path.exists());
     let text = std::fs::read_to_string(&cache_path).expect("fresh cache");
-    let (cached, _) = parse_cache("BINANCE", &text).expect("fresh v2 cache parses");
+    let (cached, _) = parse_cache("BINANCE", &text).expect("fresh v3 cache parses");
     assert_eq!(cached.len(), 9);
 }
 
@@ -1115,4 +1118,174 @@ fn large_catalog_fetches_caches_and_is_searchable() {
         t.app.symbol_catalog(&info.code).map(|c| c.status()),
         Some(CatalogStatus::Failed(_))
     )));
+}
+
+#[test]
+fn cache_v3_migrates_v1_v2_and_keeps_spot_perp_and_dated_futures_distinct() {
+    let root = TestRoot::new();
+    std::fs::create_dir_all(root.workspace_dir()).expect("workspace dir");
+    let expiry = Expiry::parse("2026-03-27").expect("expiry");
+    let spot = CanonicalSymbol::new_with_metadata(
+        "BINANCE",
+        "BTCUSDT",
+        "BTCUSDT",
+        "BTC/USDT",
+        "BTC",
+        "USDT",
+        "BTC / USDT",
+        MarketType::Spot,
+    )
+    .expect("spot");
+    let perp = CanonicalSymbol::new_with_metadata(
+        "BINANCE",
+        "BTCUSDT",
+        "BTCUSDT",
+        "BTC/USDT PERP",
+        "BTC",
+        "USDT",
+        "BTC Perpetual",
+        MarketType::Perpetual,
+    )
+    .expect("perp");
+    let future = CanonicalSymbol::for_instrument(
+        "BINANCE",
+        "BTCUSDT",
+        "BTCUSDT_270326",
+        "BTC/USDT 27MAR26",
+        "BTC",
+        "USDT",
+        "BTC 27MAR26 Future",
+        MarketType::Future,
+        Some(expiry),
+        ContractStyle::Linear,
+        VolumeUnit::Contracts,
+        Some(100.0),
+    )
+    .expect("future");
+
+    // v3 cache carries duplicated and unsorted rows with identical tickers but distinct
+    // market identities; loading must deduplicate by full identity, not by ticker.
+    let v3 = format_cache(
+        "BINANCE",
+        &[
+            perp.clone(),
+            spot.clone(),
+            perp.clone(),
+            future.clone(),
+            spot.clone(),
+        ],
+        START_TIME_MS,
+    );
+    std::fs::write(cache_file_path(&root.workspace_dir(), "BINANCE"), v3).expect("v3 cache");
+
+    // Legacy v2 (market type + description, no expiry/contract metadata) and v1 (spot only)
+    // caches still load as Spot/None for the derivative fields.
+    let bybit_perp = CanonicalSymbol::new_with_metadata(
+        "BYBIT",
+        "BTCUSDT",
+        "BTCUSDT",
+        "BTC/USDT",
+        "BTC",
+        "USDT",
+        "BTC Perpetual",
+        MarketType::Perpetual,
+    )
+    .expect("bybit perp");
+    let bybit_v2 = format!("ochart-symbol-cache\tv2\tBYBIT\t{START_TIME_MS}\n");
+    let mut bybit_v2 = bybit_v2;
+    bybit_v2.push_str(&format!(
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+        bybit_perp.symbol(),
+        bybit_perp.venue_symbol(),
+        bybit_perp.display_name(),
+        bybit_perp.base(),
+        bybit_perp.quote(),
+        bybit_perp.market_type().id(),
+        bybit_perp.description()
+    ));
+    std::fs::write(cache_file_path(&root.workspace_dir(), "BYBIT"), bybit_v2).expect("v2 cache");
+
+    let coinbase_spot =
+        CanonicalSymbol::new("COINBASE", "BTC-USD", "BTC-USD", "BTC/USD", "BTC", "USD")
+            .expect("coinbase spot");
+    let coinbase_v1 = format!(
+        "ochart-symbol-cache\tv1\tCOINBASE\t{START_TIME_MS}\n{}\t{}\t{}\t{}\t{}\n",
+        coinbase_spot.symbol(),
+        coinbase_spot.venue_symbol(),
+        coinbase_spot.display_name(),
+        coinbase_spot.base(),
+        coinbase_spot.quote()
+    );
+    std::fs::write(
+        cache_file_path(&root.workspace_dir(), "COINBASE"),
+        coinbase_v1,
+    )
+    .expect("v1 cache");
+
+    // No adapters are registered (TestProvider::default), so cached lists stay authoritative.
+    let (mut t, _notifier) = launch(&root, TestProvider::default(), None);
+    assert!(
+        t.app.load_warnings().is_empty(),
+        "{:?}",
+        t.app.load_warnings()
+    );
+    let binance = t.app.symbol_catalog("BINANCE").expect("binance catalog");
+    assert_eq!(binance.source(), CatalogSource::Cache);
+    assert_eq!(
+        binance.symbol_count(),
+        3,
+        "BTCUSDT spot/perp/future stay distinct"
+    );
+    let identities: Vec<(&str, MarketType, Option<Expiry>)> = binance
+        .symbols()
+        .iter()
+        .map(|s| (s.symbol(), s.market_type(), s.expiry()))
+        .collect();
+    assert_eq!(
+        identities,
+        vec![
+            ("BTCUSDT", MarketType::Spot, None),
+            ("BTCUSDT", MarketType::Perpetual, None),
+            ("BTCUSDT", MarketType::Future, Some(expiry)),
+        ]
+    );
+    let cached_future = &binance.symbols()[2];
+    assert_eq!(cached_future.contract_style(), ContractStyle::Linear);
+    assert_eq!(cached_future.volume_unit(), VolumeUnit::Contracts);
+    assert_eq!(cached_future.contract_size(), Some(100.0));
+
+    let bybit = t.app.symbol_catalog("BYBIT").expect("bybit catalog");
+    assert_eq!(bybit.source(), CatalogSource::Cache);
+    assert_eq!(bybit.symbol_count(), 1);
+    assert_eq!(bybit.symbols()[0].market_type(), MarketType::Perpetual);
+    assert!(bybit.symbols()[0].expiry().is_none());
+    assert_eq!(bybit.symbols()[0].contract_style(), ContractStyle::Spot);
+    assert_eq!(bybit.symbols()[0].volume_unit(), VolumeUnit::BaseAsset);
+
+    let coinbase = t.app.symbol_catalog("COINBASE").expect("coinbase catalog");
+    assert_eq!(coinbase.source(), CatalogSource::Cache);
+    assert_eq!(coinbase.symbol_count(), 1);
+    assert_eq!(coinbase.symbols()[0], coinbase_spot);
+
+    // Search sees the three distinct BINANCE BTCUSDT rows, not a single collapsed identity.
+    t.open_ticker_search();
+    t.set_text_input(ids::symbol_search_input(), "binance:btcusdt");
+    let hits: Vec<_> = t
+        .app
+        .symbol_search_rows()
+        .iter()
+        .filter_map(|row| row.primary_hit())
+        .collect();
+    assert_eq!(
+        hits.len(),
+        3,
+        "distinct rows for spot, perp and dated future"
+    );
+    assert_eq!(
+        hits.iter()
+            .map(|hit| hit.symbol.market_type())
+            .collect::<Vec<_>>(),
+        vec![MarketType::Spot, MarketType::Perpetual, MarketType::Future]
+    );
+    assert_eq!(hits[2].symbol.expiry(), Some(expiry));
 }

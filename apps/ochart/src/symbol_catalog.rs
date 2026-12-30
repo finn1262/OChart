@@ -18,7 +18,9 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
-use ochart_adapters::{AssetClass, CanonicalSymbol, ExchangeType, MarketType};
+use ochart_adapters::{
+    AssetClass, CanonicalSymbol, ContractStyle, ExchangeType, Expiry, MarketType, VolumeUnit,
+};
 use ochart_net::{CancelToken, HttpClient};
 
 use crate::live_feed::AdapterProvider;
@@ -37,14 +39,37 @@ pub const SYMBOL_RESULT_LIMIT: usize = 30;
 pub const MAX_SYMBOL_REFRESH_CONCURRENCY: usize = 3;
 /// Maximum symbols accepted from one cache file.
 const MAX_CACHED_SYMBOLS: usize = 100_000;
-/// Maximum accepted cache file size before parsing (bytes); 100,000 v2 lines are about
-/// 10 MiB, so 16 MiB leaves headroom while still rejecting hostile files before reading.
+/// Maximum accepted cache file size before parsing (bytes); 100,000 v3 lines are about
+/// 12 MiB, so 16 MiB leaves headroom while still rejecting hostile files before reading.
 const MAX_CACHE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const CACHE_HEADER_TAG: &str = "ochart-symbol-cache";
-const CACHE_FORMAT_VERSION: &str = "v2";
+const CACHE_FORMAT_VERSION: &str = "v3";
 const CACHE_FORMAT_VERSION_V1: &str = "v1";
+const CACHE_FORMAT_VERSION_V2: &str = "v2";
 const CACHE_FIELD_COUNT_V1: usize = 5;
 const CACHE_FIELD_COUNT_V2: usize = 7;
+const CACHE_FIELD_COUNT_V3: usize = 11;
+
+/// Line layout accepted by the cache parser (header version selects field count).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CacheFormat {
+    /// Five fields: spot metadata only.
+    V1,
+    /// Seven fields: adds market type and description.
+    V2,
+    /// Eleven fields: adds expiry, contract style, volume unit and contract size.
+    V3,
+}
+
+impl CacheFormat {
+    const fn field_count(self) -> usize {
+        match self {
+            Self::V1 => CACHE_FIELD_COUNT_V1,
+            Self::V2 => CACHE_FIELD_COUNT_V2,
+            Self::V3 => CACHE_FIELD_COUNT_V3,
+        }
+    }
+}
 
 /// Where the symbol list currently held for a venue came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,7 +154,7 @@ impl VenueCatalog {
         self.exchange_type
     }
 
-    /// Symbols currently held (sorted by canonical symbol, deduplicated).
+    /// Symbols currently held (sorted and deduplicated by full instrument identity).
     pub fn symbols(&self) -> &[CanonicalSymbol] {
         &self.symbols
     }
@@ -615,16 +640,42 @@ impl SymbolCatalogStore {
     }
 }
 
+/// Full identity of one catalog row, so spot and perpetual instruments sharing a ticker
+/// remain distinct rows. Contract size is hashed by bit pattern because construction rejects
+/// NaN values, making this tuple Ord and Eq.
+type IdentityKey<'a> = (
+    &'a str,
+    MarketType,
+    Option<Expiry>,
+    ContractStyle,
+    VolumeUnit,
+    Option<u64>,
+);
+
+fn identity_key(symbol: &CanonicalSymbol) -> IdentityKey<'_> {
+    (
+        symbol.symbol(),
+        symbol.market_type(),
+        symbol.expiry(),
+        symbol.contract_style(),
+        symbol.volume_unit(),
+        symbol.contract_size().map(f64::to_bits),
+    )
+}
+
 fn sorted(mut symbols: Vec<CanonicalSymbol>) -> Vec<CanonicalSymbol> {
-    symbols.sort_by(|left, right| left.symbol().cmp(right.symbol()));
-    symbols.dedup_by(|left, right| left.symbol() == right.symbol());
+    symbols.sort_by(|left, right| identity_key(left).cmp(&identity_key(right)));
+    symbols.dedup_by(|left, right| identity_key(left) == identity_key(right));
     symbols
 }
 
-/// Keeps the adapter's canonical default order (BTC first) while dropping duplicates.
+/// Keeps the adapter's canonical default order (BTC first) while dropping duplicate identities.
 fn dedup_preserving_order(mut symbols: Vec<CanonicalSymbol>) -> Vec<CanonicalSymbol> {
     let mut seen = std::collections::BTreeSet::new();
-    symbols.retain(|symbol| seen.insert(symbol.symbol().to_owned()));
+    symbols.retain(|symbol| {
+        let (ticker, market_type, expiry, style, unit, size) = identity_key(symbol);
+        seen.insert((ticker.to_owned(), market_type, expiry, style, unit, size))
+    });
     symbols
 }
 
@@ -729,34 +780,45 @@ pub fn cache_file_path(workspace_dir: &Path, venue: &str) -> PathBuf {
 
 /// Serializes a venue catalog cache (plain text, header + one line per symbol).
 ///
-/// Format v2 keeps the v1 header shape (`ochart-symbol-cache\tv2\tVENUE\tfetched_at_ms`)
-/// and adds two tab-separated fields per line: the market type id (`spot`, `perp`,
-/// `future`) and the description. Old v1 files (five fields per line) remain readable.
+/// Format v3 keeps the v1 header shape (`ochart-symbol-cache\tv3\tVENUE\tfetched_at_ms`)
+/// and stores eleven tab-separated fields per line: symbol, venue symbol, display name,
+/// base, quote, market type id (`spot`, `perp`, `future`), description, expiry (`YYYY-MM-DD`
+/// or empty), contract style id, volume unit id and contract size (finite positive float or
+/// empty). Legacy v1 (spot only) and v2 (market type + description, no derivative contract
+/// metadata) files remain readable.
 pub fn format_cache(venue: &str, symbols: &[CanonicalSymbol], fetched_at_ms: i64) -> String {
     let mut text =
         format!("{CACHE_HEADER_TAG}\t{CACHE_FORMAT_VERSION}\t{venue}\t{fetched_at_ms}\n");
     for symbol in symbols {
         text.push_str(&format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             symbol.symbol(),
             symbol.venue_symbol(),
             symbol.display_name(),
             symbol.base(),
             symbol.quote(),
             symbol.market_type().id(),
-            symbol.description()
+            symbol.description(),
+            symbol
+                .expiry()
+                .map_or(String::new(), |expiry| expiry.to_string()),
+            symbol.contract_style().id(),
+            symbol.volume_unit().id(),
+            symbol
+                .contract_size()
+                .map_or(String::new(), |size| size.to_string())
         ));
     }
     text
 }
 
-/// Parses and validates a venue catalog cache file (v2, or a legacy v1 file).
+/// Parses and validates a venue catalog cache file (v3, or legacy v2/v1 files).
 ///
-/// v1 lines carry symbol, venue symbol, display name, base and quote; they load with the
-/// derived spot metadata and the caller upgrades market types/descriptions from the adapter
-/// when available. v2 lines add market type and description. Returns a plain-language error
-/// for any malformed header, line, field count, timestamp or symbol so callers can ignore
-/// and quarantine the file with a visible warning.
+/// v1 lines carry symbol, venue symbol, display name, base and quote and load as Spot/None;
+/// the caller upgrades market types/descriptions from the adapter when available. v2 adds
+/// market type and description; v3 adds expiry, contract style, volume unit and contract size.
+/// Returns a plain-language error for any malformed header, line, field count, timestamp or
+/// symbol so callers can ignore and quarantine the file with a visible warning.
 pub fn parse_cache(venue: &str, text: &str) -> Result<(Vec<CanonicalSymbol>, i64), String> {
     let mut lines = text.lines();
     let header = lines
@@ -766,9 +828,10 @@ pub fn parse_cache(venue: &str, text: &str) -> Result<(Vec<CanonicalSymbol>, i64
     if fields.len() != 4 || fields[0] != CACHE_HEADER_TAG {
         return Err(String::from("unrecognised cache header"));
     }
-    let legacy_v1 = match fields[1] {
-        CACHE_FORMAT_VERSION => false,
-        CACHE_FORMAT_VERSION_V1 => true,
+    let format = match fields[1] {
+        CACHE_FORMAT_VERSION => CacheFormat::V3,
+        CACHE_FORMAT_VERSION_V2 => CacheFormat::V2,
+        CACHE_FORMAT_VERSION_V1 => CacheFormat::V1,
         _ => return Err(String::from("unrecognised cache header")),
     };
     if !fields[2].eq_ignore_ascii_case(venue) {
@@ -783,11 +846,7 @@ pub fn parse_cache(venue: &str, text: &str) -> Result<(Vec<CanonicalSymbol>, i64
     if fetched_at_ms <= 0 {
         return Err(String::from("cache header timestamp must be positive"));
     }
-    let field_count = if legacy_v1 {
-        CACHE_FIELD_COUNT_V1
-    } else {
-        CACHE_FIELD_COUNT_V2
-    };
+    let field_count = format.field_count();
     let mut symbols = Vec::new();
     for (index, line) in lines.enumerate() {
         if line.is_empty() {
@@ -806,28 +865,79 @@ pub fn parse_cache(venue: &str, text: &str) -> Result<(Vec<CanonicalSymbol>, i64
                 parts.len()
             ));
         }
-        let symbol = if legacy_v1 {
-            CanonicalSymbol::new(venue, parts[0], parts[1], parts[2], parts[3], parts[4])
-                .map_err(|error| format!("cache line {}: {}", index + 2, error.message()))?
-        } else {
-            let market_type = MarketType::from_id(parts[5]).ok_or_else(|| {
-                format!(
-                    "cache line {}: unknown market type '{}'",
-                    index + 2,
-                    parts[5]
+        let line_no = index + 2;
+        let symbol = match format {
+            CacheFormat::V1 => {
+                CanonicalSymbol::new(venue, parts[0], parts[1], parts[2], parts[3], parts[4])
+                    .map_err(|error| format!("cache line {line_no}: {}", error.message()))?
+            }
+            CacheFormat::V2 => {
+                let market_type = parse_market_type(parts[5], line_no)?;
+                CanonicalSymbol::new_with_metadata(
+                    venue,
+                    parts[0],
+                    parts[1],
+                    parts[2],
+                    parts[3],
+                    parts[4],
+                    parts[6],
+                    market_type,
                 )
-            })?;
-            CanonicalSymbol::new_with_metadata(
-                venue,
-                parts[0],
-                parts[1],
-                parts[2],
-                parts[3],
-                parts[4],
-                parts[6],
-                market_type,
-            )
-            .map_err(|error| format!("cache line {}: {}", index + 2, error.message()))?
+                .map_err(|error| format!("cache line {line_no}: {}", error.message()))?
+            }
+            CacheFormat::V3 => {
+                let market_type = parse_market_type(parts[5], line_no)?;
+                let expiry = if parts[7].is_empty() {
+                    None
+                } else {
+                    Some(Expiry::parse(parts[7]).map_err(|error| {
+                        format!(
+                            "cache line {line_no}: invalid expiry '{}': {error}",
+                            parts[7]
+                        )
+                    })?)
+                };
+                let contract_style = ContractStyle::from_id(parts[8]).ok_or_else(|| {
+                    format!(
+                        "cache line {line_no}: unknown contract style '{}'",
+                        parts[8]
+                    )
+                })?;
+                let volume_unit = VolumeUnit::from_id(parts[9]).ok_or_else(|| {
+                    format!("cache line {line_no}: unknown volume unit '{}'", parts[9])
+                })?;
+                let contract_size = if parts[10].is_empty() {
+                    None
+                } else {
+                    let size = parts[10].parse::<f64>().map_err(|_| {
+                        format!(
+                            "cache line {line_no}: invalid contract size '{}'",
+                            parts[10]
+                        )
+                    })?;
+                    if !size.is_finite() || size <= 0.0 {
+                        return Err(format!(
+                            "cache line {line_no}: contract size must be finite and positive"
+                        ));
+                    }
+                    Some(size)
+                };
+                CanonicalSymbol::for_instrument(
+                    venue,
+                    parts[0],
+                    parts[1],
+                    parts[2],
+                    parts[3],
+                    parts[4],
+                    parts[6],
+                    market_type,
+                    expiry,
+                    contract_style,
+                    volume_unit,
+                    contract_size,
+                )
+                .map_err(|error| format!("cache line {line_no}: {}", error.message()))?
+            }
         };
         symbols.push(symbol);
     }
@@ -835,6 +945,11 @@ pub fn parse_cache(venue: &str, text: &str) -> Result<(Vec<CanonicalSymbol>, i64
         return Err(String::from("cache has no symbol lines"));
     }
     Ok((sorted(symbols), fetched_at_ms))
+}
+
+fn parse_market_type(text: &str, line_no: usize) -> Result<MarketType, String> {
+    MarketType::from_id(text)
+        .ok_or_else(|| format!("cache line {line_no}: unknown market type '{text}'"))
 }
 
 /// Removes leftover hidden cache temp files from interrupted atomic writes.
@@ -949,10 +1064,11 @@ pub fn load_cached_catalogs(
                 continue;
             }
         };
-        // Validate core identity fields against the adapter's canonical mapping. v2 lines
-        // keep their stored metadata (market type, description, venue-native identifier);
-        // legacy v1 lines carried no metadata, so upgrade them from the adapter's canonical
-        // mapping while preserving their stored venue-native identifier when valid.
+        // Validate core identity fields against the adapter's canonical mapping. v3/v2 lines
+        // keep their stored metadata (market type, derivative fields, description,
+        // venue-native identifier); legacy v1 lines carried no metadata, so upgrade them from
+        // the adapter's canonical mapping while preserving their stored venue-native identifier
+        // when valid.
         let legacy_v1 = text
             .lines()
             .next()
@@ -1299,15 +1415,16 @@ mod tests {
         assert_eq!(fetched_at, 1_767_277_925_000);
 
         assert!(
-            text.starts_with("ochart-symbol-cache\tv2\tBINANCE\t1767277925000\n"),
-            "v2 header: {text}"
+            text.starts_with("ochart-symbol-cache\tv3\tBINANCE\t1767277925000\n"),
+            "v3 header: {text}"
         );
-        assert!(text.contains("\tspot\tBTC / USDT\n"));
+        assert!(text.contains("\tspot\tBTC / USDT\t\tspot\tbase\t\n"));
         let cases = [
             String::new(),
             String::from("garbage"),
-            text.replace("v2", "v3"),
-            text.replace("v2", "v1"),
+            text.replace("v3", "v4"),
+            text.replace("v3", "v2"),
+            text.replace("v3", "v1"),
             text.replace("BINANCE\t1767", "BYBIT\t1767"),
             text.replace("1767277925000", "not-a-number"),
             text.replace("1767277925000", "0"),
@@ -1326,10 +1443,10 @@ mod tests {
     }
 
     #[test]
-    fn cache_v1_files_load_legacy_and_v2_round_trips_metadata() {
+    fn cache_v1_and_v2_migrate_to_spot_defaults_and_v3_round_trips_full_metadata() {
         let symbols = catalog();
         // A legacy v1 cache carries five fields per line: symbol, venue symbol, display,
-        // base and quote. It loads with derived spot metadata.
+        // base and quote. It loads as Spot with no expiry or derivative contract metadata.
         let mut v1 = String::from("ochart-symbol-cache\tv1\tBINANCE\t1767277925000\n");
         for symbol in &symbols {
             v1.push_str(&format!(
@@ -1344,16 +1461,20 @@ mod tests {
         let (parsed_v1, fetched_v1) = parse_cache("BINANCE", &v1).expect("v1 cache parses");
         assert_eq!(parsed_v1, symbols);
         assert_eq!(fetched_v1, 1_767_277_925_000);
-        assert!(
-            parsed_v1
-                .iter()
-                .all(|symbol| symbol.market_type() == MarketType::Spot)
-        );
-        // A v1 header with v2 lines (or the reverse) is corrupt.
-        let v2_lines = format_cache("BINANCE", &symbols, 1_767_277_925_000);
-        let mixed = v2_lines.replacen("\tv2\t", "\tv1\t", 1);
-        assert!(parse_cache("BINANCE", &mixed).is_err());
+        assert!(parsed_v1.iter().all(|symbol| {
+            symbol.market_type() == MarketType::Spot
+                && symbol.expiry().is_none()
+                && symbol.contract_style() == ContractStyle::Spot
+                && symbol.volume_unit() == VolumeUnit::BaseAsset
+                && symbol.contract_size().is_none()
+        }));
+        // A v3 header with v1/v2 lines (or the reverse) is corrupt.
+        let v3_lines = format_cache("BINANCE", &symbols, 1_767_277_925_000);
+        assert!(parse_cache("BINANCE", &v3_lines.replacen("\tv3\t", "\tv1\t", 1)).is_err());
+        assert!(parse_cache("BINANCE", &v3_lines.replacen("\tv3\t", "\tv2\t", 1)).is_err());
 
+        // Legacy v2 keeps its stored market type and description but defaults expiry and
+        // contract metadata.
         let perp = CanonicalSymbol::new_with_metadata(
             "DERIBIT",
             "BTC-PERPETUAL",
@@ -1365,7 +1486,24 @@ mod tests {
             MarketType::Perpetual,
         )
         .expect("perp");
-        let future = CanonicalSymbol::new_with_metadata(
+        let v2 = format!(
+            "ochart-symbol-cache\tv2\tDERIBIT\t42\n{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            perp.symbol(),
+            perp.venue_symbol(),
+            perp.display_name(),
+            perp.base(),
+            perp.quote(),
+            perp.market_type().id(),
+            perp.description()
+        );
+        let (parsed_v2, fetched_v2) = parse_cache("DERIBIT", &v2).expect("v2 cache parses");
+        assert_eq!(fetched_v2, 42);
+        assert_eq!(parsed_v2, vec![perp.clone()]);
+        assert_eq!(parsed_v2[0].market_type(), MarketType::Perpetual);
+        assert!(parsed_v2[0].expiry().is_none());
+
+        // v3 round-trips expiry, contract style, volume unit and contract size.
+        let inverse_future = CanonicalSymbol::for_instrument(
             "DERIBIT",
             "BTC-27MAR26",
             "BTC-27MAR26",
@@ -1374,16 +1512,78 @@ mod tests {
             "",
             "BTC 27MAR26 Future",
             MarketType::Future,
+            Some(Expiry::parse("2026-03-27").expect("expiry")),
+            ContractStyle::Inverse,
+            VolumeUnit::Contracts,
+            Some(100.0),
         )
-        .expect("future");
-        let text = format_cache("DERIBIT", &[perp.clone(), future.clone()], 42);
-        let (parsed, fetched) = parse_cache("DERIBIT", &text).expect("v2 parses");
+        .expect("inverse future");
+        let text = format_cache("DERIBIT", &[perp.clone(), inverse_future.clone()], 42);
+        let (parsed, fetched) = parse_cache("DERIBIT", &text).expect("v3 parses");
         assert_eq!(fetched, 42);
-        assert_eq!(parsed, vec![future, perp]);
-        assert_eq!(parsed[0].market_type(), MarketType::Future);
-        assert_eq!(parsed[0].description(), "BTC 27MAR26 Future");
-        assert_eq!(parsed[1].market_type(), MarketType::Perpetual);
-        assert_eq!(parsed[1].description(), "BTC Perpetual");
+        assert_eq!(parsed, sorted(vec![perp, inverse_future]));
+        let future = parsed
+            .iter()
+            .find(|symbol| symbol.market_type() == MarketType::Future)
+            .expect("future");
+        assert_eq!(
+            future.expiry(),
+            Some(Expiry::parse("2026-03-27").expect("expiry"))
+        );
+        assert_eq!(future.contract_style(), ContractStyle::Inverse);
+        assert_eq!(future.volume_unit(), VolumeUnit::Contracts);
+        assert_eq!(future.contract_size(), Some(100.0));
+        for bad in [
+            text.replacen("\t2026-03-27\t", "\t2026-02-30\t", 1),
+            text.replacen("\tinverse\t", "\toption\t", 1),
+            text.replacen("\tcontracts\t", "\tunknown\t", 1),
+            text.replacen("\t100\n", "\t-5\n", 1),
+            text.replacen("\t100\n", "\tNaN\n", 1),
+        ] {
+            assert_ne!(bad, text, "replacement did not match");
+            assert!(parse_cache("DERIBIT", &bad).is_err(), "accepted: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn catalog_dedupe_and_sort_use_full_instrument_identity() {
+        let spot = CanonicalSymbol::new_with_metadata(
+            "BINANCE",
+            "BTCUSDT",
+            "BTCUSDT",
+            "BTC/USDT",
+            "BTC",
+            "USDT",
+            "BTC / USDT",
+            MarketType::Spot,
+        )
+        .expect("spot");
+        let perp = CanonicalSymbol::new_with_metadata(
+            "BINANCE",
+            "BTCUSDT",
+            "BTCUSDT",
+            "BTC/USDT",
+            "BTC",
+            "USDT",
+            "BTC Perpetual",
+            MarketType::Perpetual,
+        )
+        .expect("perp");
+        let merged = sorted(vec![perp.clone(), spot.clone(), spot.clone(), perp.clone()]);
+        assert_eq!(
+            merged.len(),
+            2,
+            "spot and perp with one ticker stay distinct"
+        );
+        assert_eq!(merged[0], spot);
+        assert_eq!(merged[1], perp);
+
+        let defaults = dedup_preserving_order(vec![perp.clone(), spot.clone(), perp.clone()]);
+        assert_eq!(defaults, vec![perp, spot]);
+
+        let cache = format_cache("BINANCE", &merged, 42);
+        let (parsed, _) = parse_cache("BINANCE", &cache).expect("cache parses");
+        assert_eq!(parsed, merged);
     }
 
     fn venue_info(code: &str) -> VenueInfo {

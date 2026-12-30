@@ -37,7 +37,26 @@ pub(super) fn top_bar(
     let rule_count = alerts.rules().len();
     ui.toolbar(id("topbar"), |ui| {
         ui.styled_text(APP_NAME, TypeToken::TitleSm, theme.accent.text);
-        let ticker_label = format!("{}: {}", active.venue, active.symbol);
+        let ticker_label = if active.market_type == ochart_adapters::MarketType::Spot
+            && active.expiry.is_none()
+        {
+            format!("{}: {}", active.venue, active.symbol)
+        } else {
+            match active.expiry {
+                Some(expiry) => format!(
+                    "{}: {} {} ({expiry})",
+                    active.venue,
+                    active.symbol,
+                    active.market_type.label()
+                ),
+                None => format!(
+                    "{}: {} {}",
+                    active.venue,
+                    active.symbol,
+                    active.market_type.label()
+                ),
+            }
+        };
         let ticker_tip = if source_locked {
             "Change symbol and source (ticker search) | exit replay to change the symbol/source"
         } else {
