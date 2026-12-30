@@ -18,6 +18,26 @@ Verification on the released tree (`ccd6318`): `cargo xtask check`, `cargo xtask
 
 Changes after `v0.1.0-beta.1` will be listed here. the owner approved publishing `v0.1.0-beta.1` on 2026-12-30 with explicit risk acceptance of the remaining manual M9 checks listed under the release section below; `v1.0.0` remains owner-gated after those checks pass.
 
+### Perpetual and dated futures markets across all seven sources (issues #96, #97, #100-#106)
+
+- **Full instrument identity (`ochart-core`, `ochart-adapters`):** `MarketType`, `Expiry`,
+  `ContractStyle`, `VolumeUnit`, `SeriesKey::for_market`, `CanonicalSymbol::for_instrument`
+  and `VenueAdapter::canonical_instrument` distinguish spot, perpetual and dated futures
+  (including expiry) across caches, streams, drawings and settings; legacy spot keys stay
+  compatible and expired dated contracts are rejected explicitly.
+- **Multi-market adapters:** Binance (spot, USDⓈ-M and COIN-M perps + dated deliveries),
+  Bybit (spot, linear/inverse perps + dated futures), OKX (spot, linear/inverse SWAP +
+  FUTURES), Coinbase (spot + CFM US Perp and dated futures), Kraken (spot + PF perps and
+  FF flexible futures), Hyperliquid (spotMeta spot + perps; no dated futures) and Deribit
+  (spot + inverse/linear perps + dated futures). Volume is normalised to base asset through
+  shared helpers; official derivative endpoints and volume units were verified 2026-12-30
+  (terms snapshot remains 2026-12-25).
+- **Docs and live verification:** `docs/data-sources.md`, `docs/adapters.md` and the opt-in
+  `OCHART_LIVE_SMOKE=1` `live_market_matrix_all_venues` test cover every working cell of the
+  source x market-type matrix (REST M1/W1 history + live WS candle stream, counts/timings
+  only, no venue data committed). Thinly traded dated contracts and Coinbase-routed Deribit
+  spot are reported honestly as idle when no candle frame arrives in the bounded window.
+
 ### Deterministic timing-sensitive tests (issue #80)
 
 - **Test-only deflake:** `alerts_flows::webhook_secret_stays_out_of_workspace_logs_and_delivery_is_signed_once` now accepts Pending or Valid (never Failed/Invalid) immediately after saving a rule before waiting deterministically for Valid; the `studies_flows` diagnostics compare test no longer asserts an immediate `swarm_compare_result().is_none()` race before waiting for the background compare worker; `live_feed_flows::early_live_then_disconnect_before_delayed_history_never_shows_live` pumps frames with a bounded wait until the reconnect attempt registers (`connection_count() >= 2`) while keeping the RECONNECTING / never-LIVE assertions. No production code changed; no new dependencies.

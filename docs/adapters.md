@@ -1,9 +1,10 @@
 # OChart Keyless Venue Adapters (Wave 1)
 
 > Scope: crates/ochart-adapters, fixtures/providers and this guide. Issue #26 tracks/refs #9.
-> Metadata snapshot: **2026-12-25** (docs/data-sources.md, ADR 0004). Keyless is not
-> licence-free: these adapters are for a private local OChart instance only. Re-check venue
-> terms, limits and endpoints before changing an adapter or shipping a release.
+> Terms snapshot: **2026-12-25** (docs/data-sources.md, ADR 0004); official derivative
+> endpoints, market types, volume units and rate-limit notes re-checked **2026-12-30** (issue #96).
+> Keyless is not licence-free: these adapters are for a private local OChart instance only.
+> Re-check venue terms, limits and endpoints before changing an adapter or shipping a release.
 
 ## 1. What shipped
 
@@ -278,6 +279,34 @@ rejected with explicit AdapterError messages; nothing is silently truncated. Kra
 to loop pagination (history_paginates() = false) and simply returns what its single OHLC response
 contains at or before the requested cutoff.
 
+### Multi-market instrument identity and endpoints (issue #96, endpoints checked 2026-12-30)
+
+`CanonicalSymbol` and `SeriesKey::for_market` carry full instrument identity: venue, `MarketType`
+(`Spot`, `Perpetual`, `Future`), canonical symbol, optional UTC `Expiry`, `ContractStyle`
+(`Spot`, `Linear`, `Inverse`), `VolumeUnit` (`BaseAsset`, `QuoteAsset`, `Contracts`) and
+optional `contract_size`. Every multi-market adapter overrides
+`VenueAdapter::canonical_instrument(input, market_type, expiry)` so spot and perpetual tickers
+with the same name resolve to distinct cache entries, streams, drawings and settings; legacy
+`SeriesKey::new` remains spot-compatible on spot venues (and perpetual-compatible on
+Hyperliquid). `plan_series`, `plan_trade_series` and `validate_live_series` reject expired dated
+futures. Central normalisation helpers in `ochart-adapters/src/parse.rs` (`normalize_volume`,
+`updates_from_base_for`, `volume_unit_label`, `volume_label`, `RawBar`, `BarStatus`) convert
+venue-specific volume units to base asset before emitting `BarUpdate`s.
+
+| Venue | Spot / Perp / Future identity examples | History & discovery endpoints | Live candle WS | Volume normalisation | Expiry / limits snapshot |
+| --- | --- | --- | --- | --- | --- |
+| Binance | `BTCUSDT` (Spot), `BTCUSDT` (Perp), `BTCUSDT_270326` (Future, `2027-03-26`), `BTCUSD_PERP` (Inverse Perp), `BTCUSD_270326` (Inverse Future) | `/api/v3/klines` + `/api/v3/exchangeInfo`; `/fapi/v1/klines` + `/fapi/v1/exchangeInfo`; `/dapi/v1/klines` + `/dapi/v1/exchangeInfo` | `wss://data-stream.binance.vision/ws/<sym>@kline_<i>` (spot); `wss://fstream.binance.com/market/ws/<sym>@kline_<i>` (USDⓈ-M); `wss://dstream.binance.com/ws/<sym>@kline_<i>` (COIN-M) | USDⓈ-M field 5 and COIN-M field 7 (WS `k.q`) are base asset; COIN-M `contractSize` 100 for BTC recorded in metadata | `deliveryDate` -> UTC `Expiry`; non-TRADING, expired and `TRADIFI_PERPETUAL` excluded; spot 6,000 / futures 2,400 request weight/min/IP (2026-12-30 docs) |
+| Bybit | `BTCUSDT` (Spot), `BTCUSDT` (Linear Perp), `BTCUSDT-26MAR27` (Linear Future, `2027-03-26`), `BTCUSD` (Inverse Perp), `BTCUSD-26MAR27` (Inverse Future) | `/v5/market/kline?category={spot,linear,inverse}`; `/v5/market/instruments-info` paginated for all three categories | `wss://stream.bybit.com/v5/public/{spot,linear,inverse}` `kline.{interval}.{symbol}` with `confirm` | Spot/linear `volume` base coin; inverse `volume` quote USD so inverse `turnover` is used on REST and WS | `deliveryTime` -> UTC `Expiry` in `DDMMMYY` ticker suffix; non-Trading and expired excluded; 600 req/5 s/IP |
+| OKX | `BTC-USDT` (Spot), `BTC-USDT-SWAP` (Linear Perp), `BTC-USD-SWAP` (Inverse Perp), `BTC-USD_UM-270129` (Linear Future), `BTC-USD-270129` (Inverse Future, `2027-01-29`) | `/api/v5/market/history-candles`; `/api/v5/public/instruments?instType={SPOT,SWAP,FUTURES}` | `wss://ws.okx.com:443/ws/v5/business` `candle{bar}` (port 8443 notice says migrate to 443) | Spot `vol`; derivatives `volCcy` (base currency quantity) with `vol` in contracts and `volCcyQuote` in quote; `ctVal`/`ctValCcy` metadata | `expTime` -> UTC `Expiry`; `state=live` only; `ctType` linear/inverse; history-candles 20 req/2 s (candles 40 req/2 s) |
+| Coinbase | `BTC-USD` (Spot), `BIP-20DEC30-CDE` (CFM Perp), `BIT-29JAN27-CDE` (CFM Future, `2027-01-29`) | `/api/v3/brokerage/market/products/{id}/candles`; `/api/v3/brokerage/market/products?limit=250&product_type=FUTURE` cursor pagination | `wss://advanced-trade-ws.coinbase.com`: `candles` (5-minute buckets, 1 s updates) for M5 and `market_trades` for other intervals | CFM nano BTC `contract_size` `0.01` BTC; candle, WS candle and trade sizes normalised centrally through `contract_size` | CFM product ID carries expiry; Perp products carry a far settlement date and no dated expiry; no published REST limit (unpublished fallback client 1.5 req/s, burst 3); INTX retired 2026-10-01 and moved to a Deribit-powered gateway |
+| Kraken | `XBTUSD` (Spot), `PF_XBTUSD` (Perp), `FF_XBTUSD_270326` (Flexible Future, `2027-03-26`) | Spot `/0/public/OHLC`; futures `futures.kraken.com/api/charts/v1/trade/{symbol}/{interval}` (up to 5,000); `/derivatives/api/v3/instruments` | Spot `wss://ws.kraken.com/v2` `ohlc`; derivatives `wss://uws.kraken.com/v2/public` with `asset_class: derivatives`, `channel: ohlc`, `interval` in minutes | Base asset on spot and futures charts | `lastTradingTime` -> UTC `Expiry` in `FF_*_YYMMDD`; legacy `wss://futures.kraken.com/ws/v1` deprecated, retires 2027-03-01; public REST has no rate cost (client 0.3 req/s, burst 4) |
+| Hyperliquid | `BTC` (Perp), `@107` (Spot HYPE/USDC via `spotMeta`), `PURR/USDC` (canonical Spot); no Future | `POST /info {"type":"meta"}` and `{"type":"spotMeta"}`; `candleSnapshot` (5,000 max) | `wss://api.hyperliquid.xyz/ws` `candle` | Base asset via `updates_from_base_for` | No dated futures (`Future` identity rejected); 1,200 weight/min/IP for `/info` |
+| Deribit | `BTC_USDC` (Spot, `kind=spot`), `BTC-PERPETUAL` (Perp), `BTC-1JAN27` (Future, `2027-01-01`) | `public/get_instruments` (`kind=spot` / `kind=future`), `public/get_tradingview_chart_data` with explicit `start_timestamp` + `end_timestamp` | `wss://www.deribit.com/ws/api/v2` `chart.trades.{instrument}.{resolution}` (no closed flag) | `volume` explicitly documented as base currency (`cost` is quote); `contract_size` and `instrument_type=reversed` (inverse) in instrument metadata | Instrument name carries UTC `Expiry`; options, combos, expired and Coinbase-routed spot excluded from discovery (Coinbase-routed spot has REST history only); credit-based tier-dependent limits not published (client 1 req/s, burst 3) |
+
+Official endpoint and market-type details were checked **2026-12-30** (issue #96); the descriptor
+`terms_snapshot_date` remains **2026-12-25** because no terms were re-read on 2026-12-30. No
+real venue data is committed; deterministic tests use synthetic provider-shaped fixtures and
+local mock servers, while `OCHART_LIVE_SMOKE=1` opt-in tests exercise these endpoints directly.
 ### Trade feeds and tick bars (issue #72)
 
 | Venue | trade_history | Live trade stream | Trade history endpoint | Tick notes |
@@ -732,7 +761,11 @@ Run them with:
 The ignored tests in tests/live_smoke.rs run only when OCHART_LIVE_SMOKE=1. Each performs one
 small keyless REST fetch (M1 limit 3 plus W1 limit 2) and opens the real WebSocket stream,
 validating bar alignment (including OChart epoch-week alignment for W1) and at least one parsed
-live update. They never print prices and never write venue data into the repository.
+live update. `live_market_matrix_all_venues` extends this to every working cell of the #96
+source x market-type matrix using full-identity `SeriesKey::for_market` via
+`canonical_instrument`; thinly traded dated contracts and Coinbase-routed Deribit spot can stay
+idle during the bounded WS window and are reported honestly as IDLE while their REST history and
+subscription still pass. They never print prices and never write venue data into the repository.
 
     $env:CARGO_HOME="<cargo-home>"; $env:Path="<tools-bin>;$env:Path"
     $env:OCHART_LIVE_SMOKE="1"
