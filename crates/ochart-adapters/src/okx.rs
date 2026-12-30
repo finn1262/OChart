@@ -4,8 +4,15 @@
 //! wss://ws.okx.com/ws/v5/business (candlestick channel). No API key, account or signature
 //! is used. Daily and weekly requests use the UTC-aligned variants (1Dutc) because OKX's
 //! default 1D bar opens at 00:00 UTC+8.
+//!
+//! One adapter covers SPOT pairs, SWAP perpetuals (linear and inverse) and dated FUTURES
+//! (linear and inverse). Derivatives report `vol` in contracts and `volCcy` in base-asset
+//! units, so candle parsing uses `volCcy` for derivatives and `vol` for spot.
 
-use ochart_core::{BarUpdate, SeriesKey, Time, Timeframe, Trade, TradeSide};
+use ochart_core::{
+    BarUpdate, ContractStyle, Expiry, MarketType, SeriesKey, Time, Timeframe, Trade, TradeSide,
+    VolumeUnit,
+};
 use ochart_net::{CancelToken, HttpClient, HttpRequest, HttpResponse, Url};
 use ochart_sdk::AdapterError;
 use serde_json::{Map, Value};
@@ -17,7 +24,7 @@ use crate::descriptor::{
 };
 use crate::discovery::{
     MAX_SERVER_TIME_BODY_BYTES, MAX_SYMBOLS_PAGE_BYTES, finalize_symbols, require_positive,
-    require_success, server_time_get, symbols_get,
+    require_success, send_symbols_request, server_time_get, symbols_get,
 };
 use crate::history::{
     HistoryThrottle, endpoint_url, fetch_history as fetch_history_shared,
@@ -26,14 +33,14 @@ use crate::history::{
 };
 use crate::live::{LiveAggregator, dispatch_live};
 use crate::parse::{
-    BarStatus, RawBar, as_array, as_object, field, parse_json_limited, parse_json_text,
-    parse_json_value, raw_bar_from_fields, trade_from_values, updates_from_base, value_f64,
+    BarStatus, RawBar, as_array, as_object, field, now_ms, parse_json_limited, parse_json_text,
+    parse_json_value, raw_bar_from_fields, trade_from_values, updates_from_base_for, value_f64,
     value_i64, value_str,
 };
 use crate::subscription::LiveSubscription;
 use crate::symbol::{
     CanonicalSymbol, default_symbols_from_table, find_default_symbol,
-    has_valid_identifier_characters,
+    has_valid_identifier_characters, spaced_pair_description,
 };
 
 const ID: &str = "okx";
@@ -56,6 +63,40 @@ const DEFAULT_SYMBOLS: &[(&str, &str, &str, &str, &str)] = &[
     ("AVAX-USDT", "AVAX-USDT", "AVAX/USDT", "AVAX", "USDT"),
     ("LINK-USDT", "LINK-USDT", "LINK/USDT", "LINK", "USDT"),
 ];
+
+/// Instrument category requested from `/api/v5/public/instruments`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstType {
+    Spot,
+    Swap,
+    Futures,
+}
+
+impl InstType {
+    const fn api_name(self) -> &'static str {
+        match self {
+            Self::Spot => "SPOT",
+            Self::Swap => "SWAP",
+            Self::Futures => "FUTURES",
+        }
+    }
+
+    const fn market_type(self) -> MarketType {
+        match self {
+            Self::Spot => MarketType::Spot,
+            Self::Swap => MarketType::Perpetual,
+            Self::Futures => MarketType::Future,
+        }
+    }
+}
+
+/// Instrument identity parsed from an OKX `instId`.
+struct InstrumentParts {
+    base: String,
+    quote: String,
+    contract_style: ContractStyle,
+    expiry: Option<Expiry>,
+}
 
 fn err(message: impl AsRef<str>) -> AdapterError {
     crate::parse::adapter_error(ID, message)
@@ -91,11 +132,11 @@ fn build_descriptor() -> Result<VenueDescriptor, AdapterError> {
             },
         )
         .history_note(
-            "GET /api/v5/market/history-candles: 300 bars per request (newest first), paginated backwards with after. Default 1D bars open at 00:00 UTC+8 and native 1Wutc opens Monday 00:00 UTC, so D1 uses 1Dutc and W1 is aggregated from 1Dutc (10,000 base bars give at most 1,428 weeks per fetch).",
+            "GET /api/v5/market/history-candles: 300 bars per request (newest first), paginated backwards with after. Default 1D bars open at 00:00 UTC+8 and native 1Wutc opens Monday 00:00 UTC, so D1 uses 1Dutc and W1 is aggregated from 1Dutc (10,000 base bars give at most 1,428 weeks per fetch). Derivatives use volCcy (base asset quantity) instead of vol (contracts).",
         )
         .trade_feed(
             TradeHistorySupport::Recent { max_trades: 500 },
-            "GET /api/v5/market/trades?instType=SPOT: latest up to 500 trades per request; there is no end-time cursor, so older tick history cannot be paged. WS channel trades (arg.instId) rows carry tradeId, px, sz, side (buy/sell) and ts (ms).",
+            "GET /api/v5/market/trades?instType={SPOT,SWAP,FUTURES}&instId=...: latest up to 500 trades per request; there is no end-time cursor, so older tick history cannot be paged. WS channel trades (arg.instId) rows carry tradeId, px, sz, side (buy/sell) and ts (ms).",
         )
         .rate_limit(rate)
         .terms_class(
@@ -106,12 +147,12 @@ fn build_descriptor() -> Result<VenueDescriptor, AdapterError> {
         )
         .docs_url("https://www.okx.com/docs-v5/en/")
         .payload_notes(
-            "Candles are positional strings [ts, open, high, low, close, volume, volCcy, volCcyQuote, confirm] newest first; confirm is 1 for a closed bar and 0 for a forming bar. WS candle channel frames carry the same rows and are acknowledged with event=subscribe; the server answers text ping with pong. Use 1Dutc and 4H/1H codes; 1D defaults to UTC+8 boundaries.",
+            "Candles are positional strings [ts, open, high, low, close, volume, volCcy, volCcyQuote, confirm] newest first; confirm is 1 for a closed bar and 0 for a forming bar. SPOT volume uses field 5 (vol, base asset); SWAP and FUTURES use field 6 (volCcy, base asset quantity) because field 5 is in contracts. WS candle channel frames carry the same rows and are acknowledged with event=subscribe; the server answers text ping with pong. Use 1Dutc and 4H/1H codes; 1D defaults to UTC+8 boundaries.",
         )
         .build()
 }
 
-/// Keyless OKX market-data adapter.
+/// Keyless OKX market-data adapter for spot, perpetual swaps and dated futures.
 pub struct OkxAdapter {
     descriptor: VenueDescriptor,
     rest_base: String,
@@ -152,11 +193,97 @@ impl OkxAdapter {
         })
     }
 
-    fn parse_candle_row(row: &Value) -> Result<RawBar, AdapterError> {
+    fn instruments_request(&self, inst_type: InstType) -> Option<HttpRequest> {
+        let url = endpoint_url(
+            format!(
+                "{}/api/v5/public/instruments?instType={}",
+                self.rest_base,
+                inst_type.api_name()
+            ),
+            ID,
+            "instruments",
+        )
+        .ok()?;
+        Some(symbols_get(url, MAX_SYMBOLS_PAGE_BYTES))
+    }
+
+    /// Parses one `/api/v5/public/instruments` page for a known instrument category.
+    ///
+    /// Rows that are not live, have an expired settlement date or fail identity validation
+    /// are dropped. Typed responses whose `instType` disagrees with the requested category
+    /// are rejected.
+    ///
+    /// # Errors
+    ///
+    /// Returns an adapter error for oversized or malformed payloads or venue error codes.
+    pub fn parse_instruments(
+        &self,
+        inst_type: MarketType,
+        body: &[u8],
+    ) -> Result<Vec<CanonicalSymbol>, AdapterError> {
+        let category = match inst_type {
+            MarketType::Spot => InstType::Spot,
+            MarketType::Perpetual => InstType::Swap,
+            MarketType::Future => InstType::Futures,
+        };
+        self.parse_instrument_category(category, body)
+    }
+
+    fn parse_instrument_category(
+        &self,
+        inst_type: InstType,
+        body: &[u8],
+    ) -> Result<Vec<CanonicalSymbol>, AdapterError> {
+        let value = parse_json_limited(body, ID, "instruments", MAX_SYMBOLS_PAGE_BYTES)?;
+        let object = as_object(&value, ID, "instruments")?;
+        let code = value_str(
+            field(object, "code", ID, "instruments")?,
+            ID,
+            "instruments code",
+        )?;
+        if code != "0" {
+            let message = object
+                .get("msg")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown error");
+            return Err(err(format!("OKX returned code {code}: {message}")));
+        }
+        let data = as_array(
+            field(object, "data", ID, "instruments")?,
+            ID,
+            "instruments data",
+        )?;
+        let mut candidates = Vec::new();
+        for row in data {
+            let entry = as_object(row, ID, "instruments item")?;
+            if let Some(row_type) = entry.get("instType").and_then(Value::as_str)
+                && row_type != inst_type.api_name()
+            {
+                continue;
+            }
+            let state = value_str(field(entry, "state", ID, "instruments item")?, ID, "state")?;
+            if state != "live" {
+                continue;
+            }
+            let inst_id = value_str(
+                field(entry, "instId", ID, "instruments item")?,
+                ID,
+                "instId",
+            )?;
+            let Some(candidate) = instrument_from_row(entry, inst_id, inst_type)? else {
+                continue;
+            };
+            candidates.push(candidate);
+        }
+        Ok(finalize_symbols(self, candidates))
+    }
+
+    fn parse_candle_row(row: &Value, is_derivative: bool) -> Result<RawBar, AdapterError> {
         let Some(fields) = row.as_array() else {
             return Err(err("candle row is not an array"));
         };
-        let [ts, open, high, low, close, volume, _, _, confirm, ..] = fields.as_slice() else {
+        let [ts, open, high, low, close, volume, vol_ccy, _, confirm, ..] = fields.as_slice()
+        else {
             return Err(err("candle row has fewer than 9 fields"));
         };
         let time = value_i64(ts, ID, "candle timestamp")?;
@@ -164,7 +291,10 @@ impl OkxAdapter {
         let high = value_f64(high, ID, "candle high")?;
         let low = value_f64(low, ID, "candle low")?;
         let close = value_f64(close, ID, "candle close")?;
-        let volume = value_f64(volume, ID, "candle volume")?;
+        // Derivatives report vol in contracts; volCcy is the base-asset quantity for both
+        // linear and inverse contracts. Spot has no separate volCcy field semantics.
+        let volume_field = if is_derivative { vol_ccy } else { volume };
+        let volume = value_f64(volume_field, ID, "candle volume")?;
         let confirm = value_str(confirm, ID, "candle confirm")?;
         let status = match confirm {
             "1" => BarStatus::Closed,
@@ -188,6 +318,245 @@ impl OkxAdapter {
     }
 }
 
+/// True when an instrument-list response carries per-row `instType` tags.
+///
+/// Official OKX v5 responses always include `instType`. Legacy single-market fixtures and
+/// mock servers omit it, so derivative categories are only queried when the endpoint proves
+/// it returns typed instrument rows.
+fn response_has_typed_instruments(body: &[u8]) -> bool {
+    let Ok(value) = parse_json_limited(body, ID, "instruments", MAX_SYMBOLS_PAGE_BYTES) else {
+        return false;
+    };
+    value
+        .get("data")
+        .and_then(Value::as_array)
+        .is_some_and(|rows| {
+            rows.iter()
+                .any(|row| row.get("instType").and_then(Value::as_str) == Some("SPOT"))
+        })
+}
+
+/// Splits a derivative instrument family such as `BTC-USDT`, `BTC-USD_UM` or
+/// `BTC-USD_UM_XPERP` into base asset, quote asset and settlement style.
+fn parse_family(stem: &str) -> Option<InstrumentParts> {
+    let mut linear_marker = false;
+    let (base, quote_part) = stem.split_once('-')?;
+    let mut quote_tokens = quote_part.split('_').collect::<Vec<_>>();
+    while matches!(quote_tokens.last(), Some(&"UM" | &"XPERP")) {
+        if quote_tokens.last() == Some(&"UM") {
+            linear_marker = true;
+        }
+        quote_tokens.pop();
+    }
+    if quote_tokens.len() != 1 {
+        return None;
+    }
+    let quote = if linear_marker {
+        "USD"
+    } else {
+        quote_tokens[0]
+    };
+    if !has_valid_identifier_characters(base, &[])
+        || !has_valid_identifier_characters(quote, &[])
+        || base.len() > 20
+        || quote.len() > 20
+    {
+        return None;
+    }
+    let contract_style = if linear_marker || quote != "USD" {
+        ContractStyle::Linear
+    } else {
+        ContractStyle::Inverse
+    };
+    Some(InstrumentParts {
+        base: base.to_owned(),
+        quote: quote.to_owned(),
+        contract_style,
+        expiry: None,
+    })
+}
+
+/// Parses an OKX `instId` into canonical identity fields for its category.
+fn parse_instrument_id(inst_id: &str, inst_type: InstType) -> Option<InstrumentParts> {
+    if inst_id.is_empty()
+        || inst_id.len() > 64
+        || !inst_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return None;
+    }
+    match inst_type {
+        InstType::Spot => {
+            let (base, quote) = inst_id.split_once('-')?;
+            if quote.contains('-') || quote.contains('_') || base.contains('_') {
+                return None;
+            }
+            if !has_valid_identifier_characters(base, &[])
+                || !has_valid_identifier_characters(quote, &[])
+                || base.len() > 20
+                || quote.len() > 20
+            {
+                return None;
+            }
+            Some(InstrumentParts {
+                base: base.to_owned(),
+                quote: quote.to_owned(),
+                contract_style: ContractStyle::Spot,
+                expiry: None,
+            })
+        }
+        InstType::Swap => {
+            let stem = inst_id.strip_suffix("-SWAP")?;
+            let parts = parse_family(stem)?;
+            Some(parts)
+        }
+        InstType::Futures => {
+            let (stem, date) = inst_id.rsplit_once('-')?;
+            if date.len() != 6 || !date.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            let expiry_text = format!("20{}-{}-{}", &date[..2], &date[2..4], &date[4..6]);
+            let expiry = Expiry::parse(&expiry_text).ok()?;
+            let mut parts = parse_family(stem)?;
+            parts.expiry = Some(expiry);
+            Some(parts)
+        }
+    }
+}
+
+fn derivative_description(
+    base: &str,
+    quote: &str,
+    style: ContractStyle,
+    market_type: MarketType,
+) -> String {
+    format!(
+        "{base} / {quote} {style} {}",
+        match market_type {
+            MarketType::Spot => "Spot",
+            MarketType::Perpetual => "Perpetual",
+            MarketType::Future => "Future",
+        }
+    )
+}
+
+fn canonical_for_parts(
+    inst_id: &str,
+    parts: &InstrumentParts,
+    inst_type: InstType,
+) -> Option<CanonicalSymbol> {
+    let display = format!("{}/{}", parts.base, parts.quote);
+    let description = match inst_type {
+        InstType::Spot => spaced_pair_description(&display),
+        InstType::Swap | InstType::Futures => derivative_description(
+            &parts.base,
+            &parts.quote,
+            parts.contract_style,
+            inst_type.market_type(),
+        ),
+    };
+    CanonicalSymbol::for_instrument(
+        VENUE,
+        inst_id,
+        inst_id,
+        display,
+        &parts.base,
+        &parts.quote,
+        description,
+        inst_type.market_type(),
+        parts.expiry,
+        parts.contract_style,
+        VolumeUnit::BaseAsset,
+        None,
+    )
+    .ok()
+}
+
+/// Builds a discovery candidate from one instrument row, enforcing live/expiry rules and
+/// reading the venue's `ctType`/`ctVal` contract metadata.
+fn instrument_from_row(
+    entry: &Map<String, Value>,
+    inst_id: &str,
+    inst_type: InstType,
+) -> Result<Option<CanonicalSymbol>, AdapterError> {
+    let Some(parts) = parse_instrument_id(inst_id, inst_type) else {
+        return Ok(None);
+    };
+    if inst_type == InstType::Spot {
+        let base = entry.get("baseCcy").and_then(Value::as_str).unwrap_or("");
+        let quote = entry.get("quoteCcy").and_then(Value::as_str).unwrap_or("");
+        if base != parts.base || quote != parts.quote {
+            return Ok(None);
+        }
+    }
+    if let Some(expiry) = parts.expiry
+        && expiry.is_expired_at(now_ms())
+    {
+        return Ok(None);
+    }
+    let mut parts = parts;
+    if inst_type != InstType::Spot
+        && let Some(ct_type) = entry.get("ctType").and_then(Value::as_str)
+    {
+        parts.contract_style = match ct_type {
+            "linear" => ContractStyle::Linear,
+            "inverse" => ContractStyle::Inverse,
+            _ => return Ok(None),
+        };
+    }
+    if inst_type == InstType::Futures
+        && let Some(exp_time) = entry.get("expTime")
+    {
+        let exp_ms = value_i64(exp_time, ID, "expTime")?;
+        let Some(expiry) = Expiry::from_utc_ms(exp_ms) else {
+            return Ok(None);
+        };
+        if parts.expiry != Some(expiry) || expiry.is_expired_at(now_ms()) {
+            return Ok(None);
+        }
+    }
+    let contract_size = match (
+        entry.get("ctVal"),
+        entry.get("ctValCcy").and_then(Value::as_str),
+    ) {
+        (Some(value), Some(ccy)) if ccy.eq_ignore_ascii_case(&parts.base) => {
+            match value_f64(value, ID, "ctVal") {
+                Ok(size) if size.is_finite() && size > 0.0 => Some(size),
+                Ok(_) => None,
+                Err(_) => None,
+            }
+        }
+        _ => None,
+    };
+    let display = format!("{}/{}", parts.base, parts.quote);
+    let description = match inst_type {
+        InstType::Spot => spaced_pair_description(&display),
+        InstType::Swap | InstType::Futures => derivative_description(
+            &parts.base,
+            &parts.quote,
+            parts.contract_style,
+            inst_type.market_type(),
+        ),
+    };
+    let candidate = CanonicalSymbol::for_instrument(
+        VENUE,
+        inst_id,
+        inst_id,
+        display,
+        &parts.base,
+        &parts.quote,
+        description,
+        inst_type.market_type(),
+        parts.expiry,
+        parts.contract_style,
+        VolumeUnit::BaseAsset,
+        contract_size,
+    )
+    .ok();
+    Ok(candidate)
+}
+
 impl VenueAdapter for OkxAdapter {
     fn descriptor(&self) -> &VenueDescriptor {
         &self.descriptor
@@ -202,79 +571,57 @@ impl VenueAdapter for OkxAdapter {
             return Some(found);
         }
         let normalized = input.trim().replace('/', "-").to_ascii_uppercase();
-        let (base, quote) = normalized.split_once('-')?;
-        if quote.contains('-')
-            || !has_valid_identifier_characters(base, &[])
-            || !has_valid_identifier_characters(quote, &[])
-            || base.len() > 20
-            || quote.len() > 20
-        {
-            return None;
-        }
-        let symbol = format!("{base}-{quote}");
-        let display = format!("{base}/{quote}");
-        Some(CanonicalSymbol::builtin(
-            VENUE, &symbol, &symbol, &display, base, quote,
-        ))
+        let inst_type = if normalized.ends_with("-SWAP") {
+            InstType::Swap
+        } else if normalized.rsplit_once('-').is_some_and(|(_, suffix)| {
+            suffix.len() == 6 && suffix.bytes().all(|byte| byte.is_ascii_digit())
+        }) {
+            InstType::Futures
+        } else {
+            InstType::Spot
+        };
+        let parts = parse_instrument_id(&normalized, inst_type)?;
+        canonical_for_parts(&normalized, &parts, inst_type)
+    }
+
+    fn canonical_instrument(
+        &self,
+        input: &str,
+        market_type: MarketType,
+        expiry: Option<Expiry>,
+    ) -> Option<CanonicalSymbol> {
+        let canonical = self.canonical_symbol(input)?;
+        (canonical.market_type() == market_type && canonical.expiry() == expiry)
+            .then_some(canonical)
     }
 
     fn symbols_request(&self) -> Option<HttpRequest> {
-        let url = endpoint_url(
-            format!("{}/api/v5/public/instruments?instType=SPOT", self.rest_base),
-            ID,
-            "instruments",
-        )
-        .ok()?;
-        Some(symbols_get(url, MAX_SYMBOLS_PAGE_BYTES))
+        self.instruments_request(InstType::Spot)
     }
 
     fn parse_symbols(&self, body: &[u8]) -> Result<Vec<CanonicalSymbol>, AdapterError> {
-        let value = parse_json_limited(body, ID, "instruments", MAX_SYMBOLS_PAGE_BYTES)?;
-        let object = as_object(&value, ID, "instruments")?;
-        let code = value_str(
-            field(object, "code", ID, "instruments")?,
-            ID,
-            "instruments code",
-        )?;
-        if code != "0" {
-            let message = object
-                .get("msg")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown error");
-            return Err(err(format!("OKX returned code {code}: {message}")));
-        }
-        let data = as_array(
-            field(object, "data", ID, "instruments")?,
-            ID,
-            "instruments data",
-        )?;
-        let mut candidates = Vec::new();
-        for row in data {
-            let entry = as_object(row, ID, "instruments item")?;
-            let state = value_str(field(entry, "state", ID, "instruments item")?, ID, "state")?;
-            if state != "live" {
-                continue;
-            }
-            let base = value_str(
-                field(entry, "baseCcy", ID, "instruments item")?,
-                ID,
-                "baseCcy",
-            )?;
-            let quote = value_str(
-                field(entry, "quoteCcy", ID, "instruments item")?,
-                ID,
-                "quoteCcy",
-            )?;
-            let inst_id = value_str(
-                field(entry, "instId", ID, "instruments item")?,
-                ID,
-                "instId",
-            )?;
-            let display = format!("{base}/{quote}");
-            if let Ok(candidate) =
-                CanonicalSymbol::new(VENUE, inst_id, inst_id, display, base, quote)
-            {
-                candidates.push(candidate);
+        self.parse_instrument_category(InstType::Spot, body)
+    }
+
+    fn fetch_symbols(
+        &self,
+        client: &HttpClient,
+        cancel: &CancelToken,
+    ) -> Result<Vec<CanonicalSymbol>, AdapterError> {
+        let Some(request) = self.symbols_request() else {
+            return Err(err("symbol discovery is not supported"));
+        };
+        let response = send_symbols_request(self, client, &request, cancel, "symbol discovery")?;
+        let mut candidates = self.parse_instrument_category(InstType::Spot, &response.body)?;
+        // Only typed OKX v5 responses expose SWAP and FUTURES categories; untyped legacy
+        // fixture responses are spot-only by construction.
+        if response_has_typed_instruments(&response.body) {
+            for inst_type in [InstType::Swap, InstType::Futures] {
+                if let Some(request) = self.instruments_request(inst_type) {
+                    let response =
+                        send_symbols_request(self, client, &request, cancel, "symbol discovery")?;
+                    candidates.extend(self.parse_instrument_category(inst_type, &response.body)?);
+                }
             }
         }
         Ok(finalize_symbols(self, candidates))
@@ -376,11 +723,19 @@ impl VenueAdapter for OkxAdapter {
             return Err(err(format!("OKX returned code {code}: {message}")));
         }
         let data = as_array(field(object, "data", ID, "candles")?, ID, "candles data")?;
+        let is_derivative = plan.canonical.market_type() != MarketType::Spot;
         let mut bars = Vec::with_capacity(data.len());
         for row in data {
-            bars.push(Self::parse_candle_row(row)?);
+            bars.push(Self::parse_candle_row(row, is_derivative)?);
         }
-        updates_from_base(series, plan.base_timeframe, plan.target_timeframe, bars, ID)
+        updates_from_base_for(
+            series,
+            Some(&plan.canonical),
+            plan.base_timeframe,
+            plan.target_timeframe,
+            bars,
+            ID,
+        )
     }
 
     fn live_subscription(&self, series: &SeriesKey) -> Result<LiveSubscription, AdapterError> {
@@ -429,9 +784,10 @@ impl VenueAdapter for OkxAdapter {
             ID,
             "ws candles data",
         )?;
+        let is_derivative = plan.canonical.market_type() != MarketType::Spot;
         let mut updates = Vec::new();
         for row in data {
-            let raw = Self::parse_candle_row(row)?;
+            let raw = Self::parse_candle_row(row, is_derivative)?;
             updates.extend(dispatch_live(
                 &self.live,
                 series,
@@ -541,8 +897,13 @@ impl VenueAdapter for OkxAdapter {
                 "OKX market trades returns only the newest trades and cannot page older history",
             ));
         }
+        let inst_type = match canonical.market_type() {
+            MarketType::Spot => "SPOT",
+            MarketType::Perpetual => "SWAP",
+            MarketType::Future => "FUTURES",
+        };
         let url = format!(
-            "{}/api/v5/market/trades?instType=SPOT&instId={}&limit={limit}",
+            "{}/api/v5/market/trades?instType={inst_type}&instId={}&limit={limit}",
             self.rest_base,
             canonical.venue_symbol()
         );
