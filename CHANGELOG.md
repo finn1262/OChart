@@ -2,9 +2,21 @@
 
 All notable changes to OChart are documented in this file. The format follows Keep a Changelog and the project uses semantic versioning once releases begin.
 
+## [0.1.0-beta.1] - 2026-12-30
+
+First public beta of OChart (`v0.1.0-beta.1`, tag and GitHub release created from this tree after this changelog lands), a local-first native Windows charting workstation built in Rust with its own Direct3D 11 renderer, chart engine, UI toolkit, text layout and data stack. This release gathers M0-M8, the 2026-12-26 upgrade run, the 2026-12-27 TradingView parity run and the 2026-12-30 TradingView-style symbol search run (PRs #89-#93, issues #83-#88).
+
+Highlights:
+- Native keyless-first market data across seven public crypto venues (Binance, Bybit, OKX, Coinbase, Kraken, Hyperliquid, Deribit), full instrument discovery with atomic cached stale-while-revalidate refresh, gap recovery, coalesced realtime updates and tick timeframes from raw trades.
+- Single ticker button replacing the old three toolbar controls and a centred TradingView-style symbol search popup in OChart's own theme: focused search with Clear, data-driven category/source/type/exchange filters, virtualised highlighted results, OChart vector source badges, market badges, collapsed `+N` duplicate-source groups, exact/prefix/substring/name/typo ranking, multi-word and `source:` queries, keyboard/pointer controls and failing-source notices.
+- 13 drawing tools with restyle, per-symbol persistence and a draggable favourites toolbar; left-tab Chart settings with colour picker; bar-centre crosshair with Ctrl-held OHLC snapping; alerts, replay, studies, imports/exports, workspace journal/snapshot recovery and Windows UI Automation semantics.
+
+Verification on the released tree (`ccd6318`): `cargo xtask check`, `cargo xtask test-ui`, `cargo xtask build` and `cargo xtask package` all exit 0; packaged smoke `OCHART_SMOKE_OK frames=20 size=1440x900 bars=20000 text=DirectWrite elapsed_ms=476`; GitHub Actions CI green on every merged PR with independent agent review PASS. Artifacts: `ochart-0.1.0-beta.1-windows-x64-setup.exe`, `ochart-0.1.0-beta.1-windows-x64-portable.zip` and `SHA256SUMS.txt`.
+
+**Owner risk acceptance (2026-12-30):** the owner explicitly approved publishing `v0.1.0-beta.1` while the manual M9 checks remain open (clean Windows 10 22H2 / Windows 11 VM installer checks, multi-vendor GPU + DPI/multi-monitor matrix, 1-hour live soak per venue, manual Narrator/Accessibility Insights/keyboard-only/high-contrast passes, manual crash-log inspection and the >=2-week / >=5-external-reports public beta period). These checks are tracked in `AGENTS.md` and `plan.md` before `v1.0.0`.
 ## [Unreleased]
 
-Changes after `0.1.0-beta.1` will be listed here. Nothing is published yet: `0.1.0-beta.1` is the workspace version only, and creating a tag or GitHub release is owner-gated after the remaining M8/M9 checks below are recorded.
+Changes after `v0.1.0-beta.1` will be listed here. the owner approved publishing `v0.1.0-beta.1` on 2026-12-30 with explicit risk acceptance of the remaining manual M9 checks listed under the release section below; `v1.0.0` remains owner-gated after those checks pass.
 
 ### Deterministic timing-sensitive tests (issue #80)
 
