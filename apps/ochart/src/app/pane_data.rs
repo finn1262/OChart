@@ -52,6 +52,15 @@ impl App {
 
     pub(super) fn pump_live_feed(&mut self) {
         let messages = self.live_feed.poll();
+        // Routing key is the pane's full SeriesKey identity (venue, market type, symbol,
+        // expiry, timeframe). Messages carrying any other identity are dropped so spot and
+        // perpetual/dated streams can never leak into each other during a pane switch.
+        let expected: [Option<SeriesKey>; MAX_PANES] = std::array::from_fn(|index| {
+            self.data
+                .panes
+                .get(index)
+                .and_then(|pane| pane.config.series_key())
+        });
         let mut pending: [PendingLiveUpdates; MAX_PANES] = std::array::from_fn(|_| Vec::new());
         let mut pending_trades: [PendingLiveTrades; MAX_PANES] =
             std::array::from_fn(|_| Vec::new());
@@ -60,20 +69,25 @@ impl App {
                 LiveMessage::Updates {
                     conn_id,
                     pane,
+                    series,
                     updates,
                     received_at,
                 } => {
-                    if pane < MAX_PANES {
+                    if pane < MAX_PANES
+                        && expected[pane].as_ref() == Some(&series)
+                        && updates.iter().all(|update| update.series() == &series)
+                    {
                         pending[pane].push((conn_id, updates, received_at));
                     }
                 }
                 LiveMessage::Trades {
                     conn_id,
                     pane,
+                    series,
                     trades,
                     received_at,
                 } => {
-                    if pane < MAX_PANES {
+                    if pane < MAX_PANES && expected[pane].as_ref() == Some(&series) {
                         pending_trades[pane].push((conn_id, trades, received_at));
                     }
                 }
@@ -92,6 +106,16 @@ impl App {
                         | LiveMessage::OlderTickTrades { pane, .. } => *pane,
                         LiveMessage::Updates { .. } | LiveMessage::Trades { .. } => continue,
                     };
+                    if pane < MAX_PANES
+                        && matches!(
+                            &other,
+                            LiveMessage::GapHistory { series, .. }
+                                | LiveMessage::TickGap { series, .. }
+                            if expected[pane].as_ref() != Some(series)
+                        )
+                    {
+                        continue;
+                    }
                     if pane < MAX_PANES {
                         self.flush_pending_live_updates(pane, &mut pending[pane]);
                         self.flush_pending_live_trades(pane, &mut pending_trades[pane]);
@@ -306,6 +330,7 @@ impl App {
                 gap_id,
                 trades,
                 error,
+                series: _,
                 elapsed_ms: _,
             } => {
                 if self.live_feed.active_conn(pane) != Some(conn_id) || pane >= MAX_PANES {
@@ -403,6 +428,7 @@ impl App {
                 pane,
                 updates,
                 error,
+                series: _,
                 elapsed_ms: _,
             } => {
                 if self.live_feed.active_conn(pane) == Some(conn_id) {
@@ -2474,15 +2500,15 @@ impl App {
         }
         if live_venue {
             // Live venues only support the intervals declared by their adapter descriptor.
-            let supported = pane.config.series_key().map(|current| {
-                let key = SeriesKey::new(current.venue(), current.symbol(), timeframe);
-                key.ok().is_some_and(|key| {
+            let supported = pane
+                .config
+                .series_key_for_timeframe(timeframe)
+                .is_some_and(|key| {
                     self.adapter_provider
                         .adapter(&venue)
                         .is_some_and(|adapter| adapter.validate_series(&key).is_ok())
-                })
-            });
-            if supported == Some(false) {
+                });
+            if !supported {
                 let message = if timeframe.is_tick() {
                     let supports_trades = self
                         .adapter_provider

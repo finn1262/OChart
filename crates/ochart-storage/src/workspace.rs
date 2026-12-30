@@ -20,6 +20,7 @@
 
 use std::collections::BTreeMap;
 
+use ochart_core::{Expiry, MarketType};
 use serde::{Deserialize, Serialize};
 
 /// Current workspace document schema version written by this build.
@@ -193,7 +194,11 @@ impl Default for Preferences {
     }
 }
 
-/// Reference to one chartable series: a symbol, an optional venue/adapter and a timeframe.
+/// Reference to one chartable series: a symbol, an optional venue/adapter, market identity and
+/// timeframe.
+///
+/// Missing `market_type`/`expiry` in saved JSON default to [`MarketType::Spot`] and `None`, so
+/// pre-multi-market documents and imports keep their spot meaning.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SeriesRef {
@@ -203,6 +208,20 @@ pub struct SeriesRef {
     pub venue: Option<String>,
     /// Canonical timeframe code (`1m`, `5m`, `15m`, `30m`, `1h`, `4h`, `1d`, `1w`).
     pub timeframe: String,
+    /// Market type of the instrument; legacy records default to spot.
+    #[serde(
+        default,
+        serialize_with = "crate::market_serde::serialize_market_type",
+        deserialize_with = "crate::market_serde::deserialize_market_type"
+    )]
+    pub market_type: MarketType,
+    /// UTC settlement date of a dated futures contract; `None` for spot and perpetuals.
+    #[serde(
+        default,
+        serialize_with = "crate::market_serde::serialize_expiry",
+        deserialize_with = "crate::market_serde::deserialize_expiry"
+    )]
+    pub expiry: Option<Expiry>,
     /// Optional identifier of a local dataset in [`WorkspaceDocument::datasets`]. This is a soft
     /// reference: if the dataset was removed the chart falls back to the venue or demo source.
     pub dataset_id: Option<String>,
@@ -214,6 +233,8 @@ impl Default for SeriesRef {
             symbol: String::new(),
             venue: None,
             timeframe: "1m".into(),
+            market_type: MarketType::Spot,
+            expiry: None,
             dataset_id: None,
         }
     }
@@ -393,6 +414,20 @@ pub struct Drawing {
     pub venue: Option<String>,
     /// Symbol (or dataset name) the drawing is bound to. `None` is a legacy unbound record.
     pub symbol: Option<String>,
+    /// Market type of the instrument the drawing is bound to; legacy records default to spot.
+    #[serde(
+        default,
+        serialize_with = "crate::market_serde::serialize_market_type",
+        deserialize_with = "crate::market_serde::deserialize_market_type"
+    )]
+    pub market_type: MarketType,
+    /// UTC settlement date of a dated futures contract; `None` for spot and perpetuals.
+    #[serde(
+        default,
+        serialize_with = "crate::market_serde::serialize_expiry",
+        deserialize_with = "crate::market_serde::deserialize_expiry"
+    )]
+    pub expiry: Option<Expiry>,
     /// Data-space anchors in drawing order.
     pub anchors: Vec<DrawingAnchor>,
     /// Visual style.
@@ -416,6 +451,8 @@ impl Default for Drawing {
             pane_id: None,
             venue: None,
             symbol: None,
+            market_type: MarketType::Spot,
+            expiry: None,
             anchors: Vec::new(),
             style: DrawingStyle::default(),
             text: None,
@@ -461,6 +498,20 @@ pub struct AlertRecord {
     pub name: String,
     /// Series the rule evaluates.
     pub series: SeriesRef,
+    /// Market type of the series the rule evaluates; legacy records default to spot.
+    #[serde(
+        default,
+        serialize_with = "crate::market_serde::serialize_market_type",
+        deserialize_with = "crate::market_serde::deserialize_market_type"
+    )]
+    pub market_type: MarketType,
+    /// UTC settlement date of a dated futures contract; `None` for spot and perpetuals.
+    #[serde(
+        default,
+        serialize_with = "crate::market_serde::serialize_expiry",
+        deserialize_with = "crate::market_serde::deserialize_expiry"
+    )]
+    pub expiry: Option<Expiry>,
     /// Trigger condition.
     pub condition: AlertCondition,
     /// Whether the rule is evaluated.
@@ -479,6 +530,8 @@ impl Default for AlertRecord {
             id: String::new(),
             name: String::new(),
             series: SeriesRef::default(),
+            market_type: MarketType::Spot,
+            expiry: None,
             condition: AlertCondition::default(),
             enabled: true,
             once: false,

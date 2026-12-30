@@ -14,7 +14,8 @@
 //!   [`MAX_CACHE_FILE_BYTES`] bytes and [`MAX_CACHE_TOTAL_BYTES`] in total; the oldest files are
 //!   evicted first.
 //! - Location: `<workspace_dir>/live-cache/live-<fnv1a64(key)>.cache`, plain tab-separated text
-//!   with a versioned header; workspace and dataset store files are never touched.
+//!   with a versioned header (v2 carries venue, market type, symbol, expiry and timeframe;
+//!   legacy v1 spot-only files load as Spot); workspace and dataset store files are never touched.
 //! - All disk writes (formatting, temp file, `sync_all`, rename, eviction) run on one background
 //!   writer thread with a bounded-throttled per-series save interval
 //!   ([`CACHE_SAVE_MIN_INTERVAL_MS`]); the UI thread only updates the small in-memory map.
@@ -31,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
-use ochart_core::{ClosedBar, SeriesKey, Timeframe};
+use ochart_core::{ClosedBar, Expiry, MarketType, SeriesKey, Timeframe};
 
 /// Subdirectory of the workspace directory holding live history cache files.
 pub const HISTORY_CACHE_SUBDIR: &str = "live-cache";
@@ -49,8 +50,11 @@ pub const MAX_CACHE_TOTAL_BYTES: u64 = 12 * 1024 * 1024;
 pub const CACHE_SAVE_MIN_INTERVAL_MS: i64 = 2_000;
 
 const CACHE_HEADER_TAG: &str = "ochart-live-history-cache";
-const CACHE_FORMAT_VERSION: &str = "v1";
-const CACHE_HEADER_FIELDS: usize = 7;
+/// v1: 7 fields (spot only); v2: 9 fields with market type and expiry.
+const CACHE_FORMAT_VERSION: &str = "v2";
+const CACHE_V1_FORMAT_VERSION: &str = "v1";
+const CACHE_V1_HEADER_FIELDS: usize = 7;
+const CACHE_HEADER_FIELDS: usize = 9;
 const CACHE_ROW_FIELDS: usize = 6;
 const CACHE_EXTENSION: &str = "cache";
 const TEMP_PREFIX: &str = ".live-";
@@ -60,8 +64,24 @@ pub fn cache_dir(workspace_dir: &Path) -> PathBuf {
     workspace_dir.join(HISTORY_CACHE_SUBDIR)
 }
 
-/// Canonical in-memory key text for a series (venue upper-cased, symbol verbatim, timeframe).
+/// Canonical in-memory key text for a series, including market type and expiry.
+///
+/// Spot and perpetual contracts with the same venue/symbol/timeframe, and dated futures with
+/// distinct expiries, always map to different keys and therefore different cache files.
 fn cache_key_text(key: &SeriesKey) -> String {
+    format!(
+        "{}|{}|{}|{}|{}",
+        key.venue().to_ascii_uppercase(),
+        key.market_type().id(),
+        key.symbol(),
+        key.expiry()
+            .map_or_else(String::new, |expiry| expiry.to_string()),
+        key.timeframe().code()
+    )
+}
+
+/// Legacy v1 key text used as the on-disk hash for files written before market identity.
+fn legacy_cache_key_text(key: &SeriesKey) -> String {
     format!(
         "{}|{}|{}",
         key.venue().to_ascii_uppercase(),
@@ -90,11 +110,14 @@ fn parse_timeframe_code(code: &str) -> Option<Timeframe> {
 
 /// Serializes one series' closed history (versioned tab-separated text header plus rows).
 fn format_cache(key: &SeriesKey, bars: &[ClosedBar], saved_at_ms: i64) -> String {
-    let mut text = String::with_capacity(96 + bars.len() * 68);
+    let mut text = String::with_capacity(128 + bars.len() * 68);
     text.push_str(&format!(
-        "{CACHE_HEADER_TAG}\t{CACHE_FORMAT_VERSION}\t{}\t{}\t{}\t{saved_at_ms}\t{}\n",
+        "{CACHE_HEADER_TAG}\t{CACHE_FORMAT_VERSION}\t{}\t{}\t{}\t{}\t{}\t{saved_at_ms}\t{}\n",
         key.venue().to_ascii_uppercase(),
+        key.market_type().id(),
         key.symbol(),
+        key.expiry()
+            .map_or_else(String::new, |expiry| expiry.to_string()),
         key.timeframe().code(),
         bars.len()
     ));
@@ -113,7 +136,12 @@ fn format_cache(key: &SeriesKey, bars: &[ClosedBar], saved_at_ms: i64) -> String
 }
 
 struct ParsedCache {
+    /// Canonical v2 key text used by the in-memory map.
     key_text: String,
+    /// Key text whose hash produced the on-disk file name (v1 legacy text for v1 files).
+    file_key_text: String,
+    /// True for the v2 header carrying market type and expiry.
+    is_v2: bool,
     saved_at_ms: i64,
     bars: Vec<ClosedBar>,
 }
@@ -146,23 +174,64 @@ fn parse_cache(text: &str) -> Result<ParsedCache, String> {
         .next()
         .ok_or_else(|| String::from("cache file is empty"))?;
     let fields: Vec<&str> = header.split('\t').collect();
-    if fields.len() != CACHE_HEADER_FIELDS
-        || fields[0] != CACHE_HEADER_TAG
-        || fields[1] != CACHE_FORMAT_VERSION
-    {
+    if fields[0] != CACHE_HEADER_TAG {
         return Err(String::from("unrecognised cache header"));
     }
-    let venue = fields[2];
-    let symbol = fields[3];
-    let timeframe = parse_timeframe_code(fields[4])
-        .ok_or_else(|| format!("unknown timeframe code '{}'", fields[4]))?;
-    let saved_at_ms = fields[5]
+    let is_v2 = match fields.get(1).copied() {
+        Some(CACHE_FORMAT_VERSION) => {
+            if fields.len() != CACHE_HEADER_FIELDS {
+                return Err(String::from("unrecognised cache header"));
+            }
+            true
+        }
+        Some(CACHE_V1_FORMAT_VERSION) => {
+            if fields.len() != CACHE_V1_HEADER_FIELDS {
+                return Err(String::from("unrecognised cache header"));
+            }
+            false
+        }
+        _ => return Err(String::from("unrecognised cache header")),
+    };
+    let (market_type, expiry, venue, symbol, timeframe_code, saved_at_field, count_field) = if is_v2
+    {
+        let market_type = MarketType::from_id(fields[3])
+            .ok_or_else(|| format!("unknown market type '{}'", fields[3]))?;
+        let expiry = match fields[5] {
+            "" => None,
+            raw => Some(
+                Expiry::parse(raw)
+                    .map_err(|error| format!("cache header expiry is invalid: {error}"))?,
+            ),
+        };
+        (
+            market_type,
+            expiry,
+            fields[2],
+            fields[4],
+            fields[6],
+            fields[7],
+            fields[8],
+        )
+    } else {
+        (
+            MarketType::Spot,
+            None,
+            fields[2],
+            fields[3],
+            fields[4],
+            fields[5],
+            fields[6],
+        )
+    };
+    let timeframe = parse_timeframe_code(timeframe_code)
+        .ok_or_else(|| format!("unknown timeframe code '{timeframe_code}'"))?;
+    let saved_at_ms = saved_at_field
         .parse::<i64>()
         .map_err(|_| String::from("cache header timestamp is not an integer"))?;
     if saved_at_ms <= 0 {
         return Err(String::from("cache header timestamp must be positive"));
     }
-    let count = fields[6]
+    let count = count_field
         .parse::<usize>()
         .map_err(|_| String::from("cache header bar count is not an integer"))?;
     if count == 0 || count > MAX_CACHED_BARS {
@@ -170,8 +239,23 @@ fn parse_cache(text: &str) -> Result<ParsedCache, String> {
             "cache header bar count {count} is outside 1..={MAX_CACHED_BARS}"
         ));
     }
-    let key = SeriesKey::new(venue.to_owned(), symbol.to_owned(), timeframe)
-        .map_err(|error| format!("cache header series key is invalid: {error}"))?;
+    let key = if market_type == MarketType::Spot && expiry.is_none() {
+        SeriesKey::new(venue.to_owned(), symbol.to_owned(), timeframe)
+    } else {
+        SeriesKey::for_market(
+            venue.to_owned(),
+            market_type,
+            symbol.to_owned(),
+            expiry,
+            timeframe,
+        )
+    }
+    .map_err(|error| format!("cache header series key is invalid: {error}"))?;
+    let file_key_text = if is_v2 {
+        cache_key_text(&key)
+    } else {
+        legacy_cache_key_text(&key)
+    };
     let mut bars: Vec<ClosedBar> = Vec::with_capacity(count);
     for (index, line) in lines.enumerate() {
         if bars.len() >= count {
@@ -211,6 +295,8 @@ fn parse_cache(text: &str) -> Result<ParsedCache, String> {
     }
     Ok(ParsedCache {
         key_text: cache_key_text(&key),
+        file_key_text,
+        is_v2,
         saved_at_ms,
         bars,
     })
@@ -260,10 +346,16 @@ fn read_header_saved_at(path: &Path) -> Option<i64> {
     let mut reader = BufReader::new(file.take(512));
     reader.read_line(&mut header).ok()?;
     let fields: Vec<&str> = header.trim_end().split('\t').collect();
-    if fields.len() != CACHE_HEADER_FIELDS || fields[0] != CACHE_HEADER_TAG {
+    if fields[0] != CACHE_HEADER_TAG
+        || !matches!(
+            fields.get(1).copied(),
+            Some(CACHE_FORMAT_VERSION) | Some(CACHE_V1_FORMAT_VERSION)
+        )
+        || fields.len() != CACHE_HEADER_FIELDS && fields.len() != CACHE_V1_HEADER_FIELDS
+    {
         return None;
     }
-    fields[5].parse::<i64>().ok()
+    fields[fields.len() - 2].parse::<i64>().ok()
 }
 
 struct CacheWrite {
@@ -383,6 +475,7 @@ impl HistoryCache {
         let mut warnings = Vec::new();
         let mut entries: HashMap<String, CachedEntry> = HashMap::new();
         let mut sizes: HashMap<String, u64> = HashMap::new();
+        let mut v2_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
         if let Ok(read_dir) = fs::read_dir(&dir) {
             for entry in read_dir.flatten() {
                 let name_os = entry.file_name();
@@ -424,7 +517,7 @@ impl HistoryCache {
                 };
                 match parse_cache(&text) {
                     Ok(parsed) => {
-                        if cache_file_name(&parsed.key_text) != file_name {
+                        if cache_file_name(&parsed.file_key_text) != file_name {
                             quarantine_cache(
                                 &path,
                                 "cache file name does not match its series key",
@@ -432,14 +525,29 @@ impl HistoryCache {
                             );
                             continue;
                         }
-                        sizes.insert(parsed.key_text.clone(), metadata.len());
-                        entries.insert(
-                            parsed.key_text,
-                            CachedEntry {
-                                bars: parsed.bars,
-                                saved_at_ms: parsed.saved_at_ms,
-                            },
-                        );
+                        // A v2 file supersedes a legacy v1 file for the same spot series;
+                        // otherwise the newer saved timestamp wins.
+                        let take = match entries.get(&parsed.key_text) {
+                            None => true,
+                            Some(existing) => {
+                                let existing_v2 = v2_keys.contains(&parsed.key_text);
+                                (parsed.is_v2, parsed.saved_at_ms)
+                                    > (existing_v2, existing.saved_at_ms)
+                            }
+                        };
+                        if take {
+                            if parsed.is_v2 {
+                                v2_keys.insert(parsed.key_text.clone());
+                            }
+                            sizes.insert(parsed.key_text.clone(), metadata.len());
+                            entries.insert(
+                                parsed.key_text,
+                                CachedEntry {
+                                    bars: parsed.bars,
+                                    saved_at_ms: parsed.saved_at_ms,
+                                },
+                            );
+                        }
                     }
                     Err(detail) => quarantine_cache(&path, &detail, &mut warnings),
                 }
@@ -881,7 +989,8 @@ mod tests {
         let parsed = parse_cache(&valid).expect("valid cache");
         assert_eq!(parsed.bars, data);
         assert_eq!(parsed.saved_at_ms, 10_000);
-        assert_eq!(parsed.key_text, "BINANCE|BTCUSDT|1m");
+        assert_eq!(parsed.key_text, "BINANCE|spot|BTCUSDT||1m");
+        assert_eq!(parsed.file_key_text, parsed.key_text);
 
         let mut lines: Vec<String> = valid.lines().map(str::to_owned).collect();
         // Wrong declared count.
@@ -1045,6 +1154,156 @@ mod tests {
         assert_eq!(loaded.as_slice(), tick_bars.as_slice());
         // Tick cache entries never collide with the same symbol's time-frame cache.
         assert!(reloaded.get(&key("BTCUSDT"), 10_000).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn perp(symbol: &str) -> SeriesKey {
+        SeriesKey::for_market(
+            "BINANCE",
+            MarketType::Perpetual,
+            symbol,
+            None,
+            Timeframe::M1,
+        )
+        .expect("perp series key")
+    }
+
+    fn future(symbol: &str, expiry: &str) -> SeriesKey {
+        SeriesKey::for_market(
+            "DERIBIT",
+            MarketType::Future,
+            symbol,
+            Some(Expiry::parse(expiry).expect("expiry")),
+            Timeframe::M1,
+        )
+        .expect("future series key")
+    }
+
+    /// Builds a v1 (spot-only) cache file exactly as pre-multi-market builds wrote it.
+    fn legacy_v1_cache(key: &SeriesKey, bars: &[ClosedBar], saved_at_ms: i64) -> String {
+        let mut text = format!(
+            "ochart-live-history-cache\tv1\t{}\t{}\t{}\t{saved_at_ms}\t{}\n",
+            key.venue().to_ascii_uppercase(),
+            key.symbol(),
+            key.timeframe().code(),
+            bars.len()
+        );
+        for bar in bars {
+            text.push_str(&format!(
+                "{}\t{}\t{}\t{}\t{}\t{}\n",
+                bar.time(),
+                bar.open(),
+                bar.high(),
+                bar.low(),
+                bar.close(),
+                bar.volume()
+            ));
+        }
+        text
+    }
+
+    #[test]
+    fn legacy_v1_cache_loads_as_spot_and_never_leaks_to_perp() {
+        let dir = temp_dir("v1-migration");
+        let cache_root = cache_dir(&dir);
+        fs::create_dir_all(&cache_root).expect("cache dir");
+        let spot = key("BTCUSDT");
+        let perpetual = perp("BTCUSDT");
+        let spot_bars = bars(T0, 3);
+        let legacy_text = legacy_v1_cache(&spot, &spot_bars, 10_000);
+        fs::write(
+            cache_root.join(cache_file_name(&legacy_cache_key_text(&spot))),
+            legacy_text,
+        )
+        .expect("write legacy v1 file");
+
+        let (mut cache, warnings) = HistoryCache::load(&dir);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(cache.entry_count(), 1);
+        assert_eq!(
+            cache.get(&spot, 10_000).as_deref(),
+            Some(spot_bars.as_slice())
+        );
+        assert!(
+            cache.get(&perpetual, 10_000).is_none(),
+            "spot cache must not leak to perp"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spot_perp_and_dated_futures_never_share_cache_files_or_entries() {
+        let dir = temp_dir("market-separation");
+        let (mut cache, warnings) = HistoryCache::load(&dir);
+        assert!(warnings.is_empty());
+        let spot = key("BTCUSDT");
+        let perpetual = perp("BTCUSDT");
+        let march = future("BTC-27MAR26", "2026-03-27");
+        let june = future("BTC-27MAR26", "2026-06-26");
+        let spot_bars = bars(T0, 2);
+        let perp_bars = bars(T0 + 10 * MINUTE, 3);
+        let march_bars = bars(T0 + 20 * MINUTE, 4);
+        let june_bars = bars(T0 + 30 * MINUTE, 5);
+        for (series, data) in [
+            (&spot, &spot_bars),
+            (&perpetual, &perp_bars),
+            (&march, &march_bars),
+            (&june, &june_bars),
+        ] {
+            cache.store(series, data, 10_000, true);
+        }
+        assert_eq!(cache.entry_count(), 4);
+        assert_eq!(
+            cache.get(&spot, 10_000).as_deref(),
+            Some(spot_bars.as_slice())
+        );
+        assert_eq!(
+            cache.get(&perpetual, 10_000).as_deref(),
+            Some(perp_bars.as_slice())
+        );
+        assert_eq!(
+            cache.get(&march, 10_000).as_deref(),
+            Some(march_bars.as_slice())
+        );
+        assert_eq!(
+            cache.get(&june, 10_000).as_deref(),
+            Some(june_bars.as_slice())
+        );
+        cache.flush_and_join();
+        let first_line =
+            fs::read_to_string(cache_dir(&dir).join(cache_file_name(&cache_key_text(&perpetual))))
+                .expect("perp cache file")
+                .lines()
+                .next()
+                .expect("header")
+                .to_owned();
+        assert!(
+            first_line.contains("\tv2\tBINANCE\tperp\tBTCUSDT\t\t1m\t"),
+            "{first_line}"
+        );
+        cache.flush_and_join();
+        drop(cache);
+
+        let (mut reloaded, warnings) = HistoryCache::load(&dir);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(reloaded.entry_count(), 4);
+        assert_eq!(
+            reloaded.get(&perpetual, 10_000).as_deref(),
+            Some(perp_bars.as_slice())
+        );
+        assert_eq!(
+            reloaded.get(&spot, 10_000).as_deref(),
+            Some(spot_bars.as_slice())
+        );
+        assert_eq!(
+            reloaded.get(&march, 10_000).as_deref(),
+            Some(march_bars.as_slice())
+        );
+        assert_eq!(
+            reloaded.get(&june, 10_000).as_deref(),
+            Some(june_bars.as_slice())
+        );
+        assert_eq!(cache_files(&cache_dir(&dir)).len(), 4);
         let _ = fs::remove_dir_all(&dir);
     }
 }

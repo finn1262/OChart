@@ -991,7 +991,7 @@ mod tests {
     use std::fs;
 
     use crate::test_support::{TempDir, sample_document};
-    use crate::workspace::{Preferences, Theme, Watchlist};
+    use crate::workspace::{Preferences, SeriesRef, Theme, Watchlist};
 
     const SNAPSHOT_CRASH_STEPS: [&str; 8] = [
         "before-temp",
@@ -3012,5 +3012,141 @@ mod tests {
             Err(StorageError::Validation(_))
         ));
         assert_eq!(store.document(), &imported);
+    }
+
+    /// Removes market identity fields from every object in a JSON document, reproducing a
+    /// workspace written before multi-market identity existed.
+    fn strip_market_identity(value: &mut Value) {
+        match value {
+            Value::Object(map) => {
+                map.remove("market_type");
+                map.remove("expiry");
+                for child in map.values_mut() {
+                    strip_market_identity(child);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    strip_market_identity(item);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn legacy_workspace_without_market_fields_loads_as_spot() {
+        use ochart_core::{Expiry, MarketType};
+
+        let dir = TempDir::new("legacy-market");
+        let original = sample_document();
+        let (mut legacy, _) = document_value_and_bytes(&original).expect("serialize");
+        strip_market_identity(&mut legacy);
+        fs::write(dir.join(SNAPSHOT_FILE), raw_envelope_bytes(&legacy, 0))
+            .expect("write legacy snapshot");
+
+        let (store, report) = WorkspaceStore::open(dir.path()).expect("open legacy workspace");
+        assert!(report.is_clean(), "{report:?}");
+        let loaded = store.document();
+        assert_eq!(loaded, &original, "legacy records default to Spot/None");
+        for series in loaded
+            .watchlists
+            .iter()
+            .flat_map(|list| &list.entries)
+            .chain(
+                loaded
+                    .layouts
+                    .iter()
+                    .flat_map(|layout| layout.panes.iter().filter_map(|pane| pane.series.as_ref())),
+            )
+            .chain(loaded.alerts.iter().map(|alert| &alert.series))
+        {
+            assert_eq!(series.market_type, MarketType::Spot);
+            assert_eq!(series.expiry, None);
+        }
+        for drawing in &loaded.drawings {
+            assert_eq!(drawing.market_type, MarketType::Spot);
+            assert_eq!(drawing.expiry, None);
+        }
+        for alert in &loaded.alerts {
+            assert_eq!(alert.market_type, MarketType::Spot);
+            assert_eq!(alert.expiry, None);
+        }
+        assert_eq!(
+            Expiry::parse("2026-03-27").expect("expiry").to_string(),
+            "2026-03-27"
+        );
+    }
+
+    #[test]
+    fn spot_perp_and_dated_future_records_roundtrip_without_collision() {
+        use ochart_core::{Expiry, MarketType};
+
+        let dir = TempDir::new("market-identity");
+        let expiry = Expiry::parse("2026-03-27").expect("expiry");
+        let mut doc = WorkspaceDocument::default();
+        doc.watchlists.push(Watchlist {
+            id: "markets".into(),
+            name: "Markets".into(),
+            entries: vec![
+                SeriesRef {
+                    symbol: "BTCUSDT".into(),
+                    venue: Some("BINANCE".into()),
+                    timeframe: "1m".into(),
+                    ..SeriesRef::default()
+                },
+                SeriesRef {
+                    symbol: "BTCUSDT".into(),
+                    venue: Some("BINANCE".into()),
+                    timeframe: "1m".into(),
+                    market_type: MarketType::Perpetual,
+                    ..SeriesRef::default()
+                },
+                SeriesRef {
+                    symbol: "BTC-27MAR26".into(),
+                    venue: Some("DERIBIT".into()),
+                    timeframe: "1m".into(),
+                    market_type: MarketType::Future,
+                    expiry: Some(expiry),
+                    ..SeriesRef::default()
+                },
+            ],
+        });
+        doc.drawings.push(crate::workspace::Drawing {
+            id: "perp-drawing".into(),
+            tool: "trend_line".into(),
+            venue: Some("BINANCE".into()),
+            symbol: Some("BTCUSDT".into()),
+            market_type: MarketType::Perpetual,
+            ..crate::workspace::Drawing::default()
+        });
+        doc.alerts.push(crate::workspace::AlertRecord {
+            id: "future-alert".into(),
+            name: "Future alert".into(),
+            series: doc.watchlists[0].entries[2].clone(),
+            market_type: MarketType::Future,
+            expiry: Some(expiry),
+            ..crate::workspace::AlertRecord::default()
+        });
+        doc.validate().expect("valid multi-market document");
+
+        let (mut store, _) = WorkspaceStore::open(dir.path()).expect("open");
+        store.save_document(&doc).expect("save");
+        store.snapshot().expect("snapshot");
+        drop(store);
+
+        let (store, report) = WorkspaceStore::open(dir.path()).expect("reopen");
+        assert!(report.is_clean(), "{report:?}");
+        assert_eq!(store.document(), &doc);
+        let entries = &store.document().watchlists[0].entries;
+        assert_eq!(entries[0].market_type, MarketType::Spot);
+        assert_eq!(entries[1].market_type, MarketType::Perpetual);
+        assert_eq!(entries[2].expiry, Some(expiry));
+        assert_ne!(entries[0], entries[1]);
+        assert_eq!(
+            store.document().drawings[0].market_type,
+            MarketType::Perpetual
+        );
+        assert_eq!(store.document().alerts[0].expiry, Some(expiry));
     }
 }

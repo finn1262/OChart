@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ochart_adapters::{AssetClass, ExchangeType};
-use ochart_core::{ClosedBar, FormingBar, SeriesKey, Timeframe};
+use ochart_core::{ClosedBar, Expiry, FormingBar, MarketType, SeriesKey, Timeframe};
 use ochart_data::{ImportFormat, TimestampUnit};
 use ochart_engine::{Chart, ChartTheme, Drawing, DrawingId, DrawingTool, LineStyle};
 use ochart_indicators::BuiltinCatalog;
@@ -340,7 +340,10 @@ pub enum PaneLoadState {
     Error(String),
 }
 
-/// Persisted symbol and timeframe configuration of one pane.
+/// Persisted symbol, market identity and timeframe configuration of one pane.
+///
+/// Spot panes (the default) keep the exact legacy display and series key behaviour; non-spot
+/// panes carry their market type and optional settlement expiry through the whole app.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PaneConfig {
     /// Instrument symbol such as `BTCUSD`, or the dataset name for dataset panes.
@@ -349,6 +352,10 @@ pub struct PaneConfig {
     pub venue: String,
     /// Timeframe shown by the pane.
     pub timeframe: Timeframe,
+    /// Market type of the instrument; legacy and demo panes use [`MarketType::Spot`].
+    pub market_type: MarketType,
+    /// UTC settlement date of a dated futures contract; `None` for spot and perpetuals.
+    pub expiry: Option<Expiry>,
     /// Local imported dataset name when the pane shows a `.ochb` dataset.
     pub dataset: Option<String>,
 }
@@ -359,6 +366,8 @@ impl Default for PaneConfig {
             symbol: String::from("BTCUSD"),
             venue: String::from(DEMO_VENUE),
             timeframe: Timeframe::M1,
+            market_type: MarketType::Spot,
+            expiry: None,
             dataset: None,
         }
     }
@@ -371,7 +380,7 @@ impl PaneConfig {
             symbol: symbol.into(),
             venue: String::from(DEMO_VENUE),
             timeframe,
-            dataset: None,
+            ..Self::default()
         }
     }
 
@@ -383,6 +392,25 @@ impl PaneConfig {
             venue: String::from(DATASET_VENUE),
             timeframe,
             dataset: Some(name),
+            ..Self::default()
+        }
+    }
+
+    /// Creates a pane config for one venue instrument with explicit market identity.
+    pub fn for_market(
+        venue: impl Into<String>,
+        symbol: impl Into<String>,
+        market_type: MarketType,
+        expiry: Option<Expiry>,
+        timeframe: Timeframe,
+    ) -> Self {
+        Self {
+            symbol: symbol.into(),
+            venue: venue.into(),
+            timeframe,
+            market_type,
+            expiry,
+            dataset: None,
         }
     }
 
@@ -391,21 +419,43 @@ impl PaneConfig {
         self.dataset.is_some()
     }
 
-    /// Canonical series key for the configured pane.
+    /// Canonical full-identity series key for the configured pane.
+    ///
+    /// Spot keys stay on the legacy [`SeriesKey::new`] path so existing adapters and saved
+    /// spot workspaces behave exactly as before; explicit non-spot keys use
+    /// [`SeriesKey::for_market`].
     pub fn series_key(&self) -> Option<SeriesKey> {
-        if let Some(dataset) = &self.dataset {
-            SeriesKey::new(DATASET_VENUE, dataset.as_str(), self.timeframe).ok()
+        self.series_key_for_timeframe(self.timeframe)
+    }
+
+    /// Canonical full-identity series key for this pane on another timeframe.
+    ///
+    /// Spot keys keep the legacy [`SeriesKey::new`] path so existing adapters that treat legacy
+    /// spot keys permissively continue to work; explicit non-spot keys use
+    /// [`SeriesKey::for_market`].
+    pub fn series_key_for_timeframe(&self, timeframe: Timeframe) -> Option<SeriesKey> {
+        let (venue, symbol) = match &self.dataset {
+            Some(dataset) => (DATASET_VENUE, dataset.as_str()),
+            None => (self.venue.as_str(), self.symbol.as_str()),
+        };
+        if self.market_type == MarketType::Spot && self.expiry.is_none() {
+            SeriesKey::new(venue, symbol, timeframe).ok()
         } else {
-            SeriesKey::new(self.venue.as_str(), self.symbol.as_str(), self.timeframe).ok()
+            SeriesKey::for_market(venue, self.market_type, symbol, self.expiry, timeframe).ok()
         }
     }
 
-    /// Display label such as `DEMO:BTCUSD 1m` or `DATASET:imported_1m`.
+    /// Display label such as `DEMO:BTCUSD 1m`, `BINANCE:BTCUSDT:perp 1m` or
+    /// `DERIBIT:BTC-27MAR26:future:2026-03-27 1m`.
     pub fn display_key(&self) -> String {
         if let Some(dataset) = &self.dataset {
-            format!("{DATASET_VENUE}:{dataset}")
-        } else {
-            format!("{}:{} {}", self.venue, self.symbol, self.timeframe.code())
+            return format!("{DATASET_VENUE}:{dataset}");
+        }
+        match self.series_key() {
+            Some(key) if self.market_type != MarketType::Spot || self.expiry.is_some() => {
+                format!("{key} {}", self.timeframe.code())
+            }
+            _ => format!("{}:{} {}", self.venue, self.symbol, self.timeframe.code()),
         }
     }
 
@@ -413,7 +463,23 @@ impl PaneConfig {
     pub fn source_label(&self) -> String {
         match &self.dataset {
             Some(dataset) => format!("{DATASET_VENUE} {dataset} local dataset"),
-            None => format!("{} {}", self.venue, self.symbol),
+            None if self.market_type == MarketType::Spot && self.expiry.is_none() => {
+                format!("{} {}", self.venue, self.symbol)
+            }
+            None => match self.expiry {
+                Some(expiry) => format!(
+                    "{} {} {} ({expiry})",
+                    self.venue,
+                    self.symbol,
+                    self.market_type.label()
+                ),
+                None => format!(
+                    "{} {} {}",
+                    self.venue,
+                    self.symbol,
+                    self.market_type.label()
+                ),
+            },
         }
     }
 }

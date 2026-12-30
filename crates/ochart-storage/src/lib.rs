@@ -11,6 +11,7 @@
 //!
 //! - [`crypto`]: own SHA-256, HMAC-SHA-256, lowercase hex encoding and constant-time comparison.
 //! - [`workspace`]: public, serde-enabled workspace document schema v1 and its validation rules.
+//! - [`market_serde`]: serde adapters for `ochart-core` market identity fields.
 //! - [`migration`]: migration registry and the built-in v0 draft to v1 migration.
 //! - [`store`]: [`WorkspaceStore`] - journal, snapshots, recovery, quarantine and compaction.
 //! - [`transfer`]: workspace export/import and the Replace/Merge import modes.
@@ -22,6 +23,7 @@
 pub mod crypto;
 pub mod error;
 mod fsutil;
+mod market_serde;
 pub mod migration;
 pub mod store;
 pub mod transfer;

@@ -1186,13 +1186,14 @@ pub fn rule_to_record(rule: &AlertRule) -> AlertRecord {
             symbol: rule.series.symbol.clone(),
             venue: Some(rule.series.venue.clone()),
             timeframe: parsed.code().to_owned(),
-            dataset_id: None,
+            ..SeriesRef::default()
         },
         condition,
         enabled: rule.enabled,
         once: rule.mode == AlertMode::Once,
         note: None,
         created_at_ms: rule.created_ms,
+        ..AlertRecord::default()
     }
 }
 

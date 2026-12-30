@@ -46,7 +46,7 @@ impl App {
                     symbol: symbol.clone(),
                     venue: Some(String::from(DEMO_VENUE)),
                     timeframe: String::from("1m"),
-                    dataset_id: None,
+                    ..SeriesRef::default()
                 })
                 .collect(),
         }];
@@ -65,11 +65,14 @@ impl App {
                         venue: Some(String::from(crate::state::DATASET_VENUE)),
                         timeframe: config.timeframe.code().to_owned(),
                         dataset_id: Some(dataset.clone()),
+                        ..SeriesRef::default()
                     },
                     None => SeriesRef {
                         symbol: config.symbol.clone(),
                         venue: Some(config.venue.clone()),
                         timeframe: config.timeframe.code().to_owned(),
+                        market_type: config.market_type,
+                        expiry: config.expiry,
                         dataset_id: None,
                     },
                 };
@@ -108,10 +111,10 @@ impl App {
         // for other symbols/layouts are preserved from the inactive store.
         let mut stored_drawings = Vec::new();
         for (index, pane) in self.data.panes.iter().enumerate().take(MAX_PANES) {
-            let (venue, symbol) = drawings_ui::pane_series_binding(&pane.config);
+            let binding = drawings_ui::pane_series_binding(&pane.config);
             for drawing in pane.chart.snapshot_drawings() {
                 if let Some(stored) =
-                    drawings_ui::drawing_to_storage(index, &layout_id, &venue, &symbol, &drawing)
+                    drawings_ui::drawing_to_storage_binding(index, &layout_id, &binding, &drawing)
                 {
                     stored_drawings.push(stored);
                 }
@@ -422,6 +425,8 @@ pub(super) fn hydrate_document(
                         symbol: series.symbol.trim().to_owned(),
                         venue,
                         timeframe,
+                        market_type: series.market_type,
+                        expiry: series.expiry,
                         dataset: None,
                     };
                 }
@@ -531,13 +536,13 @@ pub(super) fn hydrate_document(
     if let Some(doc_id) = doc_layout_id.as_deref() {
         allowed_layouts.push(doc_id);
     }
-    let pane_series: Vec<(String, String)> = data
+    let pane_series: Vec<drawings_ui::SeriesBinding> = data
         .panes
         .iter()
         .take(MAX_PANES)
         .map(|pane| drawings_ui::pane_series_binding(&pane.config))
         .collect();
-    let (restored, inactive) = drawings_ui::partition_stored_drawings(
+    let (restored, inactive) = drawings_ui::partition_stored_drawings_bindings(
         &document.drawings,
         &allowed_layouts,
         &pane_series,

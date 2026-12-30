@@ -964,16 +964,15 @@ impl App {
             ));
             return;
         }
-        let valid = pane.config.series_key().map(|current| {
-            SeriesKey::new(current.venue(), current.symbol(), timeframe)
-                .ok()
-                .is_some_and(|key| {
-                    self.adapter_provider
-                        .adapter(&venue)
-                        .is_some_and(|adapter| adapter.validate_series(&key).is_ok())
-                })
-        });
-        if valid == Some(false) {
+        let valid = pane
+            .config
+            .series_key_for_timeframe(timeframe)
+            .is_some_and(|key| {
+                self.adapter_provider
+                    .adapter(&venue)
+                    .is_some_and(|adapter| adapter.validate_series(&key).is_ok())
+            });
+        if !valid {
             let note = self
                 .adapter_provider
                 .adapter(&venue)
