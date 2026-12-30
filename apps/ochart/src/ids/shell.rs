@@ -2,6 +2,11 @@
 
 use super::*;
 
+/// Top bar single ticker button (shows current symbol and source, opens symbol search).
+pub fn top_ticker() -> Id {
+    ochart_ui::id("top.ticker")
+}
+
 /// Top bar widget ids.
 pub fn top_search() -> Id {
     ochart_ui::id("top.search")

@@ -207,6 +207,8 @@ pub fn venue_catalog() -> Vec<VenueInfo> {
                 docs_url: descriptor.docs_url().to_owned(),
                 local_use_notice: descriptor.local_use_notice().to_owned(),
                 history_note: descriptor.history_note().to_owned(),
+                asset_class: descriptor.asset_class(),
+                exchange_type: descriptor.exchange_type(),
                 rate_limit,
                 symbols: adapter
                     .default_symbols()

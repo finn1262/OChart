@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::adapter::{VenueAdapter, plan_series, plan_trade_series};
 use crate::descriptor::{
-    AssetClass, IntervalMode, RateLimitSpec, TradeHistorySupport, VenueDescriptor,
+    AssetClass, ExchangeType, IntervalMode, RateLimitSpec, TradeHistorySupport, VenueDescriptor,
     VenueDescriptorBuilder,
 };
 use crate::discovery::{
@@ -59,6 +59,7 @@ fn err(message: impl AsRef<str>) -> AdapterError {
 
 fn descriptor_builder() -> VenueDescriptorBuilder {
     VenueDescriptor::builder(ID, VENUE, "Hyperliquid", AssetClass::Crypto)
+        .exchange_type(ExchangeType::Decentralized)
 }
 
 fn build_descriptor() -> Result<VenueDescriptor, AdapterError> {

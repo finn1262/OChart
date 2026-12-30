@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
-use ochart_adapters::{CanonicalSymbol, MarketType};
+use ochart_adapters::{AssetClass, CanonicalSymbol, ExchangeType, MarketType};
 use ochart_net::{CancelToken, HttpClient};
 
 use crate::live_feed::AdapterProvider;
@@ -86,6 +86,8 @@ pub enum CatalogStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VenueCatalog {
     venue: String,
+    asset_class: AssetClass,
+    exchange_type: ExchangeType,
     symbols: Vec<CanonicalSymbol>,
     source: CatalogSource,
     status: CatalogStatus,
@@ -94,9 +96,16 @@ pub struct VenueCatalog {
 }
 
 impl VenueCatalog {
-    fn new(venue: &str, symbols: Vec<CanonicalSymbol>) -> Self {
+    fn new(
+        venue: &str,
+        asset_class: AssetClass,
+        exchange_type: ExchangeType,
+        symbols: Vec<CanonicalSymbol>,
+    ) -> Self {
         Self {
             venue: venue.to_owned(),
+            asset_class,
+            exchange_type,
             symbols,
             source: CatalogSource::Default,
             status: CatalogStatus::Idle,
@@ -108,6 +117,16 @@ impl VenueCatalog {
     /// Venue code (for example `BINANCE`).
     pub fn venue(&self) -> &str {
         &self.venue
+    }
+
+    /// Asset class carried by the venue descriptor.
+    pub const fn asset_class(&self) -> AssetClass {
+        self.asset_class
+    }
+
+    /// Exchange type (CEX/DEX) carried by the venue descriptor.
+    pub const fn exchange_type(&self) -> ExchangeType {
+        self.exchange_type
     }
 
     /// Symbols currently held (sorted by canonical symbol, deduplicated).
@@ -286,7 +305,12 @@ impl SymbolCatalogStore {
                 .collect::<Vec<_>>();
             store.venues.insert(
                 info.code.clone(),
-                VenueCatalog::new(&info.code, dedup_preserving_order(symbols)),
+                VenueCatalog::new(
+                    &info.code,
+                    info.asset_class,
+                    info.exchange_type,
+                    dedup_preserving_order(symbols),
+                ),
             );
         }
         store
@@ -301,7 +325,12 @@ impl SymbolCatalogStore {
                 if !defaults.is_empty() {
                     store.venues.insert(
                         info.code.clone(),
-                        VenueCatalog::new(&info.code, dedup_preserving_order(defaults)),
+                        VenueCatalog::new(
+                            &info.code,
+                            info.asset_class,
+                            info.exchange_type,
+                            dedup_preserving_order(defaults),
+                        ),
                     );
                 }
             }
@@ -382,6 +411,23 @@ impl SymbolCatalogStore {
     /// Venue codes in catalog order (alphabetical by code).
     pub fn venues(&self) -> Vec<String> {
         self.venues.keys().cloned().collect()
+    }
+
+    /// Short visible notices for sources whose last refresh failed.
+    ///
+    /// One notice per failed venue with the venue display-independent code and a concise
+    /// error; previously held symbols stay searchable and other venues are unaffected.
+    pub fn failed_source_notices(&self) -> Vec<String> {
+        self.venues
+            .iter()
+            .filter_map(|(venue, entry)| match entry.status() {
+                CatalogStatus::Failed(message) => {
+                    let short = message.lines().next().unwrap_or(message).trim();
+                    Some(format!("{venue}: {short}"))
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// Total symbols held across every venue (all sources).
@@ -1336,6 +1382,8 @@ mod tests {
             docs_url: String::new(),
             local_use_notice: String::new(),
             history_note: String::new(),
+            asset_class: AssetClass::Crypto,
+            exchange_type: ExchangeType::Centralized,
             rate_limit: String::new(),
             symbols: Vec::new(),
             supports_history: true,
@@ -1590,6 +1638,8 @@ mod tests {
             docs_url: String::new(),
             local_use_notice: String::new(),
             history_note: String::new(),
+            asset_class: AssetClass::Crypto,
+            exchange_type: ExchangeType::Centralized,
             rate_limit: String::new(),
             symbols: vec![String::from("BTCUSDT")],
             supports_history: true,
@@ -1647,6 +1697,8 @@ mod tests {
             docs_url: String::new(),
             local_use_notice: String::new(),
             history_note: String::new(),
+            asset_class: AssetClass::Crypto,
+            exchange_type: ExchangeType::Centralized,
             rate_limit: String::new(),
             symbols: vec![String::from("BTCUSDT")],
             supports_history: true,
@@ -1712,6 +1764,8 @@ mod tests {
             docs_url: String::new(),
             local_use_notice: String::new(),
             history_note: String::new(),
+            asset_class: AssetClass::Crypto,
+            exchange_type: ExchangeType::Centralized,
             rate_limit: String::new(),
             symbols: vec![String::from("BTCUSDT"), String::from("ETHUSDT")],
             supports_history: true,

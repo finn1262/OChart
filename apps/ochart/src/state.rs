@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use ochart_adapters::{AssetClass, ExchangeType};
 use ochart_core::{ClosedBar, FormingBar, SeriesKey, Timeframe};
 use ochart_data::{ImportFormat, TimestampUnit};
 use ochart_engine::{Chart, ChartTheme, Drawing, DrawingId, DrawingTool, LineStyle};
@@ -790,6 +791,10 @@ pub struct VenueInfo {
     pub local_use_notice: String,
     /// History depth/cap note.
     pub history_note: String,
+    /// Asset class served by the venue (for the symbol search category chip).
+    pub asset_class: AssetClass,
+    /// Exchange type (CEX/DEX) for the symbol search exchange-type filter.
+    pub exchange_type: ExchangeType,
     /// One-line rate-limit summary.
     pub rate_limit: String,
     /// Canonical default symbols.
