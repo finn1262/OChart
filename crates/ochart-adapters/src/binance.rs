@@ -40,8 +40,13 @@ const REST_BASE: &str = "https://data-api.binance.vision";
 const WS_BASE: &str = "wss://data-stream.binance.vision";
 const PAGE_MAX: usize = 1_000;
 const BASE_BAR_BUDGET: usize = 10_000;
+/// Every quote asset observed on Binance's TRADING spot pairs; `split_quote_suffix`
+/// prefers the longest suffix so overlapping quotes (USD/USD1/USDS/USDT) split cleanly.
 const QUOTE_ASSETS: &[&str] = &[
     "USDT", "USDC", "FDUSD", "BUSD", "TUSD", "DAI", "USD", "BTC", "ETH", "BNB", "EUR", "TRY",
+    "AED", "AEUR", "ARS", "AUD", "BIDR", "BKRW", "BRL", "BVND", "COP", "CZK", "DOGE", "DOT",
+    "EURI", "GBP", "IDR", "IDRT", "JPY", "KZT", "MXN", "NGN", "PAX", "PLN", "RLUSD", "RON", "RUB",
+    "SOL", "THB", "U", "UAH", "USD1", "USDP", "USDS", "USDSOLD", "UST", "VAI", "XRP", "ZAR",
 ];
 
 const DEFAULT_SYMBOLS: &[(&str, &str, &str, &str, &str)] = &[

@@ -47,7 +47,16 @@ const DEPTH_CAP: usize = 720;
 const TRADE_PAGE_MAX: usize = 1_000;
 const KEEPALIVE_MS: u64 = 30_000;
 const KEEPALIVE_TEXT: &str = "{\"method\":\"ping\"}";
-const QUOTE_ASSETS: &[&str] = &["USDT", "USDC", "USD", "EUR", "GBP", "JPY", "BTC", "ETH"];
+/// Quote assets for Kraken's online AssetPairs.
+///
+/// `AUSD` and `RLUSD` are intentionally omitted: Kraken altnames concatenate base and quote
+/// without a separator, so suffix splitting `ADAUSD` with `AUSD` or `MERLUSD` with `RLUSD`
+/// would mislabel common `*USD` pairs. The remaining quotes cover 1,328 of 1,341 online
+/// pairs, with the exclusions being ambiguous stablecoin-only codes.
+const QUOTE_ASSETS: &[&str] = &[
+    "USDT", "USDC", "USD", "EUR", "GBP", "JPY", "BTC", "ETH", "AED", "AUD", "CAD", "CHF", "DAI",
+    "EURC", "EURCV", "EUROP", "FIDD", "PYUSD", "SOFID", "SOL", "USD1", "USDD", "USDQ", "XBT",
+];
 
 const DEFAULT_SYMBOLS: &[(&str, &str, &str, &str, &str)] = &[
     ("XBTUSD", "XBTUSD", "BTC/USD", "XBT", "USD"),

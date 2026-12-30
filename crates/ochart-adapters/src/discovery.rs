@@ -19,8 +19,12 @@ use crate::symbol::CanonicalSymbol;
 /// 4 MiB history cap, so symbol discovery sets this explicit per-request response cap.
 pub const MAX_SYMBOLS_BODY_BYTES: usize = 24 * 1024 * 1024;
 
-/// Maximum accepted body per instrument-list page for paginated venues (4 MiB).
-pub const MAX_SYMBOLS_PAGE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum accepted body per instrument-list page (24 MiB).
+///
+/// Deribit's complete unexpired instrument list (futures and options) is nearly 4 MiB, and
+/// paginated venues can return large pages, so page and single-shot bodies share the same
+/// explicit 24 MiB bound rather than silently truncating a complete tradable list.
+pub const MAX_SYMBOLS_PAGE_BYTES: usize = MAX_SYMBOLS_BODY_BYTES;
 
 /// Timeout for one instrument-list HTTP request, in milliseconds.
 pub const SYMBOLS_TIMEOUT_MS: u64 = 30_000;
@@ -35,10 +39,16 @@ pub const SERVER_TIME_TIMEOUT_MS: u64 = 10_000;
 pub const DISCOVERY_MAX_REDIRECTS: u8 = 2;
 
 /// Maximum paginated instrument-list requests per `fetch_symbols` call.
-pub const MAX_SYMBOL_PAGES: usize = 32;
+///
+/// 128 pages at 250 products per page (Coinbase) covers 32,000 instruments without
+/// truncating a complete catalog; cursor repetition and the symbol bound still guard loops.
+pub const MAX_SYMBOL_PAGES: usize = 128;
 
 /// Maximum symbols accepted from one venue (defensive bound against hostile payloads).
-pub const MAX_SYMBOLS: usize = 20_000;
+///
+/// 100,000 is well above every wave-1 venue's full tradable list (largest is Deribit at
+/// roughly 4,500 futures and options) while bounding memory for a hostile payload.
+pub const MAX_SYMBOLS: usize = 100_000;
 
 /// Builds a bounded GET request for instrument-list discovery.
 pub(crate) fn symbols_get(url: Url, max_bytes: usize) -> HttpRequest {
@@ -106,7 +116,9 @@ pub(crate) fn finalize_symbols<A: VenueAdapter + ?Sized>(
         .into_iter()
         .filter(|symbol| {
             symbol.venue() == venue
-                && adapter.canonical_symbol(symbol.symbol()).as_ref() == Some(symbol)
+                && adapter
+                    .canonical_symbol(symbol.symbol())
+                    .is_some_and(|mapped| symbol.matches_canonical_identity(&mapped))
         })
         .collect();
     accepted.sort_by(|left, right| left.symbol().cmp(right.symbol()));

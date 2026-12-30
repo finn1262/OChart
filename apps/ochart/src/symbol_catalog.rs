@@ -36,10 +36,10 @@ pub const SYMBOL_RESULT_LIMIT: usize = 30;
 /// venues wait for the next tick as slots free).
 pub const MAX_SYMBOL_REFRESH_CONCURRENCY: usize = 3;
 /// Maximum symbols accepted from one cache file.
-const MAX_CACHED_SYMBOLS: usize = 20_000;
-/// Maximum accepted cache file size before parsing (bytes); a full 20,000-symbol list is
-/// about 2 MiB, so anything larger is treated as corrupt rather than read into memory.
-const MAX_CACHE_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_CACHED_SYMBOLS: usize = 100_000;
+/// Maximum accepted cache file size before parsing (bytes); 100,000 v2 lines are about
+/// 10 MiB, so 16 MiB leaves headroom while still rejecting hostile files before reading.
+const MAX_CACHE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const CACHE_HEADER_TAG: &str = "ochart-symbol-cache";
 const CACHE_FORMAT_VERSION: &str = "v2";
 const CACHE_FORMAT_VERSION_V1: &str = "v1";
@@ -949,20 +949,16 @@ pub fn load_cached_catalogs(
                 continue;
             }
         };
-        // Validate against the adapter's canonical mapping (core identity fields must match)
-        // and take the adapter-derived metadata so legacy v1 files (which stored no market
-        // type or description) expose the same honest metadata as freshly fetched catalogs.
+        // Validate core identity fields against the adapter's canonical mapping while
+        // preserving v2 metadata (market type, description and venue-native identifier).
+        // Legacy v1 lines already carry derived spot metadata from `parse_cache`.
         let symbols = match provider.adapter(venue) {
             Some(adapter) => symbols
                 .into_iter()
-                .filter_map(|symbol| {
-                    let canonical = adapter.canonical_symbol(symbol.symbol())?;
-                    (canonical.symbol() == symbol.symbol()
-                        && canonical.venue_symbol() == symbol.venue_symbol()
-                        && canonical.display_name() == symbol.display_name()
-                        && canonical.base() == symbol.base()
-                        && canonical.quote() == symbol.quote())
-                    .then_some(canonical)
+                .filter(|symbol| {
+                    adapter
+                        .canonical_symbol(symbol.symbol())
+                        .is_some_and(|mapped| symbol.matches_canonical_identity(&mapped))
                 })
                 .collect::<Vec<_>>(),
             None => symbols,
@@ -1020,7 +1016,9 @@ fn fetch_and_cache(
         .into_iter()
         .filter(|symbol| {
             symbol.venue() == adapter.descriptor().venue_code()
-                && adapter.canonical_symbol(symbol.symbol()).as_ref() == Some(symbol)
+                && adapter
+                    .canonical_symbol(symbol.symbol())
+                    .is_some_and(|mapped| symbol.matches_canonical_identity(&mapped))
         })
         .collect();
     valid = sorted(valid);
@@ -1816,5 +1814,92 @@ mod tests {
         assert_eq!(*entry.status(), CatalogStatus::Ready);
         assert_eq!(entry.warning(), Some("cache write failed"));
         assert!(store.status_text("BINANCE").contains("live symbols"));
+    }
+
+    #[test]
+    fn large_catalog_cache_round_trips_atomically() {
+        struct NoAdapters;
+        impl AdapterProvider for NoAdapters {
+            fn adapter(
+                &self,
+                _venue: &str,
+            ) -> Option<std::sync::Arc<dyn ochart_adapters::VenueAdapter>> {
+                None
+            }
+        }
+        let symbols: Vec<CanonicalSymbol> = (0..25_000)
+            .map(|index| {
+                let name = format!("SYM{index:05}USDT");
+                symbol(
+                    "BINANCE",
+                    &name,
+                    &format!("SYM{index:05}/USDT"),
+                    &format!("SYM{index:05}"),
+                    "USDT",
+                )
+            })
+            .collect();
+        let text = format_cache("BINANCE", &symbols, 1_798_272_415_000);
+        assert!(text.len() as u64 <= MAX_CACHE_FILE_BYTES);
+        assert!(symbols.len() <= MAX_CACHED_SYMBOLS);
+        let dir = std::env::temp_dir().join(format!(
+            "ochart-large-cache-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        save_cache_atomic(&dir, "BINANCE", &symbols, 1_798_272_415_000).expect("save large cache");
+        let info = vec![VenueInfo {
+            code: String::from("BINANCE"),
+            display_name: String::from("Binance"),
+            attribution: String::new(),
+            terms_class: String::new(),
+            terms_snapshot: String::new(),
+            docs_url: String::new(),
+            local_use_notice: String::new(),
+            history_note: String::new(),
+            asset_class: AssetClass::Crypto,
+            exchange_type: ExchangeType::Centralized,
+            rate_limit: String::new(),
+            symbols: Vec::new(),
+            supports_history: true,
+            supports_live: true,
+            supports_trades: true,
+            trade_history_note: String::new(),
+        }];
+        let loaded = load_cached_catalogs(&dir, &NoAdapters, &info);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        assert_eq!(loaded.entries.len(), 1);
+        assert_eq!(loaded.entries[0].symbols.len(), 25_000);
+        assert_eq!(loaded.entries[0].fetched_at_ms, 1_798_272_415_000);
+        assert_eq!(loaded.entries[0].symbols[0].symbol(), "SYM00000USDT");
+        assert_eq!(loaded.entries[0].symbols[24_999].symbol(), "SYM24999USDT");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_source_notices_isolate_one_venue() {
+        let mut store = multi_source_store();
+        store.apply_fetched("BYBIT", catalog(), 1_000, None);
+        store.apply_fetched("DERIBIT", catalog(), 1_000, None);
+        let total_before_failure = store.total_symbols();
+        store.apply_failed("BINANCE", String::from("HTTP status 503\nbody details"));
+        let notices = store.failed_source_notices();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(
+            notices[0].starts_with("BINANCE: HTTP status 503"),
+            "{notices:?}"
+        );
+        assert_eq!(
+            *store.get("BYBIT").expect("bybit").status(),
+            CatalogStatus::Ready
+        );
+        assert_eq!(
+            *store.get("DERIBIT").expect("deribit").status(),
+            CatalogStatus::Ready
+        );
+        assert_eq!(store.total_symbols(), total_before_failure);
     }
 }
