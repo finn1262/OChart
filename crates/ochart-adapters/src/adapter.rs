@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use ochart_core::{BarUpdate, SeriesKey, Time, Timeframe, Trade};
+use ochart_core::{BarUpdate, Expiry, MarketType, SeriesKey, Time, Timeframe, Trade};
 use ochart_net::{CancelToken, HttpClient, HttpRequest, HttpResponse};
 use ochart_sdk::AdapterError;
 
@@ -28,6 +28,77 @@ pub(crate) struct SeriesPlan {
     pub target_timeframe: Timeframe,
 }
 
+/// Resolves canonical identity for `series` using the adapter's instrument mapping and checks
+/// that the resolved market type and expiry agree with the requested key.
+///
+/// Legacy [`SeriesKey::new`] keys (Spot/None) remain accepted for adapters whose
+/// `canonical_symbol` predates market-aware identity, provided the resolved instrument has no
+/// expiry. Explicit [`SeriesKey::for_market`] keys always require an exact identity match.
+fn resolve_canonical<A: VenueAdapter + ?Sized>(
+    adapter: &A,
+    series: &SeriesKey,
+) -> Result<CanonicalSymbol, AdapterError> {
+    let descriptor = adapter.descriptor();
+    let canonical = adapter
+        .canonical_instrument(series.symbol(), series.market_type(), series.expiry())
+        .ok_or_else(|| {
+            AdapterError::new(format!(
+                "{}: unsupported symbol '{}' for {} market{}",
+                descriptor.id(),
+                series.symbol(),
+                series.market_type().id(),
+                series
+                    .expiry()
+                    .map_or_else(String::new, |expiry| format!(" expiring {expiry}"))
+            ))
+        })?;
+    if canonical.symbol() != series.symbol() {
+        return Err(AdapterError::new(format!(
+            "{}: symbol '{}' is not canonical; use '{}'",
+            descriptor.id(),
+            series.symbol(),
+            canonical.symbol()
+        )));
+    }
+    let legacy_compatible = !series.has_explicit_market()
+        && series.market_type() == MarketType::Spot
+        && series.expiry().is_none()
+        && canonical.expiry().is_none();
+    if canonical.expiry() != series.expiry()
+        || (canonical.market_type() != series.market_type() && !legacy_compatible)
+    {
+        return Err(AdapterError::new(format!(
+            "{}: resolved identity for '{}' ({} {}) does not match requested ({} {})",
+            descriptor.id(),
+            series.symbol(),
+            canonical.market_type().id(),
+            canonical
+                .expiry()
+                .map_or_else(|| "none".to_owned(), |expiry| expiry.to_string()),
+            series.market_type().id(),
+            series
+                .expiry()
+                .map_or_else(|| "none".to_owned(), |expiry| expiry.to_string())
+        )));
+    }
+    Ok(canonical)
+}
+
+/// Rejects dated futures whose UTC expiry date is already in the past.
+///
+/// Called by the shared series planners used for live WebSocket subscriptions, so expired
+/// contracts produce an explicit error instead of a dead subscription.
+fn reject_expired_live(adapter: &str, series: &SeriesKey, now: Time) -> Result<(), AdapterError> {
+    if let Some(expiry) = series.expiry()
+        && expiry.is_expired_at(now)
+    {
+        return Err(AdapterError::new(format!(
+            "{adapter}: dated future '{}' expired on {expiry}; live subscriptions reject expired contracts",
+            series.symbol()
+        )));
+    }
+    Ok(())
+}
 /// Validates a tick series against an adapter's trade feed and resolves its canonical symbol.
 pub(crate) fn plan_trade_series<A: VenueAdapter + ?Sized>(
     adapter: &A,
@@ -42,21 +113,8 @@ pub(crate) fn plan_trade_series<A: VenueAdapter + ?Sized>(
             descriptor.venue_code()
         )));
     }
-    let canonical = adapter.canonical_symbol(series.symbol()).ok_or_else(|| {
-        AdapterError::new(format!(
-            "{}: unsupported symbol '{}'",
-            descriptor.id(),
-            series.symbol()
-        ))
-    })?;
-    if canonical.symbol() != series.symbol() {
-        return Err(AdapterError::new(format!(
-            "{}: symbol '{}' is not canonical; use '{}'",
-            descriptor.id(),
-            series.symbol(),
-            canonical.symbol()
-        )));
-    }
+    reject_expired_live(descriptor.id(), series, crate::parse::now_ms())?;
+    let canonical = resolve_canonical(adapter, series)?;
     if !series.timeframe().is_tick() {
         return Err(AdapterError::new(format!(
             "{}: trade feeds are requested with tick timeframes (for example 10T), not {}",
@@ -105,21 +163,8 @@ pub(crate) fn plan_series<A: VenueAdapter + ?Sized>(
             descriptor.venue_code()
         )));
     }
-    let canonical = adapter.canonical_symbol(series.symbol()).ok_or_else(|| {
-        AdapterError::new(format!(
-            "{}: unsupported symbol '{}'",
-            descriptor.id(),
-            series.symbol()
-        ))
-    })?;
-    if canonical.symbol() != series.symbol() {
-        return Err(AdapterError::new(format!(
-            "{}: symbol '{}' is not canonical; use '{}'",
-            descriptor.id(),
-            series.symbol(),
-            canonical.symbol()
-        )));
-    }
+    reject_expired_live(descriptor.id(), series, crate::parse::now_ms())?;
+    let canonical = resolve_canonical(adapter, series)?;
     let support = descriptor
         .interval(series.timeframe())
         .ok_or_else(|| {
@@ -170,6 +215,38 @@ pub trait VenueAdapter: Send + Sync {
 
     /// Maps user input or a canonical symbol to a validated symbol, when supported by the venue.
     fn canonical_symbol(&self, input: &str) -> Option<CanonicalSymbol>;
+
+    /// Resolves canonical instrument metadata for a requested market identity.
+    ///
+    /// The default implementation uses [VenueAdapter::canonical_symbol] and requires the
+    /// resolved market type and expiry to agree with the request. Legacy spot requests
+    /// (`MarketType::Spot`, `expiry = None`) additionally accept an adapter's pre-existing
+    /// market-unaware mapping when the resolved instrument has no expiry. Adapters that list
+    /// multiple market types override this method so spot and derivative instruments with
+    /// identical tickers resolve distinctly.
+    fn canonical_instrument(
+        &self,
+        input: &str,
+        market_type: MarketType,
+        expiry: Option<Expiry>,
+    ) -> Option<CanonicalSymbol> {
+        let canonical = self.canonical_symbol(input)?;
+        let matches_identity =
+            canonical.market_type() == market_type && canonical.expiry() == expiry;
+        let legacy_spot =
+            market_type == MarketType::Spot && expiry.is_none() && canonical.expiry().is_none();
+        (matches_identity || legacy_spot).then_some(canonical)
+    }
+
+    /// Validates a series for live subscription, rejecting dated futures past their expiry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an adapter error for unsupported series or an expired contract.
+    fn validate_live_series(&self, series: &SeriesKey) -> Result<(), AdapterError> {
+        self.validate_series(series)?;
+        reject_expired_live(self.descriptor().id(), series, crate::parse::now_ms())
+    }
 
     /// Searches the default symbols (and accepts a valid generic symbol when nothing matches).
     fn search_symbols(&self, query: &str, limit: usize) -> Vec<CanonicalSymbol> {
@@ -705,6 +782,7 @@ mod tests {
     use super::*;
     use crate::descriptor::{RateLimitBasis, TradeHistorySupport};
     use crate::placeholder::PlaceholderAdapter;
+    use ochart_core::{ContractStyle, VolumeUnit};
 
     #[test]
     fn wave1_registry_constructs_all_seven_venues() {
@@ -1236,5 +1314,302 @@ mod tests {
                 descriptor.id()
             );
         }
+    }
+    struct MultiMarketAdapter {
+        inner: BinanceAdapter,
+        instruments: Vec<CanonicalSymbol>,
+    }
+
+    impl MultiMarketAdapter {
+        fn new() -> Self {
+            let inner = BinanceAdapter::new().expect("binance");
+            let expiry_a = Expiry::parse("2027-03-27").expect("expiry a");
+            let expiry_b = Expiry::parse("2027-06-26").expect("expiry b");
+            let expired = Expiry::parse("2020-01-01").expect("expired");
+            let instruments = vec![
+                CanonicalSymbol::new("BINANCE", "BTCUSDT", "BTCUSDT", "BTC/USDT", "BTC", "USDT")
+                    .expect("spot"),
+                CanonicalSymbol::for_instrument(
+                    "BINANCE",
+                    "BTCUSDT",
+                    "BTCUSDT",
+                    "BTC/USDT",
+                    "BTC",
+                    "USDT",
+                    "BTC / USDT Perpetual",
+                    MarketType::Perpetual,
+                    None,
+                    ContractStyle::Linear,
+                    VolumeUnit::BaseAsset,
+                    None,
+                )
+                .expect("perp"),
+                CanonicalSymbol::for_instrument(
+                    "BINANCE",
+                    "BTCUSDT_270326",
+                    "BTCUSDT_270326",
+                    "BTC/USDT 270326",
+                    "BTC",
+                    "USDT",
+                    "BTC / USDT 27Mar26",
+                    MarketType::Future,
+                    Some(expiry_a),
+                    ContractStyle::Linear,
+                    VolumeUnit::Contracts,
+                    Some(100.0),
+                )
+                .expect("march"),
+                CanonicalSymbol::for_instrument(
+                    "BINANCE",
+                    "BTCUSDT_270326",
+                    "BTCUSDT_270326",
+                    "BTC/USDT 270326",
+                    "BTC",
+                    "USDT",
+                    "BTC / USDT 26Jun26",
+                    MarketType::Future,
+                    Some(expiry_b),
+                    ContractStyle::Linear,
+                    VolumeUnit::Contracts,
+                    Some(100.0),
+                )
+                .expect("june"),
+                CanonicalSymbol::for_instrument(
+                    "BINANCE",
+                    "BTCUSDT_200101",
+                    "BTCUSDT_200101",
+                    "BTC/USDT 200101",
+                    "BTC",
+                    "USDT",
+                    "BTC / USDT 01Jan20",
+                    MarketType::Future,
+                    Some(expired),
+                    ContractStyle::Linear,
+                    VolumeUnit::Contracts,
+                    Some(100.0),
+                )
+                .expect("expired"),
+            ];
+            Self { inner, instruments }
+        }
+    }
+
+    impl VenueAdapter for MultiMarketAdapter {
+        fn descriptor(&self) -> &VenueDescriptor {
+            self.inner.descriptor()
+        }
+
+        fn default_symbols(&self) -> Vec<CanonicalSymbol> {
+            self.instruments.clone()
+        }
+
+        fn canonical_symbol(&self, input: &str) -> Option<CanonicalSymbol> {
+            self.instruments
+                .iter()
+                .find(|symbol| symbol.symbol() == input)
+                .cloned()
+        }
+
+        fn canonical_instrument(
+            &self,
+            input: &str,
+            market_type: MarketType,
+            expiry: Option<Expiry>,
+        ) -> Option<CanonicalSymbol> {
+            self.instruments
+                .iter()
+                .find(|symbol| {
+                    symbol.symbol() == input
+                        && symbol.market_type() == market_type
+                        && symbol.expiry() == expiry
+                })
+                .cloned()
+        }
+
+        fn max_history_bars(&self, timeframe: Timeframe) -> usize {
+            self.inner.max_history_bars(timeframe)
+        }
+
+        fn history_request(
+            &self,
+            series: &SeriesKey,
+            limit: usize,
+            end_time: Option<Time>,
+        ) -> Result<HttpRequest, AdapterError> {
+            self.inner.history_request(series, limit, end_time)
+        }
+
+        fn parse_history(
+            &self,
+            series: &SeriesKey,
+            body: &[u8],
+        ) -> Result<Vec<BarUpdate>, AdapterError> {
+            self.inner.parse_history(series, body)
+        }
+
+        fn live_subscription(&self, series: &SeriesKey) -> Result<LiveSubscription, AdapterError> {
+            plan_series(self, series)?;
+            self.inner.live_subscription(series)
+        }
+
+        fn handle_ws_message(
+            &self,
+            series: &SeriesKey,
+            message: &str,
+        ) -> Result<Vec<BarUpdate>, AdapterError> {
+            self.inner.handle_ws_message(series, message)
+        }
+
+        fn throttle_history_request(&self, cancel: &CancelToken) -> Result<(), AdapterError> {
+            self.inner.throttle_history_request(cancel)
+        }
+
+        fn fetch_history(
+            &self,
+            client: &HttpClient,
+            series: &SeriesKey,
+            limit: usize,
+            end_time: Option<Time>,
+            cancel: &CancelToken,
+        ) -> Result<Vec<BarUpdate>, AdapterError> {
+            self.inner
+                .fetch_history(client, series, limit, end_time, cancel)
+        }
+    }
+
+    #[test]
+    fn spot_and_perpetual_with_same_ticker_resolve_to_distinct_canonicals() {
+        let adapter = MultiMarketAdapter::new();
+        let spot_key = SeriesKey::new("BINANCE", "BTCUSDT", Timeframe::M1).expect("spot key");
+        let perp_key = SeriesKey::for_market(
+            "BINANCE",
+            MarketType::Perpetual,
+            "BTCUSDT",
+            None,
+            Timeframe::M1,
+        )
+        .expect("perp key");
+        let spot_plan = plan_series(&adapter, &spot_key).expect("spot plan");
+        let perp_plan = plan_series(&adapter, &perp_key).expect("perp plan");
+        assert_eq!(spot_plan.canonical.market_type(), MarketType::Spot);
+        assert_eq!(perp_plan.canonical.market_type(), MarketType::Perpetual);
+        assert_eq!(perp_plan.canonical.contract_style(), ContractStyle::Linear);
+        assert_ne!(spot_plan.canonical, perp_plan.canonical);
+        assert_eq!(spot_key.to_string(), "BINANCE:BTCUSDT");
+        assert_eq!(perp_key.to_string(), "BINANCE:BTCUSDT:perp");
+        assert!(adapter.validate_live_series(&perp_key).is_ok());
+    }
+
+    #[test]
+    fn dated_futures_separate_by_expiry_and_reject_expired_live_subscriptions() {
+        let adapter = MultiMarketAdapter::new();
+        let march = Expiry::parse("2027-03-27").expect("march");
+        let june = Expiry::parse("2027-06-26").expect("june");
+        let past = Expiry::parse("2020-01-01").expect("past");
+        let march_key = SeriesKey::for_market(
+            "BINANCE",
+            MarketType::Future,
+            "BTCUSDT_270326",
+            Some(march),
+            Timeframe::M1,
+        )
+        .expect("march key");
+        let june_key = SeriesKey::for_market(
+            "BINANCE",
+            MarketType::Future,
+            "BTCUSDT_270326",
+            Some(june),
+            Timeframe::M1,
+        )
+        .expect("june key");
+        let wrong_expiry = SeriesKey::for_market(
+            "BINANCE",
+            MarketType::Future,
+            "BTCUSDT_270326",
+            Some(Expiry::parse("2028-03-27").expect("unknown")),
+            Timeframe::M1,
+        )
+        .expect("wrong expiry key");
+        assert_eq!(
+            plan_series(&adapter, &march_key)
+                .expect("march plan")
+                .canonical
+                .description(),
+            "BTC / USDT 27Mar26"
+        );
+        assert_eq!(
+            plan_series(&adapter, &june_key)
+                .expect("june plan")
+                .canonical
+                .description(),
+            "BTC / USDT 26Jun26"
+        );
+        assert!(plan_series(&adapter, &wrong_expiry).is_err());
+        assert!(adapter.validate_series(&march_key).is_ok());
+
+        let expired_key = SeriesKey::for_market(
+            "BINANCE",
+            MarketType::Future,
+            "BTCUSDT_200101",
+            Some(past),
+            Timeframe::M1,
+        )
+        .expect("expired key");
+        let error = adapter
+            .live_subscription(&expired_key)
+            .expect_err("expired contract has no live subscription");
+        assert!(error.message().contains("expired"), "{error}");
+        let explicit_error = adapter
+            .validate_live_series(&expired_key)
+            .expect_err("expired live validation");
+        assert!(
+            explicit_error.message().contains("expired"),
+            "{explicit_error}"
+        );
+    }
+
+    #[test]
+    fn default_canonical_instrument_keeps_legacy_spot_compatibility() {
+        let spot_only = adapter_for_venue("binance").expect("binance");
+        assert_eq!(
+            spot_only
+                .canonical_instrument("BTCUSDT", MarketType::Spot, None)
+                .expect("spot")
+                .market_type(),
+            MarketType::Spot
+        );
+        assert!(
+            spot_only
+                .canonical_instrument("BTCUSDT", MarketType::Perpetual, None)
+                .is_none()
+        );
+        assert!(
+            spot_only
+                .canonical_instrument(
+                    "BTCUSDT",
+                    MarketType::Spot,
+                    Expiry::parse("2026-03-27").ok()
+                )
+                .is_none()
+        );
+        let legacy_perp = adapter_for_venue("hyperliquid").expect("hyperliquid");
+        let mapped = legacy_perp
+            .canonical_instrument("BTC", MarketType::Spot, None)
+            .expect("legacy spot key resolves Hyperliquid perpetual");
+        assert_eq!(mapped.market_type(), MarketType::Perpetual);
+        assert_eq!(mapped.contract_style(), ContractStyle::Spot);
+        let explicit_perp = SeriesKey::for_market(
+            "HYPERLIQUID",
+            MarketType::Perpetual,
+            "BTC",
+            None,
+            Timeframe::M1,
+        )
+        .expect("explicit perp");
+        assert!(legacy_perp.validate_series(&explicit_perp).is_ok());
+        let explicit_spot =
+            SeriesKey::for_market("HYPERLIQUID", MarketType::Spot, "BTC", None, Timeframe::M1)
+                .expect("explicit spot");
+        assert!(legacy_perp.validate_series(&explicit_spot).is_err());
     }
 }

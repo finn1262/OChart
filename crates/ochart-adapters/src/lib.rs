@@ -58,8 +58,12 @@ pub use discovery::{
 pub use history::{HISTORY_MAX_REDIRECTS, HISTORY_TIMEOUT_MS, MAX_FETCH_PAGES};
 pub use hyperliquid::HyperliquidAdapter;
 pub use kraken::KrakenAdapter;
+pub use ochart_core::{ContractStyle, Expiry, ExpiryError, MarketType, VolumeUnit};
 pub use okx::OkxAdapter;
-pub use parse::{MAX_HISTORY_BODY_BYTES, MAX_LIVE_MESSAGE_BYTES};
+pub use parse::{
+    BarStatus, MAX_HISTORY_BODY_BYTES, MAX_LIVE_MESSAGE_BYTES, RawBar, normalize_volume,
+    updates_from_base_for, volume_label, volume_unit_label,
+};
 pub use placeholder::{PLACEHOLDER_DEFAULT_END_TIME, PLACEHOLDER_MAX_BARS, PlaceholderAdapter};
 pub use subscription::LiveSubscription;
-pub use symbol::{CanonicalSymbol, MarketType};
+pub use symbol::CanonicalSymbol;

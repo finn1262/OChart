@@ -3,7 +3,7 @@
 //! Instrument lists are untrusted external payloads: every request carries an explicit
 //! timeout, redirect limit and response-size cap, every body is parsed with an explicit size
 //! bound, and every returned [CanonicalSymbol] is filtered through the adapter's own
-//! `canonical_symbol` mapping so the discovery contract (round-trip, validate_series,
+//! `canonical_instrument` mapping so the discovery contract (round-trip, validate_series,
 //! history_request and live_subscription) always holds for listed symbols.
 
 use ochart_net::{CancelToken, HttpClient, HttpRequest, HttpResponse, Url};
@@ -11,6 +11,8 @@ use ochart_sdk::AdapterError;
 
 use crate::adapter::VenueAdapter;
 use crate::parse::{adapter_error, days_from_civil};
+use ochart_core::MarketType;
+
 use crate::symbol::CanonicalSymbol;
 
 /// Maximum accepted instrument-list response body in bytes (24 MiB).
@@ -117,12 +119,30 @@ pub(crate) fn finalize_symbols<A: VenueAdapter + ?Sized>(
         .filter(|symbol| {
             symbol.venue() == venue
                 && adapter
-                    .canonical_symbol(symbol.symbol())
-                    .is_some_and(|mapped| symbol.matches_canonical_identity(&mapped))
+                    .canonical_instrument(symbol.symbol(), symbol.market_type(), symbol.expiry())
+                    .is_some_and(|mapped| {
+                        symbol.symbol() == mapped.symbol()
+                            && symbol.market_type() == mapped.market_type()
+                            && symbol.expiry() == mapped.expiry()
+                            && (mapped.base().is_empty() || symbol.base() == mapped.base())
+                            && (mapped.quote().is_empty() || symbol.quote() == mapped.quote())
+                            && (symbol.market_type() != MarketType::Spot
+                                || symbol.display_name() == mapped.display_name())
+                    })
         })
         .collect();
-    accepted.sort_by(|left, right| left.symbol().cmp(right.symbol()));
-    accepted.dedup_by(|left, right| left.symbol() == right.symbol());
+    accepted.sort_by(|left, right| {
+        (left.symbol(), left.market_type(), left.expiry()).cmp(&(
+            right.symbol(),
+            right.market_type(),
+            right.expiry(),
+        ))
+    });
+    accepted.dedup_by(|left, right| {
+        left.symbol() == right.symbol()
+            && left.market_type() == right.market_type()
+            && left.expiry() == right.expiry()
+    });
     accepted.truncate(MAX_SYMBOLS);
     accepted
 }
