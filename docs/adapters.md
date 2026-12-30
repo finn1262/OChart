@@ -303,6 +303,8 @@ venue-specific volume units to base asset before emitting `BarUpdate`s.
 | Hyperliquid | `BTC` (Perp), `@107` (Spot HYPE/USDC via `spotMeta`), `PURR/USDC` (canonical Spot); no Future | `POST /info {"type":"meta"}` and `{"type":"spotMeta"}`; `candleSnapshot` (5,000 max) | `wss://api.hyperliquid.xyz/ws` `candle` | Base asset via `updates_from_base_for` | No dated futures (`Future` identity rejected); 1,200 weight/min/IP for `/info` |
 | Deribit | `BTC_USDC` (Spot, `kind=spot`), `BTC-PERPETUAL` (Perp), `BTC-1JAN27` (Future, `2027-01-01`) | `public/get_instruments` (`kind=spot` / `kind=future`), `public/get_tradingview_chart_data` with explicit `start_timestamp` + `end_timestamp` | `wss://www.deribit.com/ws/api/v2` `chart.trades.{instrument}.{resolution}` (no closed flag) | `volume` explicitly documented as base currency (`cost` is quote); `contract_size` and `instrument_type=reversed` (inverse) in instrument metadata | Instrument name carries UTC `Expiry`; options, combos, expired and Coinbase-routed spot excluded from discovery (Coinbase-routed spot has REST history only); credit-based tier-dependent limits not published (client 1 req/s, burst 3) |
 
+Common `VenueAdapter::fetch_symbols` discovery now exposes all market types offered by each source (issue #118), including Binance spot/USDⓈ-M/COIN-M and Hyperliquid spotMeta spot + perps, so the symbol catalog and search carry full market identity.
+
 Official endpoint and market-type details were checked **2026-12-30** (issue #96); the descriptor
 `terms_snapshot_date` remains **2026-12-25** because no terms were re-read on 2026-12-30. No
 real venue data is committed; deterministic tests use synthetic provider-shaped fixtures and
