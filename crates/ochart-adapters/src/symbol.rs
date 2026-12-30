@@ -5,52 +5,10 @@ use std::fmt;
 use ochart_core::{SeriesKey, Timeframe};
 use ochart_sdk::AdapterError;
 
+pub use ochart_core::{ContractStyle, Expiry, MarketType, VolumeUnit};
+
 const MAX_SYMBOL_LEN: usize = 64;
 const MAX_DESCRIPTION_LEN: usize = 96;
-
-/// Market type of a listed instrument.
-///
-/// Wave-1 scope: six venues list only spot pairs; Hyperliquid lists perpetuals; Deribit
-/// lists inverse/linear perpetuals and dated futures (derived from the instrument name).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum MarketType {
-    /// Spot pair.
-    Spot,
-    /// Perpetual contract (no expiry).
-    Perpetual,
-    /// Dated futures contract.
-    Future,
-}
-
-impl MarketType {
-    /// Short label used by market-type badges and filters ("Spot", "Perp", "Future").
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Spot => "Spot",
-            Self::Perpetual => "Perp",
-            Self::Future => "Future",
-        }
-    }
-
-    /// Stable lowercase identifier stored in symbol cache v2 files.
-    pub const fn id(self) -> &'static str {
-        match self {
-            Self::Spot => "spot",
-            Self::Perpetual => "perp",
-            Self::Future => "future",
-        }
-    }
-
-    /// Parses a stable lowercase cache identifier.
-    pub fn from_id(text: &str) -> Option<Self> {
-        match text {
-            "spot" => Some(Self::Spot),
-            "perp" => Some(Self::Perpetual),
-            "future" => Some(Self::Future),
-            _ => None,
-        }
-    }
-}
 
 /// A symbol recognised by a venue adapter.
 ///
@@ -59,7 +17,7 @@ impl MarketType {
 /// type exposes the venue-native identifier for logging and request construction. Each
 /// symbol also carries a human-readable description (for example `BTC / USDT`,
 /// `BTC Perpetual`) and its [MarketType] for the multi-source symbol search.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CanonicalSymbol {
     venue: String,
     symbol: String,
@@ -69,6 +27,34 @@ pub struct CanonicalSymbol {
     quote: String,
     description: String,
     market_type: MarketType,
+    expiry: Option<Expiry>,
+    contract_style: ContractStyle,
+    volume_unit: VolumeUnit,
+    contract_size: Option<f64>,
+}
+
+/// Canonical symbols never hold NaN contract sizes (validated on construction).
+impl Eq for CanonicalSymbol {}
+
+/// Hashes contract size by its IEEE-754 bit pattern; construction rejects NaN.
+impl std::hash::Hash for CanonicalSymbol {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (
+            &self.venue,
+            &self.symbol,
+            &self.venue_symbol,
+            &self.display_name,
+            &self.base,
+            &self.quote,
+            &self.description,
+            self.market_type,
+            self.expiry,
+            self.contract_style,
+            self.volume_unit,
+            self.contract_size.map(f64::to_bits),
+        )
+            .hash(state);
+    }
 }
 
 /// Builds the readable pair description for a display label: `BTC/USDT` becomes
@@ -142,6 +128,10 @@ impl CanonicalSymbol {
             quote: quote.into(),
             description: description.into(),
             market_type,
+            expiry: None,
+            contract_style: ContractStyle::Spot,
+            volume_unit: VolumeUnit::BaseAsset,
+            contract_size: None,
         };
         candidate.validate()?;
         Ok(candidate)
@@ -187,6 +177,10 @@ impl CanonicalSymbol {
             quote: quote.to_owned(),
             description: description.to_owned(),
             market_type,
+            expiry: None,
+            contract_style: ContractStyle::Spot,
+            volume_unit: VolumeUnit::BaseAsset,
+            contract_size: None,
         };
         debug_assert!(candidate.validate().is_ok());
         candidate
@@ -198,7 +192,7 @@ impl CanonicalSymbol {
     /// written as `4d8`) while the canonical symbol is uppercased. Discovery keeps the native
     /// name in `venue_symbol` so logging and diagnostics retain the exact venue identifier.
     pub fn with_venue_symbol(&self, venue_symbol: &str) -> Result<Self, AdapterError> {
-        Self::new_with_metadata(
+        Self::for_instrument(
             self.venue.clone(),
             self.symbol.clone(),
             venue_symbol,
@@ -207,7 +201,75 @@ impl CanonicalSymbol {
             self.quote.clone(),
             self.description.clone(),
             self.market_type,
+            self.expiry,
+            self.contract_style,
+            self.volume_unit,
+            self.contract_size,
         )
+    }
+
+    /// Attaches full derivative instrument metadata to a validated canonical symbol.
+    ///
+    /// # Errors
+    ///
+    /// Returns an adapter error when `contract_size` is present but not finite and positive.
+    pub fn with_instrument_metadata(
+        mut self,
+        expiry: Option<Expiry>,
+        contract_style: ContractStyle,
+        volume_unit: VolumeUnit,
+        contract_size: Option<f64>,
+    ) -> Result<Self, AdapterError> {
+        if let Some(size) = contract_size
+            && (!size.is_finite() || size <= 0.0)
+        {
+            return Err(AdapterError::new(
+                "symbol contract_size must be finite and positive",
+            ));
+        }
+        self.expiry = expiry;
+        self.contract_style = contract_style;
+        self.volume_unit = volume_unit;
+        self.contract_size = contract_size;
+        Ok(self)
+    }
+
+    /// Creates a validated canonical symbol with complete instrument metadata.
+    ///
+    /// Prefer this constructor for derivative instruments so series keys, discovery and
+    /// volume normalisation all share the same identity. Existing spot callers can keep using
+    /// [CanonicalSymbol::new] or [CanonicalSymbol::new_with_metadata].
+    ///
+    /// # Errors
+    ///
+    /// Returns an adapter error under the same rules as [CanonicalSymbol::new_with_metadata]
+    /// plus [CanonicalSymbol::with_instrument_metadata].
+    #[allow(clippy::too_many_arguments)]
+    pub fn for_instrument(
+        venue: impl Into<String>,
+        symbol: impl Into<String>,
+        venue_symbol: impl Into<String>,
+        display_name: impl Into<String>,
+        base: impl Into<String>,
+        quote: impl Into<String>,
+        description: impl Into<String>,
+        market_type: MarketType,
+        expiry: Option<Expiry>,
+        contract_style: ContractStyle,
+        volume_unit: VolumeUnit,
+        contract_size: Option<f64>,
+    ) -> Result<Self, AdapterError> {
+        Self::new_with_metadata(
+            venue,
+            symbol,
+            venue_symbol,
+            display_name,
+            base,
+            quote,
+            description,
+            market_type,
+        )?
+        .with_instrument_metadata(expiry, contract_style, volume_unit, contract_size)
     }
 
     /// Replaces the description and market type of a built-in symbol.
@@ -316,6 +378,26 @@ impl CanonicalSymbol {
         self.market_type
     }
 
+    /// UTC settlement date of a dated futures contract, when known.
+    pub const fn expiry(&self) -> Option<Expiry> {
+        self.expiry
+    }
+
+    /// Settlement style of the contract (spot, linear or inverse).
+    pub const fn contract_style(&self) -> ContractStyle {
+        self.contract_style
+    }
+
+    /// Unit reported by the venue for candle and trade volume.
+    pub const fn volume_unit(&self) -> VolumeUnit {
+        self.volume_unit
+    }
+
+    /// Base-asset units per contract, when the venue reports volume in contracts.
+    pub const fn contract_size(&self) -> Option<f64> {
+        self.contract_size
+    }
+
     /// True when `mapped` (the result of `adapter.canonical_symbol(self.symbol())`) agrees
     /// on the canonical identity fields.
     ///
@@ -332,25 +414,45 @@ impl CanonicalSymbol {
             && self.quote == mapped.quote
     }
 
-    /// VENUE:SYMBOL label shown in the UI.
+    /// VENUE:SYMBOL label shown in the UI, extended with market type and expiry for
+    /// non-spot instruments so spot and perpetual pairs remain distinguishable.
     pub fn label(&self) -> String {
-        format!("{}:{}", self.venue, self.symbol)
+        self.to_string()
     }
 
-    /// Builds a SeriesKey for this symbol and timeframe.
+    /// Builds a full-identity SeriesKey for this symbol and timeframe.
     ///
     /// # Errors
     ///
     /// Returns an adapter error when the series key fails validation.
     pub fn series_key(&self, timeframe: Timeframe) -> Result<SeriesKey, AdapterError> {
-        SeriesKey::new(self.venue.clone(), self.symbol.clone(), timeframe)
-            .map_err(|error| AdapterError::new(format!("invalid series key: {error}")))
+        SeriesKey::for_market(
+            self.venue.clone(),
+            self.market_type,
+            self.symbol.clone(),
+            self.expiry,
+            timeframe,
+        )
+        .map_err(|error| AdapterError::new(format!("invalid series key: {error}")))
     }
 }
 
 impl fmt::Display for CanonicalSymbol {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}:{}", self.venue, self.symbol)
+        if self.market_type == MarketType::Spot {
+            return write!(formatter, "{}:{}", self.venue, self.symbol);
+        }
+        write!(
+            formatter,
+            "{}:{}:{}",
+            self.venue,
+            self.symbol,
+            self.market_type.id()
+        )?;
+        if let Some(expiry) = self.expiry {
+            write!(formatter, ":{expiry}")?;
+        }
+        Ok(())
     }
 }
 
@@ -579,5 +681,93 @@ mod tests {
         assert!(!has_valid_identifier_characters("BTC USD", &['-']));
         assert!(!has_valid_identifier_characters("", &['-']));
         assert!(!has_valid_identifier_characters("BTC$USD", &['-']));
+    }
+
+    #[test]
+    fn full_instrument_metadata_produces_full_series_identity() {
+        let expiry = Expiry::parse("2026-03-27").expect("expiry");
+        let spot = CanonicalSymbol::new("BINANCE", "BTCUSDT", "BTCUSDT", "BTC/USDT", "BTC", "USDT")
+            .expect("spot");
+        assert_eq!(spot.expiry(), None);
+        assert_eq!(spot.contract_style(), ContractStyle::Spot);
+        assert_eq!(spot.volume_unit(), VolumeUnit::BaseAsset);
+        assert_eq!(spot.contract_size(), None);
+        assert_eq!(
+            spot.series_key(Timeframe::M1).expect("key").market_type(),
+            MarketType::Spot
+        );
+
+        let perp = CanonicalSymbol::for_instrument(
+            "BINANCE",
+            "BTCUSDT",
+            "BTCUSDT",
+            "BTC/USDT",
+            "BTC",
+            "USDT",
+            "BTC / USDT Perpetual",
+            MarketType::Perpetual,
+            None,
+            ContractStyle::Linear,
+            VolumeUnit::BaseAsset,
+            None,
+        )
+        .expect("perp");
+        assert_ne!(
+            spot.series_key(Timeframe::M1),
+            perp.series_key(Timeframe::M1)
+        );
+        assert_ne!(spot.label(), perp.label());
+        assert_eq!(perp.label(), "BINANCE:BTCUSDT:perp");
+        assert_eq!(perp.contract_style(), ContractStyle::Linear);
+        assert_eq!(
+            perp.with_venue_symbol("btcusdt")
+                .expect("rename")
+                .contract_style(),
+            ContractStyle::Linear
+        );
+
+        let future = CanonicalSymbol::for_instrument(
+            "BINANCE",
+            "BTCUSDT_270326",
+            "BTCUSDT_270326",
+            "BTC/USDT 270326",
+            "BTC",
+            "USDT",
+            "BTC / USDT 27Mar26",
+            MarketType::Future,
+            Some(expiry),
+            ContractStyle::Inverse,
+            VolumeUnit::Contracts,
+            Some(100.0),
+        )
+        .expect("future");
+        let key = future.series_key(Timeframe::M1).expect("key");
+        assert_eq!(key.expiry(), Some(expiry));
+        assert_eq!(key.market_type(), MarketType::Future);
+        assert_eq!(future.volume_unit(), VolumeUnit::Contracts);
+        assert_eq!(future.contract_size(), Some(100.0));
+        assert_eq!(future.label(), "BINANCE:BTCUSDT_270326:future:2026-03-27");
+        assert!(
+            future
+                .clone()
+                .with_instrument_metadata(
+                    Some(expiry),
+                    ContractStyle::Inverse,
+                    VolumeUnit::Contracts,
+                    Some(0.0)
+                )
+                .is_err()
+        );
+        assert!(
+            future
+                .clone()
+                .with_instrument_metadata(
+                    Some(expiry),
+                    ContractStyle::Inverse,
+                    VolumeUnit::Contracts,
+                    Some(f64::NAN)
+                )
+                .is_err()
+        );
     }
 }

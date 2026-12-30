@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ochart_core::{BarUpdate, ClosedBar, FormingBar, SeriesKey, Time, Timeframe};
+use crate::symbol::CanonicalSymbol;
+use ochart_core::{BarUpdate, ClosedBar, FormingBar, SeriesKey, Time, Timeframe, VolumeUnit};
 use ochart_data::{AggregationError, can_aggregate, try_aggregate_with_forming};
 use ochart_sdk::AdapterError;
 use serde_json::{Map, Value};
@@ -19,23 +20,31 @@ pub const MAX_LIVE_MESSAGE_BYTES: usize = 1024 * 1024;
 
 /// Whether a venue payload marks a candle as completed or still forming.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BarStatus {
+pub enum BarStatus {
+    /// Completed candle.
     Closed,
+    /// Still-forming candle.
     Forming,
 }
 
 /// One parsed venue candle before conversion into OChart bar types.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct RawBar {
+pub struct RawBar {
+    /// UTC epoch milliseconds of the candle open time.
     pub time: Time,
+    /// Open price.
     pub open: f64,
+    /// High price.
     pub high: f64,
+    /// Low price.
     pub low: f64,
+    /// Close price.
     pub close: f64,
+    /// Volume in base-asset units after normalisation.
     pub volume: f64,
+    /// Whether the venue marked this candle completed or forming.
     pub status: BarStatus,
 }
-
 impl RawBar {
     /// Validates OHLCV values using the core bar invariants.
     pub fn new(
@@ -60,6 +69,11 @@ impl RawBar {
         })
     }
 
+    /// Converts this candle to a validated closed bar.
+    ///
+    /// # Errors
+    ///
+    /// Returns an adapter error when OHLCV invariants fail.
     pub fn to_closed(self) -> Result<ClosedBar, AdapterError> {
         ClosedBar::new(
             self.time,
@@ -72,6 +86,11 @@ impl RawBar {
         .map_err(|error| AdapterError::new(format!("invalid closed bar at {}: {error}", self.time)))
     }
 
+    /// Converts this candle to a validated forming bar.
+    ///
+    /// # Errors
+    ///
+    /// Returns an adapter error when OHLCV invariants fail.
     pub fn to_forming(self) -> Result<FormingBar, AdapterError> {
         FormingBar::new(
             self.time,
@@ -317,6 +336,114 @@ pub(crate) fn normalize_raw_bars(bars: Vec<RawBar>) -> Vec<RawBar> {
     by_time.into_values().collect()
 }
 
+/// Human-readable label for a venue's reported volume unit, for UI tooltips and legends.
+pub fn volume_unit_label(unit: VolumeUnit) -> &'static str {
+    unit.label()
+}
+
+/// Human-readable volume label for one canonical instrument, including contract size when
+/// the venue reports volume in contracts.
+pub fn volume_label(symbol: &CanonicalSymbol) -> String {
+    match (symbol.volume_unit(), symbol.contract_size()) {
+        (VolumeUnit::Contracts, Some(size)) => {
+            if symbol.base().is_empty() {
+                format!("Contracts ({size} per contract)")
+            } else {
+                format!("Contracts ({size} {} per contract)", symbol.base())
+            }
+        }
+        (unit, _) => unit.label().to_owned(),
+    }
+}
+
+/// Normalises a venue-reported volume into base-asset units.
+///
+/// [`VolumeUnit::Contracts`] volume is multiplied by `contract_size` when present. Base-asset
+/// and quote-asset volumes are passed through unchanged; quote-asset volume conversion needs
+/// trade price and is not performed here. OHLCV validation stays in [`RawBar`] so adapters
+/// never duplicate those checks.
+///
+/// # Errors
+///
+/// Returns an adapter error for non-finite or negative volume, missing or invalid
+/// `contract_size` on contract volume, or a non-finite product.
+pub fn normalize_volume(
+    raw_volume: f64,
+    volume_unit: VolumeUnit,
+    contract_size: Option<f64>,
+    adapter: &str,
+    context: &str,
+) -> Result<f64, AdapterError> {
+    if !raw_volume.is_finite() || raw_volume < 0.0 {
+        return Err(adapter_error(
+            adapter,
+            format!("{context}: volume must be finite and non-negative"),
+        ));
+    }
+    match volume_unit {
+        VolumeUnit::BaseAsset | VolumeUnit::QuoteAsset => Ok(raw_volume),
+        VolumeUnit::Contracts => {
+            let size = contract_size.ok_or_else(|| {
+                adapter_error(
+                    adapter,
+                    format!("{context}: contract volume requires a positive contract_size"),
+                )
+            })?;
+            if !size.is_finite() || size <= 0.0 {
+                return Err(adapter_error(
+                    adapter,
+                    format!("{context}: contract_size must be finite and positive"),
+                ));
+            }
+            let converted = raw_volume * size;
+            if !converted.is_finite() {
+                return Err(adapter_error(
+                    adapter,
+                    format!("{context}: normalised volume overflows"),
+                ));
+            }
+            Ok(converted)
+        }
+    }
+}
+
+/// Normalises contract volume on raw bars and converts them to target-timeframe updates.
+///
+/// Adapters with instrument metadata call this instead of [`updates_from_base`]; the latter
+/// keeps its signature for legacy spot callers. All OHLCV invariants are enforced once by
+/// [`RawBar::new`] on the normalised volume.
+///
+/// # Errors
+///
+/// Returns an adapter error for invalid or unnormalisable volume, invalid OHLCV values or
+/// unsupported aggregation.
+pub fn updates_from_base_for(
+    series: &SeriesKey,
+    canonical: Option<&CanonicalSymbol>,
+    base_tf: Timeframe,
+    target_tf: Timeframe,
+    bars: Vec<RawBar>,
+    adapter: &str,
+) -> Result<Vec<BarUpdate>, AdapterError> {
+    let Some(canonical) = canonical else {
+        return updates_from_base(series, base_tf, target_tf, bars, adapter);
+    };
+    if canonical.volume_unit() == VolumeUnit::BaseAsset {
+        return updates_from_base(series, base_tf, target_tf, bars, adapter);
+    }
+    let mut normalized = Vec::with_capacity(bars.len());
+    for bar in bars {
+        let volume = normalize_volume(
+            bar.volume,
+            canonical.volume_unit(),
+            canonical.contract_size(),
+            adapter,
+            "candle",
+        )?;
+        normalized.push(RawBar { volume, ..bar });
+    }
+    updates_from_base(series, base_tf, target_tf, normalized, adapter)
+}
 /// Converts base-interval venue candles into target-timeframe updates.
 ///
 /// When base and target timeframes are equal, bars are only sorted, deduplicated and
@@ -546,6 +673,7 @@ pub(crate) fn parse_rfc3339_ms(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ochart_core::{ContractStyle, Expiry, MarketType};
 
     #[test]
     fn raw_bar_validates_ohlcv() {
@@ -724,5 +852,69 @@ mod tests {
         )
         .expect("batch");
         assert!(batch.0.is_empty());
+    }
+
+    #[test]
+    fn volume_unit_conversion_handles_contracts_and_preserves_base_and_quote() {
+        assert_eq!(
+            normalize_volume(3.0, VolumeUnit::BaseAsset, None, "test", "candle").expect("base"),
+            3.0
+        );
+        assert_eq!(
+            normalize_volume(3.0, VolumeUnit::QuoteAsset, None, "test", "candle").expect("quote"),
+            3.0
+        );
+        assert_eq!(
+            normalize_volume(3.0, VolumeUnit::Contracts, Some(100.0), "test", "candle")
+                .expect("contracts"),
+            300.0
+        );
+        assert_eq!(
+            normalize_volume(2.5, VolumeUnit::Contracts, Some(0.01), "test", "candle")
+                .expect("nano"),
+            0.025
+        );
+        assert!(normalize_volume(3.0, VolumeUnit::Contracts, None, "test", "candle").is_err());
+        assert!(normalize_volume(3.0, VolumeUnit::Contracts, Some(0.0), "test", "candle").is_err());
+        assert!(
+            normalize_volume(3.0, VolumeUnit::Contracts, Some(f64::NAN), "test", "candle").is_err()
+        );
+        assert!(normalize_volume(-1.0, VolumeUnit::BaseAsset, None, "test", "candle").is_err());
+        assert!(
+            normalize_volume(f64::INFINITY, VolumeUnit::BaseAsset, None, "test", "candle").is_err()
+        );
+
+        let expiry = Expiry::parse("2026-03-27").expect("expiry");
+        let symbol = CanonicalSymbol::for_instrument(
+            "BINANCE",
+            "BTCUSD_270326",
+            "BTCUSD_270326",
+            "BTC/USD 270326",
+            "BTC",
+            "USD",
+            "BTC / USD 27Mar26",
+            MarketType::Future,
+            Some(expiry),
+            ContractStyle::Inverse,
+            VolumeUnit::Contracts,
+            Some(100.0),
+        )
+        .expect("symbol");
+        assert_eq!(volume_unit_label(VolumeUnit::Contracts), "Contracts");
+        assert_eq!(volume_label(&symbol), "Contracts (100 BTC per contract)");
+        let series = symbol.series_key(Timeframe::M1).expect("series");
+        let raw = vec![RawBar::new(0, 10.0, 12.0, 9.0, 11.0, 2.0, BarStatus::Closed).expect("bar")];
+        let updates = updates_from_base_for(
+            &series,
+            Some(&symbol),
+            Timeframe::M1,
+            Timeframe::M1,
+            raw,
+            "test",
+        )
+        .expect("normalized updates");
+        assert!(
+            matches!(&updates[0], BarUpdate::Closed(key, bar) if key == &series && bar.volume() == 200.0)
+        );
     }
 }

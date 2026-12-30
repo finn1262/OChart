@@ -12,6 +12,7 @@
 mod bar;
 pub mod civil;
 pub mod format;
+mod market;
 mod series;
 mod timeframe;
 mod trade;
@@ -21,6 +22,7 @@ pub use civil::{
     DateTime, TimeZone, TimeZoneError, Weekday, civil_from_days, days_from_civil, format_datetime,
     utc_parts, weekday_from_days,
 };
+pub use market::{ContractStyle, Expiry, ExpiryError, MarketType, VolumeUnit};
 pub use series::{SeriesKey, SeriesKeyError};
 pub use timeframe::{MAX_TICKS_PER_BAR, MIN_TICKS_PER_BAR, Timeframe, TimeframeParseError};
 pub use trade::{Trade, TradeError, TradeSide};
