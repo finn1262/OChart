@@ -594,6 +594,7 @@ mod tests {
             visible: true,
             locked: false,
             created_at_ms: 5,
+            ..Drawing::default()
         });
         imported.alerts.push(AlertRecord {
             id: "alert-gold".into(),
@@ -608,6 +609,7 @@ mod tests {
             once: false,
             note: None,
             created_at_ms: 6,
+            ..AlertRecord::default()
         });
 
         let merged = merge_documents(&current, &imported).expect("merge disjoint content");

@@ -1006,6 +1006,7 @@ fn storage_mapping_round_trips_new_tools_styles_bindings_and_legacy_records() {
             visible: true,
             locked: false,
             created_at_ms: 0,
+            ..StoredDrawing::default()
         };
         let engine_drawing = drawings_ui::storage_to_drawing(&record).expect("valid record");
         assert_eq!(engine_drawing.tool, tool);
@@ -1043,6 +1044,7 @@ fn storage_mapping_round_trips_new_tools_styles_bindings_and_legacy_records() {
         visible: true,
         locked: false,
         created_at_ms: 0,
+        ..StoredDrawing::default()
     };
     assert!(drawings_ui::storage_to_drawing(&bad).is_err());
     bad.tool = String::from("brush");

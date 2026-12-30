@@ -272,6 +272,8 @@ pub enum LiveMessage {
         conn_id: u64,
         /// Target pane slot.
         pane: usize,
+        /// Full identity of the series the socket is subscribed to.
+        series: SeriesKey,
         /// Bar updates in venue order.
         updates: Vec<BarUpdate>,
         /// Instant the socket worker finished reading the venue text frame (before parsing),
@@ -303,6 +305,8 @@ pub enum LiveMessage {
         conn_id: u64,
         /// Target pane slot.
         pane: usize,
+        /// Full identity of the series the gap refetch belongs to.
+        series: SeriesKey,
         /// Bar updates from `fetch_history` (closed bars history plus a possible forming bar).
         updates: Vec<BarUpdate>,
         /// Fetch failure text when the refetch failed (the live socket continues regardless).
@@ -333,6 +337,8 @@ pub enum LiveMessage {
         conn_id: u64,
         /// Target pane slot.
         pane: usize,
+        /// Full identity of the series the socket is subscribed to.
+        series: SeriesKey,
         /// Raw trades in venue payload order.
         trades: Vec<Trade>,
         /// Instant the socket worker finished reading the venue text frame.
@@ -372,6 +378,8 @@ pub enum LiveMessage {
         conn_id: u64,
         /// Target pane slot.
         pane: usize,
+        /// Full identity of the series the gap refetch belongs to.
+        series: SeriesKey,
         /// Gap refetch generation matching the preceding `TickGapStarted`.
         gap_id: u64,
         /// Raw trades fetched at or after the reconnect (overlap is deduplicated).
@@ -1675,6 +1683,7 @@ fn live_socket_loop(worker: SocketWorker) {
                                                 .send(LiveMessage::Trades {
                                                     conn_id,
                                                     pane,
+                                                    series: series.clone(),
                                                     trades,
                                                     received_at,
                                                 })
@@ -1708,6 +1717,7 @@ fn live_socket_loop(worker: SocketWorker) {
                                                 .send(LiveMessage::Updates {
                                                     conn_id,
                                                     pane,
+                                                    series: series.clone(),
                                                     updates,
                                                     received_at,
                                                 })
@@ -1847,6 +1857,7 @@ fn spawn_gap_refetch(worker: GapRefetchWorker) {
                             let _ = sender.send(LiveMessage::TickGap {
                                 conn_id,
                                 pane,
+                                series: series.clone(),
                                 gap_id,
                                 trades,
                                 error: None,
@@ -1858,6 +1869,7 @@ fn spawn_gap_refetch(worker: GapRefetchWorker) {
                             let _ = sender.send(LiveMessage::TickGap {
                                 conn_id,
                                 pane,
+                                series: series.clone(),
                                 gap_id,
                                 trades: Vec::new(),
                                 error: Some(truncate_detail(&error)),
@@ -1878,6 +1890,7 @@ fn spawn_gap_refetch(worker: GapRefetchWorker) {
                             let _ = sender.send(LiveMessage::GapHistory {
                                 conn_id,
                                 pane,
+                                series: series.clone(),
                                 updates,
                                 error: None,
                                 elapsed_ms,
@@ -1888,6 +1901,7 @@ fn spawn_gap_refetch(worker: GapRefetchWorker) {
                             let _ = sender.send(LiveMessage::GapHistory {
                                 conn_id,
                                 pane,
+                                series: series.clone(),
                                 updates: Vec::new(),
                                 error: Some(truncate_detail(&error)),
                                 elapsed_ms,
@@ -2093,5 +2107,62 @@ mod tests {
             mismatch.rejected,
             vec![String::from("update belongs to another series")]
         );
+    }
+
+    #[test]
+    fn spot_and_perpetual_streams_and_batches_are_strictly_separated() {
+        use ochart_core::{MarketType, Timeframe};
+        let mut manager = LiveFeedManager::new(
+            Arc::new(Wave1AdapterProvider),
+            Arc::new(crate::probe::NoopHook),
+            LiveFeedOptions::default(),
+        );
+        let spot = SeriesKey::new("BINANCE", "BTCUSDT", Timeframe::M1).expect("spot");
+        let perp = SeriesKey::for_market(
+            "BINANCE",
+            MarketType::Perpetual,
+            "BTCUSDT",
+            None,
+            Timeframe::M1,
+        )
+        .expect("perp");
+        assert_ne!(spot, perp);
+        const MINUTE: i64 = 60_000;
+        manager
+            .insert_history(
+                0,
+                spot.clone(),
+                vec![BarUpdate::Closed(spot.clone(), closed(0, 100.0))],
+            )
+            .expect("spot history");
+        manager
+            .insert_history(
+                1,
+                perp.clone(),
+                vec![BarUpdate::Closed(perp.clone(), closed(0, 200.0))],
+            )
+            .expect("perp history");
+        // Spot updates on the perp pane and perp updates on the spot pane are rejected.
+        let cross =
+            manager.apply_batch(0, &[BarUpdate::Closed(perp.clone(), closed(MINUTE, 999.0))]);
+        assert!(cross.has_series);
+        assert!(!cross.changed);
+        assert_eq!(
+            cross.rejected,
+            vec![String::from("update belongs to another series")]
+        );
+        let cross =
+            manager.apply_batch(1, &[BarUpdate::Closed(spot.clone(), closed(MINUTE, 999.0))]);
+        assert!(cross.has_series);
+        assert!(!cross.changed);
+        assert_eq!(
+            cross.rejected,
+            vec![String::from("update belongs to another series")]
+        );
+        // Own-market updates still apply normally.
+        let own = manager.apply_batch(0, &[BarUpdate::Closed(spot.clone(), closed(MINUTE, 101.0))]);
+        assert_eq!(own.closed, vec![closed(MINUTE, 101.0)]);
+        let own = manager.apply_batch(1, &[BarUpdate::Closed(perp.clone(), closed(MINUTE, 201.0))]);
+        assert_eq!(own.closed, vec![closed(MINUTE, 201.0)]);
     }
 }

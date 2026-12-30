@@ -42,22 +42,20 @@ impl App {
         let Some(pane) = self.data.panes.get(index) else {
             return;
         };
-        let (venue, symbol) = drawings_ui::pane_series_binding(&pane.config);
+        let binding = drawings_ui::pane_series_binding(&pane.config);
         let layout_id = self.data.layout_mode.layout_id().to_owned();
         let pane_id = format!("pane{index}");
         let drawings = pane.chart.snapshot_drawings();
         let fresh: Vec<ochart_storage::Drawing> = drawings
             .iter()
             .filter_map(|drawing| {
-                drawings_ui::drawing_to_storage(index, &layout_id, &venue, &symbol, drawing)
+                drawings_ui::drawing_to_storage_binding(index, &layout_id, &binding, drawing)
             })
             .collect();
         self.data.inactive_drawings.retain(|record| {
             let same_pane = record.pane_id.as_deref() == Some(pane_id.as_str());
             let layout_ok = record.layout_id.as_deref().is_none_or(|id| id == layout_id);
-            !(same_pane
-                && layout_ok
-                && drawings_ui::drawing_matches_series(record, &venue, &symbol))
+            !(same_pane && layout_ok && binding.matches_record(record))
         });
         self.data.inactive_drawings.extend(fresh);
         if let Some(pane) = self.data.panes.get_mut(index) {
@@ -90,7 +88,7 @@ impl App {
         let Some(pane) = self.data.panes.get(index) else {
             return;
         };
-        let (venue, symbol) = drawings_ui::pane_series_binding(&pane.config);
+        let binding = drawings_ui::pane_series_binding(&pane.config);
         let layout_id = self.data.layout_mode.layout_id().to_owned();
         let pane_id = format!("pane{index}");
         let mut restored = Vec::new();
@@ -99,10 +97,7 @@ impl App {
         for record in std::mem::take(&mut self.data.inactive_drawings) {
             let same_pane = record.pane_id.as_deref() == Some(pane_id.as_str());
             let layout_ok = record.layout_id.as_deref().is_none_or(|id| id == layout_id);
-            if same_pane
-                && layout_ok
-                && drawings_ui::drawing_matches_series(&record, &venue, &symbol)
-            {
+            if same_pane && layout_ok && binding.matches_record(&record) {
                 match drawings_ui::storage_to_drawing(&record) {
                     Ok(mut drawing) => {
                         drawing.id = DrawingId::new(restored.len() as u64 + 1);

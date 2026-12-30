@@ -669,7 +669,7 @@ fn watchlist_with_1000_rows_virtualizes_realized_items_within_budget() {
                     symbol: format!("SYM{index:04}"),
                     venue: Some(String::from("DEMO")),
                     timeframe: String::from("1m"),
-                    dataset_id: None,
+                    ..ochart_storage::SeriesRef::default()
                 })
                 .collect(),
         }];
@@ -809,7 +809,7 @@ fn auto_reconnect_beyond_old_limit_retries_gap_refetch_and_heals() {
                     rows = rows.max(
                         header
                             .split('\t')
-                            .nth(6)
+                            .next_back()
                             .and_then(|value| value.parse::<usize>().ok())
                             .unwrap_or(0),
                     );

@@ -342,3 +342,205 @@ fn cancel_racing_import_done_preserves_saved_dataset_and_report() {
     assert_eq!(t.app.dialog(), Some(Dialog::Import));
     assert!(matches!(t.app.import_phase(), ImportPhase::Configure));
 }
+
+#[test]
+fn pane_config_full_identity_flows_into_keys_labels_and_display() {
+    use ochart::drawings_ui::{
+        SeriesBinding, drawing_to_storage_binding, partition_stored_drawings_bindings,
+    };
+    use ochart::state::PaneConfig;
+    use ochart_core::{Expiry, MarketType, SeriesKey, Timeframe};
+
+    let spot = PaneConfig::for_market("BINANCE", "BTCUSDT", MarketType::Spot, None, Timeframe::M1);
+    let perp = PaneConfig::for_market(
+        "BINANCE",
+        "BTCUSDT",
+        MarketType::Perpetual,
+        None,
+        Timeframe::M1,
+    );
+    let expiry = Expiry::parse("2026-03-27").expect("expiry");
+    let future = PaneConfig::for_market(
+        "DERIBIT",
+        "BTC-27MAR26",
+        MarketType::Future,
+        Some(expiry),
+        Timeframe::M5,
+    );
+
+    assert_eq!(
+        spot.series_key(),
+        SeriesKey::new("BINANCE", "BTCUSDT", Timeframe::M1).ok()
+    );
+    assert_eq!(spot.display_key(), "BINANCE:BTCUSDT 1m");
+    assert_eq!(spot.source_label(), "BINANCE BTCUSDT");
+    assert_ne!(spot.series_key(), perp.series_key());
+    assert_eq!(
+        perp.series_key().unwrap().market_type(),
+        MarketType::Perpetual
+    );
+    assert!(perp.display_key().contains("BINANCE:BTCUSDT:perp"));
+    assert!(perp.source_label().contains("Perp"));
+    assert_eq!(future.series_key().unwrap().expiry(), Some(expiry));
+    assert!(future.display_key().contains("future:2026-03-27"));
+    assert!(future.source_label().contains("2026-03-27"));
+
+    // Drawings bound to spot/perp/future of the same symbol never cross-partition.
+    let spot_binding = SeriesBinding::from_pane(&spot);
+    let perp_binding = SeriesBinding::from_pane(&perp);
+    let future_binding = SeriesBinding::from_pane(&future);
+    let engine = ochart_engine::Drawing::new(
+        ochart_engine::DrawingId::new(1),
+        ochart_engine::DrawingTool::Trendline,
+        vec![
+            ochart_engine::DataAnchor {
+                time: 0,
+                price: 100.0,
+            },
+            ochart_engine::DataAnchor {
+                time: 60_000,
+                price: 101.0,
+            },
+        ],
+    );
+    let spot_drawing =
+        drawing_to_storage_binding(0, "main.single", &spot_binding, &engine).expect("spot drawing");
+    let perp_drawing =
+        drawing_to_storage_binding(1, "main.single", &perp_binding, &engine).expect("perp drawing");
+    let future_drawing = drawing_to_storage_binding(2, "main.single", &future_binding, &engine)
+        .expect("future drawing");
+    assert_ne!(spot_drawing.id, perp_drawing.id);
+    assert_eq!(spot_drawing.market_type, MarketType::Spot);
+    assert_eq!(perp_drawing.market_type, MarketType::Perpetual);
+    assert_eq!(future_drawing.expiry, Some(expiry));
+    assert!(spot_binding.matches_record(&spot_drawing));
+    assert!(!spot_binding.matches_record(&perp_drawing));
+    assert!(!perp_binding.matches_record(&spot_drawing));
+    assert!(!future_binding.matches_record(&perp_drawing));
+
+    let mut warnings = Vec::new();
+    let (restored, inactive) = partition_stored_drawings_bindings(
+        &[
+            spot_drawing.clone(),
+            perp_drawing.clone(),
+            future_drawing.clone(),
+        ],
+        &["main.single"],
+        &[
+            spot_binding.clone(),
+            perp_binding.clone(),
+            future_binding.clone(),
+        ],
+        &mut warnings,
+    );
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(restored[0].len(), 1, "spot drawings restored on spot pane");
+    assert_eq!(restored[1].len(), 1, "perp drawings restored on perp pane");
+    assert_eq!(
+        restored[2].len(),
+        1,
+        "future drawings restored on future pane"
+    );
+    assert_eq!(inactive.len(), 0);
+
+    // Legacy unbound drawings still match any market.
+    let legacy = ochart_storage::Drawing {
+        id: "legacy".into(),
+        tool: "horizontal_line".into(),
+        layout_id: Some("main.single".into()),
+        pane_id: Some("pane0".into()),
+        anchors: vec![ochart_storage::DrawingAnchor {
+            time_ms: 0,
+            price: 100.0,
+        }],
+        ..ochart_storage::Drawing::default()
+    };
+    let (restored, inactive) = partition_stored_drawings_bindings(
+        &[legacy],
+        &["main.single"],
+        &[perp_binding],
+        &mut warnings,
+    );
+    assert_eq!(restored[0].len(), 1);
+    assert!(inactive.is_empty());
+}
+
+#[test]
+fn legacy_workspace_hydrates_as_spot_panes_and_drawings() {
+    use ochart_core::{MarketType, Timeframe};
+    use ochart_storage::{
+        ImportMode, WorkspaceStore, document_from_slice, export_workspace_to_bytes,
+    };
+
+    let root = TestRoot::new();
+    let mut legacy_doc = ochart_storage::WorkspaceDocument::default();
+    legacy_doc.layouts.push(ochart_storage::Layout {
+        id: "main.single".into(),
+        name: "Main".into(),
+        active_pane: 0,
+        panes: vec![ochart_storage::Pane {
+            id: "pane0".into(),
+            title: None,
+            series: Some(ochart_storage::SeriesRef {
+                symbol: "BTCUSDT".into(),
+                venue: Some("DEMO".into()),
+                timeframe: "5m".into(),
+                ..ochart_storage::SeriesRef::default()
+            }),
+        }],
+    });
+    legacy_doc.active_layout = Some("main.single".into());
+    legacy_doc.drawings.push(ochart_storage::Drawing {
+        id: "p0-s0-d1".into(),
+        tool: "horizontal_line".into(),
+        layout_id: Some("main.single".into()),
+        pane_id: Some("pane0".into()),
+        venue: Some("DEMO".into()),
+        symbol: Some("BTCUSDT".into()),
+        anchors: vec![ochart_storage::DrawingAnchor {
+            time_ms: 0,
+            price: 100.0,
+        }],
+        ..ochart_storage::Drawing::default()
+    });
+    let modern =
+        String::from_utf8(export_workspace_to_bytes(&legacy_doc).expect("export")).expect("utf8");
+    let legacy_json = modern
+        .lines()
+        .filter(|line| !line.contains("\"market_type\"") && !line.contains("\"expiry\""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let restored = document_from_slice(legacy_json.as_bytes()).expect("legacy document");
+    assert_eq!(restored, legacy_doc);
+    assert_eq!(
+        restored.layouts[0].panes[0]
+            .series
+            .as_ref()
+            .expect("series")
+            .market_type,
+        MarketType::Spot
+    );
+    assert_eq!(restored.drawings[0].market_type, MarketType::Spot);
+
+    // Seed the workspace directory with the legacy document, then let the app hydrate it.
+    {
+        let (mut store, _) = WorkspaceStore::open(root.workspace_dir()).expect("open store");
+        store
+            .import(&restored, ImportMode::Replace)
+            .expect("import");
+        store.snapshot().expect("snapshot");
+    }
+    let t = TestApp::launch(&root, 140);
+    assert_eq!(t.app.pane_symbol(0), Some("BTCUSDT"));
+    assert_eq!(t.app.pane_venue(0), Some("DEMO"));
+    assert_eq!(t.app.pane_timeframe(0), Some(Timeframe::M5));
+    assert!(
+        t.app
+            .pane_chart(0)
+            .expect("chart")
+            .drawings
+            .iter()
+            .any(|drawing| drawing.tool == ochart_engine::DrawingTool::HorizontalLine),
+        "legacy spot drawing restored"
+    );
+}

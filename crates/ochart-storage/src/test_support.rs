@@ -55,18 +55,21 @@ pub(crate) fn sample_document() -> WorkspaceDocument {
         venue: Some("binance".into()),
         timeframe: "1m".into(),
         dataset_id: None,
+        ..SeriesRef::default()
     };
     let eth = SeriesRef {
         symbol: "ETHUSDT".into(),
         venue: Some("binance".into()),
         timeframe: "5m".into(),
         dataset_id: None,
+        ..SeriesRef::default()
     };
     let local_sol = SeriesRef {
         symbol: "SOLUSDT".into(),
         venue: None,
         timeframe: "1h".into(),
         dataset_id: Some("ds-sol".into()),
+        ..SeriesRef::default()
     };
 
     let main_layout = Layout {
@@ -191,6 +194,7 @@ pub(crate) fn sample_document() -> WorkspaceDocument {
                 visible: true,
                 locked: false,
                 created_at_ms: 1_700_000_000_000,
+                ..Drawing::default()
             },
             Drawing {
                 id: "drawing-horizontal".into(),
@@ -208,6 +212,7 @@ pub(crate) fn sample_document() -> WorkspaceDocument {
                 visible: false,
                 locked: true,
                 created_at_ms: 1_700_000_100_000,
+                ..Drawing::default()
             },
         ],
         alerts: vec![
@@ -220,6 +225,7 @@ pub(crate) fn sample_document() -> WorkspaceDocument {
                 once: true,
                 note: Some("Watch the weekly close".into()),
                 created_at_ms: 1_700_000_200_000,
+                ..AlertRecord::default()
             },
             AlertRecord {
                 id: "alert-below".into(),
@@ -230,6 +236,7 @@ pub(crate) fn sample_document() -> WorkspaceDocument {
                 once: false,
                 note: None,
                 created_at_ms: 1_700_000_300_000,
+                ..AlertRecord::default()
             },
         ],
         datasets: vec![DatasetRecord {

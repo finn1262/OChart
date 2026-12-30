@@ -6,7 +6,7 @@
 //! operations (multi-drag translation, duplicate, copy/paste, z-order, lock/hide) on top of the
 //! engine chart API.
 
-use ochart_core::Timeframe;
+use ochart_core::{Expiry, MarketType, Timeframe};
 use ochart_engine::{
     Chart, DataAnchor, Drawing, DrawingId, DrawingStyle, DrawingTool, LineStyle as EngineLineStyle,
 };
@@ -95,42 +95,111 @@ pub const fn line_style_from_storage(style: StoredLineStyle) -> EngineLineStyle 
     }
 }
 
-/// Canonical `(venue, symbol)` binding of a pane's current series. Dataset panes bind to
-/// `("DATASET", dataset name)`; timeframe changes keep the same binding.
-pub fn pane_series_binding(config: &PaneConfig) -> (String, String) {
-    if let Some(dataset) = &config.dataset {
-        (String::from(DATASET_VENUE), dataset.clone())
-    } else {
-        (config.venue.clone(), config.symbol.clone())
+/// Full series binding of a pane for drawing persistence: venue, symbol, market type and
+/// optional settlement expiry. Dataset panes bind to `("DATASET", dataset name, Spot, None)`;
+/// timeframe changes keep the same binding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeriesBinding {
+    /// Venue or `DATASET`.
+    pub venue: String,
+    /// Instrument or dataset symbol.
+    pub symbol: String,
+    /// Market type of the instrument.
+    pub market_type: MarketType,
+    /// UTC settlement date of a dated futures contract.
+    pub expiry: Option<Expiry>,
+}
+
+impl SeriesBinding {
+    /// Legacy spot binding for `(venue, symbol)`.
+    pub fn spot(venue: impl Into<String>, symbol: impl Into<String>) -> Self {
+        Self {
+            venue: venue.into(),
+            symbol: symbol.into(),
+            market_type: MarketType::Spot,
+            expiry: None,
+        }
+    }
+
+    /// Canonical full-identity binding of `config`.
+    pub fn from_pane(config: &PaneConfig) -> Self {
+        if let Some(dataset) = &config.dataset {
+            Self::spot(DATASET_VENUE, dataset.clone())
+        } else {
+            Self {
+                venue: config.venue.clone(),
+                symbol: config.symbol.clone(),
+                market_type: config.market_type,
+                expiry: config.expiry,
+            }
+        }
+    }
+
+    /// FNV-1a 64-bit hash used to keep storage drawing ids unique across panes and series.
+    /// Spot bindings keep the pre-multi-market hash; non-spot bindings also fold in market type
+    /// and expiry so `BTCUSDT` spot and `BTCUSDT` perp never share a stored drawing id.
+    fn hash(&self) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        let mut feed = |byte: u8| {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        for byte in self
+            .venue
+            .bytes()
+            .chain(std::iter::once(0))
+            .chain(self.symbol.bytes())
+        {
+            feed(byte);
+        }
+        if self.market_type != MarketType::Spot || self.expiry.is_some() {
+            for byte in self
+                .market_type
+                .id()
+                .bytes()
+                .chain(std::iter::once(0))
+                .chain(
+                    self.expiry
+                        .map_or_else(String::new, |expiry| expiry.to_string())
+                        .bytes(),
+                )
+            {
+                feed(byte);
+            }
+        }
+        hash
+    }
+
+    /// True when a stored drawing's optional series binding matches this full identity.
+    /// Records with neither venue nor symbol are legacy unbound records and match any series.
+    pub fn matches_record(&self, record: &StoredDrawing) -> bool {
+        if record.venue.is_none() && record.symbol.is_none() {
+            return true;
+        }
+        let venue_ok = record
+            .venue
+            .as_deref()
+            .is_none_or(|bound| bound.eq_ignore_ascii_case(&self.venue));
+        let symbol_ok = record
+            .symbol
+            .as_deref()
+            .is_none_or(|bound| bound.eq_ignore_ascii_case(&self.symbol));
+        venue_ok
+            && symbol_ok
+            && record.market_type == self.market_type
+            && record.expiry == self.expiry
     }
 }
 
-/// FNV-1a 64-bit hash used to keep storage drawing ids unique across symbols of one pane.
-fn series_hash(venue: &str, symbol: &str) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for byte in venue
-        .bytes()
-        .chain(std::iter::once(0))
-        .chain(symbol.bytes())
-    {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
+/// Canonical full-identity binding of a pane's current series.
+pub fn pane_series_binding(config: &PaneConfig) -> SeriesBinding {
+    SeriesBinding::from_pane(config)
 }
 
-/// True when a stored drawing's optional series binding matches `(venue, symbol)`. Records with
-/// neither field are legacy unbound records and match any series.
+/// True when a stored drawing's optional series binding matches a spot `(venue, symbol)` series.
+/// Prefer [`SeriesBinding::matches_record`] for full-identity checks.
 pub fn drawing_matches_series(record: &StoredDrawing, venue: &str, symbol: &str) -> bool {
-    let venue_ok = record
-        .venue
-        .as_deref()
-        .is_none_or(|bound| bound.eq_ignore_ascii_case(venue));
-    let symbol_ok = record
-        .symbol
-        .as_deref()
-        .is_none_or(|bound| bound.eq_ignore_ascii_case(symbol));
-    venue_ok && symbol_ok
+    SeriesBinding::spot(venue, symbol).matches_record(record)
 }
 
 /// Drawings targeted by the rail HIDE/LOCK toggles: the active pane's selected drawings when
@@ -246,15 +315,14 @@ pub fn stable_price(price: f64) -> f64 {
 }
 
 /// Converts an engine drawing to a workspace storage drawing bound to `pane_index`, the active
-/// layout and the pane's `(venue, symbol)` series.
+/// layout and the pane's full-identity [`SeriesBinding`].
 ///
-/// The stored id is `p{pane}-s{series hash}-d{raw}` so ids stay unique across panes and symbols
+/// The stored id is `p{pane}-s{series hash}-d{raw}` so ids stay unique across panes and series
 /// within the document (and fit the 64-byte id limit).
-pub fn drawing_to_storage(
+pub fn drawing_to_storage_binding(
     pane_index: usize,
     layout_id: &str,
-    venue: &str,
-    symbol: &str,
+    binding: &SeriesBinding,
     drawing: &Drawing,
 ) -> Option<StoredDrawing> {
     let tool = tool_storage_id(drawing.tool)?;
@@ -278,14 +346,16 @@ pub fn drawing_to_storage(
             price: stable_price(anchor.price),
         })
         .collect();
-    let hash = series_hash(venue, symbol);
+    let hash = binding.hash();
     Some(StoredDrawing {
         id: format!("p{pane_index}-s{hash:016x}-d{}", drawing.id.raw()),
         tool: tool.to_owned(),
         layout_id: Some(layout_id.to_owned()),
         pane_id: Some(format!("pane{pane_index}")),
-        venue: Some(venue.to_owned()),
-        symbol: Some(symbol.to_owned()),
+        venue: Some(binding.venue.clone()),
+        symbol: Some(binding.symbol.clone()),
+        market_type: binding.market_type,
+        expiry: binding.expiry,
         anchors,
         style: StoredDrawingStyle {
             color,
@@ -306,6 +376,23 @@ pub fn drawing_to_storage(
         locked: drawing.locked,
         created_at_ms: 0,
     })
+}
+
+/// Converts an engine drawing to a workspace storage drawing for a spot `(venue, symbol)` series.
+/// Prefer [`drawing_to_storage_binding`] for full-identity panes.
+pub fn drawing_to_storage(
+    pane_index: usize,
+    layout_id: &str,
+    venue: &str,
+    symbol: &str,
+    drawing: &Drawing,
+) -> Option<StoredDrawing> {
+    drawing_to_storage_binding(
+        pane_index,
+        layout_id,
+        &SeriesBinding::spot(venue, symbol),
+        drawing,
+    )
 }
 
 /// Validates and converts one stored drawing into an engine drawing (id placeholder 1).
@@ -395,10 +482,10 @@ pub fn pane_index_from_id(pane_id: &str) -> Option<usize> {
 /// sequential per-pane ids. Records for other layouts or series are returned as `inactive` so
 /// they survive saving and can be restored when that series is shown again. Invalid records for
 /// an active pane/series are skipped and reported in `warnings`; nothing panics.
-pub fn partition_stored_drawings(
+pub fn partition_stored_drawings_bindings(
     stored: &[StoredDrawing],
     allowed_layouts: &[&str],
-    pane_series: &[(String, String)],
+    pane_series: &[SeriesBinding],
     warnings: &mut Vec<String>,
 ) -> ([Vec<Drawing>; MAX_PANES], Vec<StoredDrawing>) {
     let mut panes: [Vec<Drawing>; MAX_PANES] = std::array::from_fn(|_| Vec::new());
@@ -424,8 +511,8 @@ pub fn partition_stored_drawings(
             ));
             continue;
         };
-        if let Some((venue, symbol)) = pane_series.get(pane_index)
-            && !drawing_matches_series(record, venue, symbol)
+        if let Some(binding) = pane_series.get(pane_index)
+            && !binding.matches_record(record)
         {
             inactive.push(record.clone());
             continue;
@@ -440,6 +527,22 @@ pub fn partition_stored_drawings(
         }
     }
     (panes, inactive)
+}
+
+/// Splits stored drawings into active engine drawings and inactive records for spot
+/// `(venue, symbol)` pane bindings. Prefer [`partition_stored_drawings_bindings`] for
+/// full-identity panes.
+pub fn partition_stored_drawings(
+    stored: &[StoredDrawing],
+    allowed_layouts: &[&str],
+    pane_series: &[(String, String)],
+    warnings: &mut Vec<String>,
+) -> ([Vec<Drawing>; MAX_PANES], Vec<StoredDrawing>) {
+    let bindings: Vec<SeriesBinding> = pane_series
+        .iter()
+        .map(|(venue, symbol)| SeriesBinding::spot(venue.clone(), symbol.clone()))
+        .collect();
+    partition_stored_drawings_bindings(stored, allowed_layouts, &bindings, warnings)
 }
 
 /// Serializable snapshot of drawing clipboard entries (data-space anchors, style, text, flags).
