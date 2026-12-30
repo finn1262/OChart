@@ -225,7 +225,7 @@ fn mock_first_paint_cached_and_uncached_within_budgets() {
 
     // Uncached: venue selection -> 299 closed bars from one REST page (artificial 100 ms link).
     let started = Instant::now();
-    t.choose_dropdown(ids::top_venue(), 1);
+    t.choose_venue(1);
     let uncached_paint_ms = wait_ms(
         &mut t,
         started,
@@ -256,7 +256,7 @@ fn mock_first_paint_cached_and_uncached_within_budgets() {
     wait_cache_files(&mut t, &root, 1);
 
     // Leave to the demo feed so the revisit starts from an empty pane.
-    t.choose_dropdown(ids::top_venue(), 0);
+    t.choose_venue(0);
     wait_ms(
         &mut t,
         Instant::now(),
@@ -268,7 +268,7 @@ fn mock_first_paint_cached_and_uncached_within_budgets() {
     // Cached revisit in the same app (in-memory cache): the bars paint in the same frame as the
     // selection with an explicit CONNECTING state (never LIVE) while the refresh runs.
     let started = Instant::now();
-    t.choose_dropdown(ids::top_venue(), 1);
+    t.choose_venue(1);
     let cached_memory_paint_ms = started.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(
         t.app.pane_load_state(0),
@@ -302,7 +302,7 @@ fn mock_first_paint_cached_and_uncached_within_budgets() {
 
     // Leave the pane on the demo feed so the workspace snapshot restores a demo pane; the
     // live history cache file stays on disk for the next app instance.
-    t.choose_dropdown(ids::top_venue(), 0);
+    t.choose_venue(0);
     wait_ms(
         &mut t,
         Instant::now(),
@@ -315,7 +315,7 @@ fn mock_first_paint_cached_and_uncached_within_budgets() {
     drop(t);
     let mut t = launch_mock(&root, provider(&server, &ws));
     let started = Instant::now();
-    t.choose_dropdown(ids::top_venue(), 1);
+    t.choose_venue(1);
     let cached_restart_paint_ms = started.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(t.app.pane_load_state(0), Some(&PaneLoadState::Loaded));
     assert_eq!(t.app.pane_bar_count(0), LIVE_INITIAL_HISTORY_BARS);

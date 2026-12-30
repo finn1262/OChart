@@ -205,18 +205,21 @@ fn delete_and_backspace_are_suppressed_in_text_numeric_fields_modals_and_palette
     );
     let a_center = drawing_center(&t, 0, a);
 
-    // Top-bar search text field: Delete/Backspace edit the field and keep the drawing.
-    t.click_id(ids::top_search());
+    // Symbol search popup input: Delete/Backspace edit the field and keep the drawing.
+    t.open_ticker_search();
     t.type_text("btc");
-    assert_eq!(t.app.search_text(), "btc");
-    assert_eq!(t.app.focused_widget(), Some(ids::top_search()));
+    assert_eq!(t.app.symbol_search_query(), "btc");
+    assert_eq!(t.app.focused_widget(), Some(ids::symbol_search_input()));
     t.key(Key::Delete);
     assert_eq!(t.app.pane_chart(0).unwrap().drawings.len(), 1);
-    assert_eq!(t.app.search_text(), "btc");
+    assert_eq!(t.app.symbol_search_query(), "btc");
     t.key(Key::Backspace);
     assert_eq!(t.app.pane_chart(0).unwrap().drawings.len(), 1);
-    assert_eq!(t.app.search_text(), "bt");
-    // Clicking the chart moves focus off the field, so Backspace now deletes the drawing.
+    assert_eq!(t.app.symbol_search_query(), "bt");
+    // Closing the popup and clicking the chart moves focus off the field, so Backspace now
+    // deletes the drawing.
+    t.key(Key::Escape);
+    assert!(!t.app.symbol_search_open());
     t.click_at(a_center.0, a_center.1);
     assert_eq!(t.app.focused_widget(), None);
     assert_eq!(t.app.selected_drawings(), &[a]);
@@ -541,9 +544,10 @@ fn context_menu_esc_click_away_disabled_item_keyboard_and_chart_still_works() {
     assert_eq!(t.app.pane_chart(0).unwrap().drawings.len(), 2);
 
     // Right-click blurs a previously focused text field so Backspace acts on the chart again.
-    t.click_id(ids::top_search());
+    t.open_ticker_search();
     t.type_text("eth");
-    assert_eq!(t.app.focused_widget(), Some(ids::top_search()));
+    assert_eq!(t.app.focused_widget(), Some(ids::symbol_search_input()));
+    t.key(Key::Escape);
     right_click_at(&mut t, a_center.0, a_center.1);
     assert_eq!(t.app.focused_widget(), None);
     assert_eq!(t.app.selected_drawings(), &[a]);

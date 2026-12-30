@@ -598,8 +598,7 @@ fn golden_live_feed_error_state() {
     let notifier = RecordingNotifier::new();
     let options = golden_options(&root, &notifier).with_adapter_provider(Arc::new(NoAdapters));
     let mut t = launch_with_options(options);
-    // Venue picker: DEMO(0), BINANCE(1), BYBIT(2), OKX(3).
-    t.choose_dropdown(ids::top_venue(), 3);
+    t.app.set_pane_venue("OKX");
     t.frame();
     t.frame();
     assert_eq!(t.app.pane_venue(0), Some("OKX"));
@@ -955,7 +954,7 @@ fn launch_tick_golden(root: &TestRoot) -> (TestApp, DynamicHttpServer, MockWsSer
             ws: ws.url.clone(),
         }));
     let mut t = launch_with_options(options);
-    t.choose_dropdown(ids::top_venue(), 1);
+    t.app.set_pane_venue("BINANCE");
     t.frame();
     t.choose_dropdown(ids::top_timeframe(), 9);
     t.frame();

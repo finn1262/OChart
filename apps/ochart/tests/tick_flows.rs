@@ -378,7 +378,7 @@ fn tick_pane_backfills_builds_bars_reconnect_gap_older_paging_and_cached_reload(
     );
 
     // Switch the active pane to BINANCE and select the 10T preset from the dropdown.
-    t.choose_dropdown(ids::top_venue(), 1);
+    t.choose_venue(1);
     t.frame();
     t.choose_dropdown(ids::top_timeframe(), 9);
     t.frame();
@@ -628,7 +628,7 @@ fn custom_tick_dialog_validates_and_applies_and_venue_switch_falls_back() {
     let ws = MockWsServer::start(vec![vec![WsStep::Sleep(2500)]]);
     let root = TestRoot::new();
     let mut t = launch(&root, tick_provider(&server, &ws));
-    t.choose_dropdown(ids::top_venue(), 1);
+    t.choose_venue(1);
     t.frame();
     t.choose_dropdown(ids::top_timeframe(), 9);
     t.frame();
@@ -698,7 +698,7 @@ fn custom_tick_dialog_validates_and_applies_and_venue_switch_falls_back() {
     );
 
     // Switching to the demo source from a tick pane falls back to 1m.
-    t.choose_dropdown(ids::top_venue(), 0);
+    t.choose_venue(0);
     t.frame();
     t.frame();
     assert_eq!(t.app.pane_venue(0), Some("DEMO"));
@@ -746,7 +746,7 @@ fn stream_only_venue_builds_live_tick_bars_and_reports_unrecoverable_gaps() {
     let mut t = launch(&root, provider);
     // Venue order: DEMO(0), BINANCE(1), BYBIT(2), OKX(3), COINBASE(4), KRAKEN(5),
     // HYPERLIQUID(6), DERIBIT(7).
-    t.choose_dropdown(ids::top_venue(), 6);
+    t.choose_venue(6);
     t.frame();
     t.choose_dropdown(ids::top_timeframe(), 9);
     t.frame();

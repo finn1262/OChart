@@ -503,11 +503,6 @@ impl App {
             .and_then(|pane| pane.last_study_incremental)
     }
 
-    /// Current symbol filter text in the top bar search box.
-    pub fn search_text(&self) -> &str {
-        &self.data.search_text
-    }
-
     /// Whether the centred multi-source symbol search popup is open.
     pub fn symbol_search_open(&self) -> bool {
         self.data.symbol_search.open
@@ -852,7 +847,6 @@ impl App {
     }
 
     fn ensure_text_buffers(&mut self) {
-        self.ui.set_text(ids::top_search(), &self.data.search_text);
         if self.data.symbol_search.open {
             self.ui
                 .set_text(ids::symbol_search_input(), &self.data.symbol_search.query);
@@ -1436,8 +1430,11 @@ impl App {
         if venue.eq_ignore_ascii_case(DEMO_VENUE)
             || venue.eq_ignore_ascii_case(crate::state::DATASET_VENUE)
         {
-            return ui_shell::filtered_symbols(query)
-                .into_iter()
+            let needle = query.trim().to_ascii_lowercase();
+            return crate::state::DEMO_SYMBOLS
+                .iter()
+                .copied()
+                .filter(|symbol| needle.is_empty() || symbol.to_ascii_lowercase().contains(&needle))
                 .map(str::to_owned)
                 .collect();
         }

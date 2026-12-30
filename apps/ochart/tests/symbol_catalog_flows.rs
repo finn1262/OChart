@@ -373,10 +373,21 @@ fn catalog_is(t: &TestApp, venue: &str, source: CatalogSource, count: usize) -> 
     })
 }
 
+/// Opens symbol search from the top ticker button, types `query` and activates the exact
+/// matching row; when nothing matches exactly, closes the popup without changing the pane.
 fn search_submit(t: &mut TestApp, query: &str) {
-    t.set_text_input(ids::top_search(), query);
-    t.frame();
-    t.key(Key::Enter);
+    t.open_ticker_search();
+    t.set_text_input(ids::symbol_search_input(), query);
+    let rows = t.app.symbol_search_rows().to_vec();
+    if let Some(index) = rows
+        .iter()
+        .position(|row| row.ticker().eq_ignore_ascii_case(query))
+        && index < 40
+    {
+        t.click_id(ids::symbol_search_list().child(&format!("item#{index}")));
+    } else {
+        t.key(Key::Escape);
+    }
     t.frame();
 }
 
@@ -408,7 +419,7 @@ fn binance_catalog_fetch_ranks_search_selects_non_default_symbol_and_loads_candl
     };
     let (mut t, notifier) = launch(&root, provider, Some(Arc::clone(&probe)));
 
-    t.choose_dropdown(ids::top_venue(), 1);
+    t.choose_venue(1);
     t.wait_until(Duration::from_secs(8), |t| {
         catalog_is(t, "BINANCE", CatalogSource::Live, 8)
     });
@@ -445,7 +456,7 @@ fn binance_catalog_fetch_ranks_search_selects_non_default_symbol_and_loads_candl
     // candles for the discovered non-default symbol.
     search_submit(&mut t, "xaaausdt");
     assert_eq!(t.app.pane_symbol(0), Some("XAAAUSDT"));
-    assert_eq!(t.app.search_text(), "");
+    assert!(!t.app.symbol_search_open());
     t.wait_until(Duration::from_secs(8), |t| {
         t.app.pane_load_state(0) == Some(&ochart::state::PaneLoadState::Loaded)
             && t.app.pane_bar_count(0) == 3
@@ -476,7 +487,7 @@ fn cache_persists_and_reloads_on_restart_without_refresh() {
             ..TestProvider::default()
         };
         let (mut t, _notifier) = launch(&root, provider, None);
-        t.choose_dropdown(ids::top_venue(), 1);
+        t.choose_venue(1);
         t.wait_until(Duration::from_secs(8), |t| {
             catalog_is(t, "BINANCE", CatalogSource::Live, 8)
         });
@@ -536,7 +547,7 @@ fn stale_catalog_refreshes_in_background_and_keeps_symbols_while_loading() {
         ..TestProvider::default()
     };
     let (mut t, _notifier) = launch(&root, provider, None);
-    t.choose_dropdown(ids::top_venue(), 1);
+    t.choose_venue(1);
     t.wait_until(Duration::from_secs(8), |t| {
         catalog_is(t, "BINANCE", CatalogSource::Live, 8)
     });
@@ -551,7 +562,8 @@ fn stale_catalog_refreshes_in_background_and_keeps_symbols_while_loading() {
     // Age the catalog past the 24 h TTL; typing in the search box triggers a background
     // refresh (stale-while-revalidate).
     t.advance_ms(SYMBOL_CATALOG_TTL_MS + 1_000);
-    t.set_text_input(ids::top_search(), "x");
+    t.open_ticker_search();
+    t.set_text_input(ids::symbol_search_input(), "x");
     let catalog = t.app.symbol_catalog("BINANCE").expect("catalog");
     assert_eq!(*catalog.status(), CatalogStatus::Loading);
     assert_eq!(
@@ -582,7 +594,7 @@ fn stale_catalog_refreshes_in_background_and_keeps_symbols_while_loading() {
     // is not touched.
     server.push_binance(Scripted::status(503, "{}"));
     t.advance_ms(SYMBOL_CATALOG_TTL_MS + 1_000);
-    t.set_text_input(ids::top_search(), "xy");
+    t.set_text_input(ids::symbol_search_input(), "xy");
     t.wait_until(Duration::from_secs(8), |t| {
         matches!(
             t.app.symbol_catalog("BINANCE").map(|catalog| catalog.status()),
@@ -638,7 +650,7 @@ fn catalog_failure_keeps_defaults_shows_status_row_and_retry_recovers() {
         ..TestProvider::default()
     };
     let (mut t, notifier) = launch(&root, provider, None);
-    t.choose_dropdown(ids::top_venue(), 1);
+    t.choose_venue(1);
     t.wait_until(Duration::from_secs(8), |t| {
         matches!(
             t.app.symbol_catalog("BINANCE").map(|catalog| catalog.status()),
@@ -657,22 +669,26 @@ fn catalog_failure_keeps_defaults_shows_status_row_and_retry_recovers() {
     assert_eq!(notifier.notifications().len(), 0);
     assert!(!cache_file_path(&root.workspace_dir(), "BINANCE").exists());
 
-    // Opening the symbol dropdown shows the defaults plus a visible status/retry row.
-    t.click_id(ids::top_symbol());
-    let text = t.semantics_text();
+    // Opening symbol search from the ticker button surfaces the catalog failure in the
+    // summary and keeps the default symbol rows searchable.
+    t.open_ticker_search();
+    let summary = t.app.symbol_search_summary();
     assert!(
-        text.contains("refresh failed:"),
-        "status row must surface the error: {text}"
+        summary.contains("refresh failed"),
+        "summary must surface the error: {summary}"
     );
-    assert!(text.contains("HTTP status 500"), "{text}");
-    assert!(text.contains("select to retry"), "{text}");
-    assert!(text.contains("BTCUSDT"), "{text}");
+    assert!(
+        t.app
+            .symbol_search_rows()
+            .iter()
+            .any(|row| row.venue() == "BINANCE" && row.ticker() == "BTCUSDT"),
+        "default symbols stay available on failure"
+    );
+    t.key(Key::Escape);
 
-    // Selecting the status row (still open from the check above) retries; the second
-    // attempt succeeds.
+    // An explicit catalog retry succeeds and replaces the held list.
     server.push_binance(Scripted::ok(BINANCE_SYMBOLS));
-    let status_index = t.app.symbol_matches("BINANCE", "").len();
-    t.click_id(ids::top_symbol().child(&format!("option#{status_index}")));
+    assert!(t.app.refresh_symbol_catalog("BINANCE"));
     t.frame();
     t.wait_until(Duration::from_secs(8), |t| {
         catalog_is(t, "BINANCE", CatalogSource::Live, 8)
@@ -696,7 +712,7 @@ fn coinbase_cursor_pagination_lists_all_pages_and_loads_page2_symbol() {
     };
     let (mut t, _notifier) = launch(&root, provider, None);
     // Venue picker: DEMO(0), BINANCE(1), BYBIT(2), OKX(3), COINBASE(4).
-    t.choose_dropdown(ids::top_venue(), 4);
+    t.choose_venue(4);
     t.wait_until(Duration::from_secs(8), |t| {
         catalog_is(t, "COINBASE", CatalogSource::Live, 7)
     });
@@ -735,7 +751,7 @@ fn venue_switch_keeps_valid_catalog_symbol_and_falls_back_to_default() {
         ..TestProvider::default()
     };
     let (mut t, _notifier) = launch(&root, provider, None);
-    t.choose_dropdown(ids::top_venue(), 1);
+    t.choose_venue(1);
     t.wait_until(Duration::from_secs(8), |t| {
         catalog_is(t, "BINANCE", CatalogSource::Live, 8)
     });
@@ -751,7 +767,7 @@ fn venue_switch_keeps_valid_catalog_symbol_and_falls_back_to_default() {
     t.wait_until(Duration::from_secs(8), |t| {
         catalog_is(t, "BYBIT", CatalogSource::Live, 8)
     });
-    t.choose_dropdown(ids::top_venue(), 2);
+    t.choose_venue(2);
     t.wait_until(Duration::from_secs(8), |t| {
         catalog_is(t, "BYBIT", CatalogSource::Live, 8)
     });
@@ -784,7 +800,7 @@ fn venue_switch_keeps_valid_catalog_symbol_and_falls_back_to_default() {
                 .iter()
                 .any(|target| target.contains("symbol=XAAAUSDT"))
     });
-    t.choose_dropdown(ids::top_venue(), 1);
+    t.choose_venue(1);
     assert_eq!(t.app.pane_venue(0), Some("BINANCE"));
     assert_eq!(t.app.pane_symbol(0), Some("XAAAUSDT"));
     t.wait_until(Duration::from_secs(8), |t| {
@@ -796,7 +812,7 @@ fn venue_switch_keeps_valid_catalog_symbol_and_falls_back_to_default() {
 
     // XHHHUSDT exists only on Bybit (its catalog fixture). Switching back to Binance picks
     // the first canonical Binance default instead of an invalid symbol.
-    t.choose_dropdown(ids::top_venue(), 2);
+    t.choose_venue(2);
     assert_eq!(t.app.pane_venue(0), Some("BYBIT"));
     assert_eq!(t.app.pane_symbol(0), Some("XAAAUSDT"));
     t.wait_until(Duration::from_secs(8), |t| {
@@ -812,7 +828,7 @@ fn venue_switch_keeps_valid_catalog_symbol_and_falls_back_to_default() {
                 .iter()
                 .any(|target| target.contains("symbol=XHHHUSDT"))
     });
-    t.choose_dropdown(ids::top_venue(), 1);
+    t.choose_venue(1);
     assert_eq!(t.app.pane_venue(0), Some("BINANCE"));
     assert_eq!(t.app.pane_symbol(0), Some("BTCUSDT"));
     t.wait_until(Duration::from_secs(8), |t| {
@@ -840,46 +856,33 @@ fn dropdown_caps_results_and_shows_total_and_status_in_status_row() {
         ..TestProvider::default()
     };
     let (mut t, _notifier) = launch(&root, provider, None);
-    t.choose_dropdown(ids::top_venue(), 1);
+    t.choose_venue(1);
     t.wait_until(Duration::from_secs(8), |t| {
         catalog_is(t, "BINANCE", CatalogSource::Live, 120)
     });
-    // Active BTCUSDT is not in the discovered catalog at all; with an empty search the closed
-    // dropdown still reports the active pane symbol rather than the first alphabetical match.
+    // Active BTCUSDT is not in the discovered catalog at all; the ticker button still
+    // reports the active pane symbol rather than the first alphabetical match.
     t.frame();
-    let dropdown = t
-        .output()
-        .find(ids::top_symbol())
-        .expect("symbol dropdown semantics");
     assert_eq!(
-        dropdown.value.as_deref(),
-        Some("BTCUSDT"),
+        t.ensure_node(ids::top_ticker()).name,
+        "BINANCE: BTCUSDT",
         "active symbol missing from the catalog must still display"
     );
-    t.set_text_input(ids::top_search(), "sym");
+    t.open_ticker_search();
+    t.set_text_input(ids::symbol_search_input(), "sym");
     let matches = t.app.symbol_matches("BINANCE", "sym");
     assert_eq!(matches.len(), SYMBOL_RESULT_LIMIT);
     assert_eq!(matches[0], "SYM000USDT");
-    t.click_id(ids::top_symbol());
-    let text = t.semantics_text();
+    let summary = t.app.symbol_search_summary();
     assert!(
-        text.contains("showing 30 of 120 matches"),
-        "status row shows the capped total: {text}"
+        summary.contains("120"),
+        "summary reports the total: {summary}"
     );
-    assert!(text.contains("120 live symbols"), "{text}");
-    assert!(text.contains("select to refresh"), "{text}");
-    // Selecting the first ranked option works while capped.
-    t.click_id(ids::top_symbol().child("option#0"));
+    // Selecting the first ranked popup row loads that symbol and updates the ticker button.
+    t.click_id(ids::symbol_search_list().child("item#0"));
     t.frame();
     assert_eq!(t.app.pane_symbol(0), Some("SYM000USDT"));
-    assert_eq!(t.app.search_text(), "");
-    assert_eq!(
-        t.output()
-            .find(ids::top_symbol())
-            .and_then(|node| node.value.as_deref()),
-        Some("SYM000USDT"),
-        "dropdown value follows the selected symbol"
-    );
+    assert_eq!(t.ensure_node(ids::top_ticker()).name, "BINANCE: SYM000USDT");
 }
 
 #[test]
@@ -903,7 +906,7 @@ fn dropdown_shows_active_symbol_past_cap_and_enter_empty_keeps_symbol() {
         ..TestProvider::default()
     };
     let (mut t, _notifier) = launch(&root, provider, None);
-    t.choose_dropdown(ids::top_venue(), 1);
+    t.choose_venue(1);
     t.wait_until(Duration::from_secs(8), |t| {
         catalog_is(t, "BINANCE", CatalogSource::Live, 61)
     });
@@ -917,51 +920,42 @@ fn dropdown_shows_active_symbol_past_cap_and_enter_empty_keeps_symbol() {
         "empty-search catalog order starts with the AAA* symbols, not BTCUSDT"
     );
     t.frame();
-    let dropdown = t
-        .output()
-        .find(ids::top_symbol())
-        .expect("symbol dropdown semantics");
-    assert_eq!(dropdown.name, "Symbol");
+    let ticker = t.ensure_node(ids::top_ticker());
+    assert_eq!(ticker.role, ochart_ui::Role::Button);
     assert_eq!(
-        dropdown.value.as_deref(),
-        Some("BTCUSDT"),
-        "dropdown value must show the active pane symbol, not the first alphabetical match"
-    );
-    assert!(
-        t.semantics_text().contains("BTCUSDT"),
-        "semantics text exposes the active symbol: {}",
-        t.semantics_text()
+        ticker.name, "BINANCE: BTCUSDT",
+        "ticker button must show the active pane symbol, not the first alphabetical match"
     );
     let tree = t.app.uia_tree().expect("uia tree").clone();
-    let combo = tree.node(ids::top_symbol().raw()).expect("symbol combo");
-    assert_eq!(combo.name, "Symbol");
-    assert_eq!(combo.value.as_deref(), Some("BTCUSDT"));
-    // Opening the dropdown keeps the active symbol selected and the status row visible with
-    // the capped total.
-    t.click_id(ids::top_symbol());
-    let text = t.semantics_text();
-    assert!(
-        text.contains("showing 30 of 61 matches"),
-        "status row reports the capped match total: {text}"
+    assert_eq!(
+        tree.node(ids::top_ticker().raw())
+            .expect("ticker button")
+            .name,
+        "BINANCE: BTCUSDT"
     );
-    assert!(text.contains("select to refresh"), "{text}");
-    t.click_id(ids::top_symbol());
-    t.frame();
-    // Enter with an empty search must keep the active symbol instead of switching to the
-    // first ranked catalog entry.
-    t.click_id(ids::top_search());
-    t.frame();
-    t.key(Key::Enter);
-    t.frame();
+    // Opening the popup reports the full catalog total and closing it keeps the active symbol.
+    t.open_ticker_search();
+    t.choose_dropdown(ids::symbol_search_source(), 1); // BINANCE
+    assert!(
+        t.app.symbol_search_summary().contains("61"),
+        "source-scoped summary reports the full catalog total: {}",
+        t.app.symbol_search_summary()
+    );
+    t.key(Key::Escape);
     assert_eq!(t.app.pane_symbol(0), Some("BTCUSDT"));
-    assert_eq!(t.app.search_text(), "");
-    // Whitespace-only search behaves the same way.
-    t.set_text_input(ids::top_search(), "   ");
-    t.frame();
-    t.key(Key::Enter);
-    t.frame();
+    // A whitespace-only query behaves like an empty one in the popup; closing without
+    // selecting keeps the active symbol.
+    t.open_ticker_search();
+    t.choose_dropdown(ids::symbol_search_source(), 1); // BINANCE
+    t.set_text_input(ids::symbol_search_input(), "   ");
+    assert_eq!(t.app.symbol_search_query(), "   ");
+    assert!(
+        t.app.symbol_search_summary().contains("61"),
+        "whitespace-only query shows the full source catalog: {}",
+        t.app.symbol_search_summary()
+    );
+    t.key(Key::Escape);
     assert_eq!(t.app.pane_symbol(0), Some("BTCUSDT"));
-    assert_eq!(t.app.search_text(), "   ");
 }
 
 #[test]
@@ -1006,7 +1000,7 @@ fn corrupt_cache_is_quarantined_with_warning_and_defaults_used() {
         assert!(text.starts_with("ochart-symbol-cache\tv2\tBINANCE\t"));
     }
     // Selecting the venue ensures a fresh discovery replaced the corrupt cache cleanly.
-    t.choose_dropdown(ids::top_venue(), 1);
+    t.choose_venue(1);
     t.wait_until(Duration::from_secs(8), |t| {
         catalog_is(t, "BINANCE", CatalogSource::Live, 8)
     });

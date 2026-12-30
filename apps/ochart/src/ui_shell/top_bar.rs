@@ -1,29 +1,10 @@
-//! Top toolbar: brand, symbol search, venue/symbol/timeframe pickers, menus and action buttons.
+//! Top toolbar: brand, single ticker button, timeframe/menus, and action buttons.
 
 use super::*;
 
 /// True when the active pane's timeframe is a tick interval (wider selector label needed).
 fn timeframe_is_tick(data: &AppData) -> bool {
     data.panes[data.active_index()].config.timeframe.is_tick()
-}
-
-/// Tooltip text summarizing venue attribution, terms and rate limits for the picker.
-fn venue_tooltip(catalog: &[VenueInfo], venue: &str) -> String {
-    if venue.eq_ignore_ascii_case(DEMO_VENUE) {
-        return String::from("DEMO: deterministic synthetic bars, no network access");
-    }
-    match crate::live_feed::venue_for(catalog, venue) {
-        Some(info) => format!(
-            "{}: {} | terms {} (snapshot {}) | rate limit {} | {}",
-            info.display_name,
-            info.attribution,
-            info.terms_class,
-            info.terms_snapshot,
-            info.rate_limit,
-            info.docs_url
-        ),
-        None => format!("{venue}: no metadata"),
-    }
 }
 
 pub(super) fn top_bar(
@@ -37,9 +18,6 @@ pub(super) fn top_bar(
     // entry) inside 1024 logical pixels; 1440-wide windows keep the full widths.
     let dpi = data.viewport.dpi_scale.max(0.5);
     let compact = data.viewport.width_px as f32 / dpi < 1180.0;
-    let search_w = if compact { 88.0 } else { 158.0 };
-    let venue_w = if compact { 84.0 } else { 104.0 };
-    let symbol_w = if compact { 92.0 } else { 112.0 };
     let timeframe_w = if timeframe_is_tick(data) {
         if compact { 72.0 } else { 88.0 }
     } else if compact {
@@ -51,12 +29,6 @@ pub(super) fn top_bar(
     // While the active pane is replaying its source pickers are disabled; the replayed pane's
     // series must stay intact until replay exits (App methods refuse those resets as well).
     let source_locked = replay.is_active() && replay.pane() == data.active_index();
-    let venue_codes = crate::live_feed::venue_codes(&data.venue_catalog);
-    let venue_selected = venue_codes
-        .iter()
-        .position(|code| code.eq_ignore_ascii_case(&active.venue))
-        .unwrap_or(0);
-    let venue_tip = venue_tooltip(&data.venue_catalog, &active.venue);
     let unread = data
         .notifications
         .iter()
@@ -65,59 +37,15 @@ pub(super) fn top_bar(
     let rule_count = alerts.rules().len();
     ui.toolbar(id("topbar"), |ui| {
         ui.styled_text(APP_NAME, TypeToken::TitleSm, theme.accent.text);
-        ui.tooltip(
-            "Filter symbols of the active venue by typing part of a symbol",
-            |ui| {
-                ui.text_input_with(
-                    ids::top_search(),
-                    TextInputOptions::new("Search symbol")
-                        .label("Search symbols")
-                        .width(search_w),
-                );
-            },
-        );
-        let venue_tip = if source_locked {
-            format!("{venue_tip} | exit replay to change the venue")
+        let ticker_label = format!("{}: {}", active.venue, active.symbol);
+        let ticker_tip = if source_locked {
+            "Change symbol and source (ticker search) | exit replay to change the symbol/source"
         } else {
-            venue_tip
+            "Change symbol and source (ticker search)"
         };
         ui.with_enabled(!source_locked, |ui| {
-            ui.tooltip(&venue_tip, |ui| {
-                ui.dropdown_with(
-                    ids::top_venue(),
-                    &venue_codes,
-                    venue_selected,
-                    DropdownOptions::new().width(venue_w).label("Venue"),
-                );
-            });
-        });
-        let symbol_pick = top_symbol_options(data, &data.search_text);
-        let options: Vec<&str> = symbol_pick.options.iter().map(String::as_str).collect();
-        let selected = symbol_pick
-            .symbols
-            .iter()
-            .position(|symbol| symbol == &active.symbol)
-            .unwrap_or(0);
-        let symbol_tip = if active.venue.eq_ignore_ascii_case(DEMO_VENUE)
-            || active
-                .venue
-                .eq_ignore_ascii_case(crate::state::DATASET_VENUE)
-        {
-            String::from("Open a matching symbol on the active pane's venue")
-        } else {
-            format!(
-                "Open a matching symbol on the active pane's venue | {}",
-                data.symbol_catalog.status_text(&active.venue)
-            )
-        };
-        ui.with_enabled(!source_locked, |ui| {
-            ui.tooltip(&symbol_tip, |ui| {
-                ui.dropdown_with(
-                    ids::top_symbol(),
-                    &options,
-                    selected,
-                    DropdownOptions::new().width(symbol_w).label("Symbol"),
-                );
+            ui.tooltip(ticker_tip, |ui| {
+                ui.button(ids::top_ticker(), &ticker_label);
             });
         });
         let tf_labels = timeframe_dropdown_labels();
@@ -212,7 +140,7 @@ pub(super) fn top_bar(
             },
         );
         ui.spacer();
-        ui.tooltip("Command palette (Ctrl+K)", |ui| {
+        ui.tooltip("Commands (Ctrl+K)", |ui| {
             ui.icon_button(ids::top_palette(), BuiltinIcon::Search, "Command palette");
         });
         ui.tooltip("Settings (Ctrl+,)", |ui| {

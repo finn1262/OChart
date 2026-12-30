@@ -2232,7 +2232,7 @@ fn source_clock_mock_offset_drives_live_countdown_and_status_stays_live_through_
         ws: ws.url.clone(),
     };
     let mut t = launch_live_with_probe(&root, provider, live_options(60_000), Arc::clone(&probe));
-    t.choose_dropdown(ids::top_venue(), 1);
+    t.choose_venue(1);
     wait_for(&mut t, Duration::from_secs(15), |app| {
         app.app.pane_feed_state(0) == Some(&PaneFeedState::Live)
             && app.app.pane_load_state(0) == Some(&PaneLoadState::Loaded)
@@ -2302,7 +2302,7 @@ fn source_clock_mock_offset_drives_live_countdown_and_status_stays_live_through_
     assert!(chart_has_text(t.app.pane_chart(0).unwrap(), "00:47"));
 
     // Back to the demo venue: deterministic demo clock has elapsed 125 s -> 00:55.
-    t.choose_dropdown(ids::top_venue(), 0);
+    t.choose_venue(0);
     wait_for(&mut t, Duration::from_secs(10), |app| {
         app.app.pane_feed_state(0) == Some(&PaneFeedState::Demo)
             && app.app.pane_load_state(0) == Some(&PaneLoadState::Loaded)
@@ -2366,7 +2366,7 @@ fn source_clock_failure_falls_back_to_local_clock_and_retries() {
     };
     let mut t =
         launch_live_with_probe(&root, provider, live_options(1_000_000), Arc::clone(&probe));
-    t.choose_dropdown(ids::top_venue(), 1);
+    t.choose_venue(1);
     wait_for(&mut t, Duration::from_secs(15), |app| {
         app.app.pane_feed_state(0) == Some(&PaneFeedState::Live)
             && app.app.pane_load_state(0) == Some(&PaneLoadState::Loaded)
@@ -2444,7 +2444,7 @@ fn countdown_hidden_while_live_feed_is_reconnecting_and_returns_when_live() {
     options.backoff_base_ms = 40;
     options.backoff_max_ms = 80;
     let mut t = launch_live(&root, provider, options);
-    t.choose_dropdown(ids::top_venue(), 1);
+    t.choose_venue(1);
     wait_for(&mut t, Duration::from_secs(15), |app| {
         matches!(
             app.app.pane_feed_state(0),
@@ -2740,9 +2740,7 @@ fn layout_left_rail_center_chart_right_watchlist_scales_and_toolbar_fit() {
             );
         }
         for (name, control) in [
-            ("search", ids::top_search()),
-            ("venue", ids::top_venue()),
-            ("symbol", ids::top_symbol()),
+            ("ticker", ids::top_ticker()),
             ("timeframe", ids::top_timeframe()),
             ("indicator", ids::top_indicator()),
             ("layout", ids::top_layout()),
@@ -2910,7 +2908,7 @@ fn micro_priced_pane_shows_nonzero_header_status_and_axis_ticks() {
         ws: ws.url.clone(),
     };
     let mut t = launch_live(&root, provider, live_options(60_000));
-    t.choose_dropdown(ids::top_venue(), 1);
+    t.choose_venue(1);
     wait_for(&mut t, Duration::from_secs(15), |app| {
         app.app.pane_feed_state(0) == Some(&PaneFeedState::Live)
             && app.app.pane_load_state(0) == Some(&PaneLoadState::Loaded)

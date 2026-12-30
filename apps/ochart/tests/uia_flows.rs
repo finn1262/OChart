@@ -90,16 +90,12 @@ fn projection_maps_shell_semantics_to_a_valid_uia_tree() {
     assert_eq!(semantics_description.as_deref(), Some(description));
     assert_eq!(settings.description, semantics_settings.description);
 
-    // Text input: role, value, SetValue action, focusable, not read-only when enabled.
-    let search = tree
-        .node(ids::top_search().raw())
-        .expect("search input node");
-    assert_eq!(search.role, UiaRole::TextInput);
-    assert_eq!(search.name, "Search symbols");
-    assert!(search.value.is_some());
-    assert!(search.actions.contains(&UiaAction::SetValue));
-    assert!(search.focusable);
-    assert!(!search.value_is_read_only());
+    // Single ticker button: role, name (venue and symbol), Invoke action, focusable.
+    let ticker = tree.node(ids::top_ticker().raw()).expect("ticker button");
+    assert_eq!(ticker.role, UiaRole::Button);
+    assert_eq!(ticker.name, "DEMO: BTCUSD");
+    assert!(ticker.actions.contains(&UiaAction::Invoke));
+    assert!(ticker.focusable);
 
     // Watchlist list with ListItem children exposing Select.
     let list = tree.node(ids::wl_list().raw()).expect("watchlist list");
@@ -119,10 +115,12 @@ fn projection_maps_shell_semantics_to_a_valid_uia_tree() {
     assert_eq!(eth_row.selected, Some(false));
 
     // Dropdowns/combos carry value text; checkboxes expose checked state + Toggle action.
-    let venue = tree.node(ids::top_venue().raw()).expect("venue dropdown");
-    assert_eq!(venue.role, UiaRole::ComboBox);
-    assert_eq!(venue.value.as_deref(), Some("DEMO"));
-    assert!(venue.supports_value());
+    let timeframe = tree
+        .node(ids::top_timeframe().raw())
+        .expect("timeframe dropdown");
+    assert_eq!(timeframe.role, UiaRole::ComboBox);
+    assert!(timeframe.value.is_some());
+    assert!(timeframe.supports_value());
 
     t.app.run_command(CMD_SETTINGS);
     t.frame();
@@ -225,22 +223,31 @@ fn invoke_runs_the_same_handlers_as_button_clicks() {
 fn set_value_and_toggle_update_inputs_and_switches() {
     let root = TestRoot::new();
     let mut t = launch(&root);
-    // SetValue on the top search text input updates the app search text and semantics value.
+    // Invoke on the ticker button opens symbol search; SetValue on its text input updates
+    // the popup query and UIA value.
+    let ticker = t
+        .app
+        .uia_tree()
+        .expect("tree")
+        .node(ids::top_ticker().raw())
+        .expect("ticker")
+        .clone();
     assert!(dispatch(
         &mut t,
-        UiaActionRequest::set_value(ids::top_search().raw(), "eth"),
+        UiaActionRequest::new(ticker.id, UiaAction::Invoke)
     ));
-    assert_eq!(t.app.search_text(), "eth");
+    assert!(t.app.symbol_search_open());
+    assert_eq!(t.app.focused_widget(), Some(ids::symbol_search_input()));
+    assert!(dispatch(
+        &mut t,
+        UiaActionRequest::set_value(ids::symbol_search_input().raw(), "eth"),
+    ));
+    assert_eq!(t.app.symbol_search_query(), "eth");
     let tree = t.app.uia_tree().expect("tree").clone();
-    let search = tree.node(ids::top_search().raw()).expect("search");
+    let search = tree
+        .node(ids::symbol_search_input().raw())
+        .expect("symbol search input");
     assert_eq!(search.value.as_deref(), Some("eth"));
-    // Filtered symbol dropdown now starts with ETHUSD.
-    let matches = t
-        .output()
-        .find(ids::top_symbol())
-        .expect("symbol dropdown")
-        .clone();
-    assert_eq!(matches.value.as_deref(), Some("ETHUSD"));
 
     // SetValue on the alert editor level draft, then Invoke Save uses it.
     t.app.run_command(CMD_ALERTS);

@@ -187,7 +187,7 @@ fn live_history_loads_then_forming_renders_and_closed_replaces_once() {
     assert_eq!(t.app.pane_feed_state(0), Some(&PaneFeedState::Demo));
 
     // Pick BINANCE in the top-bar venue picker: history fetch + live socket start.
-    t.choose_dropdown(ids::top_venue(), 1);
+    t.choose_venue(1);
     let mut bar_counts = BTreeSet::new();
     let mut forming_closes = BTreeSet::new();
     wait_live_condition(&mut t, Duration::from_secs(8), |app| {
@@ -246,7 +246,7 @@ fn live_history_loads_then_forming_renders_and_closed_replaces_once() {
 
     // Switching back to DEMO cancels the live socket/history and restores deterministic demo data.
     let connections_before = ws.connection_count();
-    t.choose_dropdown(ids::top_venue(), 0);
+    t.choose_venue(0);
     wait_live_condition(&mut t, Duration::from_secs(8), |app| {
         app.app.pane_feed_state(0) == Some(&PaneFeedState::Demo)
             && app.app.pane_load_state(0) == Some(&PaneLoadState::Loaded)
@@ -313,7 +313,7 @@ fn live_reconnect_after_disconnect_heals_without_duplicates_or_gaps() {
     options.backoff_base_ms = 400;
     options.backoff_max_ms = 600;
     let mut t = launch_live(&root, 3, provider(&history, &ws), options, None);
-    t.choose_dropdown(ids::top_venue(), 1);
+    t.choose_venue(1);
     wait_live_condition(&mut t, Duration::from_secs(15), |app| {
         app.app.pane_feed_state(0) == Some(&PaneFeedState::Live)
             && app.app.pane_forming(0).map(|bar| bar.close()) == Some(129.0)
@@ -364,7 +364,7 @@ fn malformed_ws_message_is_ignored_and_logged_without_crashing() {
     let mut options = live_options();
     options.stale_after_ms = 60_000;
     let mut t = launch_live(&root, 2, provider(&history, &ws), options, None);
-    t.choose_dropdown(ids::top_venue(), 1);
+    t.choose_venue(1);
     wait_live_condition(&mut t, Duration::from_secs(8), |app| {
         app.app.pane_feed_state(0) == Some(&PaneFeedState::Live)
             && app.app.pane_forming(0).map(|bar| bar.close()) == Some(140.0)
@@ -407,14 +407,14 @@ fn changing_source_cancels_old_feed_and_ignores_late_messages() {
         WsStep::Sleep(600),
     ]]);
     let mut t = launch_live(&root, 3, provider(&history, &ws), live_options(), None);
-    t.choose_dropdown(ids::top_venue(), 1);
+    t.choose_venue(1);
     wait_live_condition(&mut t, Duration::from_secs(8), |app| {
         app.app.pane_forming(0).map(|bar| bar.close()) == Some(200.0)
             && app.app.pane_feed_state(0) == Some(&PaneFeedState::Live)
     });
     let connections_before = ws.connection_count();
     // Change the source before the closed message lands: the old feed must be cancelled.
-    t.choose_dropdown(ids::top_venue(), 0);
+    t.choose_venue(0);
     wait_live_condition(&mut t, Duration::from_secs(8), |app| {
         app.app.pane_feed_state(0) == Some(&PaneFeedState::Demo)
             && app.app.pane_load_state(0) == Some(&PaneLoadState::Loaded)
@@ -433,7 +433,7 @@ fn changing_source_cancels_old_feed_and_ignores_late_messages() {
     assert_eq!(ws.connection_count(), connections_before);
     let history_requests = history.count();
     // Selecting the live venue again starts a fresh connection + history fetch.
-    t.choose_dropdown(ids::top_venue(), 1);
+    t.choose_venue(1);
     wait_live_condition(&mut t, Duration::from_secs(8), |app| {
         app.app.pane_feed_state(0) == Some(&PaneFeedState::Live)
             && app.app.pane_load_state(0) == Some(&PaneLoadState::Loaded)
@@ -471,7 +471,7 @@ fn one_failing_venue_does_not_break_another_pane() {
     t.wait_ready();
     t.app.set_active_pane(0);
     t.frame();
-    t.choose_dropdown(ids::top_venue(), 1);
+    t.choose_venue(1);
     wait_live_condition(&mut t, Duration::from_secs(8), |app| {
         app.app.pane_feed_state(0) == Some(&PaneFeedState::Live)
             && app.app.pane_forming(0).map(|bar| bar.close()) == Some(150.0)
@@ -479,7 +479,7 @@ fn one_failing_venue_does_not_break_another_pane() {
     // Pane 1 picks OKX, whose adapter is not provided: explicit per-pane error only.
     t.app.set_active_pane(1);
     t.frame();
-    t.choose_dropdown(ids::top_venue(), 3);
+    t.choose_venue(3);
     t.frame();
     t.frame();
     assert!(matches!(
@@ -539,7 +539,7 @@ fn stale_and_delayed_states_follow_the_injected_clock() {
     options.stale_after_ms = 200;
     options.delayed_after_ms = 5_000;
     let mut t = launch_live(&root, 2, provider(&history, &ws), options, None);
-    t.choose_dropdown(ids::top_venue(), 1);
+    t.choose_venue(1);
     wait_live_condition(&mut t, Duration::from_secs(8), |app| {
         app.app.pane_feed_state(0) == Some(&PaneFeedState::Live)
             && app.app.pane_forming(0).map(|bar| bar.close()) == Some(150.0)
@@ -632,7 +632,7 @@ fn venue_catalog_metadata_shown_in_about_and_symbol_picker_switches_live_symbol(
     t.frame();
 
     // Picker switches the active pane to BINANCE with its canonical default symbol.
-    t.choose_dropdown(ids::top_venue(), 1);
+    t.choose_venue(1);
     assert_eq!(t.app.pane_venue(0), Some("BINANCE"));
     assert_eq!(t.app.pane_symbol(0), Some("BTCUSDT"));
     wait_live_condition(&mut t, Duration::from_secs(8), |app| {
@@ -641,13 +641,10 @@ fn venue_catalog_metadata_shown_in_about_and_symbol_picker_switches_live_symbol(
             && app.app.pane_bar_count(0) == 2
     });
     let requests_before = history.count();
-    // Symbol search over the venue's canonical symbols switches to ETHUSDT.
-    t.set_text_input(ids::top_search(), "ETH");
-    t.frame();
-    t.choose_dropdown(ids::top_symbol(), 0);
+    // Ticker button opens the symbol search popup; selecting ETHUSDT switches symbols.
+    t.search_select_symbol("BINANCE", "ETHUSDT");
     t.frame();
     assert_eq!(t.app.pane_symbol(0), Some("ETHUSDT"));
-    assert_eq!(t.app.search_text(), "");
     wait_live_condition(&mut t, Duration::from_secs(8), |app| {
         app.app.pane_load_state(0) == Some(&PaneLoadState::Loaded)
             && app.app.pane_feed_state(0) == Some(&PaneFeedState::Live)
@@ -741,7 +738,7 @@ fn auto_reconnect_beyond_old_limit_retries_gap_refetch_and_heals() {
         ws: ws.url.clone(),
     };
     let mut t = launch_live(&root, 2, adapter, options, None);
-    t.choose_dropdown(ids::top_venue(), 1);
+    t.choose_venue(1);
     wait_live_condition(&mut t, Duration::from_secs(15), |app| {
         app.app.pane_load_state(0) == Some(&PaneLoadState::Loaded)
             && app.app.pane_bar_count(0) == 2
@@ -885,7 +882,7 @@ fn reconnecting_outage_never_reports_offline_or_retry_and_heals_on_its_own() {
     options.backoff_base_ms = 40;
     options.backoff_max_ms = 80;
     let mut t = launch_live(&root, 2, provider(&history, &ws), options, None);
-    t.choose_dropdown(ids::top_venue(), 1);
+    t.choose_venue(1);
     wait_live_condition(&mut t, Duration::from_secs(15), |app| {
         app.app.pane_load_state(0) == Some(&PaneLoadState::Loaded)
             && app.app.pane_bar_count(0) == 2
@@ -951,7 +948,7 @@ fn reselecting_same_venue_after_history_failure_retries_the_feed() {
         ws: ws.url.clone(),
     };
     let mut t = launch_live(&root, 2, adapter, live_options(), None);
-    t.choose_dropdown(ids::top_venue(), 1);
+    t.choose_venue(1);
     wait_live_condition(&mut t, Duration::from_secs(15), |app| {
         matches!(app.app.pane_feed_state(0), Some(PaneFeedState::Offline(_)))
             && matches!(app.app.pane_load_state(0), Some(PaneLoadState::Error(_)))
@@ -966,7 +963,7 @@ fn reselecting_same_venue_after_history_failure_retries_the_feed() {
     assert!(t.app.pane_feed_error(0).is_some());
     // Venue recovers; selecting the same live venue again retries instead of doing nothing.
     server.fail_all.store(false, Ordering::SeqCst);
-    t.choose_dropdown(ids::top_venue(), 1);
+    t.choose_venue(1);
     wait_live_condition(&mut t, Duration::from_secs(15), |app| {
         app.app.pane_feed_state(0) == Some(&PaneFeedState::Live)
             && app.app.pane_load_state(0) == Some(&PaneLoadState::Loaded)
@@ -1122,7 +1119,7 @@ fn live_socket_sends_venue_keepalive_text_while_idle() {
     options.stale_after_ms = 600_000;
     options.keepalive_override_ms = Some(keepalive_ms);
     let mut t = launch_live(&root, 3, provider, options, None);
-    t.choose_dropdown(ids::top_venue(), 1);
+    t.choose_venue(1);
     wait_live_condition(&mut t, Duration::from_secs(10), |app| {
         app.app.pane_feed_state(0) == Some(&PaneFeedState::Live) && app.app.pane_bar_count(0) == 3
     });
@@ -1229,7 +1226,7 @@ fn live_reconnect_refetches_rest_history_and_heals_bars_closed_during_outage() {
         ws: ws.url.clone(),
     };
     let mut t = launch_live(&root, 2, provider, options, None);
-    t.choose_dropdown(ids::top_venue(), 1);
+    t.choose_venue(1);
     // Initial history (t0, t1) + forming t2 from the live socket.
     wait_live_condition(&mut t, Duration::from_secs(8), |app| {
         app.app.pane_feed_state(0) == Some(&PaneFeedState::Live)
@@ -1337,7 +1334,7 @@ fn initial_open_gap_refetch_heals_bar_closed_between_history_snapshot_and_socket
     let mut options = live_options();
     options.stale_after_ms = 600_000;
     let mut t = launch_live(&root, 2, provider, options, None);
-    t.choose_dropdown(ids::top_venue(), 1);
+    t.choose_venue(1);
 
     // Wait until the mock server has received the initial history request (and snapshotted the
     // two rows), then let bar t2 close on the venue while the delayed response is in flight.
@@ -1438,7 +1435,7 @@ fn early_live_then_disconnect_before_delayed_history_never_shows_live() {
     options.backoff_base_ms = 100;
     options.backoff_max_ms = 100;
     let mut t = launch_live(&root, 2, provider, options, None);
-    t.choose_dropdown(ids::top_venue(), 1);
+    t.choose_venue(1);
 
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -1552,7 +1549,7 @@ fn live_initial_history_is_small_and_scroll_left_pages_older_bars_until_exhauste
     let mut t = launch_live(&root, total_rows, provider, options, None);
 
     let select_started = Instant::now();
-    t.choose_dropdown(ids::top_venue(), 1);
+    t.choose_venue(1);
     wait_live_condition(&mut t, Duration::from_secs(10), |app| {
         app.app.pane_feed_state(0) == Some(&PaneFeedState::Live)
             && app.app.pane_load_state(0) == Some(&PaneLoadState::Loaded)
@@ -1825,7 +1822,7 @@ fn older_history_failure_backs_off_exponentially_and_recovers() {
     let mut options = live_options();
     options.stale_after_ms = 600_000;
     let mut t = launch_live(&root, total_rows, provider, options, None);
-    t.choose_dropdown(ids::top_venue(), 1);
+    t.choose_venue(1);
     wait_live_condition(&mut t, Duration::from_secs(10), |app| {
         app.app.pane_feed_state(0) == Some(&PaneFeedState::Live)
             && app.app.pane_load_state(0) == Some(&PaneLoadState::Loaded)

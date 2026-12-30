@@ -273,7 +273,9 @@ impl App {
                 return;
             }
         }
-        if widget == ids::top_palette() {
+        if widget == ids::top_ticker() {
+            self.open_symbol_search(None);
+        } else if widget == ids::top_palette() {
             self.ui.open_command_palette();
         } else if widget == ids::top_settings() {
             self.open_dialog(Dialog::Settings);
@@ -722,13 +724,6 @@ impl App {
             if self.data.symbol_search.open {
                 self.symbol_search_set_query(text.to_owned());
             }
-        } else if widget == ids::top_search() {
-            self.data.search_text = text.to_owned();
-            let venue = self.data.panes[self.data.active_index()]
-                .config
-                .venue
-                .clone();
-            self.ensure_symbol_catalog(&venue, false, false);
         } else if widget == ids::import_path() {
             self.data.import.path = text.to_owned();
             self.reset_import_preview();
@@ -821,35 +816,10 @@ impl App {
         }
     }
 
-    pub(crate) fn clear_search(&mut self) {
-        self.data.search_text.clear();
-        self.ui.set_text(ids::top_search(), "");
-    }
-
     fn handle_text_submitted(&mut self, widget: Id, _text: &str, now_ms: i64) {
         if widget == ids::symbol_search_input() {
             let selected = self.data.symbol_search.selected;
             self.symbol_search_activate(selected);
-        } else if widget == ids::top_search() {
-            // An empty/whitespace search has nothing to select: keep the active symbol
-            // instead of jumping to the first ranked catalog entry.
-            if self.data.search_text.trim().is_empty() {
-                return;
-            }
-            let venue = self.data.panes[self.data.active_index()]
-                .config
-                .venue
-                .clone();
-            self.ensure_symbol_catalog(&venue, false, false);
-            if let Some(symbol) = ui_shell::top_symbol_options(&self.data, &self.data.search_text)
-                .symbols
-                .first()
-                .cloned()
-            {
-                let index = self.data.active_index();
-                self.set_pane_symbol_impl(index, &symbol, "Change symbol");
-                self.clear_search();
-            }
         } else if widget == ids::drawing_text_input() {
             self.apply_drawing_text();
         } else if widget == ids::drawing_prop_color()
@@ -870,24 +840,7 @@ impl App {
     }
 
     fn handle_dropdown(&mut self, widget: Id, index: usize, _now_ms: i64) {
-        if widget == ids::top_venue() {
-            let codes = crate::live_feed::venue_codes(&self.data.venue_catalog);
-            if let Some(code) = codes.get(index).cloned() {
-                let pane_index = self.data.active_index();
-                self.set_pane_venue_impl(pane_index, &code, "Change venue");
-            }
-        } else if widget == ids::top_symbol() {
-            let pane_index = self.data.active_index();
-            let view = ui_shell::top_symbol_options(&self.data, &self.data.search_text);
-            if let Some(symbol) = view.symbols.get(index).cloned() {
-                self.set_pane_symbol_impl(pane_index, &symbol, "Change symbol");
-                self.clear_search();
-            } else if view.status_row == Some(index) {
-                // The status row retries a failed catalog or forces a refresh.
-                let venue = self.data.panes[pane_index].config.venue.clone();
-                let _ = self.refresh_symbol_catalog(&venue);
-            }
-        } else if widget == ids::symbol_search_source() {
+        if widget == ids::symbol_search_source() {
             let source = if index == 0 {
                 None
             } else {
