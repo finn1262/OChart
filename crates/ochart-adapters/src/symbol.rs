@@ -192,6 +192,24 @@ impl CanonicalSymbol {
         candidate
     }
 
+    /// Replaces the venue-native identifier while keeping validated canonical identity.
+    ///
+    /// Some venues use case-sensitive instrument names (for example a Deribit option strike
+    /// written as `4d8`) while the canonical symbol is uppercased. Discovery keeps the native
+    /// name in `venue_symbol` so logging and diagnostics retain the exact venue identifier.
+    pub fn with_venue_symbol(&self, venue_symbol: &str) -> Result<Self, AdapterError> {
+        Self::new_with_metadata(
+            self.venue.clone(),
+            self.symbol.clone(),
+            venue_symbol,
+            self.display_name.clone(),
+            self.base.clone(),
+            self.quote.clone(),
+            self.description.clone(),
+            self.market_type,
+        )
+    }
+
     /// Replaces the description and market type of a built-in symbol.
     pub(crate) fn with_metadata(
         mut self,
@@ -298,6 +316,22 @@ impl CanonicalSymbol {
         self.market_type
     }
 
+    /// True when `mapped` (the result of `adapter.canonical_symbol(self.symbol())`) agrees
+    /// on the canonical identity fields.
+    ///
+    /// Discovery keeps venue-authoritative metadata (market type, description, native
+    /// `venue_symbol`) that the pure `canonical_symbol` function cannot derive from the
+    /// canonical ticker alone, for example an option's `Option` label or Deribit's
+    /// case-sensitive strike suffix. Identity agreement still proves the ticker maps to the
+    /// same venue, symbol, display name, base and quote.
+    pub fn matches_canonical_identity(&self, mapped: &Self) -> bool {
+        self.venue == mapped.venue
+            && self.symbol == mapped.symbol
+            && self.display_name == mapped.display_name
+            && self.base == mapped.base
+            && self.quote == mapped.quote
+    }
+
     /// VENUE:SYMBOL label shown in the UI.
     pub fn label(&self) -> String {
         format!("{}:{}", self.venue, self.symbol)
@@ -377,16 +411,26 @@ pub(crate) fn find_default_symbol(
 }
 
 /// Splits a compact quote-suffixed symbol (for example PEPEUSDT) using known quote assets.
+///
+/// Prefers the longest matching quote suffix so overlapping quotes (for example `USD` and
+/// `USD1`, or `USD` and `USDT`) do not split `BTCUSD1` as `BTCU`/`SD1`. Ties keep the order
+/// of `quotes`.
 pub(crate) fn split_quote_suffix(symbol: &str, quotes: &[&str]) -> Option<(String, String)> {
+    let mut best: Option<&str> = None;
     for quote in quotes {
-        if symbol.len() > quote.len() && symbol.ends_with(quote) {
-            let base = &symbol[..symbol.len() - quote.len()];
-            if !base.is_empty() {
-                return Some((base.to_owned(), (*quote).to_owned()));
-            }
+        if symbol.len() > quote.len()
+            && symbol.ends_with(quote)
+            && best.is_none_or(|current| quote.len() > current.len())
+        {
+            best = Some(quote);
         }
     }
-    None
+    best.map(|quote| {
+        (
+            symbol[..symbol.len() - quote.len()].to_owned(),
+            quote.to_owned(),
+        )
+    })
 }
 
 #[cfg(test)]

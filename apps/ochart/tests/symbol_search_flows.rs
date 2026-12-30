@@ -45,15 +45,15 @@ const HYPERLIQUID_SYMBOLS: &str =
 const DERIBIT_SYMBOLS: &str = include_str!("../../../fixtures/providers/deribit/symbols.json");
 
 const EXPECTED_COUNTS: &[(&str, usize)] = &[
-    ("BINANCE", 8),
+    ("BINANCE", 9),
     ("BYBIT", 8),
     ("OKX", 7),
     ("COINBASE", 7),
-    ("KRAKEN", 8),
+    ("KRAKEN", 11),
     ("HYPERLIQUID", 5),
-    ("DERIBIT", 6),
+    ("DERIBIT", 7),
 ];
-const TOTAL_FIXTURE_SYMBOLS: usize = 49;
+const TOTAL_FIXTURE_SYMBOLS: usize = 54;
 
 fn ctrl() -> Modifiers {
     Modifiers::NONE.with_ctrl()
@@ -315,7 +315,7 @@ fn pane_symbol_click_opens_centred_popup_across_all_seven_sources_and_esc_restor
     let server = SearchServer::start();
     let ws = sleep_ws();
     let mut t = launch(&root, &server, &ws);
-    wait_all_live(&mut t, 8);
+    wait_all_live(&mut t, 9);
     t.frame();
 
     // The pane header symbol is a focusable button showing the active symbol.
@@ -413,11 +413,11 @@ fn pane_symbol_click_opens_centred_popup_across_all_seven_sources_and_esc_restor
         "Bybit",
         "All sources",
         "All types",
-        "49 symbols | 7 sources",
+        "54 symbols | 7 sources",
     ] {
         assert!(text.contains(needle), "missing {needle:?} in: {text}");
     }
-    assert!(t.app.symbol_search_summary().contains("49 symbols"));
+    assert!(t.app.symbol_search_summary().contains("54 symbols"));
     assert!(t.app.symbol_search_summary().contains("7 sources"));
 
     // Live filtering: a query reveals Deribit/Hyperliquid rows and their badges/descriptions.
@@ -450,7 +450,7 @@ fn typing_on_focused_chart_opens_popup_seeded_and_results_update_live_exact_firs
     let server = SearchServer::start();
     let ws = sleep_ws();
     let mut t = launch(&root, &server, &ws);
-    wait_all_live(&mut t, 8);
+    wait_all_live(&mut t, 9);
     t.frame();
 
     // Click the chart body: keyboard focus is no longer on any field.
@@ -569,14 +569,14 @@ fn source_and_market_filters_combine_reset_and_clamp_selection() {
     let server = SearchServer::start();
     let ws = sleep_ws();
     let mut t = launch(&root, &server, &ws);
-    wait_all_live(&mut t, 8);
+    wait_all_live(&mut t, 9);
     open_popup(&mut t);
 
     // Market types present across all sources: All, Spot, Perp, Future.
     t.choose_dropdown(ids::symbol_search_market(), 3);
     assert_eq!(t.app.symbol_search_market(), Some(MarketType::Future));
     let rows = t.app.symbol_search_rows().to_vec();
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 3);
     assert!(
         rows.iter()
             .all(|row| row.venue() == "DERIBIT" && row.market_type() == MarketType::Future)
@@ -590,7 +590,7 @@ fn source_and_market_filters_combine_reset_and_clamp_selection() {
     t.choose_dropdown(ids::symbol_search_source(), 7);
     assert_eq!(t.app.symbol_search_source(), Some("DERIBIT"));
     assert_eq!(t.app.symbol_search_market(), Some(MarketType::Future));
-    assert_eq!(t.app.symbol_search_rows().len(), 2);
+    assert_eq!(t.app.symbol_search_rows().len(), 3);
 
     // For Deribit the market filter now lists only All types, Perp, Future.
     t.choose_dropdown(ids::symbol_search_market(), 1);
@@ -615,13 +615,13 @@ fn source_and_market_filters_combine_reset_and_clamp_selection() {
         "Perp filter clamps on Binance"
     );
     let rows = t.app.symbol_search_rows().to_vec();
-    assert_eq!(rows.len(), 8);
+    assert_eq!(rows.len(), 9);
     assert!(
         rows.iter()
             .all(|row| row.venue() == "BINANCE" && row.market_type() == MarketType::Spot)
     );
     let text = t.semantics_text();
-    assert!(text.contains("8 symbols | 1 source"), "{text}");
+    assert!(text.contains("9 symbols | 1 source"), "{text}");
     assert!(text.contains("XBBBUSDT"), "{text}");
     assert!(
         !text.contains("Deribit"),
@@ -675,7 +675,7 @@ fn keyboard_navigation_enter_loads_exact_row_undo_and_same_ticker_sources_stay_s
     let server = SearchServer::start();
     let ws = sleep_ws();
     let mut t = launch(&root, &server, &ws);
-    wait_all_live(&mut t, 8);
+    wait_all_live(&mut t, 9);
     open_popup(&mut t);
 
     t.set_text_input(ids::symbol_search_input(), "xaaa");
@@ -824,8 +824,8 @@ fn mouse_hover_selects_click_loads_and_wheel_scrolls_full_virtualized_catalog() 
     wait_all_live(&mut t, 120);
     open_popup(&mut t);
 
-    // No 30-row cap: the popup exposes the whole catalog (120 Binance + 29 others... 49-8+120).
-    let total = 120 + (TOTAL_FIXTURE_SYMBOLS - 8);
+    // No 30-row cap: the popup exposes the whole catalog (120 Binance + 45 others: 54-9+120).
+    let total = 120 + (TOTAL_FIXTURE_SYMBOLS - 9);
     let rows = t.app.symbol_search_rows().to_vec();
     assert_eq!(rows.len(), total, "full combined catalog without cap");
     assert_eq!(rows[0].ticker(), "BTCUSDT");
@@ -943,7 +943,7 @@ fn startup_prewarms_every_venue_writes_v2_caches_reloads_without_fetch_and_reads
     {
         let server = SearchServer::start();
         let mut t = launch(&root, &server, &ws);
-        wait_all_live(&mut t, 8);
+        wait_all_live(&mut t, 9);
         t.frame();
         assert_eq!(server.requests_matching("/api/v3/exchangeInfo").len(), 1);
         assert_eq!(
@@ -1119,7 +1119,7 @@ fn closing_popup_via_x_scrim_or_esc_never_leaks_raw_input_into_chart() {
     let server = SearchServer::start();
     let ws = sleep_ws();
     let mut t = launch(&root, &server, &ws);
-    wait_all_live(&mut t, 8);
+    wait_all_live(&mut t, 9);
     t.frame();
 
     // Arm a one-click drawing tool on the demo chart (rail_tool(3) = HorizontalLine).

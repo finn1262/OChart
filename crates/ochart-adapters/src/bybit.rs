@@ -45,8 +45,11 @@ const PAGE_MAX: usize = 1_000;
 const BASE_BAR_BUDGET: usize = 10_000;
 const KEEPALIVE_MS: u64 = 20_000;
 const KEEPALIVE_TEXT: &str = "{\"op\":\"ping\"}";
+/// Every quote asset on Bybit's spot instruments; longest-suffix matching resolves
+/// overlapping quotes (USD/USD1/USDC/USDE/USDG).
 const QUOTE_ASSETS: &[&str] = &[
-    "USDT", "USDC", "USD", "BTC", "ETH", "EUR", "DAI", "BRZ", "TRY",
+    "USDT", "USDC", "USD", "BTC", "ETH", "EUR", "DAI", "BRZ", "TRY", "AED", "PLN", "RLUSD", "SOL",
+    "USD1", "USDE", "USDG", "XUSD",
 ];
 
 const DEFAULT_SYMBOLS: &[(&str, &str, &str, &str, &str)] = &[

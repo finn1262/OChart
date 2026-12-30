@@ -114,11 +114,12 @@ fn assert_discovery_contract(
         let mapped = adapter
             .canonical_symbol(symbol.symbol())
             .unwrap_or_else(|| panic!("{id}: {} does not canonicalize", symbol.symbol()));
-        assert_eq!(
-            &mapped,
+        assert!(
+            symbol.matches_canonical_identity(&mapped),
+            "{id}: {} does not round-trip: expected {:?}, mapped {:?}",
+            symbol.symbol(),
             symbol,
-            "{id}: {} does not round-trip",
-            symbol.symbol()
+            mapped
         );
         for timeframe in Timeframe::ALL {
             let series = symbol
@@ -169,7 +170,7 @@ const EXPECTED: &[Expected] = &[
         pages: &[BINANCE_FIXTURE],
         listed: &[
             "BTCUSDT", "ETHUSDT", "XAAAUSDT", "XBBBUSDT", "XCCCUSDC", "XDDDBTC", "XEEEETH",
-            "XFFFTRY",
+            "XFFFTRY", "XGGGJPY",
         ],
         path: "/api/v3/exchangeInfo",
         post: false,
@@ -222,7 +223,17 @@ const EXPECTED: &[Expected] = &[
         venue: "KRAKEN",
         pages: &[KRAKEN_FIXTURE],
         listed: &[
-            "ETHUSD", "XAAAUSD", "XBBBUSD", "XBTUSD", "XCCCEUR", "XDDDUSDT", "XEEEETH", "XHHHGBP",
+            "ETHUSD",
+            "XAAAUSD",
+            "XBBBUSD",
+            "XBTUSD",
+            "XCCCEUR",
+            "XDDDUSDT",
+            "XEEEETH",
+            "XHHHGBP",
+            "XJJJCHF",
+            "XKKKPYUSD",
+            "XLLLXBT",
         ],
         path: "/0/public/AssetPairs",
         post: false,
@@ -241,6 +252,7 @@ const EXPECTED: &[Expected] = &[
         pages: &[DERIBIT_FIXTURE],
         listed: &[
             "BTC-27MAR26",
+            "BTC-27MAR26-100000-C",
             "BTC-PERPETUAL",
             "ETH-PERPETUAL",
             "SOL_USDC-PERPETUAL",
@@ -913,4 +925,228 @@ fn hyperliquid_date_header_fallback_is_limited_to_http_422() {
         "{}",
         error.message()
     );
+}
+
+#[test]
+fn deribit_discovers_options_and_preserves_native_venue_symbols() {
+    // Synthetic provider-shaped payload: open futures and options, plus excluded closed,
+    // inactive, spot and combo instruments. No real venue data.
+    let payload = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": [
+            {"instrument_name": "BTC-PERPETUAL", "kind": "future", "state": "open", "is_active": true},
+            {"instrument_name": "BTC-27MAR26", "kind": "future", "state": "open", "is_active": true},
+            {"instrument_name": "BTC-27MAR26-100000-C", "kind": "option", "state": "open", "is_active": true},
+            {"instrument_name": "AVAX_USDC-31DEC26-4d8-C", "kind": "option", "state": "open", "is_active": true},
+            {"instrument_name": "BTC-27MAR26-50000-P", "kind": "option", "state": "closed", "is_active": true},
+            {"instrument_name": "ETH-27MAR26-3000-C", "kind": "option", "state": "open", "is_active": false},
+            {"instrument_name": "BTC_USDC", "kind": "spot", "state": "open", "is_active": true},
+            {"instrument_name": "BTC-27MAR26-C", "kind": "option_combo", "state": "open", "is_active": true}
+        ]
+    })
+    .to_string();
+    let (server, requests) = fixture_http_server(&[&payload]);
+    let adapter = adapter_with_endpoints("deribit", &server.url("http", ""));
+    let symbols = adapter
+        .fetch_symbols(&HttpClient::new(), &CancelToken::new())
+        .expect("deribit options");
+    let listed: Vec<&str> = symbols.iter().map(|symbol| symbol.symbol()).collect();
+    assert_eq!(
+        listed,
+        vec![
+            "AVAX_USDC-31DEC26-4D8-C",
+            "BTC-27MAR26",
+            "BTC-27MAR26-100000-C",
+            "BTC-PERPETUAL",
+        ]
+    );
+    assert_discovery_contract("deribit", adapter.as_ref(), &symbols);
+    let option = symbols
+        .iter()
+        .find(|symbol| symbol.symbol() == "AVAX_USDC-31DEC26-4D8-C")
+        .expect("lowercase strike option");
+    assert_eq!(option.venue_symbol(), "AVAX_USDC-31DEC26-4d8-C");
+    assert!(
+        option.description().ends_with(" Option"),
+        "{}",
+        option.description()
+    );
+    assert_eq!(option.market_type(), MarketType::Future);
+    let future = symbols
+        .iter()
+        .find(|symbol| symbol.symbol() == "BTC-27MAR26")
+        .expect("dated future");
+    assert_eq!(future.description(), "BTC 27MAR26 Future");
+    let recorded = requests.lock().expect("requests").clone();
+    assert_eq!(recorded.len(), 1);
+    assert!(
+        recorded[0].target.contains("currency=any&expired=false"),
+        "all unexpired kinds must be fetched: {}",
+        recorded[0].target
+    );
+    assert!(
+        !recorded[0].target.contains("kind="),
+        "kind filter would truncate the options book: {}",
+        recorded[0].target
+    );
+}
+
+#[test]
+fn paginated_venues_collect_more_than_old_page_cap_and_large_catalogs() {
+    let client = HttpClient::new();
+    let cancel = CancelToken::new();
+
+    // 36 Bybit cursor pages (9,000 symbols) exceeds the old 32-page limit.
+    let bybit_pages: Vec<String> = (0..36)
+        .map(|page| {
+            let list: Vec<serde_json::Value> = (0..250)
+                .map(|row| {
+                    let index = page * 250 + row;
+                    serde_json::json!({
+                        "symbol": format!("SYM{index:05}USDT"),
+                        "baseCoin": format!("SYM{index:05}"),
+                        "quoteCoin": "USDT",
+                        "status": "Trading"
+                    })
+                })
+                .collect();
+            let next = if page + 1 < 36 {
+                serde_json::Value::String(format!("cursor-page-{}", page + 1))
+            } else {
+                serde_json::Value::Null
+            };
+            serde_json::json!({
+                "retCode": 0,
+                "retMsg": "OK",
+                "result": {"list": list, "nextPageCursor": next}
+            })
+            .to_string()
+        })
+        .collect();
+    let pages: Vec<&str> = bybit_pages.iter().map(String::as_str).collect();
+    let (server, requests) = fixture_http_server(&pages);
+    let adapter =
+        BybitAdapter::with_endpoints(&server.url("http", ""), "ws://127.0.0.1:1").expect("bybit");
+    let symbols = adapter
+        .fetch_symbols(&client, &cancel)
+        .expect("40 Bybit pages");
+    assert_eq!(symbols.len(), 9_000);
+    assert_eq!(symbols.first().map(|s| s.symbol()), Some("SYM00000USDT"));
+    assert_eq!(symbols.last().map(|s| s.symbol()), Some("SYM08999USDT"));
+    assert_eq!(requests.lock().expect("requests").len(), 36);
+    // Spot-check the discovery contract on a representative slice.
+    let sample: Vec<_> = symbols.iter().step_by(997).cloned().collect();
+    assert_discovery_contract("bybit", &adapter, &sample);
+    drop(server);
+
+    // 50 Coinbase cursor pages (12,500 symbols) exercises a large catalog end-to-end.
+    let coinbase_pages: Vec<String> = (0..50)
+        .map(|page| {
+            let products: Vec<serde_json::Value> = (0..250)
+                .map(|row| {
+                    let index = page * 250 + row;
+                    serde_json::json!({
+                        "product_id": format!("SYM{index:05}-USD"),
+                        "base_currency_id": format!("SYM{index:05}"),
+                        "quote_currency_id": "USD",
+                        "status": "online",
+                        "trading_disabled": false
+                    })
+                })
+                .collect();
+            let pagination = if page + 1 < 50 {
+                serde_json::json!({
+                    "next_cursor": format!("cursor-page-{}", page + 1),
+                    "has_next": true
+                })
+            } else {
+                serde_json::json!({"next_cursor": "", "has_next": false})
+            };
+            serde_json::json!({"products": products, "pagination": pagination}).to_string()
+        })
+        .collect();
+    let pages: Vec<&str> = coinbase_pages.iter().map(String::as_str).collect();
+    let (server, requests) = fixture_http_server(&pages);
+    let adapter = CoinbaseAdapter::with_endpoints(&server.url("http", ""), "ws://127.0.0.1:1")
+        .expect("coinbase");
+    let symbols = adapter
+        .fetch_symbols(&client, &cancel)
+        .expect("100 Coinbase pages");
+    assert_eq!(symbols.len(), 12_500);
+    assert_eq!(symbols.first().map(|s| s.symbol()), Some("SYM00000-USD"));
+    assert_eq!(symbols.last().map(|s| s.symbol()), Some("SYM12499-USD"));
+    assert_eq!(requests.lock().expect("requests").len(), 50);
+    let sample: Vec<_> = symbols.iter().step_by(2491).cloned().collect();
+    assert_discovery_contract("coinbase", &adapter, &sample);
+}
+
+#[test]
+fn extended_quote_assets_expose_all_mappable_tradable_pairs() {
+    let client = HttpClient::new();
+    let cancel = CancelToken::new();
+
+    // Binance: overlapping USD/USD1/USDS suffixes and additional fiat quotes.
+    let binance = serde_json::json!({"symbols": [
+        {"symbol": "BTCUSD1", "status": "TRADING", "baseAsset": "BTC", "quoteAsset": "USD1", "isSpotTradingAllowed": true},
+        {"symbol": "ETHUSDS", "status": "TRADING", "baseAsset": "ETH", "quoteAsset": "USDS", "isSpotTradingAllowed": true},
+        {"symbol": "SOLAED", "status": "TRADING", "baseAsset": "SOL", "quoteAsset": "AED", "isSpotTradingAllowed": true},
+        {"symbol": "XAAAUSDT", "status": "BREAK", "baseAsset": "XAAA", "quoteAsset": "USDT", "isSpotTradingAllowed": true}
+    ]})
+    .to_string();
+    let (server, _requests) = fixture_http_server(&[&binance]);
+    let adapter = adapter_with_endpoints("binance", &server.url("http", ""));
+    let symbols = adapter.fetch_symbols(&client, &cancel).expect("binance");
+    assert_eq!(
+        symbols.iter().map(|s| s.symbol()).collect::<Vec<_>>(),
+        vec!["BTCUSD1", "ETHUSDS", "SOLAED"]
+    );
+    assert_eq!(
+        symbols[0].display_name(),
+        "BTC/USD1",
+        "longest quote suffix must win"
+    );
+    assert_discovery_contract("binance", adapter.as_ref(), &symbols);
+    drop(server);
+
+    // Bybit: overlapping USD/USD1/USDE suffixes.
+    let bybit = serde_json::json!({
+        "retCode": 0,
+        "result": {"list": [
+            {"symbol": "BTCUSD1", "baseCoin": "BTC", "quoteCoin": "USD1", "status": "Trading"},
+            {"symbol": "ETHUSDE", "baseCoin": "ETH", "quoteCoin": "USDE", "status": "Trading"},
+            {"symbol": "SOLAED", "baseCoin": "SOL", "quoteCoin": "AED", "status": "Trading"}
+        ], "nextPageCursor": ""}
+    })
+    .to_string();
+    let (server, _requests) = fixture_http_server(&[&bybit]);
+    let adapter = adapter_with_endpoints("bybit", &server.url("http", ""));
+    let symbols = adapter.fetch_symbols(&client, &cancel).expect("bybit");
+    assert_eq!(
+        symbols.iter().map(|s| s.symbol()).collect::<Vec<_>>(),
+        vec!["BTCUSD1", "ETHUSDE", "SOLAED"]
+    );
+    assert_eq!(symbols[0].display_name(), "BTC/USD1");
+    assert_discovery_contract("bybit", adapter.as_ref(), &symbols);
+    drop(server);
+
+    // Kraken: additional fiat and stablecoin quotes while preserving common *USD splits.
+    let kraken = serde_json::json!({"error": [], "result": {
+        "XAAAAUD": {"altname": "XAAAAUD", "wsname": "XAAA/AUD", "status": "online"},
+        "XAAAEURC": {"altname": "XAAAEURC", "wsname": "XAAA/EURC", "status": "online"},
+        "ADAUSD": {"altname": "ADAUSD", "wsname": "ADA/USD", "status": "online"},
+        "XXBTZUSD": {"altname": "XBTUSD", "wsname": "XBT/USD", "status": "online"},
+        "XBBBCAD": {"altname": "XBBBCAD", "wsname": "XBBB/CAD", "status": "post_only"}
+    }})
+    .to_string();
+    let (server, _requests) = fixture_http_server(&[&kraken]);
+    let adapter = adapter_with_endpoints("kraken", &server.url("http", ""));
+    let symbols = adapter.fetch_symbols(&client, &cancel).expect("kraken");
+    assert_eq!(
+        symbols.iter().map(|s| s.symbol()).collect::<Vec<_>>(),
+        vec!["ADAUSD", "XAAAAUD", "XAAAEURC", "XBTUSD"]
+    );
+    assert_eq!(symbols[1].quote(), "AUD");
+    assert_eq!(symbols[2].quote(), "EURC");
+    assert_discovery_contract("kraken", adapter.as_ref(), &symbols);
 }

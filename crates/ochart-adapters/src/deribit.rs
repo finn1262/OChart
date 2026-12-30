@@ -292,6 +292,14 @@ fn instrument_metadata(symbol: CanonicalSymbol, from_defaults: bool) -> Canonica
     }
 }
 
+/// Options share the `Future` market-type bucket (v1 has no separate Option badge); the
+/// description carries the full instrument name plus the `Option` label so search results
+/// are honest about the contract type.
+fn option_metadata(symbol: CanonicalSymbol) -> CanonicalSymbol {
+    let name = symbol.symbol().to_owned();
+    symbol.with_metadata(format!("{name} Option"), MarketType::Future)
+}
+
 impl VenueAdapter for DeribitAdapter {
     fn descriptor(&self) -> &VenueDescriptor {
         &self.descriptor
@@ -326,9 +334,13 @@ impl VenueAdapter for DeribitAdapter {
     }
 
     fn symbols_request(&self) -> Option<HttpRequest> {
+        // All unexpired currencies and kinds in one bounded call: Deribit's full list
+        // (futures, perpetuals and options) is about 3.9 MiB, well inside the 24 MiB cap.
+        // Filtering by kind=future here would silently drop the entire options book even
+        // though canonical_symbol and chart/live subscriptions support option names.
         let url = endpoint_url(
             format!(
-                "{}/api/v2/public/get_instruments?currency=any&kind=future&expired=false",
+                "{}/api/v2/public/get_instruments?currency=any&expired=false",
                 self.rest_base
             ),
             ID,
@@ -356,7 +368,7 @@ impl VenueAdapter for DeribitAdapter {
                 "instrument_name",
             )?;
             let kind = value_str(field(entry, "kind", ID, "instrument")?, ID, "kind")?;
-            if kind != "future" {
+            if kind != "future" && kind != "option" {
                 continue;
             }
             let state = value_str(field(entry, "state", ID, "instrument")?, ID, "state")?;
@@ -370,9 +382,16 @@ impl VenueAdapter for DeribitAdapter {
             if !active {
                 continue;
             }
-            if let Some(canonical) = self.canonical_symbol(name)
-                && canonical.symbol() == name
-            {
+            if let Some(canonical) = self.canonical_symbol(name) {
+                // Preserve the exact venue-native name when canonical uppercasing changes a
+                // strike suffix such as `4d8`, while keeping the canonical uppercase symbol
+                // as the OChart SeriesKey identifier.
+                let canonical = canonical.with_venue_symbol(name).unwrap_or(canonical);
+                let canonical = if kind == "option" {
+                    option_metadata(canonical)
+                } else {
+                    instrument_metadata(canonical, false)
+                };
                 candidates.push(canonical);
             }
         }
