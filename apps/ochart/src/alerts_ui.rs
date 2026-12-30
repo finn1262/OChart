@@ -20,9 +20,9 @@ use ochart_alerts::{
     AlertRule, AlertSeriesKey, DeliveryAttempt, DeliveryOutcome, MissedPolicy, SecretStore,
     SystemAlertClock, WebhookConfig, WebhookSender,
 };
-use ochart_core::SeriesKey;
 use ochart_core::civil::TimeZone;
 use ochart_core::format::format_price;
+use ochart_core::{MarketType, SeriesKey};
 use ochart_engine::{ChartTheme, PlotTransform};
 use ochart_net::CancelToken as NetCancelToken;
 use ochart_platform_windows::{beep, protect_secret, show_notification, unprotect_secret};
@@ -1039,9 +1039,26 @@ impl Default for AlertUiState {
     }
 }
 
-/// Label of a rule series `VENUE:SYMBOL TF`.
+/// Label of a rule series `VENUE:SYMBOL TF`, extended with market type and expiry for
+/// non-spot instruments.
 pub fn series_label(series: &AlertSeriesKey) -> String {
-    format!("{}:{} {}", series.venue, series.symbol, series.timeframe)
+    let market = series.parsed_market_type().unwrap_or_default();
+    if market == MarketType::Spot {
+        return format!("{}:{} {}", series.venue, series.symbol, series.timeframe);
+    }
+    let instrument = match series.expiry.as_deref() {
+        Some(expiry) if !expiry.is_empty() => {
+            format!(
+                "{}:{} {} {}",
+                series.venue,
+                series.symbol,
+                market.label(),
+                expiry
+            )
+        }
+        _ => format!("{}:{} {}", series.venue, series.symbol, market.label()),
+    };
+    format!("{instrument} {}", series.timeframe)
 }
 
 /// Human label of a crossing direction.

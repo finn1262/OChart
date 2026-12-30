@@ -934,6 +934,28 @@ impl VenueAdapter for BinanceAdapter {
         }
     }
 
+    fn fetch_symbols(
+        &self,
+        client: &HttpClient,
+        cancel: &CancelToken,
+    ) -> Result<Vec<CanonicalSymbol>, AdapterError> {
+        if self
+            .endpoints
+            .first()
+            .is_some_and(|spot| spot.rest_base == SPOT_REST_BASE)
+        {
+            // Production Binance exposes spot, USDⓈ-M and COIN-M markets on three hosts;
+            // discovery returns the complete multi-market catalog. Custom/mock endpoints keep
+            // legacy spot-only discovery for deterministic fixtures.
+            return self.fetch_all_markets_symbols(client, cancel);
+        }
+        let Some(request) = self.symbols_request() else {
+            return Err(err("symbol discovery is not supported"));
+        };
+        let response = send_symbols_request(self, client, &request, cancel, "symbol discovery")?;
+        self.parse_symbols(&response.body)
+    }
+
     fn symbols_request(&self) -> Option<HttpRequest> {
         Some(
             self.market_symbols_request("spot")
