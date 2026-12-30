@@ -1,11 +1,25 @@
-//! Bybit keyless public spot market-data adapter.
+//! Bybit keyless public spot, linear and inverse market-data adapter.
 //!
-//! Endpoints: https://api.bybit.com (REST v5) and wss://stream.bybit.com/v5/public/spot
-//! (public WebSocket). No API key, account or signature is used.
+//! Endpoints: https://api.bybit.com (REST v5) and
+//! wss://stream.bybit.com/v5/public/{spot,linear,inverse} (public WebSocket). No API key,
+//! account or signature is used. A single [BybitAdapter] serves spot pairs, linear and inverse
+//! perpetuals, and linear and inverse dated futures with full instrument identity.
+//!
+//! Volume units: For spot and linear candles the REST `volume` field and WS `volume` field are
+//! already base-asset quantities. For inverse candles Bybit reports `volume` in quote coin (USD)
+//! and `turnover` in base coin, so This adapter intentionally reads `turnover` for inverse
+//! REST/WS candles and labels every instrument `VolumeUnit::BaseAsset`.
+//!
+//! Discovery paginates `/v5/market/instruments-info` for all configured categories and drops
+//! non-Trading and expired dated contracts. Dated futures are rejected explicitly for live
+//! subscriptions once their UTC expiry day has passed.
 
 use std::collections::BTreeSet;
 
-use ochart_core::{BarUpdate, SeriesKey, Time, Timeframe, Trade, TradeSide};
+use ochart_core::{
+    BarUpdate, ContractStyle, Expiry, MarketType, SeriesKey, Time, Timeframe, Trade, TradeSide,
+    VolumeUnit,
+};
 use ochart_net::{CancelToken, HttpClient, HttpRequest, HttpResponse, Url};
 use ochart_sdk::AdapterError;
 use serde_json::Value;
@@ -27,8 +41,8 @@ use crate::history::{
 };
 use crate::live::{LiveAggregator, dispatch_live};
 use crate::parse::{
-    BarStatus, RawBar, as_array, as_object, field, parse_json_limited, parse_json_text,
-    parse_json_value, raw_bar_from_fields, trade_from_values, updates_from_base, value_bool,
+    BarStatus, RawBar, as_array, as_object, field, now_ms, parse_json_limited, parse_json_text,
+    parse_json_value, raw_bar_from_fields, trade_from_values, updates_from_base_for, value_bool,
     value_f64, value_i64, value_str,
 };
 use crate::subscription::LiveSubscription;
@@ -51,6 +65,47 @@ const QUOTE_ASSETS: &[&str] = &[
     "USDT", "USDC", "USD", "BTC", "ETH", "EUR", "DAI", "BRZ", "TRY", "AED", "PLN", "RLUSD", "SOL",
     "USD1", "USDE", "USDG", "XUSD",
 ];
+
+/// Bybit market category served by `/v5/market/instruments-info`,
+/// `/v5/market/kline`, `/v5/market/recent-trade` and `/v5/public/<category>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BybitCategory {
+    /// Spot pairs.
+    Spot,
+    /// USDT/USDC-margined linear contracts.
+    Linear,
+    /// USD-margined inverse contracts.
+    Inverse,
+}
+
+impl BybitCategory {
+    /// Bybit's lowercase category path segment.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Spot => "spot",
+            Self::Linear => "linear",
+            Self::Inverse => "inverse",
+        }
+    }
+
+    /// Public WebSocket endpoint path for this category.
+    pub const fn ws_path(self) -> &'static str {
+        match self {
+            Self::Spot => "/v5/public/spot",
+            Self::Linear => "/v5/public/linear",
+            Self::Inverse => "/v5/public/inverse",
+        }
+    }
+
+    fn from_str(text: &str) -> Option<Self> {
+        match text {
+            "spot" => Some(Self::Spot),
+            "linear" => Some(Self::Linear),
+            "inverse" => Some(Self::Inverse),
+            _ => None,
+        }
+    }
+}
 
 const DEFAULT_SYMBOLS: &[(&str, &str, &str, &str, &str)] = &[
     ("BTCUSDT", "BTCUSDT", "BTC/USDT", "BTC", "USDT"),
@@ -97,11 +152,11 @@ fn build_descriptor() -> Result<VenueDescriptor, AdapterError> {
             },
         )
         .history_note(
-            "GET /v5/market/kline?category=spot: 1,000 bars per request (newest first), paged backwards with end. Bybit native W candles open Monday 00:00 UTC and are not aligned with OChart epoch-aligned weekly buckets, so W1 is aggregated from native D candles (10,000 base bars give at most 1,428 weeks per fetch).",
+            "GET /v5/market/kline?category={spot,linear,inverse}: 1,000 bars per request (newest first), paged backwards with end. Linear and spot volume (index 5) is base asset; inverse volume (index 5) is quote coin (USD) so index 6 turnover (base coin) is used for inverse bars. Bybit native W candles open Monday 00:00 UTC and are not aligned with OChart epoch-aligned weekly buckets, so W1 is aggregated from native D candles (10,000 base bars give at most 1,428 weeks per fetch).",
         )
         .trade_feed(
             TradeHistorySupport::Recent { max_trades: 1_000 },
-            "GET /v5/market/recent-trade?category=spot: newest up to 1,000 trades per request; there is no end-time cursor, so older tick history cannot be paged. WS publicTrade.<SYMBOL> topic carries T (trade time ms), S (Buy/Sell), v (quantity), p (price) and i (trade id).",
+            "GET /v5/market/recent-trade?category={spot,linear,inverse}: newest up to 1,000 trades per request; there is no end-time cursor, so older tick history cannot be paged. WS publicTrade.<SYMBOL> topic carries T (trade time ms), S (Buy/Sell), v (quantity), p (price) and i (trade id). Note: derivative trade size is reported in contracts; OChart passes it through without conversion.",
         )
         .rate_limit(rate)
         .terms_class(
@@ -112,47 +167,212 @@ fn build_descriptor() -> Result<VenueDescriptor, AdapterError> {
         )
         .docs_url("https://bybit-exchange.github.io/docs/v5/market/kline")
         .payload_notes(
-            "REST response list rows are [start, open, high, low, close, volume, turnover] newest first; retCode must be 0. WS kline messages use topic kline.<interval>.<symbol> with data[].confirm (true = closed, false = forming). The REST kline has no closed flag; fetch_history derives forming from the cutoff. Spot category only.",
+            "REST response list rows are [start, open, high, low, close, volume, turnover] newest first; retCode must be 0. For inverse contracts turnover is base-coin volume and volume is USD quote, so turnover is used. WS kline messages use topic kline.<interval>.<symbol> with data[].confirm (true = closed, false = forming) and data[].turnover; inverse WS candles also use turnover as base volume. The REST kline has no closed flag; fetch_history derives forming from the cutoff. Spot, linear and inverse categories are supported; dated futures are rejected for live subscription after their UTC expiry.",
         )
         .build()
 }
 
-/// Keyless Bybit spot market-data adapter.
+/// Parses Bybit's `DDMMMYY` dated-futures suffix (for example `27MAR26`).
+fn parse_delivery_suffix(text: &str) -> Option<Expiry> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 7
+        || !bytes[0..2].iter().all(u8::is_ascii_digit)
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let month = match &text[2..5] {
+        "JAN" => 1,
+        "FEB" => 2,
+        "MAR" => 3,
+        "APR" => 4,
+        "MAY" => 5,
+        "JUN" => 6,
+        "JUL" => 7,
+        "AUG" => 8,
+        "SEP" => 9,
+        "OCT" => 10,
+        "NOV" => 11,
+        "DEC" => 12,
+        _ => return None,
+    };
+    let day: u32 = text[0..2].parse().ok()?;
+    let year: u32 = 2000 + text[5..7].parse::<u32>().ok()?;
+    Expiry::parse(&format!("{year:04}-{month:02}-{day:02}")).ok()
+}
+
+/// Splits a dated ticker such as `BTCUSDT-27MAR26` into its undated prefix and UTC expiry.
+fn split_dated_ticker(ticker: &str) -> Option<(&str, Expiry)> {
+    let (prefix, suffix) = ticker.rsplit_once('-')?;
+    if prefix.is_empty() || !has_valid_identifier_characters(prefix, &[]) {
+        return None;
+    }
+    Some((prefix, parse_delivery_suffix(suffix)?))
+}
+
+/// Derives the display label, description, base, quote and settlement style for a Bybit
+/// derivative ticker. The same derivation is used by discovery and `canonical_instrument`
+/// so full identities round-trip through `finalize_symbols`.
+fn derivative_identity(
+    ticker: &str,
+    market_type: MarketType,
+    expiry: Option<Expiry>,
+) -> Option<(String, String, String, String, ContractStyle)> {
+    if !has_valid_identifier_characters(ticker, &['-']) {
+        return None;
+    }
+    let (undated, suffix_expiry) = match market_type {
+        MarketType::Spot => return None,
+        MarketType::Perpetual => {
+            if expiry.is_some() || ticker.contains('-') {
+                return None;
+            }
+            (ticker, None)
+        }
+        MarketType::Future => {
+            let (prefix, suffix) = split_dated_ticker(ticker)?;
+            if Some(suffix) != expiry {
+                return None;
+            }
+            (prefix, expiry)
+        }
+    };
+    let (base, quote) = split_quote_suffix(undated, QUOTE_ASSETS)?;
+    if base.is_empty() || quote.is_empty() {
+        return None;
+    }
+    // Bybit linear contracts settle in USDT/USDC; inverse contracts are USD-quoted.
+    let style = if quote == "USD" {
+        ContractStyle::Inverse
+    } else {
+        ContractStyle::Linear
+    };
+    let display = match suffix_expiry {
+        Some(date) => format!("{base}/{quote} {date}"),
+        None => format!("{base}/{quote} Perp"),
+    };
+    let market_label = match market_type {
+        MarketType::Perpetual => "Perpetual",
+        MarketType::Future => "Future",
+        MarketType::Spot => return None,
+    };
+    let expiry_label = suffix_expiry.map_or_else(String::new, |date| format!(" {date}"));
+    let description = format!(
+        "{base} / {quote} {} {market_label}{expiry_label}",
+        style.label()
+    );
+    Some((display, description, base, quote, style))
+}
+
+/// Resolves the market type, expiry and settlement style declared by an instruments-info row.
+fn contract_identity(
+    category: BybitCategory,
+    contract_type: Option<&str>,
+    symbol: &str,
+    delivery_time: Option<&Value>,
+) -> Option<(MarketType, Option<Expiry>, ContractStyle)> {
+    if category == BybitCategory::Spot {
+        return contract_type
+            .is_none()
+            .then_some((MarketType::Spot, None, ContractStyle::Spot));
+    }
+    let style = match category {
+        BybitCategory::Linear => ContractStyle::Linear,
+        BybitCategory::Inverse => ContractStyle::Inverse,
+        BybitCategory::Spot => return None,
+    };
+    match (category, contract_type?) {
+        (BybitCategory::Linear, "LinearPerpetual")
+        | (BybitCategory::Inverse, "InversePerpetual") => {
+            Some((MarketType::Perpetual, None, style))
+        }
+        (BybitCategory::Linear, "LinearFutures") | (BybitCategory::Inverse, "InverseFutures") => {
+            let suffix_expiry = split_dated_ticker(symbol).map(|(_, expiry)| expiry);
+            let delivery_expiry = delivery_time
+                .filter(|value| !value.is_null())
+                .and_then(|value| value_i64(value, ID, "instruments-info deliveryTime").ok())
+                .filter(|ms| *ms > 0)
+                .and_then(Expiry::from_utc_ms);
+            let expiry = match (suffix_expiry, delivery_expiry) {
+                (Some(a), Some(b)) if a != b => return None,
+                (Some(a), _) => Some(a),
+                (_, Some(b)) => Some(b),
+                (None, None) => return None,
+            };
+            Some((MarketType::Future, expiry, style))
+        }
+        _ => None,
+    }
+}
+
+/// Keyless Bybit spot, linear and inverse market-data adapter.
 pub struct BybitAdapter {
     descriptor: VenueDescriptor,
     rest_base: String,
     ws_base: String,
+    categories: Vec<BybitCategory>,
     throttle: HistoryThrottle,
     live: LiveAggregator,
 }
 
 impl BybitAdapter {
-    /// Creates the adapter with Bybit's production keyless endpoints.
+    /// Creates the adapter with Bybit's production keyless endpoints and all three market
+    /// categories (spot, linear, inverse).
     ///
     /// # Errors
     ///
     /// Returns an adapter error when built-in descriptor metadata fails validation.
     pub fn new() -> Result<Self, AdapterError> {
-        Self::with_endpoints(REST_BASE, WS_BASE)
+        Self::with_categories(REST_BASE, WS_BASE, &["spot", "linear", "inverse"])
     }
 
-    /// Creates the adapter against custom REST and WebSocket base URLs.
+    /// Creates a spot-only adapter against custom REST and WebSocket base URLs.
     ///
-    /// Intended for local mock servers in tests and for diagnostics; production callers use
-    /// [BybitAdapter::new].
+    /// Retained for local spot fixtures and diagnostics that serve only
+    /// `category=spot`; use [BybitAdapter::with_categories] to exercise all Bybit markets
+    /// against a mock server, and [BybitAdapter::new] for production.
     ///
     /// # Errors
     ///
     /// Returns an adapter error when a base URL is invalid or uses the wrong scheme.
     pub fn with_endpoints(rest_base: &str, ws_base: &str) -> Result<Self, AdapterError> {
+        Self::with_categories(rest_base, ws_base, &["spot"])
+    }
+
+    /// Creates an adapter against custom base URLs with an explicit set of discovery categories.
+    ///
+    /// Accepted category names are `"spot"`, `"linear"` and `"inverse"`. Categories are
+    /// de-duplicated in discovery order. At least one category is required.
+    ///
+    /// # Errors
+    ///
+    /// Returns an adapter error when a base URL is invalid, uses the wrong scheme, a category
+    /// name is unknown, or no categories are supplied.
+    pub fn with_categories(
+        rest_base: &str,
+        ws_base: &str,
+        categories: &[&str],
+    ) -> Result<Self, AdapterError> {
+        if categories.is_empty() {
+            return Err(err("at least one Bybit market category is required"));
+        }
         let descriptor = build_descriptor()?;
         let rest_base = validate_rest_base(rest_base, ID)?;
         let ws_base = validate_ws_base(ws_base, ID)?;
         let throttle = HistoryThrottle::new(ID, descriptor.primary_rate_limit()?)?;
+        let mut unique: Vec<BybitCategory> = Vec::with_capacity(categories.len());
+        for name in categories {
+            let category = BybitCategory::from_str(name)
+                .ok_or_else(|| err(format!("unknown Bybit market category '{name}'")))?;
+            if !unique.contains(&category) {
+                unique.push(category);
+            }
+        }
         Ok(Self {
             descriptor,
             rest_base,
             ws_base,
+            categories: unique,
             throttle,
             live: LiveAggregator::new(ID),
         })
@@ -171,19 +391,35 @@ impl BybitAdapter {
         Ok(())
     }
 
-    fn parse_history_row(row: &Value) -> Result<RawBar, AdapterError> {
+    /// Selects the base-asset volume field for one REST kline row.
+    ///
+    /// Inverse candles report `volume` in USD and `turnover` in base coin; spot and linear
+    /// report base coin in `volume`.
+    fn parse_history_row(row: &Value, category: BybitCategory) -> Result<RawBar, AdapterError> {
         let Some(fields) = row.as_array() else {
             return Err(err("kline row is not an array"));
         };
-        let [start, open, high, low, close, volume, ..] = fields.as_slice() else {
-            return Err(err("kline row has fewer than 6 fields"));
+        let minimum = if category == BybitCategory::Inverse {
+            7
+        } else {
+            6
         };
-        let time = value_i64(start, ID, "kline start")?;
-        let open = value_f64(open, ID, "kline open")?;
-        let high = value_f64(high, ID, "kline high")?;
-        let low = value_f64(low, ID, "kline low")?;
-        let close = value_f64(close, ID, "kline close")?;
-        let volume = value_f64(volume, ID, "kline volume")?;
+        if fields.len() < minimum {
+            return Err(err(format!(
+                "kline row has fewer than {minimum} fields for {} category",
+                category.as_str()
+            )));
+        }
+        let time = value_i64(&fields[0], ID, "kline start")?;
+        let open = value_f64(&fields[1], ID, "kline open")?;
+        let high = value_f64(&fields[2], ID, "kline high")?;
+        let low = value_f64(&fields[3], ID, "kline low")?;
+        let close = value_f64(&fields[4], ID, "kline close")?;
+        let volume = if category == BybitCategory::Inverse {
+            value_f64(&fields[6], ID, "kline turnover")?
+        } else {
+            value_f64(&fields[5], ID, "kline volume")?
+        };
         raw_bar_from_fields(
             time,
             [open, high, low, close, volume],
@@ -193,7 +429,11 @@ impl BybitAdapter {
         )
     }
 
-    fn parse_ws_candle(item: &Value) -> Result<RawBar, AdapterError> {
+    /// Selects the base-asset volume field for one WS kline candle.
+    ///
+    /// Inverse WS candles report `volume` in USD and `turnover` in base coin, so `turnover`
+    /// is required for inverse; spot and linear use `volume`.
+    fn parse_ws_candle(item: &Value, category: BybitCategory) -> Result<RawBar, AdapterError> {
         let object = as_object(item, ID, "ws kline data")?;
         let time = value_i64(
             field(object, "start", ID, "ws kline data")?,
@@ -220,10 +460,15 @@ impl BybitAdapter {
             ID,
             "ws kline close",
         )?;
+        let volume_name = if category == BybitCategory::Inverse {
+            "turnover"
+        } else {
+            "volume"
+        };
         let volume = value_f64(
-            field(object, "volume", ID, "ws kline data")?,
+            field(object, volume_name, ID, "ws kline data")?,
             ID,
-            "ws kline volume",
+            "ws kline volume field",
         )?;
         let confirm = value_bool(
             field(object, "confirm", ID, "ws kline data")?,
@@ -244,9 +489,36 @@ impl BybitAdapter {
         )
     }
 
+    fn category_for(&self, canonical: &CanonicalSymbol) -> Result<BybitCategory, AdapterError> {
+        let category = match (canonical.market_type(), canonical.contract_style()) {
+            (MarketType::Spot, _) => BybitCategory::Spot,
+            (MarketType::Perpetual | MarketType::Future, ContractStyle::Linear) => {
+                BybitCategory::Linear
+            }
+            (MarketType::Perpetual | MarketType::Future, ContractStyle::Inverse) => {
+                BybitCategory::Inverse
+            }
+            (other, style) => {
+                return Err(err(format!(
+                    "unsupported Bybit market identity ({other}, {style}) for {}",
+                    canonical.symbol()
+                )));
+            }
+        };
+        if !self.categories.contains(&category) {
+            return Err(err(format!(
+                "Bybit {} category is not enabled on this adapter instance for {}",
+                category.as_str(),
+                canonical.symbol()
+            )));
+        }
+        Ok(category)
+    }
+
     fn parse_symbols_page(
         &self,
         body: &[u8],
+        category: BybitCategory,
     ) -> Result<(Vec<CanonicalSymbol>, Option<String>), AdapterError> {
         let value = parse_json_limited(body, ID, "instruments-info", MAX_SYMBOLS_PAGE_BYTES)?;
         let object = as_object(&value, ID, "instruments-info")?;
@@ -267,11 +539,19 @@ impl BybitAdapter {
             ID,
             "instruments-info result",
         )?;
+        if let Some(reported) = result.get("category").and_then(Value::as_str)
+            && BybitCategory::from_str(reported) != Some(category)
+        {
+            return Err(err(format!(
+                "instruments-info returned category '{reported}' when '{category:?}' was requested"
+            )));
+        }
         let list = as_array(
             field(result, "list", ID, "instruments-info result")?,
             ID,
             "instruments-info list",
         )?;
+        let now = now_ms();
         let mut candidates = Vec::new();
         for row in list {
             let entry = as_object(row, ID, "instruments-info item")?;
@@ -283,27 +563,70 @@ impl BybitAdapter {
             if status != "Trading" {
                 continue;
             }
-            let quote = value_str(
-                field(entry, "quoteCoin", ID, "instruments-info item")?,
-                ID,
-                "quoteCoin",
-            )?;
-            if !QUOTE_ASSETS.contains(&quote) {
-                continue;
-            }
-            let base = value_str(
-                field(entry, "baseCoin", ID, "instruments-info item")?,
-                ID,
-                "baseCoin",
-            )?;
             let symbol = value_str(
                 field(entry, "symbol", ID, "instruments-info item")?,
                 ID,
                 "symbol",
             )?;
-            let display = format!("{base}/{quote}");
-            if let Ok(candidate) = CanonicalSymbol::new(VENUE, symbol, symbol, display, base, quote)
-            {
+            let base = value_str(
+                field(entry, "baseCoin", ID, "instruments-info item")?,
+                ID,
+                "baseCoin",
+            )?;
+            let quote = value_str(
+                field(entry, "quoteCoin", ID, "instruments-info item")?,
+                ID,
+                "quoteCoin",
+            )?;
+            let contract_type = entry.get("contractType").and_then(Value::as_str);
+            let candidate = if category == BybitCategory::Spot {
+                if !QUOTE_ASSETS.contains(&quote) {
+                    continue;
+                }
+                let display = format!("{base}/{quote}");
+                CanonicalSymbol::new(VENUE, symbol, symbol, display, base, quote).ok()
+            } else {
+                let Some((market_type, expiry, style)) =
+                    contract_identity(category, contract_type, symbol, entry.get("deliveryTime"))
+                else {
+                    continue;
+                };
+                if expiry.is_some_and(|date| date.is_expired_at(now)) {
+                    continue;
+                }
+                let ticker = symbol.to_ascii_uppercase();
+                let Some((display, description, derived_base, derived_quote, derived_style)) =
+                    derivative_identity(&ticker, market_type, expiry)
+                else {
+                    continue;
+                };
+                if derived_style != style
+                    || derived_base != base.to_ascii_uppercase()
+                    || derived_quote != quote.to_ascii_uppercase()
+                {
+                    continue;
+                }
+                let contract_size = entry
+                    .get("contractSize")
+                    .and_then(|value| value_f64(value, ID, "instruments-info contractSize").ok())
+                    .filter(|size| size.is_finite() && *size > 0.0);
+                CanonicalSymbol::for_instrument(
+                    VENUE,
+                    ticker.clone(),
+                    symbol,
+                    display,
+                    derived_base,
+                    derived_quote,
+                    description,
+                    market_type,
+                    expiry,
+                    style,
+                    VolumeUnit::BaseAsset,
+                    contract_size,
+                )
+                .ok()
+            };
+            if let Some(candidate) = candidate {
                 candidates.push(candidate);
             }
         }
@@ -351,11 +674,46 @@ impl VenueAdapter for BybitAdapter {
         ))
     }
 
+    fn canonical_instrument(
+        &self,
+        input: &str,
+        market_type: MarketType,
+        expiry: Option<Expiry>,
+    ) -> Option<CanonicalSymbol> {
+        if market_type == MarketType::Spot {
+            return if expiry.is_none() {
+                self.canonical_symbol(input)
+            } else {
+                None
+            };
+        }
+        let ticker = input.trim().to_ascii_uppercase();
+        let (display, description, base, quote, style) =
+            derivative_identity(&ticker, market_type, expiry)?;
+        CanonicalSymbol::for_instrument(
+            VENUE,
+            ticker.clone(),
+            ticker,
+            display,
+            base,
+            quote,
+            description,
+            market_type,
+            expiry,
+            style,
+            VolumeUnit::BaseAsset,
+            None,
+        )
+        .ok()
+    }
+
     fn symbols_request(&self) -> Option<HttpRequest> {
+        let category = self.categories.first()?;
         let url = endpoint_url(
             format!(
-                "{}/v5/market/instruments-info?category=spot&limit={PAGE_MAX}",
-                self.rest_base
+                "{}/v5/market/instruments-info?category={}&limit={PAGE_MAX}",
+                self.rest_base,
+                category.as_str()
             ),
             ID,
             "instruments-info",
@@ -365,7 +723,12 @@ impl VenueAdapter for BybitAdapter {
     }
 
     fn parse_symbols(&self, body: &[u8]) -> Result<Vec<CanonicalSymbol>, AdapterError> {
-        let (symbols, _) = self.parse_symbols_page(body)?;
+        let category = self
+            .categories
+            .first()
+            .copied()
+            .unwrap_or(BybitCategory::Spot);
+        let (symbols, _) = self.parse_symbols_page(body, category)?;
         Ok(finalize_symbols(self, symbols))
     }
 
@@ -375,45 +738,55 @@ impl VenueAdapter for BybitAdapter {
         cancel: &CancelToken,
     ) -> Result<Vec<CanonicalSymbol>, AdapterError> {
         let mut collected = Vec::new();
-        let mut cursor: Option<String> = None;
-        let mut seen: BTreeSet<String> = BTreeSet::new();
-        for _page in 0..MAX_SYMBOL_PAGES {
-            if cancel.is_cancelled() {
-                return Err(err("symbol discovery was cancelled"));
+        for category in &self.categories {
+            let mut cursor: Option<String> = None;
+            let mut seen: BTreeSet<String> = BTreeSet::new();
+            for _page in 0..MAX_SYMBOL_PAGES {
+                if cancel.is_cancelled() {
+                    return Err(err("symbol discovery was cancelled"));
+                }
+                let mut url = format!(
+                    "{}/v5/market/instruments-info?category={}&limit={PAGE_MAX}",
+                    self.rest_base,
+                    category.as_str()
+                );
+                if let Some(current) = &cursor {
+                    url.push_str("&nextPageCursor=");
+                    url.push_str(&encode_query_value(current));
+                }
+                let url: Url = endpoint_url(url, ID, "instruments-info")?;
+                let request = symbols_get(url, MAX_SYMBOLS_PAGE_BYTES);
+                let response =
+                    send_symbols_request(self, client, &request, cancel, "instruments-info")?;
+                let (symbols, next) = self.parse_symbols_page(&response.body, *category)?;
+                if collected.len().saturating_add(symbols.len()) > MAX_SYMBOLS * 2 {
+                    return Err(err(format!(
+                        "instruments-info returned more than {} entries",
+                        MAX_SYMBOLS * 2
+                    )));
+                }
+                collected.extend(symbols);
+                match next {
+                    Some(next_cursor) => {
+                        if !seen.insert(next_cursor.clone()) {
+                            return Err(err("instruments-info pagination cursor repeated"));
+                        }
+                        cursor = Some(next_cursor);
+                    }
+                    None => {
+                        cursor = None;
+                        break;
+                    }
+                }
             }
-            let mut url = format!(
-                "{}/v5/market/instruments-info?category=spot&limit={PAGE_MAX}",
-                self.rest_base
-            );
-            if let Some(current) = &cursor {
-                url.push_str("&nextPageCursor=");
-                url.push_str(&encode_query_value(current));
-            }
-            let url: Url = endpoint_url(url, ID, "instruments-info")?;
-            let request = symbols_get(url, MAX_SYMBOLS_PAGE_BYTES);
-            let response =
-                send_symbols_request(self, client, &request, cancel, "instruments-info")?;
-            let (symbols, next) = self.parse_symbols_page(&response.body)?;
-            if collected.len().saturating_add(symbols.len()) > MAX_SYMBOLS * 2 {
+            if cursor.is_some() {
                 return Err(err(format!(
-                    "instruments-info returned more than {} entries",
-                    MAX_SYMBOLS * 2
+                    "instruments-info {} pagination exceeded {MAX_SYMBOL_PAGES} pages",
+                    category.as_str()
                 )));
             }
-            collected.extend(symbols);
-            match next {
-                Some(next_cursor) => {
-                    if !seen.insert(next_cursor.clone()) {
-                        return Err(err("instruments-info pagination cursor repeated"));
-                    }
-                    cursor = Some(next_cursor);
-                }
-                None => return Ok(finalize_symbols(self, collected)),
-            }
         }
-        Err(err(format!(
-            "instruments-info pagination exceeded {MAX_SYMBOL_PAGES} pages"
-        )))
+        Ok(finalize_symbols(self, collected))
     }
 
     fn server_time_request(&self) -> Option<HttpRequest> {
@@ -493,10 +866,12 @@ impl VenueAdapter for BybitAdapter {
                 series.timeframe().code()
             )));
         }
+        let category = self.category_for(&plan.canonical)?;
         let count = page_base_count(limit, plan.base_timeframe, plan.target_timeframe, PAGE_MAX);
         let mut url = format!(
-            "{}/v5/market/kline?category=spot&symbol={}&interval={}&limit={count}",
+            "{}/v5/market/kline?category={}&symbol={}&interval={}&limit={count}",
             self.rest_base,
+            category.as_str(),
             plan.canonical.venue_symbol(),
             plan.support.venue_interval()
         );
@@ -525,16 +900,25 @@ impl VenueAdapter for BybitAdapter {
         }
         let result = as_object(field(object, "result", ID, "kline")?, ID, "kline result")?;
         let list = as_array(field(result, "list", ID, "kline result")?, ID, "kline list")?;
+        let category = self.category_for(&plan.canonical)?;
         let mut bars = Vec::with_capacity(list.len());
         for row in list {
-            bars.push(Self::parse_history_row(row)?);
+            bars.push(Self::parse_history_row(row, category)?);
         }
-        updates_from_base(series, plan.base_timeframe, plan.target_timeframe, bars, ID)
+        updates_from_base_for(
+            series,
+            Some(&plan.canonical),
+            plan.base_timeframe,
+            plan.target_timeframe,
+            bars,
+            ID,
+        )
     }
 
     fn live_subscription(&self, series: &SeriesKey) -> Result<LiveSubscription, AdapterError> {
         let plan = plan_series(self, series)?;
-        let url = endpoint_url(format!("{}/v5/public/spot", self.ws_base), ID, "ws")?;
+        let category = self.category_for(&plan.canonical)?;
+        let url = endpoint_url(format!("{}{}", self.ws_base, category.ws_path()), ID, "ws")?;
         let topic = format!(
             "kline.{}.{}",
             plan.support.venue_interval(),
@@ -555,6 +939,7 @@ impl VenueAdapter for BybitAdapter {
         message: &str,
     ) -> Result<Vec<BarUpdate>, AdapterError> {
         let plan = plan_series(self, series)?;
+        let category = self.category_for(&plan.canonical)?;
         let value = parse_json_text(message, ID, "ws")?;
         let object = as_object(&value, ID, "ws")?;
         Self::check_envelope(object)?;
@@ -582,7 +967,7 @@ impl VenueAdapter for BybitAdapter {
         let data = as_array(field(object, "data", ID, "ws kline")?, ID, "ws kline data")?;
         let mut updates = Vec::new();
         for item in data {
-            let raw = Self::parse_ws_candle(item)?;
+            let raw = Self::parse_ws_candle(item, category)?;
             updates.extend(dispatch_live(
                 &self.live,
                 series,
@@ -600,7 +985,12 @@ impl VenueAdapter for BybitAdapter {
 
     fn trade_subscription(&self, series: &SeriesKey) -> Result<LiveSubscription, AdapterError> {
         let canonical = plan_trade_series(self, series)?;
-        let url = endpoint_url(format!("{}/v5/public/spot", self.ws_base), ID, "trade ws")?;
+        let category = self.category_for(&canonical)?;
+        let url = endpoint_url(
+            format!("{}{}", self.ws_base, category.ws_path()),
+            ID,
+            "trade ws",
+        )?;
         let topic = format!("publicTrade.{}", canonical.venue_symbol());
         let subscribe = format!("{{\"op\":\"subscribe\",\"args\":[\"{topic}\"]}}");
         Ok(LiveSubscription::new(
@@ -692,9 +1082,11 @@ impl VenueAdapter for BybitAdapter {
                 "Bybit recent-trade returns only the newest trades and cannot page older history",
             ));
         }
+        let category = self.category_for(&canonical)?;
         let url = format!(
-            "{}/v5/market/recent-trade?category=spot&symbol={}&limit={limit}",
+            "{}/v5/market/recent-trade?category={}&symbol={}&limit={limit}",
             self.rest_base,
+            category.as_str(),
             canonical.venue_symbol()
         );
         let url: Url = endpoint_url(url, ID, "recent-trade")?;
