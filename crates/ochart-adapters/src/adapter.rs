@@ -1568,9 +1568,91 @@ mod tests {
         );
     }
 
+    /// Spot-only stub used to test the default `canonical_instrument` behaviour without
+    /// tying it to any real venue's market coverage.
+    struct SpotOnlyStub {
+        inner: BinanceAdapter,
+        spot: CanonicalSymbol,
+    }
+
+    impl SpotOnlyStub {
+        fn new() -> Self {
+            Self {
+                inner: BinanceAdapter::new().expect("binance"),
+                spot: CanonicalSymbol::new(
+                    "BINANCE", "BTCUSDT", "BTCUSDT", "BTC/USDT", "BTC", "USDT",
+                )
+                .expect("spot"),
+            }
+        }
+    }
+
+    impl VenueAdapter for SpotOnlyStub {
+        fn descriptor(&self) -> &VenueDescriptor {
+            self.inner.descriptor()
+        }
+
+        fn default_symbols(&self) -> Vec<CanonicalSymbol> {
+            vec![self.spot.clone()]
+        }
+
+        fn canonical_symbol(&self, input: &str) -> Option<CanonicalSymbol> {
+            (input == self.spot.symbol()).then(|| self.spot.clone())
+        }
+
+        fn max_history_bars(&self, timeframe: Timeframe) -> usize {
+            self.inner.max_history_bars(timeframe)
+        }
+
+        fn history_request(
+            &self,
+            series: &SeriesKey,
+            limit: usize,
+            end_time: Option<Time>,
+        ) -> Result<HttpRequest, AdapterError> {
+            self.inner.history_request(series, limit, end_time)
+        }
+
+        fn parse_history(
+            &self,
+            series: &SeriesKey,
+            body: &[u8],
+        ) -> Result<Vec<BarUpdate>, AdapterError> {
+            self.inner.parse_history(series, body)
+        }
+
+        fn live_subscription(&self, series: &SeriesKey) -> Result<LiveSubscription, AdapterError> {
+            self.inner.live_subscription(series)
+        }
+
+        fn handle_ws_message(
+            &self,
+            series: &SeriesKey,
+            message: &str,
+        ) -> Result<Vec<BarUpdate>, AdapterError> {
+            self.inner.handle_ws_message(series, message)
+        }
+
+        fn throttle_history_request(&self, cancel: &CancelToken) -> Result<(), AdapterError> {
+            self.inner.throttle_history_request(cancel)
+        }
+
+        fn fetch_history(
+            &self,
+            client: &HttpClient,
+            series: &SeriesKey,
+            limit: usize,
+            end_time: Option<Time>,
+            cancel: &CancelToken,
+        ) -> Result<Vec<BarUpdate>, AdapterError> {
+            self.inner
+                .fetch_history(client, series, limit, end_time, cancel)
+        }
+    }
+
     #[test]
     fn default_canonical_instrument_keeps_legacy_spot_compatibility() {
-        let spot_only = adapter_for_venue("binance").expect("binance");
+        let spot_only = SpotOnlyStub::new();
         assert_eq!(
             spot_only
                 .canonical_instrument("BTCUSDT", MarketType::Spot, None)
