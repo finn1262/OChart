@@ -841,12 +841,12 @@ fn run_replay_source_lock_case(playing: bool) {
         "full live series retained behind replay"
     );
 
-    // Venue/Symbol/Timeframe pickers are disabled while the active pane is replaying.
-    for picker in [ids::top_venue(), ids::top_symbol(), ids::top_timeframe()] {
+    // Ticker button and timeframe picker are disabled while the active pane is replaying.
+    for picker in [ids::top_ticker(), ids::top_timeframe()] {
         let node = t.ensure_node(picker);
         assert!(
             node.state.contains(ochart_ui::StateFlags::DISABLED),
-            "source picker {picker} must be disabled during replay"
+            "source control {picker} must be disabled during replay"
         );
     }
 

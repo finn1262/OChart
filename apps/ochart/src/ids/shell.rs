@@ -7,16 +7,6 @@ pub fn top_ticker() -> Id {
     ochart_ui::id("top.ticker")
 }
 
-/// Top bar widget ids.
-pub fn top_search() -> Id {
-    ochart_ui::id("top.search")
-}
-
-/// Top bar symbol dropdown.
-pub fn top_symbol() -> Id {
-    ochart_ui::id("top.symbol")
-}
-
 /// Top bar timeframe dropdown.
 pub fn top_timeframe() -> Id {
     ochart_ui::id("top.timeframe")
@@ -155,11 +145,6 @@ pub fn top_export() -> Id {
 /// Top bar notification center button.
 pub fn top_notifications() -> Id {
     ochart_ui::id("top.notifications")
-}
-
-/// Top bar venue picker dropdown.
-pub fn top_venue() -> Id {
-    ochart_ui::id("top.venue")
 }
 
 /// Toast action that opens the notification center.

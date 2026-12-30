@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ochart::app::App;
+use ochart::ids;
 use ochart::live_feed::AdapterProvider;
 use ochart::state::{AppOptions, DEMO_END_TIME_MS};
 use ochart::testkit::render_output_cpu;
@@ -397,6 +398,58 @@ impl TestApp {
         self.click_id(dropdown);
         let option = dropdown.child(&format!("option#{index}"));
         self.click_id(option);
+    }
+
+    /// Switches the active pane to the venue at `index` in the former toolbar order
+    /// (`0` = DEMO, then `venue_catalog` order). The venue dropdown was replaced by the
+    /// single ticker button and centred symbol search popup.
+    pub fn choose_venue(&mut self, index: usize) -> String {
+        let code = if index == 0 {
+            String::from("DEMO")
+        } else {
+            self.app
+                .venue_catalog()
+                .get(index - 1)
+                .map(|info| info.code.clone())
+                .unwrap_or_else(|| panic!("venue index {index} out of range"))
+        };
+        let _ = self.app.set_pane_venue(&code);
+        self.frame();
+        self.frame();
+        code
+    }
+
+    /// Opens the centred symbol search popup by clicking the single top-bar ticker button.
+    pub fn open_ticker_search(&mut self) {
+        self.click_id(ids::top_ticker());
+        assert!(
+            self.app.symbol_search_open(),
+            "ticker button opens symbol search"
+        );
+    }
+
+    /// Selects `symbol` on `venue` through the centred symbol search popup.
+    pub fn search_select_symbol(&mut self, venue: &str, symbol: &str) {
+        self.open_ticker_search();
+        self.set_text_input(ids::symbol_search_input(), symbol);
+        let rows = self.app.symbol_search_rows().to_vec();
+        let needle = symbol.to_ascii_lowercase();
+        let index = rows
+            .iter()
+            .position(|row| {
+                row.venue().eq_ignore_ascii_case(venue)
+                    && row.ticker().to_ascii_lowercase().contains(&needle)
+            })
+            .unwrap_or_else(|| panic!("no popup row for {venue}:{symbol}"));
+        assert!(
+            index < 40,
+            "popup result row must be in the virtualised window: {index}"
+        );
+        self.click_id(ids::symbol_search_list().child(&format!("item#{index}")));
+        assert!(
+            !self.app.symbol_search_open(),
+            "popup closes after a row is selected"
+        );
     }
 
     /// Queues a key press/release with modifiers and renders two frames.

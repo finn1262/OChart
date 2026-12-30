@@ -696,8 +696,9 @@ badtime;1;2;0.5;1;1\n\
         "{text}"
     );
 
-    // Switching the pane back to a demo symbol leaves dataset mode and restores LIVE.
-    t2.choose_dropdown(ids::top_symbol(), 0);
+    // Switching the pane back to the demo venue leaves dataset mode and restores LIVE.
+    assert!(t2.app.set_pane_venue("DEMO"));
+    t2.frame();
     t2.wait_ready();
     assert_eq!(t2.app.pane_dataset(0), None);
     assert_eq!(t2.app.pane_symbol(0), Some("BTCUSD"));

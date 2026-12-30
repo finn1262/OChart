@@ -124,19 +124,20 @@ fn symbol_search_timeframe_switch_regenerates_demo_data() {
     let root = TestRoot::new();
     let mut t = TestApp::launch(&root, BARS);
 
-    t.choose_dropdown(ids::top_symbol(), 1);
+    // The single ticker button shows the active venue and symbol.
+    assert_eq!(t.ensure_node(ids::top_ticker()).name, "DEMO: BTCUSD");
+    assert!(t.app.set_pane_symbol("ETHUSD"));
     t.wait_ready();
     assert_eq!(t.app.pane_symbol(0), Some("ETHUSD"));
     assert_eq!(t.app.pane_bar_count(0), BARS);
     assert!(t.semantics_text().contains("ETHUSD"));
+    assert_eq!(t.ensure_node(ids::top_ticker()).name, "DEMO: ETHUSD");
 
-    // Filter the symbol dropdown with the search box.
-    t.set_text_input(ids::top_search(), "sol");
-    t.choose_dropdown(ids::top_symbol(), 0);
-    t.wait_ready();
-    assert_eq!(t.app.pane_symbol(0), Some("SOLUSD"));
-    t.frame();
-    assert!(t.output().find(ids::top_search()).is_some());
+    // The ticker button opens the centred symbol search popup; Escape closes it.
+    t.open_ticker_search();
+    t.key(Key::Escape);
+    assert!(!t.app.symbol_search_open());
+    assert!(t.output().find(ids::top_ticker()).is_some());
 
     // Timeframe dropdown: index 4 is 1h.
     t.choose_dropdown(ids::top_timeframe(), 4);
@@ -145,11 +146,11 @@ fn symbol_search_timeframe_switch_regenerates_demo_data() {
     assert_eq!(t.app.pane_bar_count(0), BARS);
     assert!(t.semantics_text().contains("1h"));
 
-    // Enter in the search field opens the first matching symbol.
-    t.set_text_input(ids::top_search(), "xrp");
-    t.key(Key::Enter);
+    // Another demo symbol switch keeps the timeframe and regenerates demo bars.
+    assert!(t.app.set_pane_symbol("XRPUSD"));
     t.wait_ready();
     assert_eq!(t.app.pane_symbol(0), Some("XRPUSD"));
+    assert_eq!(t.ensure_node(ids::top_ticker()).name, "DEMO: XRPUSD");
 }
 
 #[test]
@@ -595,7 +596,7 @@ fn ui_thread_blocking_probe_sees_only_worker_threads() {
         .with_work_hook(probe.clone());
     let mut t = TestApp::launch_with(&root, options);
     // Switch symbol and timeframe, add a watchlist symbol.
-    t.choose_dropdown(ids::top_symbol(), 1);
+    assert!(t.app.set_pane_symbol("ETHUSD"));
     t.wait_ready();
     t.choose_dropdown(ids::top_timeframe(), 2);
     t.wait_ready();
@@ -935,7 +936,7 @@ fn drawing_tools_place_select_delete_and_hide_lock() {
 fn layout_panes_and_settings_restore_from_workspace() {
     let root = TestRoot::new();
     let mut t = TestApp::launch(&root, 140);
-    t.choose_dropdown(ids::top_symbol(), 1); // ETHUSD
+    assert!(t.app.set_pane_symbol("ETHUSD")); // ETHUSD
     t.wait_ready();
     t.choose_dropdown(ids::top_timeframe(), 4); // 1h
     t.wait_ready();
