@@ -57,9 +57,9 @@ const EXPECTED_COUNTS: &[(&str, usize)] = &[
     ("COINBASE", 7),
     ("KRAKEN", 11),
     ("HYPERLIQUID", 5),
-    ("DERIBIT", 7),
+    ("DERIBIT", 6),
 ];
-const TOTAL_FIXTURE_SYMBOLS: usize = 54;
+const TOTAL_FIXTURE_SYMBOLS: usize = 53;
 
 fn ctrl() -> Modifiers {
     Modifiers::NONE.with_ctrl()
@@ -541,9 +541,9 @@ fn ticker_click_opens_centred_popup_with_current_symbol_selected_and_esc_restore
     assert_eq!(binance_btc.market, MarketType::Spot);
     let deribit_future = hits
         .iter()
-        .find(|hit| hit.venue == "DERIBIT" && hit.ticker == "BTC-27MAR26")
+        .find(|hit| hit.venue == "DERIBIT" && hit.ticker == "BTC-27MAR28")
         .expect("deribit dated future row");
-    assert_eq!(deribit_future.description, "BTC 27MAR26 Future");
+    assert_eq!(deribit_future.description, "BTC 27MAR28 Future");
     assert_eq!(deribit_future.market, MarketType::Future);
     let hyperliquid_btc = hits
         .iter()
@@ -779,8 +779,8 @@ fn typing_on_focused_chart_opens_popup_seeded_and_results_update_live_exact_firs
         hits.iter()
             .all(|hit| hit.venue == "DERIBIT" && hit.market == MarketType::Future)
     );
-    assert!(hits.iter().any(|hit| hit.ticker == "BTC-27MAR26"));
-    assert!(hits.iter().any(|hit| hit.ticker == "XBBB-25DEC26"));
+    assert!(hits.iter().any(|hit| hit.ticker == "BTC-27MAR28"));
+    assert!(hits.iter().any(|hit| hit.ticker == "XBBB_USDC-25DEC28"));
     assert!(
         hits.iter()
             .any(|hit| !hit.description_highlights.is_empty()),
@@ -822,13 +822,13 @@ fn category_source_type_and_exchange_filters_expose_only_loaded_values() {
     t.choose_dropdown(ids::symbol_search_market(), 3);
     assert_eq!(t.app.symbol_search_market(), Some(MarketType::Future));
     let hits = all_hits(t.app.symbol_search_rows());
-    assert!(hits.len() >= 2, "Deribit future and option contracts");
+    assert!(hits.len() >= 2, "Deribit dated futures");
     assert!(
         hits.iter()
             .all(|hit| hit.venue == "DERIBIT" && hit.market == MarketType::Future)
     );
     let paint = painted_text(&t);
-    assert!(paint.contains("Future") && paint.contains("BTC 27MAR26 Future"));
+    assert!(paint.contains("Future") && paint.contains("BTC 27MAR28 Future"));
 
     // Source filter order comes from available_sources (sorted venue codes):
     // 1 Binance, 2 Bybit, 3 Coinbase, 4 Deribit, 5 Hyperliquid, 6 Kraken, 7 OKX.
@@ -837,8 +837,8 @@ fn category_source_type_and_exchange_filters_expose_only_loaded_values() {
     assert_eq!(t.app.symbol_search_market(), Some(MarketType::Future));
     assert_eq!(
         all_hits(t.app.symbol_search_rows()).len(),
-        3,
-        "two futures plus one option"
+        2,
+        "two active dated futures; options are excluded"
     );
 
     // For Deribit the market filter now lists only All types, Perp, Future.
@@ -1281,10 +1281,10 @@ fn startup_prewarms_every_venue_writes_v3_caches_reloads_without_fetch_and_reads
         assert_eq!(perp.description(), "BTC Perpetual");
         let future = symbols
             .iter()
-            .find(|symbol| symbol.symbol() == "BTC-27MAR26")
-            .expect("BTC-27MAR26 cached");
+            .find(|symbol| symbol.symbol() == "BTC-27MAR28")
+            .expect("BTC-27MAR28 cached");
         assert_eq!(future.market_type(), MarketType::Future);
-        assert_eq!(future.description(), "BTC 27MAR26 Future");
+        assert_eq!(future.description(), "BTC 27MAR28 Future");
         deribit_symbols = deribit_symbols_from(t.app.symbol_catalog("DERIBIT").expect("catalog"));
         hyperliquid_cache = std::fs::read_to_string(cache_file_path(&workspace, "HYPERLIQUID"))
             .expect("hyperliquid cache");
@@ -1359,10 +1359,10 @@ fn startup_prewarms_every_venue_writes_v3_caches_reloads_without_fetch_and_reads
         let future = deribit
             .symbols()
             .iter()
-            .find(|symbol| symbol.symbol() == "BTC-27MAR26")
+            .find(|symbol| symbol.symbol() == "BTC-27MAR28")
             .expect("future");
         assert_eq!(future.market_type(), MarketType::Future);
-        assert_eq!(future.description(), "BTC 27MAR26 Future");
+        assert_eq!(future.description(), "BTC 27MAR28 Future");
 
         let warnings = t.app.load_warnings().join("\n");
         assert!(

@@ -833,7 +833,7 @@ fn golden_symbol_search_popup() {
     const DERIBIT: &str = r#"{"jsonrpc":"2.0","result":[
         {"instrument_name":"BTC-PERPETUAL","kind":"future","state":"open","is_active":true},
         {"instrument_name":"ETH-PERPETUAL","kind":"future","state":"open","is_active":true},
-        {"instrument_name":"BTC-27MAR26","kind":"future","state":"open","is_active":true},
+        {"instrument_name":"BTC-1JAN28","kind":"future","state":"open","is_active":true},
         {"instrument_name":"XAAA_USDC-PERPETUAL","kind":"future","state":"open","is_active":true}
     ]}"#;
     let server = common::mocks::DynamicHttpServer::start(|path| {

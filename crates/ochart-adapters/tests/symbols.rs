@@ -10,8 +10,9 @@ use std::sync::{Arc, Mutex};
 
 use common::{TestRequest, TestServer, read_http_request, respond, start_http_server};
 use ochart_adapters::{
-    BinanceAdapter, BybitAdapter, CoinbaseAdapter, DeribitAdapter, HyperliquidAdapter,
-    KrakenAdapter, MAX_SYMBOLS_BODY_BYTES, MarketType, OkxAdapter, VenueAdapter,
+    BinanceAdapter, BybitAdapter, CoinbaseAdapter, ContractStyle, DeribitAdapter, Expiry,
+    HyperliquidAdapter, KrakenAdapter, MAX_SYMBOLS_BODY_BYTES, MarketType, OkxAdapter,
+    VenueAdapter,
 };
 use ochart_core::Timeframe;
 use ochart_net::{CancelToken, HttpClient, HttpMethod, HttpRequest, HttpResponse};
@@ -251,13 +252,12 @@ const EXPECTED: &[Expected] = &[
         venue: "DERIBIT",
         pages: &[DERIBIT_FIXTURE],
         listed: &[
-            "BTC-27MAR26",
-            "BTC-27MAR26-100000-C",
+            "BTC-27MAR28",
             "BTC-PERPETUAL",
             "ETH-PERPETUAL",
             "SOL_USDC-PERPETUAL",
             "XAAA_USDC-PERPETUAL",
-            "XBBB-25DEC26",
+            "XBBB_USDC-25DEC28",
         ],
         path: "/api/v2/public/get_instruments",
         post: false,
@@ -324,11 +324,11 @@ fn symbol_discovery_lists_expected_symbols_and_contract_holds_for_all_venues() {
             case.id
         );
         if case.id == "deribit" {
-            let dated = symbol_named("BTC-27MAR26");
-            assert_eq!(dated.description(), "BTC 27MAR26 Future");
+            let dated = symbol_named("BTC-27MAR28");
+            assert_eq!(dated.description(), "BTC 27MAR28 Future");
             assert_eq!(dated.market_type(), MarketType::Future);
-            let second = symbol_named("XBBB-25DEC26");
-            assert_eq!(second.description(), "XBBB 25DEC26 Future");
+            let second = symbol_named("XBBB_USDC-25DEC28");
+            assert_eq!(second.description(), "XBBB 25DEC28 Future");
             assert_eq!(second.market_type(), MarketType::Future);
         }
         // Offline defaults carry the same metadata convention as discovery.
@@ -928,20 +928,25 @@ fn hyperliquid_date_header_fallback_is_limited_to_http_422() {
 }
 
 #[test]
-fn deribit_discovers_options_and_preserves_native_venue_symbols() {
-    // Synthetic provider-shaped payload: open futures and options, plus excluded closed,
-    // inactive, spot and combo instruments. No real venue data.
+fn deribit_excludes_options_and_expired_and_lists_spot_perps_and_futures() {
+    // Synthetic provider-shaped payload: open spot, perpetual and dated future, plus
+    // excluded options, combos, expired and inactive instruments. No real venue data.
     let payload = serde_json::json!({
         "jsonrpc": "2.0",
         "id": 1,
         "result": [
-            {"instrument_name": "BTC-PERPETUAL", "kind": "future", "state": "open", "is_active": true},
+            {"instrument_name": "BTC-PERPETUAL", "kind": "future", "state": "open", "is_active": true,
+             "instrument_type": "reversed", "contract_size": 10.0},
+            {"instrument_name": "BTC-1JAN28", "kind": "future", "state": "open", "is_active": true,
+             "instrument_type": "reversed", "contract_size": 10.0,
+             "expiration_timestamp": 1830326400000i64},
             {"instrument_name": "BTC-27MAR26", "kind": "future", "state": "open", "is_active": true},
             {"instrument_name": "BTC-27MAR26-100000-C", "kind": "option", "state": "open", "is_active": true},
             {"instrument_name": "AVAX_USDC-31DEC26-4d8-C", "kind": "option", "state": "open", "is_active": true},
             {"instrument_name": "BTC-27MAR26-50000-P", "kind": "option", "state": "closed", "is_active": true},
             {"instrument_name": "ETH-27MAR26-3000-C", "kind": "option", "state": "open", "is_active": false},
-            {"instrument_name": "BTC_USDC", "kind": "spot", "state": "open", "is_active": true},
+            {"instrument_name": "BTC_USDC", "kind": "spot", "state": "open", "is_active": true,
+             "instrument_type": "linear", "contract_size": 1e-8},
             {"instrument_name": "BTC-27MAR26-C", "kind": "option_combo", "state": "open", "is_active": true}
         ]
     })
@@ -950,34 +955,27 @@ fn deribit_discovers_options_and_preserves_native_venue_symbols() {
     let adapter = adapter_with_endpoints("deribit", &server.url("http", ""));
     let symbols = adapter
         .fetch_symbols(&HttpClient::new(), &CancelToken::new())
-        .expect("deribit options");
+        .expect("deribit discovery");
     let listed: Vec<&str> = symbols.iter().map(|symbol| symbol.symbol()).collect();
-    assert_eq!(
-        listed,
-        vec![
-            "AVAX_USDC-31DEC26-4D8-C",
-            "BTC-27MAR26",
-            "BTC-27MAR26-100000-C",
-            "BTC-PERPETUAL",
-        ]
-    );
+    assert_eq!(listed, vec!["BTC-1JAN28", "BTC-PERPETUAL", "BTC_USDC"]);
     assert_discovery_contract("deribit", adapter.as_ref(), &symbols);
-    let option = symbols
+    let spot = symbols
         .iter()
-        .find(|symbol| symbol.symbol() == "AVAX_USDC-31DEC26-4D8-C")
-        .expect("lowercase strike option");
-    assert_eq!(option.venue_symbol(), "AVAX_USDC-31DEC26-4d8-C");
-    assert!(
-        option.description().ends_with(" Option"),
-        "{}",
-        option.description()
-    );
-    assert_eq!(option.market_type(), MarketType::Future);
+        .find(|symbol| symbol.symbol() == "BTC_USDC")
+        .expect("spot");
+    assert_eq!(spot.market_type(), MarketType::Spot);
+    assert_eq!(spot.description(), "BTC / USDC");
+    assert_eq!(spot.contract_style(), ContractStyle::Spot);
     let future = symbols
         .iter()
-        .find(|symbol| symbol.symbol() == "BTC-27MAR26")
+        .find(|symbol| symbol.symbol() == "BTC-1JAN28")
         .expect("dated future");
-    assert_eq!(future.description(), "BTC 27MAR26 Future");
+    assert_eq!(future.description(), "BTC 1JAN28 Future");
+    assert_eq!(future.market_type(), MarketType::Future);
+    assert_eq!(
+        future.expiry(),
+        Some(Expiry::parse("2028-01-01").expect("expiry"))
+    );
     let recorded = requests.lock().expect("requests").clone();
     assert_eq!(recorded.len(), 1);
     assert!(
