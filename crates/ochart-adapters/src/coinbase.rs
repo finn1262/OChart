@@ -1,17 +1,22 @@
 //! Coinbase keyless public market-data adapter (Advanced Trade market endpoints).
 //!
-//! History: GET https://api.coinbase.com/api/v3/brokerage/market/products/{id}/candles.
+//! Covers spot pairs and CFM US crypto derivatives (perpetual "Perp" products and dated
+//! futures) through one adapter. History: GET
+//! https://api.coinbase.com/api/v3/brokerage/market/products/{id}/candles.
 //! Trade history: GET /api/v3/brokerage/market/products/{id}/ticker?limit=<N> (public snapshot,
 //! capped by the live endpoint at 100 trades per response; treated as recent-only).
-//! Live: wss://advanced-trade-ws.coinbase.com market_trades channel. No API key, account or
-//! signature is used. Coinbase's WebSocket candles channel uses 5-minute buckets only, so
-//! OChart builds live bars directly from public trades; see the descriptor payload notes and
-//! docs/adapters.md for the derived-bar limitations.
+//! Live: wss://advanced-trade-ws.coinbase.com candles channel for native 5-minute buckets and
+//! market_trades channel for trade-built bars at all other intervals. No API key, account or
+//! signature is used; see the descriptor payload notes and docs/adapters.md for the
+//! derived-bar limitations.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 
-use ochart_core::{BarUpdate, ClosedBar, FormingBar, SeriesKey, Time, Timeframe, Trade, TradeSide};
+use ochart_core::{
+    BarUpdate, ClosedBar, ContractStyle, Expiry, FormingBar, MarketType, SeriesKey, Time,
+    Timeframe, Trade, TradeSide, VolumeUnit,
+};
 use ochart_net::{CancelToken, HttpClient, HttpRequest, HttpResponse, Url};
 use ochart_sdk::AdapterError;
 use serde_json::{Map, Value};
@@ -31,10 +36,12 @@ use crate::history::{
     fetch_trade_history as fetch_trade_history_shared, history_get, page_base_count,
     validate_rest_base, validate_ws_base,
 };
+use crate::live::{Rollover, RolloverOutcome, outcome_to_updates};
 use crate::parse::{
-    BarStatus, RawBar, as_array, as_object, field, parse_json_limited, parse_json_text,
-    parse_json_value, parse_rfc3339_ms, raw_bar_from_fields, seconds_to_ms, trade_from_values,
-    updates_from_base, value_bool, value_f64, value_i64, value_str,
+    BarStatus, MAX_HISTORY_BODY_BYTES, RawBar, as_array, as_object, field, normalize_volume,
+    parse_json_limited, parse_json_text, parse_json_value, parse_rfc3339_ms, raw_bar_from_fields,
+    seconds_to_ms, trade_from_values, updates_from_base_for, value_bool, value_f64, value_i64,
+    value_str,
 };
 use crate::subscription::LiveSubscription;
 use crate::symbol::{
@@ -51,6 +58,12 @@ const BASE_BAR_BUDGET: usize = 10_000;
 const MAX_SNAPSHOT_TRADES: usize = 500;
 const TRADE_PAGE_MAX: usize = 100;
 const MAX_TRADE_BATCH: usize = 1_000;
+const FUTURE_PAGE_MAX: usize = 100;
+/// Coinbase CFM perpetual products use this sentinel date in both the product ID and the
+/// far-future contract_expiry field; dated contracts carry their real settlement date.
+const PERP_SENTINEL_DATE: &str = "20DEC30";
+const PERP_SENTINEL_EXPIRY_YEAR: i32 = 2080;
+const MAX_WS_CANDLES: usize = 500;
 
 const DEFAULT_SYMBOLS: &[(&str, &str, &str, &str, &str)] = &[
     ("BTC-USD", "BTC-USD", "BTC/USD", "BTC", "USD"),
@@ -100,7 +113,7 @@ fn build_descriptor() -> Result<VenueDescriptor, AdapterError> {
             },
         )
         .history_note(
-            "Advanced Trade GET /api/v3/brokerage/market/products/{id}/candles: up to 350 candles per request (newest first) with granularity ONE_MINUTE..ONE_DAY. H4 is aggregated from native H1 candles and W1 from native D1 candles (epoch-aligned OChart weekly buckets); 10,000 base bars allow at most 2,500 H4 bars or 1,428 W1 bars per fetch. Coinbase Exchange candles are not used.",
+            "Advanced Trade GET /api/v3/brokerage/market/products/{id}/candles: up to 350 candles per request (newest first) with granularity ONE_MINUTE..ONE_DAY. The same endpoint serves spot pairs and CFM US crypto derivatives (Perp and dated futures); derivative candle volume is reported in contracts and is multiplied by contract_size centrally. H4 is aggregated from native H1 candles and W1 from native D1 candles (epoch-aligned OChart weekly buckets); 10,000 base bars allow at most 2,500 H4 bars or 1,428 W1 bars per fetch. Coinbase Exchange candles are not used.",
         )
         .trade_feed(
             TradeHistorySupport::Recent { max_trades: 100 },
@@ -111,13 +124,275 @@ fn build_descriptor() -> Result<VenueDescriptor, AdapterError> {
             "Coinbase Market Data Terms (7 Aug 2026): personal/research use only; no third-party display, redistribution or dissemination of data or derived works without written consent. Keyless local instance only.",
         )
         .attribution_text(
-            "Coinbase public market data via api.coinbase.com and advanced-trade-ws.coinbase.com. Coinbase Market Data Terms apply; not affiliated with or endorsed by Coinbase.",
+            "Coinbase public market data via api.coinbase.com and advanced-trade-ws.coinbase.com (spot and CFM US crypto derivatives). Coinbase Market Data Terms apply; not affiliated with or endorsed by Coinbase.",
         )
         .docs_url("https://docs.cdp.coinbase.com/advanced-trade/reference/products/candles")
         .payload_notes(
-            "REST candles are objects {start (Unix seconds string), low, high, open, close, volume} newest first with no closed flag; fetch_history derives forming from the cutoff. Live bars are built from market_trades trades (price, size, RFC3339 time) into OChart UTC buckets: open = first observed trade, high/low = extrema, close = last trade, volume = summed size. Trades observed from mid-bucket give a provisional forming bar; a closed bar built from trades seen since subscribing can be partial after connecting mid-bucket, so the app may replace it with REST history. Snapshot trades are limited to the newest bucket and at most 500 trades. Snapshot events replace that series' trade-built bucket state with trades from the newest bucket only (at most 500 trades per message), and a subscriptions acknowledgement for market_trades on the product resets the series state, so reconnect snapshots never add overlapping trades to an existing bucket; the forming bar after a mid-bucket reconnect still includes only trades observed in the snapshot and subsequent updates. WebSocket subscriptions acknowledge with a subscriptions channel and carry no closed flag; 5-minute WS candle buckets are not used.",
+            "REST candles are objects {start (Unix seconds string), low, high, open, close, volume} newest first with no closed flag; fetch_history derives forming from the cutoff. CFM derivative candle volume is in contracts and is normalised centrally with future_product_details.contract_size. Live M5 bars use the WebSocket candles channel (5-minute buckets, 1 s updates, {start, high, low, open, close, volume, product_id}); snapshots seed the newest forming bucket and updates advance the rollover, with contract volume normalised centrally. All other live intervals build bars from market_trades trades (price, size, RFC3339 time) into OChart UTC buckets: open = first observed trade, high/low = extrema, close = last trade, volume = summed size; trade size is normalised centrally with contract_size so trade-derived bars, trade feeds and REST/WS candles share the same base-asset volume unit. Trades observed from mid-bucket give a provisional forming bar; a closed bar built from trades seen since subscribing can be partial after connecting mid-bucket, so the app may replace it with REST history. Snapshot trades are limited to the newest bucket and at most 500 trades. Snapshot events replace that series' trade-built bucket state with trades from the newest bucket only (at most 500 trades per message), and a subscriptions acknowledgement for the subscribed channel and product resets the series state, so reconnect snapshots never add overlapping trades or candles to an existing bucket. WebSocket subscriptions acknowledge with a subscriptions channel and carry no closed flag.",
         )
         .build()
+}
+
+/// Cache of discovered CFM instrument metadata.
+///
+/// [VenueAdapter::canonical_symbol] has no HTTP client, so discovery populates this cache with
+/// venue-authoritative display names, contract styles and contract sizes. Fallback product-ID
+/// parsing covers direct input until [CoinbaseAdapter::ensure_instrument_metadata] enriches it.
+#[derive(Default)]
+struct InstrumentCache {
+    by_symbol: HashMap<String, CanonicalSymbol>,
+    by_display: HashMap<String, CanonicalSymbol>,
+}
+
+impl InstrumentCache {
+    fn insert(&mut self, symbol: &CanonicalSymbol) {
+        self.by_symbol
+            .insert(symbol.symbol().to_ascii_uppercase(), symbol.clone());
+        self.by_display
+            .insert(symbol.display_name().to_ascii_uppercase(), symbol.clone());
+    }
+
+    fn by_symbol(&self, input: &str) -> Option<&CanonicalSymbol> {
+        self.by_symbol.get(&input.to_ascii_uppercase())
+    }
+
+    fn by_display(&self, input: &str) -> Option<&CanonicalSymbol> {
+        self.by_display.get(&input.trim().to_ascii_uppercase())
+    }
+}
+
+struct SymbolsPage {
+    symbols: Vec<CanonicalSymbol>,
+    next_cursor: Option<String>,
+    /// Whether any product declared product_type (the live API supports product_type filtering;
+    /// synthetic fixtures omit it).
+    typed: bool,
+}
+
+fn month_number(text: &str) -> Option<u32> {
+    match text {
+        "JAN" => Some(1),
+        "FEB" => Some(2),
+        "MAR" => Some(3),
+        "APR" => Some(4),
+        "MAY" => Some(5),
+        "JUN" => Some(6),
+        "JUL" => Some(7),
+        "AUG" => Some(8),
+        "SEP" => Some(9),
+        "OCT" => Some(10),
+        "NOV" => Some(11),
+        "DEC" => Some(12),
+        _ => None,
+    }
+}
+
+/// Parses a CFM product ID shaped CODE-DDMONYY-VENUE (for example BIT-29JAN27-CDE).
+///
+/// Returns the contract code, the date encoded in the product ID and whether that date is the
+/// documented perpetual sentinel (20DEC30). Dated product IDs carry their expiry here, so
+/// identity resolution works even before discovery has cached full instrument metadata.
+fn parse_cfm_product_id(input: &str) -> Option<(String, Expiry, bool)> {
+    let parts: Vec<&str> = input.split('-').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let (code, date, venue) = (parts[0], parts[1], parts[2]);
+    if !(2..=4).contains(&code.len())
+        || !has_valid_identifier_characters(code, &[])
+        || date.len() != 7
+        || !(2..=4).contains(&venue.len())
+        || !has_valid_identifier_characters(venue, &[])
+        || !date.as_bytes()[0..2].iter().all(u8::is_ascii_digit)
+        || !date.as_bytes()[5..7].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let day: u32 = date[0..2].parse().ok()?;
+    let month = month_number(&date[2..5])?;
+    let year: i32 = date[5..7].parse().ok()?;
+    let expiry = Expiry::parse(&format!("{:04}-{month:02}-{day:02}", 2000 + year)).ok()?;
+    let is_perp = date == PERP_SENTINEL_DATE;
+    Some((code.to_owned(), expiry, is_perp))
+}
+
+/// Builds a CFM CanonicalSymbol from a product ID when discovery metadata is not cached.
+///
+/// Contract size is left unset here and enriched lazily by
+/// [CoinbaseAdapter::ensure_instrument_metadata]; volume normalisation refuses contract volume
+/// without a positive contract size rather than guessing a multiplier.
+fn cfm_from_product_id(input: &str) -> Option<CanonicalSymbol> {
+    let (code, date_expiry, is_perp) = parse_cfm_product_id(input)?;
+    let date = input.split('-').nth(1)?;
+    let (market_type, expiry, display_name, description) = if is_perp {
+        (
+            MarketType::Perpetual,
+            None,
+            format!("{code} Perp"),
+            format!("{code} Perpetual"),
+        )
+    } else {
+        (
+            MarketType::Future,
+            Some(date_expiry),
+            format!("{code} {}-{}-{}", &date[0..2], &date[2..5], &date[5..7]),
+            format!("{code} {date_expiry} Future"),
+        )
+    };
+    CanonicalSymbol::for_instrument(
+        VENUE,
+        input,
+        input,
+        display_name,
+        &code,
+        "USD",
+        description,
+        market_type,
+        expiry,
+        ContractStyle::Linear,
+        VolumeUnit::Contracts,
+        None,
+    )
+    .ok()
+}
+
+fn optional_bool(
+    object: &Map<String, Value>,
+    name: &str,
+    context: &str,
+) -> Result<Option<bool>, AdapterError> {
+    match object.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value_bool(value, ID, context).map(Some),
+    }
+}
+
+fn optional_text<'a>(object: &'a Map<String, Value>, name: &str) -> Option<&'a str> {
+    object
+        .get(name)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+fn active_product(
+    entry: &Map<String, Value>,
+    product_type: Option<&str>,
+) -> Result<bool, AdapterError> {
+    if optional_bool(entry, "trading_disabled", "product trading_disabled")?.unwrap_or(false)
+        || optional_bool(entry, "is_disabled", "product is_disabled")?.unwrap_or(false)
+    {
+        return Ok(false);
+    }
+    let status = optional_text(entry, "status").unwrap_or("");
+    Ok(if product_type == Some("FUTURE") {
+        status.is_empty() || status == "online"
+    } else {
+        status == "online"
+    })
+}
+
+/// Parses one CFM US derivative product into a full-identity CanonicalSymbol.
+///
+/// Classification is explicit: funding rate, display name and the sentinel expiry distinguish
+/// perpetuals from dated contracts; non-crypto futures (equities, indices, metals, energy) and
+/// already-expired dated contracts are excluded from discovery.
+fn parse_future_product(
+    entry: &Map<String, Value>,
+    product_id: &str,
+    quote: &str,
+) -> Result<Option<CanonicalSymbol>, AdapterError> {
+    let details = as_object(
+        field(entry, "future_product_details", ID, "product")?,
+        ID,
+        "future_product_details",
+    )?;
+    let is_crypto = match optional_bool(details, "non_crypto", "product non_crypto")? {
+        Some(true) => false,
+        Some(false) => true,
+        None => {
+            optional_text(details, "futures_asset_type") == Some("FUTURES_ASSET_TYPE_CRYPTO")
+                || optional_text(details, "sector") == Some("FUTURES_SECTOR_CRYPTO")
+        }
+    };
+    if !is_crypto {
+        return Ok(None);
+    }
+    let Some(expiry_text) = optional_text(details, "contract_expiry") else {
+        return Ok(None);
+    };
+    // Only the leading YYYY-MM-DD of the RFC3339 timestamp is needed. Validate ASCII digits
+    // and separators before slicing so multi-byte UTF-8 can never panic on a char boundary.
+    let bytes = expiry_text.as_bytes();
+    if bytes.len() < 10
+        || !bytes[0..4].iter().all(u8::is_ascii_digit)
+        || bytes[4] != b'-'
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || bytes[7] != b'-'
+        || !bytes[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return Ok(None);
+    }
+    // All sliced offsets are validated ASCII byte positions and therefore char boundaries.
+    let date_text = &expiry_text[..10];
+    let expiry_year: i32 = date_text[..4].parse().unwrap_or(0);
+    let Some(expiry) = Expiry::parse(date_text).ok() else {
+        return Ok(None);
+    };
+    let Some(display_name) = optional_text(entry, "display_name")
+        .or_else(|| optional_text(details, "contract_display_name"))
+        .or_else(|| optional_text(details, "display_name"))
+    else {
+        return Ok(None);
+    };
+    let has_funding = optional_text(details, "funding_rate").is_some();
+    let is_perp = has_funding
+        || display_name.to_ascii_lowercase().ends_with("perp")
+        || expiry_year >= PERP_SENTINEL_EXPIRY_YEAR;
+    let (market_type, expiry, description) = if is_perp {
+        (MarketType::Perpetual, None, display_name.to_owned())
+    } else {
+        if expiry.is_expired_at(crate::parse::now_ms()) {
+            return Ok(None);
+        }
+        (
+            MarketType::Future,
+            Some(expiry),
+            format!("{display_name} Future"),
+        )
+    };
+    let contract_size = match details.get("contract_size") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let size = value_f64(value, ID, "product contract_size")?;
+            if !size.is_finite() || size <= 0.0 {
+                return Ok(None);
+            }
+            Some(size)
+        }
+    };
+    let base = optional_text(details, "contract_root_unit")
+        .or_else(|| display_name.split_whitespace().next())
+        .unwrap_or("");
+    let quote = if quote.is_empty() { "USD" } else { quote };
+    if !has_valid_identifier_characters(base, &[]) || base.len() > 20 {
+        return Ok(None);
+    }
+    Ok(CanonicalSymbol::for_instrument(
+        VENUE,
+        product_id,
+        product_id,
+        display_name,
+        base,
+        quote,
+        description,
+        market_type,
+        expiry,
+        ContractStyle::Linear,
+        VolumeUnit::Contracts,
+        contract_size,
+    )
+    .ok())
 }
 
 struct BucketState {
@@ -208,12 +483,14 @@ impl TradeBars {
         }
     }
 
-    fn reset_symbol(&self, venue: &str, symbol: &str) {
+    /// Resets one exact series (venue, market type, symbol, expiry and timeframe) so
+    /// spot/perp or different dated expiries sharing a symbol never interfere.
+    fn reset_series(&self, series: &SeriesKey) {
         let mut guard = self
             .states
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.retain(|key, _| !(key.venue() == venue && key.symbol() == symbol));
+        guard.remove(series);
     }
 
     fn replace_snapshot(
@@ -311,6 +588,8 @@ pub struct CoinbaseAdapter {
     ws_base: String,
     throttle: HistoryThrottle,
     trades: TradeBars,
+    candles: Mutex<HashMap<SeriesKey, Rollover>>,
+    instruments: Mutex<InstrumentCache>,
 }
 
 impl CoinbaseAdapter {
@@ -342,9 +621,186 @@ impl CoinbaseAdapter {
             ws_base,
             throttle,
             trades: TradeBars::new(),
+            candles: Mutex::new(HashMap::new()),
+            instruments: Mutex::new(InstrumentCache::default()),
         })
     }
 
+    fn cache_instrument(&self, symbol: &CanonicalSymbol) {
+        let mut guard = self
+            .instruments
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(symbol);
+    }
+
+    /// Feeds one live M5 candle into the rollover state of the exact series.
+    fn update_candle(
+        &self,
+        series: &SeriesKey,
+        bar: RawBar,
+    ) -> Result<RolloverOutcome, AdapterError> {
+        let mut guard = self
+            .candles
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = guard.entry(series.clone()).or_default();
+        state.update(series.timeframe(), bar, ID)
+    }
+
+    /// Clears the forming rollover state for one exact series on reconnect acknowledgement.
+    fn reset_candle(&self, series: &SeriesKey) {
+        let mut guard = self
+            .candles
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(series);
+    }
+
+    /// Enriches a directly requested CFM product with its contract size from the public product
+    /// endpoint when discovery has not already cached it.
+    fn ensure_instrument_metadata(
+        &self,
+        client: &HttpClient,
+        cancel: &CancelToken,
+        canonical: &CanonicalSymbol,
+    ) -> Result<CanonicalSymbol, AdapterError> {
+        if canonical.volume_unit() != VolumeUnit::Contracts || canonical.contract_size().is_some() {
+            return Ok(canonical.clone());
+        }
+        {
+            let guard = self
+                .instruments
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(cached) = guard.by_symbol(canonical.symbol())
+                && cached.contract_size().is_some()
+            {
+                return Ok(cached.clone());
+            }
+        }
+        let url = endpoint_url(
+            format!(
+                "{}/api/v3/brokerage/market/products/{}",
+                self.rest_base,
+                canonical.venue_symbol()
+            ),
+            ID,
+            "product",
+        )?;
+        self.throttle.acquire(cancel)?;
+        if cancel.is_cancelled() {
+            return Err(err("product metadata request was cancelled"));
+        }
+        let response = client
+            .send(&history_get(url, ID), cancel)
+            .map_err(|error| err(format!("product metadata request failed: {error}")))?;
+        require_success(ID, &response, "product metadata")?;
+        let value = parse_json_limited(&response.body, ID, "product", MAX_HISTORY_BODY_BYTES)?;
+        let object = as_object(&value, ID, "product")?;
+        let details = as_object(
+            field(object, "future_product_details", ID, "product")?,
+            ID,
+            "future_product_details",
+        )?;
+        let size = value_f64(
+            field(details, "contract_size", ID, "product metadata")?,
+            ID,
+            "product contract_size",
+        )?;
+        let enriched = canonical.clone().with_instrument_metadata(
+            canonical.expiry(),
+            canonical.contract_style(),
+            canonical.volume_unit(),
+            Some(size),
+        )?;
+        self.cache_instrument(&enriched);
+        Ok(enriched)
+    }
+
+    /// Parses one WS candles frame and normalises its volume centrally.
+    fn parse_ws_candle(
+        object: &Map<String, Value>,
+        canonical: &CanonicalSymbol,
+    ) -> Result<RawBar, AdapterError> {
+        let mut bar = Self::parse_candle(object)?;
+        bar.volume = normalize_volume(
+            bar.volume,
+            canonical.volume_unit(),
+            canonical.contract_size(),
+            ID,
+            "ws candle",
+        )?;
+        Ok(bar)
+    }
+
+    fn handle_ws_candles(
+        &self,
+        series: &SeriesKey,
+        canonical: &CanonicalSymbol,
+        object: &Map<String, Value>,
+    ) -> Result<Vec<BarUpdate>, AdapterError> {
+        let events = as_array(
+            field(object, "events", ID, "ws candles")?,
+            ID,
+            "ws candles events",
+        )?;
+        let mut snapshot_newest: Option<RawBar> = None;
+        let mut updates = Vec::new();
+        for event in events {
+            let event = as_object(event, ID, "ws candles event")?;
+            let event_type = event
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("update");
+            let Some(candles_value) = event.get("candles") else {
+                continue;
+            };
+            let candles = as_array(candles_value, ID, "ws candles")?;
+            if candles.len() > MAX_WS_CANDLES {
+                return Err(err(format!(
+                    "candle batch of {} entries exceeds the {MAX_WS_CANDLES} entry limit",
+                    candles.len()
+                )));
+            }
+            if event_type == "snapshot" {
+                for candle in candles {
+                    let candle = as_object(candle, ID, "ws candle")?;
+                    if candle.get("product_id").and_then(Value::as_str)
+                        != Some(canonical.venue_symbol())
+                    {
+                        continue;
+                    }
+                    let bar = Self::parse_ws_candle(candle, canonical)?;
+                    if snapshot_newest.is_none_or(|current| bar.time > current.time) {
+                        snapshot_newest = Some(bar);
+                    }
+                }
+                continue;
+            }
+            for candle in candles {
+                let candle = as_object(candle, ID, "ws candle")?;
+                if candle.get("product_id").and_then(Value::as_str)
+                    != Some(canonical.venue_symbol())
+                {
+                    continue;
+                }
+                let bar = Self::parse_ws_candle(candle, canonical)?;
+                let outcome = self.update_candle(series, bar)?;
+                updates.extend(outcome_to_updates(series, outcome));
+            }
+        }
+        if let Some(bar) = snapshot_newest {
+            let outcome = self.update_candle(series, bar)?;
+            updates.extend(outcome_to_updates(series, outcome));
+        }
+        Ok(updates)
+    }
+
+    /// Parses one venue candle with the raw venue-reported volume.
+    ///
+    /// REST history delegates contract-to-base conversion to the central
+    /// [updates_from_base_for]; live 5-minute candles normalise explicitly at ingestion.
     fn parse_candle(object: &Map<String, Value>) -> Result<RawBar, AdapterError> {
         let start = value_i64(field(object, "start", ID, "candle")?, ID, "candle start")?;
         let time = seconds_to_ms(start, ID, "candle start")?;
@@ -362,9 +818,12 @@ impl CoinbaseAdapter {
         )
     }
 
+    /// Parses one trade and normalises its size into base-asset units using the instrument's
+    /// volume unit and contract size, so trade-derived bars agree with REST/WS candles.
     fn parse_trade(
         value: &Value,
         expected_product: &str,
+        canonical: &CanonicalSymbol,
     ) -> Result<Option<ParsedTrade>, AdapterError> {
         let object = as_object(value, ID, "trade")?;
         let product = value_str(
@@ -376,7 +835,14 @@ impl CoinbaseAdapter {
             return Ok(None);
         }
         let price = value_f64(field(object, "price", ID, "trade")?, ID, "trade price")?;
-        let size = value_f64(field(object, "size", ID, "trade")?, ID, "trade size")?;
+        let raw_size = value_f64(field(object, "size", ID, "trade")?, ID, "trade size")?;
+        let size = normalize_volume(
+            raw_size,
+            canonical.volume_unit(),
+            canonical.contract_size(),
+            ID,
+            "trade size",
+        )?;
         let time_text = value_str(field(object, "time", ID, "trade")?, ID, "trade time")?;
         let trade_id = object.get("trade_id").and_then(Value::as_str).unwrap_or("");
         if time_text.len() > 64 || trade_id.len() > 64 {
@@ -398,10 +864,7 @@ impl CoinbaseAdapter {
         }))
     }
 
-    fn parse_symbols_page(
-        &self,
-        body: &[u8],
-    ) -> Result<(Vec<CanonicalSymbol>, Option<String>), AdapterError> {
+    fn parse_symbols_page(&self, body: &[u8]) -> Result<SymbolsPage, AdapterError> {
         let value = parse_json_limited(body, ID, "products", MAX_SYMBOLS_PAGE_BYTES)?;
         let object = as_object(&value, ID, "products")?;
         if let Some(detail) = object.get("error").and_then(Value::as_str)
@@ -411,36 +874,47 @@ impl CoinbaseAdapter {
         }
         let products = as_array(field(object, "products", ID, "products")?, ID, "products")?;
         let mut candidates = Vec::new();
+        let mut typed = false;
         for row in products {
             let entry = as_object(row, ID, "product")?;
-            let status = value_str(field(entry, "status", ID, "product")?, ID, "product status")?;
-            let trading_disabled = entry
-                .get("trading_disabled")
-                .map(|value| value_bool(value, ID, "product trading_disabled"))
-                .transpose()?
-                .unwrap_or(false);
-            if status != "online" || trading_disabled {
+            let product_type = optional_text(entry, "product_type");
+            if product_type.is_some() {
+                typed = true;
+            }
+            if !active_product(entry, product_type)? {
                 continue;
             }
-            let base = value_str(
-                field(entry, "base_currency_id", ID, "product")?,
-                ID,
-                "product base_currency_id",
-            )?;
-            let quote = value_str(
-                field(entry, "quote_currency_id", ID, "product")?,
-                ID,
-                "product quote_currency_id",
-            )?;
             let product_id = value_str(
                 field(entry, "product_id", ID, "product")?,
                 ID,
                 "product product_id",
             )?;
-            let display = format!("{base}/{quote}");
-            if let Ok(candidate) =
-                CanonicalSymbol::new(VENUE, product_id, product_id, display, base, quote)
-            {
+            let quote = optional_text(entry, "quote_currency_id").unwrap_or("");
+            let candidate =
+                if product_type == Some("FUTURE") || entry.contains_key("future_product_details") {
+                    parse_future_product(entry, product_id, quote)?
+                } else {
+                    let base = value_str(
+                        field(entry, "base_currency_id", ID, "product")?,
+                        ID,
+                        "product base_currency_id",
+                    )?;
+                    let display = format!("{base}/{quote}");
+                    CanonicalSymbol::new(VENUE, product_id, product_id, display, base, quote)
+                        .ok()
+                        .and_then(|symbol| {
+                            symbol
+                                .with_instrument_metadata(
+                                    None,
+                                    ContractStyle::Spot,
+                                    VolumeUnit::BaseAsset,
+                                    None,
+                                )
+                                .ok()
+                        })
+                };
+            if let Some(candidate) = candidate {
+                self.cache_instrument(&candidate);
                 candidates.push(candidate);
             }
         }
@@ -452,7 +926,11 @@ impl CoinbaseAdapter {
             .map(str::trim)
             .filter(|cursor| !cursor.is_empty())
             .map(str::to_owned);
-        Ok((candidates, next))
+        Ok(SymbolsPage {
+            symbols: candidates,
+            next_cursor: next,
+            typed,
+        })
     }
 }
 
@@ -484,6 +962,15 @@ impl VenueAdapter for CoinbaseAdapter {
     }
 
     fn canonical_symbol(&self, input: &str) -> Option<CanonicalSymbol> {
+        {
+            let guard = self
+                .instruments
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(found) = guard.by_symbol(input).or_else(|| guard.by_display(input)) {
+                return Some(found.clone());
+            }
+        }
         if let Some(found) = find_default_symbol(VENUE, DEFAULT_SYMBOLS, input) {
             return Some(found);
         }
@@ -495,13 +982,44 @@ impl VenueAdapter for CoinbaseAdapter {
             || base.len() > 20
             || quote.len() > 20
         {
-            return None;
+            return cfm_from_product_id(&normalized);
         }
         let symbol = format!("{base}-{quote}");
         let display = format!("{base}/{quote}");
         Some(CanonicalSymbol::builtin(
             VENUE, &symbol, &symbol, &display, base, quote,
         ))
+    }
+
+    fn canonical_instrument(
+        &self,
+        input: &str,
+        market_type: MarketType,
+        expiry: Option<Expiry>,
+    ) -> Option<CanonicalSymbol> {
+        {
+            let guard = self
+                .instruments
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(found) = guard.by_symbol(input).or_else(|| guard.by_display(input)) {
+                return (found.market_type() == market_type && found.expiry() == expiry)
+                    .then(|| found.clone());
+            }
+        }
+        if market_type == MarketType::Spot && expiry.is_none() {
+            return self.canonical_symbol(input).filter(|found| {
+                found.market_type() == MarketType::Spot && found.expiry().is_none()
+            });
+        }
+        let normalized = input.trim().replace('/', "-").to_ascii_uppercase();
+        let (_, date_expiry, is_perp) = parse_cfm_product_id(&normalized)?;
+        let matches = match (market_type, expiry) {
+            (MarketType::Perpetual, None) => is_perp,
+            (MarketType::Future, Some(requested)) => !is_perp && requested == date_expiry,
+            _ => false,
+        };
+        matches.then(|| cfm_from_product_id(&normalized)).flatten()
     }
 
     fn symbols_request(&self) -> Option<HttpRequest> {
@@ -518,8 +1036,8 @@ impl VenueAdapter for CoinbaseAdapter {
     }
 
     fn parse_symbols(&self, body: &[u8]) -> Result<Vec<CanonicalSymbol>, AdapterError> {
-        let (symbols, _) = self.parse_symbols_page(body)?;
-        Ok(finalize_symbols(self, symbols))
+        let page = self.parse_symbols_page(body)?;
+        Ok(finalize_symbols(self, page.symbols))
     }
 
     fn fetch_symbols(
@@ -528,16 +1046,28 @@ impl VenueAdapter for CoinbaseAdapter {
         cancel: &CancelToken,
     ) -> Result<Vec<CanonicalSymbol>, AdapterError> {
         let mut collected = Vec::new();
+        // Spot products are discovered first with the legacy unpaginated URL. When the
+        // responses declare product_type (the live Advanced Trade API), a second pass fetches
+        // CFM US derivative products explicitly with product_type=FUTURE.
+        let mut typed = false;
         let mut cursor: Option<String> = None;
         let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut future_pass = false;
         for _page in 0..MAX_SYMBOL_PAGES {
             if cancel.is_cancelled() {
                 return Err(err("symbol discovery was cancelled"));
             }
-            let mut url = format!(
-                "{}/api/v3/brokerage/market/products?limit=250",
-                self.rest_base
-            );
+            let mut url = if future_pass {
+                format!(
+                    "{}/api/v3/brokerage/market/products?product_type=FUTURE&limit={FUTURE_PAGE_MAX}",
+                    self.rest_base
+                )
+            } else {
+                format!(
+                    "{}/api/v3/brokerage/market/products?limit=250",
+                    self.rest_base
+                )
+            };
             if let Some(current) = &cursor {
                 url.push_str("&cursor=");
                 url.push_str(&encode_query_value(current));
@@ -545,22 +1075,31 @@ impl VenueAdapter for CoinbaseAdapter {
             let url: Url = endpoint_url(url, ID, "products")?;
             let request = symbols_get(url, MAX_SYMBOLS_PAGE_BYTES);
             let response = send_symbols_request(self, client, &request, cancel, "products")?;
-            let (symbols, next) = self.parse_symbols_page(&response.body)?;
-            if collected.len().saturating_add(symbols.len()) > MAX_SYMBOLS * 2 {
+            let page = self.parse_symbols_page(&response.body)?;
+            typed |= page.typed;
+            if collected.len().saturating_add(page.symbols.len()) > MAX_SYMBOLS * 2 {
                 return Err(err(format!(
                     "products returned more than {} entries",
                     MAX_SYMBOLS * 2
                 )));
             }
-            collected.extend(symbols);
-            match next {
+            collected.extend(page.symbols);
+            match page.next_cursor {
                 Some(next_cursor) => {
                     if !seen.insert(next_cursor.clone()) {
                         return Err(err("products pagination cursor repeated"));
                     }
                     cursor = Some(next_cursor);
                 }
-                None => return Ok(finalize_symbols(self, collected)),
+                None => {
+                    if !future_pass && typed {
+                        future_pass = true;
+                        cursor = None;
+                        seen.clear();
+                        continue;
+                    }
+                    return Ok(finalize_symbols(self, collected));
+                }
             }
         }
         Err(err(format!(
@@ -669,14 +1208,26 @@ impl VenueAdapter for CoinbaseAdapter {
             let candle = as_object(candle, ID, "candle")?;
             bars.push(Self::parse_candle(candle)?);
         }
-        updates_from_base(series, plan.base_timeframe, plan.target_timeframe, bars, ID)
+        updates_from_base_for(
+            series,
+            Some(&plan.canonical),
+            plan.base_timeframe,
+            plan.target_timeframe,
+            bars,
+            ID,
+        )
     }
 
     fn live_subscription(&self, series: &SeriesKey) -> Result<LiveSubscription, AdapterError> {
         let plan = plan_series(self, series)?;
         let url = endpoint_url(self.ws_base.clone(), ID, "ws")?;
+        let channel = if plan.target_timeframe == Timeframe::M5 {
+            "candles"
+        } else {
+            "market_trades"
+        };
         let subscribe = format!(
-            "{{\"type\":\"subscribe\",\"product_ids\":[\"{}\"],\"channel\":\"market_trades\"}}",
+            "{{\"type\":\"subscribe\",\"product_ids\":[\"{}\"],\"channel\":\"{channel}\"}}",
             plan.canonical.venue_symbol()
         );
         Ok(LiveSubscription::new(
@@ -705,6 +1256,12 @@ impl VenueAdapter for CoinbaseAdapter {
             return Err(err(format!("Coinbase error frame: {detail}")));
         }
         let expected_product = plan.canonical.venue_symbol();
+        let use_candles = plan.target_timeframe == Timeframe::M5;
+        let active_channel = if use_candles {
+            "candles"
+        } else {
+            "market_trades"
+        };
         let channel = object.get("channel").and_then(Value::as_str);
         if channel == Some("subscriptions") {
             let events = as_array(field(object, "events", ID, "ws")?, ID, "ws events")?;
@@ -715,10 +1272,10 @@ impl VenueAdapter for CoinbaseAdapter {
                     continue;
                 };
                 let subscriptions = as_object(subscriptions, ID, "ws subscriptions")?;
-                let Some(products) = subscriptions.get("market_trades") else {
+                let Some(products) = subscriptions.get(active_channel) else {
                     continue;
                 };
-                let products = as_array(products, ID, "ws subscriptions market_trades")?;
+                let products = as_array(products, ID, "ws subscriptions products")?;
                 for product in products {
                     if value_str(product, ID, "ws subscriptions product")? == expected_product {
                         acknowledged = true;
@@ -726,12 +1283,19 @@ impl VenueAdapter for CoinbaseAdapter {
                 }
             }
             if acknowledged {
-                self.trades.reset_symbol(VENUE, series.symbol());
+                if use_candles {
+                    self.reset_candle(series);
+                } else {
+                    self.trades.reset_series(series);
+                }
             }
             return Ok(Vec::new());
         }
         match channel {
-            Some("market_trades") => {}
+            Some("candles") if use_candles => {
+                return self.handle_ws_candles(series, &plan.canonical, object);
+            }
+            Some("market_trades") if !use_candles => {}
             Some(_) => return Ok(Vec::new()),
             None => {
                 if object.contains_key("type") {
@@ -761,7 +1325,7 @@ impl VenueAdapter for CoinbaseAdapter {
             }
             let mut parsed = Vec::new();
             for trade in trades {
-                if let Some(trade) = Self::parse_trade(trade, expected_product)? {
+                if let Some(trade) = Self::parse_trade(trade, expected_product, &plan.canonical)? {
                     parsed.push(trade);
                 }
             }
@@ -868,7 +1432,7 @@ impl VenueAdapter for CoinbaseAdapter {
                 )));
             }
             for row in rows {
-                let Some(parsed) = Self::parse_trade(row, expected_product)? else {
+                let Some(parsed) = Self::parse_trade(row, expected_product, &canonical)? else {
                     continue;
                 };
                 let id = if parsed.trade_id.is_empty() {
@@ -934,7 +1498,7 @@ impl VenueAdapter for CoinbaseAdapter {
         let rows = as_array(field(object, "trades", ID, "trades")?, ID, "trades")?;
         let mut trades = Vec::with_capacity(rows.len());
         for row in rows {
-            let Some(parsed) = Self::parse_trade(row, canonical.venue_symbol())? else {
+            let Some(parsed) = Self::parse_trade(row, canonical.venue_symbol(), &canonical)? else {
                 continue;
             };
             let id = if parsed.trade_id.is_empty() {
@@ -966,6 +1530,9 @@ impl VenueAdapter for CoinbaseAdapter {
         end_time: Option<Time>,
         cancel: &CancelToken,
     ) -> Result<Vec<BarUpdate>, AdapterError> {
+        let plan = plan_series(self, series)?;
+        let canonical = self.ensure_instrument_metadata(client, cancel, &plan.canonical)?;
+        self.cache_instrument(&canonical);
         fetch_history_shared(self, client, series, limit, end_time, cancel)
     }
 
@@ -977,6 +1544,9 @@ impl VenueAdapter for CoinbaseAdapter {
         end_time: Option<Time>,
         cancel: &CancelToken,
     ) -> Result<Vec<Trade>, AdapterError> {
+        let canonical = plan_trade_series(self, series)?;
+        let canonical = self.ensure_instrument_metadata(client, cancel, &canonical)?;
+        self.cache_instrument(&canonical);
         fetch_trade_history_shared(self, client, series, limit, end_time, cancel)
     }
 }
@@ -989,6 +1559,8 @@ mod tests {
     const T0: i64 = 1_767_225_600_000;
     const MINUTE: i64 = 60_000;
     const DAY: i64 = 86_400_000;
+    const PERP: &str = "BIP-20DEC30-CDE";
+    const DATED: &str = "BIT-29JAN27-CDE";
 
     fn adapter() -> CoinbaseAdapter {
         CoinbaseAdapter::new().expect("coinbase adapter")
@@ -1445,5 +2017,100 @@ mod tests {
             adapter.descriptor().trade_history(),
             TradeHistorySupport::Recent { max_trades: 100 }
         );
+    }
+    #[test]
+    fn cfm_product_id_fallback_resolves_perp_and_dated_identities() {
+        let adapter = adapter();
+        let perp = adapter
+            .canonical_instrument(PERP, MarketType::Perpetual, None)
+            .expect("perp fallback");
+        assert_eq!(perp.market_type(), MarketType::Perpetual);
+        assert_eq!(perp.expiry(), None);
+        assert_eq!(perp.contract_style(), ContractStyle::Linear);
+        assert_eq!(perp.volume_unit(), VolumeUnit::Contracts);
+        assert_eq!(perp.contract_size(), None);
+        assert_eq!(adapter.canonical_symbol(PERP), Some(perp.clone()));
+
+        let expiry = Expiry::parse("2027-01-29").expect("expiry");
+        let dated = adapter
+            .canonical_instrument(DATED, MarketType::Future, Some(expiry))
+            .expect("dated fallback");
+        assert_eq!(dated.market_type(), MarketType::Future);
+        assert_eq!(dated.expiry(), Some(expiry));
+        assert_eq!(dated.volume_unit(), VolumeUnit::Contracts);
+        assert_eq!(adapter.canonical_symbol(DATED), Some(dated.clone()));
+        assert!(
+            adapter
+                .canonical_instrument(
+                    DATED,
+                    MarketType::Future,
+                    Some(Expiry::parse("2027-02-26").expect("expiry"))
+                )
+                .is_none()
+        );
+        assert!(parse_cfm_product_id("BTC-USD").is_none());
+        assert!(parse_cfm_product_id("BIP-20DEC30").is_none());
+        assert!(parse_cfm_product_id("BIP-32FOO30-CDE").is_none());
+    }
+
+    #[test]
+    fn ws_candles_channel_rolls_over_and_rejects_malformed_frames() {
+        let adapter = adapter();
+        let series = SeriesKey::for_market(
+            "COINBASE",
+            MarketType::Perpetual,
+            "BIP-20DEC30-CDE",
+            None,
+            Timeframe::M5,
+        )
+        .expect("series");
+        let start = 1_767_225_600;
+        let frame = |event_type: &str, start_secs: i64, volume: &str| {
+            serde_json::json!({
+                "channel": "candles",
+                "events": [{
+                    "type": event_type,
+                    "candles": [{
+                        "start": start_secs.to_string(),
+                        "open": "100.0",
+                        "high": "102.0",
+                        "low": "99.0",
+                        "close": "101.0",
+                        "volume": volume,
+                        "product_id": "BIP-20DEC30-CDE"
+                    }]
+                }]
+            })
+            .to_string()
+        };
+        let subscription = adapter.live_subscription(&series).expect("subscription");
+        assert_eq!(
+            subscription.subscribe_messages,
+            vec![r#"{"type":"subscribe","product_ids":["BIP-20DEC30-CDE"],"channel":"candles"}"#]
+        );
+        let error = adapter
+            .handle_ws_message(&series, &frame("update", start, "500.0"))
+            .expect_err("contract size missing before discovery or history enrichment");
+        assert!(error.message().contains("contract_size"));
+        assert!(
+            adapter
+                .handle_ws_message(&series, &frame("update", start, "-1.0"))
+                .is_err()
+        );
+        assert!(
+            adapter
+                .handle_ws_message(
+                    &series,
+                    r#"{"channel":"candles","events":[{"type":"update","candles":"bad"}]}"#
+                )
+                .is_err()
+        );
+        assert!(adapter
+            .handle_ws_message(
+                &series,
+                r#"{"channel":"subscriptions","events":[{"subscriptions":{"candles":["BIP-20DEC30-CDE"]}}]}"#
+            )
+            .expect("ack")
+            .is_empty());
     }
 }

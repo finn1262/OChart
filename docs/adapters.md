@@ -539,19 +539,31 @@ error cases.
 
 ### Coinbase (Advanced Trade; Exchange candles not used)
 - Discovery: GET /api/v3/brokerage/market/products?limit=250 with `pagination.next_cursor`
-  paging (percent-encoded cursor, repeated-cursor loop guard, 32-page cap); filters
-  status=online and !trading_disabled, no quote filter. Server clock: GET
+  paging (percent-encoded cursor, repeated-cursor loop guard, 128-page cap); filters
+  status=online and !trading_disabled, no quote filter. When responses declare
+  `product_type`, a second pass fetches CFM US derivatives with
+  `product_type=FUTURE&limit=100` and follows its cursor; crypto/active products are kept
+  (funding rate, display name and sentinel expiry distinguish "Perp" perpetuals from dated
+  futures, which carry UTC `Expiry`), while non-crypto, disabled and expired dated contracts
+  are excluded. Full instrument metadata (market type, expiry, linear style, contract volume
+  unit and `contract_size`) is cached by discovery and enriched lazily from
+  GET /api/v3/brokerage/market/products/{id} for direct product-ID input. Server clock: GET
   /api/v3/brokerage/time (`epochMillis` else `epochSeconds`).
 - REST GET /api/v3/brokerage/market/products/{id}/candles?granularity=...&limit=... with start
   and end in Unix seconds returns candles [{start (seconds string), low, high, open, close,
   volume}] newest first with no closed flag. Mapping: ONE_MINUTE, FIVE_MINUTE, FIFTEEN_MINUTE,
   THIRTY_MINUTE, ONE_HOUR, ONE_DAY. H4 is Derived from ONE_HOUR and W1 from ONE_DAY. Up to 350
   candles per request; the 10,000 base-bar budget caps H4 at 2,500 and W1 at 1,428 bars.
-- Live: Coinbase's WS candles channel only offers 5-minute buckets, so the adapter subscribes to
-  market_trades ({"type":"subscribe","product_ids":["..."],"channel":"market_trades"}) and
-  builds OChart bars directly from public trades at the requested timeframe: open = first
+- Live: Coinbase's WS candles channel offers native 5-minute buckets (1 s updates,
+  {"type":"subscribe","product_ids":["..."],"channel":"candles"}), so M5 subscribes to
+  `candles` for spot and CFM Perp/dated futures: a snapshot seeds the newest forming bucket
+  and updates advance a rollover (Closed previous, Forming new). All other live timeframes
+  subscribe to market_trades ({"type":"subscribe","product_ids":["..."],"channel":"market_trades"})
+  and build OChart bars directly from public trades at the requested timeframe: open = first
   observed trade in the UTC bucket, high/low = observed extremes, close = last trade, volume =
-  summed size. Trades in each message are ordered by RFC 3339 time and trade_id (snapshots and
+  summed size; trade sizes are normalised centrally with `contract_size` so trade-derived
+  bars, tick trades and REST/WS candles share the same base-asset volume unit. Trades in each
+  message are ordered by RFC 3339 time and trade_id (snapshots and
   updates arrive newest first). A snapshot event replaces that series' trade-built bucket state
   with the trades from its newest bucket only (at most 500 trades per message are accepted),
   and a subscriptions-channel acknowledgement listing market_trades for the product resets the
@@ -806,13 +818,15 @@ the check requires at least one closed bar.
 2. **Deribit D1:** native 1D opens at 08:00 UTC, so D1 is derived from 60-minute candles; expect
    more REST rows per D1 bar (24 base bars) and live D1 forming only after the first observed
    hour following subscription.
-3. **Coinbase candles vs trades:** 5-minute WS candle buckets are unused; all live Coinbase
-   timeframes are trade-derived (see section 4). A market_trades snapshot replaces the series'
-   bucket state and a subscriptions acknowledgement for the product resets it, so reconnect
-   snapshots never double-count overlapping trades; trade-built bars can still be partial (a
-   forming bar after a mid-bucket connect and the closed bar on rollover include only trades
-   observed since the snapshot/subscribe) and the app may reconcile with REST history.
-   REST-derived H4/W1 provide complete closed buckets only.
+3. **Coinbase candles vs trades:** M5 uses the native 5-minute WS `candles` channel; all other
+   live Coinbase timeframes are trade-derived (see section 4). A candles or market_trades snapshot
+   replaces the exact series' bucket state and a subscriptions acknowledgement for the product
+   resets only that series, so reconnect snapshots never double-count overlapping candles or
+   trades; trade-built bars can still be partial (a forming bar after a mid-bucket connect and the
+   closed bar on rollover include only trades observed since the snapshot/subscribe) and the app
+   may reconcile with REST history. REST-derived H4/W1 provide complete closed buckets only.
+   CFM derivative candle and trade volume is reported in contracts and normalised centrally via
+   `contract_size` into base-asset units across REST, WS candles and trade-derived bars.
 4. **Derived REST forming:** REST history for derived timeframes carries no forming flag unless
    the base payload does (OKX daily confirm=0). Binance/Bybit W1 aggregated from flagless
    daily candles, Deribit H4/D1/W1 and Coinbase H4/W1 emit closed bars only from REST;
