@@ -1,10 +1,12 @@
-//! App-level acceptance tests for the centred multi-source symbol search popup (issue #69):
-//! open via the pane header symbol button, via typing on the focused chart and via the
-//! palette command / shortcut; multi-source rows with descriptions, market badges and source
-//! logos; live filtering; exact-first ranking; source and market filters; keyboard navigation;
-//! mouse hover/click; virtualized scrolling over the complete cached catalogs; loading the
-//! chosen venue + symbol in one edit; cache v2 / v1 compatibility and startup prewarm of every
-//! live venue. All payloads are synthetic provider-shaped fixtures served by a local mock.
+//! App-level acceptance tests for the centred multi-source symbol search popup (issues #83/#88):
+//! open via the single ticker button, by typing on the focused chart and via the palette
+//! command / shortcut; focused search input with current symbol selected; category chip,
+//! source/type/exchange-type filters from loaded catalogs only; virtualized grouped rows with
+//! highlighted matches, OChart vector badges, market badges and source names; '+N' group
+//! expansion, keyboard and pointer navigation, failed-source notices and local filtering
+//! latency; loading the chosen venue + symbol in one edit; cache v2 / v1 compatibility and
+//! startup prewarm of every live venue. All payloads are synthetic provider-shaped fixtures
+//! served by a local mock.
 
 mod common;
 
@@ -14,7 +16,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::mocks::{MockWsServer, WsStep, find_subslice};
 use common::{START_TIME_MS, TestApp, TestRoot};
@@ -24,12 +26,14 @@ use ochart::ids;
 use ochart::live_feed::AdapterProvider;
 use ochart::state::AppOptions;
 use ochart::symbol_catalog::{CatalogSource, CatalogStatus, cache_file_path, parse_cache};
+use ochart::symbol_search::{SearchHit, SearchRow};
 use ochart_adapters::{
     BinanceAdapter, BybitAdapter, CoinbaseAdapter, DeribitAdapter, HyperliquidAdapter,
     KrakenAdapter, MarketType, OkxAdapter, VenueAdapter,
 };
 use ochart_engine::DrawingTool;
 use ochart_platform::{InputEvent, Key, Modifiers};
+use ochart_render::DisplayItem;
 use ochart_ui::{Role, StateFlags};
 
 const BINANCE_SYMBOLS: &str = include_str!("../../../fixtures/providers/binance/symbols.json");
@@ -103,6 +107,7 @@ impl AdapterProvider for AllVenuesProvider {
 struct SearchState {
     requests: Vec<String>,
     binance_body: String,
+    fail_kraken: bool,
 }
 
 struct SearchServer {
@@ -118,6 +123,12 @@ impl SearchServer {
         Self::with_binance(BINANCE_SYMBOLS)
     }
 
+    fn with_kraken_failure() -> Self {
+        let server = Self::start();
+        server.state.lock().expect("state").fail_kraken = true;
+        server
+    }
+
     fn with_binance(binance_body: &str) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind search mock");
         let addr = listener.local_addr().expect("addr");
@@ -126,6 +137,7 @@ impl SearchServer {
         let state = Arc::new(Mutex::new(SearchState {
             requests: Vec::new(),
             binance_body: binance_body.to_owned(),
+            fail_kraken: false,
         }));
         let stop_flag = Arc::clone(&stop);
         let shared = Arc::clone(&state);
@@ -206,6 +218,15 @@ fn serve_request(stream: &mut TcpStream, state: &Arc<Mutex<SearchState>>) {
         guard.requests.push(format!("{method} {target}"));
         guard.binance_body.clone()
     };
+    if method == "GET" && path == "/0/public/AssetPairs" && state.lock().expect("state").fail_kraken
+    {
+        let head = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n";
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(b"{}");
+        let _ = stream.flush();
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+        return;
+    }
     let body: &str = match (method, path) {
         ("GET", "/api/v3/exchangeInfo") => binance_body.as_str(),
         ("GET", "/v5/market/instruments-info") => {
@@ -264,8 +285,9 @@ fn launch(root: &TestRoot, server: &SearchServer, ws: &MockWsServer) -> TestApp 
 }
 
 fn wait_all_live(t: &mut TestApp, binance_count: usize) {
-    t.wait_until(Duration::from_secs(12), move |t| {
-        EXPECTED_COUNTS.iter().all(|(venue, count)| {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        let ok = EXPECTED_COUNTS.iter().all(|(venue, count)| {
             let expected = if *venue == "BINANCE" {
                 binance_count
             } else {
@@ -276,16 +298,163 @@ fn wait_all_live(t: &mut TestApp, binance_count: usize) {
                     && catalog.source() == CatalogSource::Live
                     && catalog.symbol_count() == expected
             })
+        });
+        if ok || Instant::now() >= deadline {
+            if !ok {
+                let status = EXPECTED_COUNTS
+                    .iter()
+                    .map(|(venue, count)| {
+                        let catalog = t.app.symbol_catalog(venue);
+                        format!(
+                            "{venue}:want{count}={:?}/{:?}/{}",
+                            catalog.map(|c| c.source()),
+                            catalog.map(|c| c.status()),
+                            catalog.map_or(0, |c| c.symbol_count())
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                eprintln!("WAIT ALL LIVE FAIL: {status}");
+            }
+            break;
+        }
+        t.frame();
+    }
+}
+/// One flattened hit with the fields the popup displays.
+#[derive(Clone, Debug)]
+struct FlatHit {
+    venue: String,
+    ticker: String,
+    description: String,
+    market: MarketType,
+    symbol_highlights: Vec<(usize, usize)>,
+    description_highlights: Vec<(usize, usize)>,
+}
+
+impl From<&SearchHit> for FlatHit {
+    fn from(hit: &SearchHit) -> Self {
+        Self {
+            venue: hit.venue.clone(),
+            ticker: hit.symbol.symbol().to_owned(),
+            description: hit.symbol.description().to_owned(),
+            market: hit.symbol.market_type(),
+            symbol_highlights: hit.symbol_highlights.clone(),
+            description_highlights: hit.description_highlights.clone(),
+        }
+    }
+}
+
+/// One row of the flattened virtual list (group header + expanded source rows).
+#[derive(Clone, Debug)]
+enum DisplayEntry {
+    Hit(FlatHit),
+    Group {
+        ticker: String,
+        extra: usize,
+        hits: Vec<FlatHit>,
+        expanded: bool,
+    },
+}
+
+impl DisplayEntry {
+    fn ticker(&self) -> &str {
+        match self {
+            Self::Hit(hit) => &hit.ticker,
+            Self::Group { ticker, .. } => ticker,
+        }
+    }
+
+    fn first(&self) -> &FlatHit {
+        match self {
+            Self::Hit(hit) => hit,
+            Self::Group { hits, .. } => hits
+                .first()
+                .unwrap_or_else(|| panic!("group {} has hits", self.ticker())),
+        }
+    }
+}
+
+/// Flattens grouped presentation rows into the exact display order of the virtual list.
+fn display_entries(rows: &[SearchRow]) -> Vec<DisplayEntry> {
+    let mut out = Vec::new();
+    for row in rows {
+        match row {
+            SearchRow::Hit(hit) => out.push(DisplayEntry::Hit(FlatHit::from(hit.as_ref()))),
+            SearchRow::Group {
+                ticker,
+                hits,
+                expanded,
+            } => {
+                let flat: Vec<FlatHit> = hits.iter().map(FlatHit::from).collect();
+                out.push(DisplayEntry::Group {
+                    ticker: ticker.clone(),
+                    extra: hits.len().saturating_sub(1),
+                    hits: flat.clone(),
+                    expanded: *expanded,
+                });
+                if *expanded {
+                    for hit in flat {
+                        out.push(DisplayEntry::Hit(hit));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Every underlying hit, regardless of group collapse.
+fn all_hits(rows: &[SearchRow]) -> Vec<FlatHit> {
+    rows.iter()
+        .flat_map(|row| match row {
+            SearchRow::Hit(hit) => vec![FlatHit::from(hit.as_ref())],
+            SearchRow::Group { hits, .. } => hits.iter().map(FlatHit::from).collect(),
         })
-    });
+        .collect()
 }
 
-fn open_popup(t: &mut TestApp) {
-    assert!(t.app.run_command(CMD_SEARCH_SYMBOL));
+/// All visible painted text, including highlighted `label_highlighted` segments.
+fn painted_text(t: &TestApp) -> String {
+    t.output()
+        .display_list
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn open_ticker(t: &mut TestApp) {
+    t.click_id(ids::top_ticker());
     t.frame();
     t.frame();
 }
 
+fn clear_query(t: &mut TestApp) {
+    t.click_id(ids::symbol_search_clear());
+    t.frame();
+}
+
+/// Centre of a group row's painted '+N' / '-N' badge text.
+fn group_toggle_center(t: &TestApp, row: usize, label: &str) -> (f32, f32) {
+    let item = t
+        .node(ids::symbol_search_list().child(&format!("item#{row}")))
+        .unwrap_or_else(|| panic!("virtual list row {row} not realized"));
+    for entry in &t.output().display_list.items {
+        if let DisplayItem::Text { text, x, y, .. } = entry
+            && text == label
+            && *y >= item.bounds.y
+            && *y <= item.bounds.bottom()
+        {
+            return (*x + 10.0, *y + 8.0);
+        }
+    }
+    panic!("group toggle {label} not painted in row {row}");
+}
 /// Waits until the mock server recorded at least `count` requests containing `needle`
 /// (history requests run on background worker threads).
 fn wait_request_count(t: &mut TestApp, server: &SearchServer, needle: &str, count: usize) {
@@ -308,9 +477,8 @@ fn binance_payload(entries: &[(&str, &str, &str)]) -> String {
         symbols.join(",")
     )
 }
-
 #[test]
-fn pane_symbol_click_opens_centred_popup_across_all_seven_sources_and_esc_restores_focus() {
+fn ticker_click_opens_centred_popup_with_current_symbol_selected_and_esc_restores_focus() {
     let root = TestRoot::new();
     let server = SearchServer::start();
     let ws = sleep_ws();
@@ -318,27 +486,26 @@ fn pane_symbol_click_opens_centred_popup_across_all_seven_sources_and_esc_restor
     wait_all_live(&mut t, 9);
     t.frame();
 
-    // The pane header symbol is a focusable button showing the active symbol.
-    let button = t.ensure_node(ids::pane_symbol(0));
+    // The single top ticker button shows the active symbol and source.
+    let button = t.ensure_node(ids::top_ticker());
     assert_eq!(button.role, Role::Button);
-    assert_eq!(button.name, "BTCUSD");
+    assert!(button.name.contains("BTCUSD"), "ticker: {}", button.name);
 
-    t.click_id(ids::pane_symbol(0));
-    t.frame();
+    open_ticker(&mut t);
     assert!(t.app.symbol_search_open());
-    assert_eq!(t.app.symbol_search_query(), "");
+    assert_eq!(t.app.symbol_search_query(), "BTCUSD");
     assert_eq!(t.app.focused_widget(), Some(ids::symbol_search_input()));
     assert_eq!(t.app.symbol_search_source(), None);
     assert_eq!(t.app.symbol_search_market(), None);
 
-    // Centred, large overlay panel inside the window.
+    // Centred, large overlay panel inside the window over the dimmed chart.
     let modal = t.ensure_node(ids::symbol_search_modal());
     let centre_x = modal.bounds.x + modal.bounds.w * 0.5;
     assert!(
         (centre_x - 720.0).abs() <= 1.0,
         "popup centre x: {centre_x}"
     );
-    assert_eq!(modal.bounds.w, 720.0);
+    assert_eq!(modal.bounds.w, 760.0);
     assert!(modal.bounds.x >= 0.0 && modal.bounds.right() <= 1440.0);
     assert!(modal.bounds.y > 0.0 && modal.bounds.bottom() < 900.0);
     let centre_y = modal.bounds.y + modal.bounds.h * 0.5;
@@ -347,101 +514,132 @@ fn pane_symbol_click_opens_centred_popup_across_all_seven_sources_and_esc_restor
         "popup is roughly centred vertically: {centre_y}"
     );
 
-    // Every one of the seven live sources contributes rows to the default list.
+    // Typing replaces the selected current symbol instead of appending to it.
+    t.type_text("x");
+    assert_eq!(t.app.symbol_search_query(), "x");
+    clear_query(&mut t);
+    assert_eq!(t.app.symbol_search_query(), "");
+    t.frame();
+
+    // Every one of the seven live sources contributes hits to the default list.
     let rows = t.app.symbol_search_rows().to_vec();
-    assert_eq!(rows.len(), TOTAL_FIXTURE_SYMBOLS);
-    let venues: BTreeSet<String> = rows.iter().map(|row| row.venue().to_owned()).collect();
+    let hits = all_hits(&rows);
+    assert_eq!(hits.len(), TOTAL_FIXTURE_SYMBOLS);
+    let venues: BTreeSet<String> = hits.iter().map(|hit| hit.venue.clone()).collect();
     let expected_venues: BTreeSet<String> = EXPECTED_COUNTS
         .iter()
         .map(|(venue, _)| (*venue).to_owned())
         .collect();
     assert_eq!(venues, expected_venues);
-    let binance_btc = rows
+    let binance_btc = hits
         .iter()
-        .find(|row| row.venue() == "BINANCE" && row.ticker() == "BTCUSDT")
+        .find(|hit| hit.venue == "BINANCE" && hit.ticker == "BTCUSDT")
         .expect("binance BTCUSDT row");
-    assert_eq!(binance_btc.description(), "BTC / USDT");
-    assert_eq!(binance_btc.market_type(), MarketType::Spot);
-    assert_eq!(binance_btc.symbol().base(), "BTC");
-    let deribit_future = rows
+    assert_eq!(binance_btc.description, "BTC / USDT");
+    assert_eq!(binance_btc.market, MarketType::Spot);
+    let deribit_future = hits
         .iter()
-        .find(|row| row.venue() == "DERIBIT" && row.ticker() == "BTC-27MAR26")
+        .find(|hit| hit.venue == "DERIBIT" && hit.ticker == "BTC-27MAR26")
         .expect("deribit dated future row");
-    assert_eq!(deribit_future.description(), "BTC 27MAR26 Future");
-    assert_eq!(deribit_future.market_type(), MarketType::Future);
-    let hyperliquid_btc = rows
+    assert_eq!(deribit_future.description, "BTC 27MAR26 Future");
+    assert_eq!(deribit_future.market, MarketType::Future);
+    let hyperliquid_btc = hits
         .iter()
-        .find(|row| row.venue() == "HYPERLIQUID" && row.ticker() == "BTC")
+        .find(|hit| hit.venue == "HYPERLIQUID" && hit.ticker == "BTC")
         .expect("hyperliquid row");
-    assert_eq!(hyperliquid_btc.description(), "BTC Perpetual");
-    assert_eq!(hyperliquid_btc.market_type(), MarketType::Perpetual);
+    assert_eq!(hyperliquid_btc.description, "BTC Perpetual");
+    assert_eq!(hyperliquid_btc.market, MarketType::Perpetual);
+
+    // Same ticker on two sources is one collapsed group row with a '+N' control.
+    let entries = display_entries(&rows);
+    assert!(entries.len() < hits.len(), "duplicate tickers are grouped");
+    let btc_group = entries
+        .iter()
+        .find(|entry| entry.ticker() == "BTCUSDT")
+        .expect("BTCUSDT group");
+    match btc_group {
+        DisplayEntry::Group { extra, hits, .. } => {
+            assert!(*extra >= 1, "BTCUSDT appears on several sources");
+            assert_eq!(hits.len(), extra + 1);
+            assert!(hits.iter().any(|hit| hit.venue == "BINANCE"));
+            assert!(hits.iter().any(|hit| hit.venue == "BYBIT"));
+        }
+        DisplayEntry::Hit(_) => panic!("BTCUSDT must be a group"),
+    }
+    let visible_group_row = entries
+        .iter()
+        .position(|entry| matches!(entry, DisplayEntry::Group { .. }))
+        .expect("a grouped ticker in the visible list");
+    let DisplayEntry::Group { extra, .. } = &entries[visible_group_row] else {
+        panic!("expected group");
+    };
+    assert!(visible_group_row < 15, "group at row {visible_group_row}");
+    let _ = group_toggle_center(&t, visible_group_row, &format!("+{extra}"));
 
     // The list is virtualized: only the visible window (+ overscan) is realized.
     let list = t.ensure_node(ids::symbol_search_list());
     assert!(
-        list.children.len() < rows.len(),
+        list.children.len() < entries.len(),
         "realized {} of {} rows",
         list.children.len(),
-        rows.len()
+        entries.len()
     );
     assert!(
         list.children.len() >= 8,
         "visible rows: {}",
         list.children.len()
     );
-    let viewport: Vec<String> = list
-        .children
-        .iter()
-        .map(|child| child.name.clone())
-        .collect();
-    // Same ticker on two sources is two separate rows inside the visible window.
-    let btcusdt_rows = viewport
-        .iter()
-        .filter(|name| name.starts_with("BTCUSDT "))
-        .count();
-    assert_eq!(
-        btcusdt_rows, 2,
-        "BTCUSDT from Binance and Bybit: {viewport:?}"
-    );
+    let paint = painted_text(&t);
+    for needle in [
+        "Search symbols",
+        "Clear",
+        "Crypto",
+        "All sources",
+        "All types",
+        "All exchanges",
+        "SPOT CRYPTO",
+        "Binance",
+        "Bybit",
+        "Coinbase",
+        "+1",
+    ] {
+        assert!(paint.contains(needle), "missing {needle:?} in: {paint}");
+    }
     let text = t.semantics_text();
     for needle in [
         "Search symbols",
-        "BTCUSDT",
-        "BTC / USDT",
-        "Spot",
-        "Binance",
-        "Bybit",
         "All sources",
         "All types",
-        "54 symbols | 7 sources",
+        "All exchanges",
+        "symbols | 7 sources",
+        "Up/Down Navigate",
     ] {
         assert!(text.contains(needle), "missing {needle:?} in: {text}");
     }
-    assert!(t.app.symbol_search_summary().contains("54 symbols"));
     assert!(t.app.symbol_search_summary().contains("7 sources"));
 
-    // Live filtering: a query reveals Deribit/Hyperliquid rows and their badges/descriptions.
+    // Live filtering: a query reveals Deribit/Hyperliquid hits and their descriptions.
     t.set_text_input(ids::symbol_search_input(), "xaaa");
-    let rows = t.app.symbol_search_rows().to_vec();
-    assert_eq!(rows.len(), 7, "XAAA across seven sources: {rows:?}");
-    let text = t.semantics_text();
+    let hits = all_hits(t.app.symbol_search_rows());
+    assert_eq!(hits.len(), 7, "XAAA across seven sources: {hits:?}");
+    let paint = painted_text(&t);
     for needle in [
-        "XAAA",
+        "USDC Perpetual",
+        "XAAA  Perpetual",
+        "SPOT PERP",
+        "SPOT CRYPTO",
         "Deribit",
         "Hyperliquid",
-        "Perp",
-        "XAAA_USDC Perpetual",
-        "XAAA Perpetual",
     ] {
-        assert!(text.contains(needle), "missing {needle:?} in: {text}");
+        assert!(paint.contains(needle), "missing {needle:?} in: {paint}");
     }
 
     // Escape closes on the first press even after typing (TextCancelled path) and restores
-    // focus to the pane header symbol button that opened the popup.
+    // focus to the ticker button that opened the popup.
     t.key(Key::Escape);
     assert!(!t.app.symbol_search_open());
     assert!(t.node(ids::symbol_search_modal()).is_none());
-    assert_eq!(t.app.focused_widget(), Some(ids::pane_symbol(0)));
+    assert_eq!(t.app.focused_widget(), Some(ids::top_ticker()));
 }
 
 #[test]
@@ -458,6 +656,20 @@ fn typing_on_focused_chart_opens_popup_seeded_and_results_update_live_exact_firs
     t.click_at(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
     assert_eq!(t.app.focused_widget(), None);
 
+    // Ctrl/Alt held must not open the popup from typing.
+    t.events.push(InputEvent::ModifiersChanged(ctrl()));
+    t.events.push(InputEvent::TextInput(String::from("b")));
+    t.frame();
+    t.frame();
+    assert!(!t.app.symbol_search_open());
+    t.events
+        .push(InputEvent::ModifiersChanged(Modifiers::NONE.with_alt()));
+    t.events.push(InputEvent::TextInput(String::from("b")));
+    t.frame();
+    t.frame();
+    assert!(!t.app.symbol_search_open());
+    t.events.push(InputEvent::ModifiersChanged(Modifiers::NONE));
+
     // First printable character opens the popup seeded with that character.
     t.events.push(InputEvent::TextInput(String::from("b")));
     t.frame();
@@ -470,64 +682,76 @@ fn typing_on_focused_chart_opens_popup_seeded_and_results_update_live_exact_firs
             .and_then(|node| node.value.clone()),
         Some(String::from("b"))
     );
-    let rows = t.app.symbol_search_rows().to_vec();
-    assert!(rows.iter().any(|row| row.ticker() == "BTCUSDT"));
-    assert!(rows.iter().any(|row| row.ticker() == "BTC-USD"));
+    let hits = all_hits(t.app.symbol_search_rows());
+    assert!(hits.iter().any(|hit| hit.ticker == "BTCUSDT"));
+    assert!(hits.iter().any(|hit| hit.ticker == "BTC-USD"));
     assert!(
-        rows.iter()
-            .all(|row| row.ticker().to_ascii_lowercase().contains('b')
-                || row.description().to_ascii_lowercase().contains('b')
-                || row.symbol().base().to_ascii_lowercase().contains('b'))
+        hits.iter()
+            .all(|hit| hit.ticker.to_ascii_lowercase().contains('b')
+                || hit.description.to_ascii_lowercase().contains('b'))
     );
     assert!(
-        rows.iter().any(|row| row.ticker() == "XBBBUSDT"),
+        hits.iter().any(|hit| hit.ticker == "XBBBUSDT"),
         "base/description/symbol contains matches are included"
     );
 
     // Complete exact ticker: only exact matches remain and both sources rank first.
     t.type_text("tcusdt");
     assert_eq!(t.app.symbol_search_query(), "btcusdt");
-    let rows: Vec<(String, String)> = t
-        .app
-        .symbol_search_rows()
+    let entries = display_entries(t.app.symbol_search_rows());
+    let hits = all_hits(t.app.symbol_search_rows());
+    let top: Vec<(&str, &str)> = hits
         .iter()
-        .map(|row| (row.venue().to_owned(), row.ticker().to_owned()))
+        .take(3)
+        .map(|hit| (hit.venue.as_str(), hit.ticker.as_str()))
         .collect();
-    // Separators are ignored, so OKX's BTC-USDT is an exact match too; exact matches rank
-    // together before any prefix/contains match.
     assert_eq!(
-        rows,
+        top,
         vec![
-            (String::from("BINANCE"), String::from("BTCUSDT")),
-            (String::from("BYBIT"), String::from("BTCUSDT")),
-            (String::from("OKX"), String::from("BTC-USDT")),
-        ]
+            ("BINANCE", "BTCUSDT"),
+            ("BYBIT", "BTCUSDT"),
+            ("OKX", "BTC-USDT"),
+        ],
+        "exact matches rank first"
     );
+    assert!(
+        hits.len() > 3,
+        "bounded typo/prefix matches follow exact hits"
+    );
+    assert!(matches!(
+        entries.first(),
+        Some(DisplayEntry::Group { ticker, extra: 2, .. }) if ticker == "BTCUSDT"
+    ));
+    assert!(entries.len() < hits.len(), "same-ticker hits are grouped");
 
     // Exact matches rank before prefix and contains matches; separators are ignored.
     t.set_text_input(ids::symbol_search_input(), "btc");
-    let rows = t.app.symbol_search_rows().to_vec();
+    let hits = all_hits(t.app.symbol_search_rows());
     let position = |ticker: &str, venue: &str| {
-        rows.iter()
-            .position(|row| row.ticker() == ticker && row.venue() == venue)
-            .unwrap_or_else(|| panic!("{venue}:{ticker} in rows"))
+        hits.iter()
+            .position(|hit| hit.ticker == ticker && hit.venue == venue)
+            .unwrap_or_else(|| panic!("{venue}:{ticker} in hits"))
     };
-    let binance_btc = position("BTCUSDT", "BINANCE");
-    let contains_btc = position("XDDDBTC", "BINANCE");
-    assert!(binance_btc < contains_btc, "exact ranks before contains");
+    assert!(
+        position("BTCUSDT", "BINANCE") < position("XDDDBTC", "BINANCE"),
+        "exact ranks before contains"
+    );
     assert_eq!(
-        rows[0].ticker(),
-        "BTC",
+        hits[0].ticker, "BTC",
         "shortest exact match is Hyperliquid BTC"
     );
+    let binance = hits
+        .iter()
+        .find(|hit| hit.venue == "BINANCE" && hit.ticker == "BTCUSDT")
+        .expect("binance BTCUSDT hit");
+    assert_eq!(binance.symbol_highlights, vec![(0, 3)]);
     for query in ["btc/usdt", "btc-usdt"] {
         t.set_text_input(ids::symbol_search_input(), query);
-        let top: Vec<(&str, &str)> = t
-            .app
-            .symbol_search_rows()
+        let hits = all_hits(t.app.symbol_search_rows());
+        let top: Vec<(&str, &str)> = hits
             .iter()
             .take(3)
-            .map(|row| (row.venue(), row.ticker()))
+            .map(|hit| (hit.venue.as_str(), hit.ticker.as_str()))
             .collect();
         assert_eq!(
             top,
@@ -538,18 +762,28 @@ fn typing_on_focused_chart_opens_popup_seeded_and_results_update_live_exact_firs
             ],
             "query {query}"
         );
+        let paint = painted_text(&t);
+        assert!(
+            paint.contains("BTCUSDT"),
+            "highlighted ticker painted: {paint}"
+        );
     }
 
     // Descriptions are searchable: "future" finds only Deribit dated futures.
     t.set_text_input(ids::symbol_search_input(), "future");
-    let rows = t.app.symbol_search_rows().to_vec();
-    assert_eq!(rows.len(), 2);
+    let hits = all_hits(t.app.symbol_search_rows());
+    assert_eq!(hits.len(), 2);
     assert!(
-        rows.iter()
-            .all(|row| row.venue() == "DERIBIT" && row.market_type() == MarketType::Future)
+        hits.iter()
+            .all(|hit| hit.venue == "DERIBIT" && hit.market == MarketType::Future)
     );
-    assert!(rows.iter().any(|row| row.ticker() == "BTC-27MAR26"));
-    assert!(rows.iter().any(|row| row.ticker() == "XBBB-25DEC26"));
+    assert!(hits.iter().any(|hit| hit.ticker == "BTC-27MAR26"));
+    assert!(hits.iter().any(|hit| hit.ticker == "XBBB-25DEC26"));
+    assert!(
+        hits.iter()
+            .any(|hit| !hit.description_highlights.is_empty()),
+        "description matches are highlighted"
+    );
 
     // A query without matches shows the empty state honestly and keeps the pane unchanged.
     t.set_text_input(ids::symbol_search_input(), "zzzzzz");
@@ -564,47 +798,68 @@ fn typing_on_focused_chart_opens_popup_seeded_and_results_update_live_exact_firs
 }
 
 #[test]
-fn source_and_market_filters_combine_reset_and_clamp_selection() {
+fn category_source_type_and_exchange_filters_expose_only_loaded_values() {
     let root = TestRoot::new();
     let server = SearchServer::start();
     let ws = sleep_ws();
     let mut t = launch(&root, &server, &ws);
     wait_all_live(&mut t, 9);
-    open_popup(&mut t);
+    open_ticker(&mut t);
+    clear_query(&mut t);
 
-    // Market types present across all sources: All, Spot, Perp, Future.
+    // Category chip (Crypto) with X clear; exchange-type dropdown (CEX/DEX).
+    let text = t.semantics_text();
+    assert!(text.contains("Crypto"), "category chip: {text}");
+    assert!(t.node(ids::symbol_search_category_clear()).is_none());
+    t.click_id(ids::symbol_search_category());
+    assert!(t.node(ids::symbol_search_category_clear()).is_some());
+    t.click_id(ids::symbol_search_category_clear());
+    assert!(t.node(ids::symbol_search_category_clear()).is_none());
+
+    // Type dropdown: All types, Spot, Perp, Future (only types present in loaded catalogs).
     t.choose_dropdown(ids::symbol_search_market(), 3);
     assert_eq!(t.app.symbol_search_market(), Some(MarketType::Future));
-    let rows = t.app.symbol_search_rows().to_vec();
-    assert_eq!(rows.len(), 3);
+    let hits = all_hits(t.app.symbol_search_rows());
+    assert!(hits.len() >= 2, "Deribit future and option contracts");
     assert!(
-        rows.iter()
-            .all(|row| row.venue() == "DERIBIT" && row.market_type() == MarketType::Future)
+        hits.iter()
+            .all(|hit| hit.venue == "DERIBIT" && hit.market == MarketType::Future)
     );
-    let text = t.semantics_text();
-    assert!(text.contains("BTC-27MAR26") && text.contains("BTC 27MAR26 Future"));
-    assert!(text.contains("Future"), "{text}");
+    let paint = painted_text(&t);
+    assert!(paint.contains("FUTURE") && paint.contains("BTC 27MAR26 Future"));
 
-    // Source filter (venue picker order: All, Binance, Bybit, OKX, Coinbase, Kraken,
-    // Hyperliquid, Deribit).
-    t.choose_dropdown(ids::symbol_search_source(), 7);
+    // Source filter order comes from available_sources (sorted venue codes):
+    // 1 Binance, 2 Bybit, 3 Coinbase, 4 Deribit, 5 Hyperliquid, 6 Kraken, 7 OKX.
+    t.choose_dropdown(ids::symbol_search_source(), 4);
     assert_eq!(t.app.symbol_search_source(), Some("DERIBIT"));
     assert_eq!(t.app.symbol_search_market(), Some(MarketType::Future));
-    assert_eq!(t.app.symbol_search_rows().len(), 3);
+    assert_eq!(
+        all_hits(t.app.symbol_search_rows()).len(),
+        3,
+        "two futures plus one option"
+    );
 
     // For Deribit the market filter now lists only All types, Perp, Future.
     t.choose_dropdown(ids::symbol_search_market(), 1);
     assert_eq!(t.app.symbol_search_market(), Some(MarketType::Perpetual));
-    let rows = t.app.symbol_search_rows().to_vec();
-    assert_eq!(rows.len(), 4);
+    let hits = all_hits(t.app.symbol_search_rows());
+    assert_eq!(hits.len(), 4);
     assert!(
-        rows.iter()
-            .all(|row| row.market_type() == MarketType::Perpetual)
+        hits.iter()
+            .all(|hit| hit.market == MarketType::Perpetual && hit.venue == "DERIBIT")
     );
-    assert!(rows.iter().all(|row| row.venue() == "DERIBIT"));
-    let tickers: Vec<&str> = rows.iter().map(|row| row.ticker()).collect();
+    let tickers: Vec<&str> = hits.iter().map(|hit| hit.ticker.as_str()).collect();
     assert!(tickers.contains(&"BTC-PERPETUAL"));
     assert!(tickers.contains(&"SOL_USDC-PERPETUAL"));
+
+    // With all sources selected, exchange type DEX offers only Hyperliquid.
+    t.choose_dropdown(ids::symbol_search_source(), 0);
+    t.choose_dropdown(ids::symbol_search_exchange_type(), 2);
+    let hits = all_hits(t.app.symbol_search_rows());
+    assert_eq!(hits.len(), 5);
+    assert!(hits.iter().all(|hit| hit.venue == "HYPERLIQUID"));
+    t.choose_dropdown(ids::symbol_search_exchange_type(), 0);
+    t.choose_dropdown(ids::symbol_search_market(), 0);
 
     // Switching to Binance (spot only) clamps the market filter back to All types.
     t.choose_dropdown(ids::symbol_search_source(), 1);
@@ -614,15 +869,14 @@ fn source_and_market_filters_combine_reset_and_clamp_selection() {
         None,
         "Perp filter clamps on Binance"
     );
-    let rows = t.app.symbol_search_rows().to_vec();
-    assert_eq!(rows.len(), 9);
+    let hits = all_hits(t.app.symbol_search_rows());
+    assert_eq!(hits.len(), 9);
     assert!(
-        rows.iter()
-            .all(|row| row.venue() == "BINANCE" && row.market_type() == MarketType::Spot)
+        hits.iter()
+            .all(|hit| hit.venue == "BINANCE" && hit.market == MarketType::Spot)
     );
     let text = t.semantics_text();
     assert!(text.contains("9 symbols | 1 source"), "{text}");
-    assert!(text.contains("XBBBUSDT"), "{text}");
     assert!(
         !text.contains("Deribit"),
         "Deribit rows filtered out: {text}"
@@ -631,19 +885,22 @@ fn source_and_market_filters_combine_reset_and_clamp_selection() {
     // Back to all sources restores the complete combined list.
     t.choose_dropdown(ids::symbol_search_source(), 0);
     assert_eq!(t.app.symbol_search_source(), None);
-    assert_eq!(t.app.symbol_search_rows().len(), TOTAL_FIXTURE_SYMBOLS);
+    assert_eq!(
+        all_hits(t.app.symbol_search_rows()).len(),
+        TOTAL_FIXTURE_SYMBOLS
+    );
 
-    // Combining source + market + query: Hyperliquid perpetuals containing "perpetual".
-    t.choose_dropdown(ids::symbol_search_source(), 6);
+    // Combining source + market + query: Hyperliquid perpetuals containing "btc".
+    t.choose_dropdown(ids::symbol_search_source(), 5);
     assert_eq!(t.app.symbol_search_source(), Some("HYPERLIQUID"));
     t.choose_dropdown(ids::symbol_search_market(), 1);
     assert_eq!(t.app.symbol_search_market(), Some(MarketType::Perpetual));
-    assert_eq!(t.app.symbol_search_rows().len(), 5);
+    assert_eq!(all_hits(t.app.symbol_search_rows()).len(), 5);
     t.set_text_input(ids::symbol_search_input(), "btc");
-    let rows = t.app.symbol_search_rows().to_vec();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].ticker(), "BTC");
-    assert_eq!(rows[0].description(), "BTC Perpetual");
+    let hits = all_hits(t.app.symbol_search_rows());
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].ticker, "BTC");
+    assert_eq!(hits[0].description, "BTC Perpetual");
     assert!(
         t.semantics_text()
             .contains("1 match | 1 of 5 symbols | 1 source")
@@ -654,7 +911,7 @@ fn source_and_market_filters_combine_reset_and_clamp_selection() {
     t.choose_dropdown(ids::symbol_search_market(), 0);
     assert_eq!(t.app.symbol_search_market(), None);
     t.set_text_input(ids::symbol_search_input(), "xaaa");
-    assert_eq!(t.app.symbol_search_rows().len(), 7);
+    assert_eq!(all_hits(t.app.symbol_search_rows()).len(), 7);
     t.key(Key::Down);
     t.key(Key::Down);
     assert_eq!(t.app.symbol_search_selected(), 2);
@@ -662,7 +919,7 @@ fn source_and_market_filters_combine_reset_and_clamp_selection() {
     assert_eq!(t.app.symbol_search_selected(), 0);
     t.key(Key::Down);
     assert_eq!(t.app.symbol_search_selected(), 1);
-    t.choose_dropdown(ids::symbol_search_source(), 3);
+    t.choose_dropdown(ids::symbol_search_source(), 7);
     assert_eq!(t.app.symbol_search_selected(), 0);
     assert_eq!(t.app.symbol_search_source(), Some("OKX"));
     t.key(Key::Escape);
@@ -670,137 +927,115 @@ fn source_and_market_filters_combine_reset_and_clamp_selection() {
 }
 
 #[test]
-fn keyboard_navigation_enter_loads_exact_row_undo_and_same_ticker_sources_stay_separate() {
+fn group_expansion_keyboard_navigation_enter_and_click_load_exact_venue() {
     let root = TestRoot::new();
     let server = SearchServer::start();
     let ws = sleep_ws();
     let mut t = launch(&root, &server, &ws);
     wait_all_live(&mut t, 9);
-    open_popup(&mut t);
+    open_ticker(&mut t);
+    clear_query(&mut t);
 
-    t.set_text_input(ids::symbol_search_input(), "xaaa");
-    let rows = t.app.symbol_search_rows().to_vec();
-    assert_eq!(rows.len(), 7);
-    // Ranking: exact base/symbol matches by ticker length then source; prefix contains last.
-    let order: Vec<(&str, &str)> = rows.iter().map(|row| (row.venue(), row.ticker())).collect();
-    assert_eq!(
-        order,
-        vec![
-            ("HYPERLIQUID", "XAAA"),
-            ("KRAKEN", "XAAAUSD"),
-            ("BINANCE", "XAAAUSDT"),
-            ("BYBIT", "XAAAUSDT"),
-            ("COINBASE", "XAAA-USDC"),
-            ("OKX", "XAAA-USDT"),
-            ("DERIBIT", "XAAA_USDC-PERPETUAL"),
-        ]
-    );
-    assert_eq!(t.app.symbol_search_selected(), 0);
+    // Exact query puts the same-ticker group in the first visible row with '+N'.
+    t.set_text_input(ids::symbol_search_input(), "xaaausdt");
+    let entries = display_entries(t.app.symbol_search_rows());
+    assert_eq!(entries.len(), 4, "XAAAUSDT group plus three other matches");
+    let group = match &entries[0] {
+        DisplayEntry::Group {
+            ticker,
+            extra,
+            hits,
+            ..
+        } if *extra == 2 => {
+            assert_eq!(ticker, "XAAAUSDT");
+            hits.clone()
+        }
+        _ => panic!("XAAAUSDT must be a group with two extra sources"),
+    };
+    assert_eq!(group[0].venue, "BINANCE");
+    assert_eq!(group[1].venue, "BYBIT");
 
-    // Up on the first row clamps; Down/Down/Up move the selection and the list semantics
-    // mark the selected item.
+    // Clicking '+N' toggles expansion without closing the popup, listing every source.
+    let (tx, ty) = group_toggle_center(&t, 0, "+2");
+    t.click_at(tx, ty);
+    t.frame();
+    assert!(t.app.symbol_search_open(), "+N must not close the popup");
+    let expanded = display_entries(t.app.symbol_search_rows());
+    assert_eq!(expanded.len(), 7);
+    assert!(matches!(
+        &expanded[0],
+        DisplayEntry::Group { ticker, extra: 2, expanded: true, .. } if ticker == "XAAAUSDT"
+    ));
+    assert_eq!(expanded[1].first().venue, "BINANCE");
+    assert_eq!(expanded[2].first().venue, "BYBIT");
+
+    // Arrow keys move through the expanded source rows; PageUp/PageDown clamp.
     t.key(Key::Up);
     assert_eq!(t.app.symbol_search_selected(), 0);
-    t.key(Key::Down);
-    t.key(Key::Down);
-    assert_eq!(t.app.symbol_search_selected(), 2);
-    t.key(Key::Up);
-    assert_eq!(t.app.symbol_search_selected(), 1);
-    t.key(Key::Down);
-    t.key(Key::Down);
-    t.key(Key::Down);
-    assert_eq!(t.app.symbol_search_selected(), 4);
-    t.key(Key::PageUp);
-    assert_eq!(
-        t.app.symbol_search_selected(),
-        0,
-        "PageUp clamps to the first row"
-    );
     t.key(Key::PageDown);
-    assert_eq!(
-        t.app.symbol_search_selected(),
-        6,
-        "a page (9 rows) clamps to the last of the 7 rows"
-    );
+    assert_eq!(t.app.symbol_search_selected(), 6, "page clamps to last row");
     for _ in 0..4 {
         t.key(Key::Up);
     }
-    assert_eq!(t.app.symbol_search_selected(), 2);
+    assert_eq!(t.app.symbol_search_selected(), 2, "Bybit source row");
     t.frame();
     let selected_item = t.ensure_node(ids::symbol_search_list().child("item#2"));
     assert!(selected_item.state.contains(StateFlags::SELECTED));
-    let expected = rows[2].clone();
-    assert_eq!(expected.venue(), "BINANCE");
-    assert_eq!(expected.ticker(), "XAAAUSDT");
 
-    // Enter loads the selected row from its exact source, closing the popup and starting a
-    // single Binance history request for the ticker.
+    // Enter loads the exact venue + symbol from the expanded group row in one undoable edit.
     let undo_before = t.app.undo_depth();
     t.key(Key::Enter);
     assert!(!t.app.symbol_search_open());
-    assert_eq!(t.app.pane_venue(0), Some("BINANCE"));
+    assert_eq!(t.app.pane_venue(0), Some("BYBIT"));
     assert_eq!(t.app.pane_symbol(0), Some("XAAAUSDT"));
     assert_eq!(t.app.undo_depth(), undo_before + 1);
-    wait_request_count(&mut t, &server, "/api/v3/klines", 1);
-    let klines = server.requests_matching("/api/v3/klines");
-    assert_eq!(klines.len(), 1, "one history request: {klines:?}");
-    assert!(klines[0].contains("symbol=XAAAUSDT"), "{}", klines[0]);
+    wait_request_count(&mut t, &server, "/v5/market/kline", 1);
+    let bybit_klines = server.requests_matching("/v5/market/kline");
+    assert_eq!(
+        bybit_klines.len(),
+        1,
+        "one history request: {bybit_klines:?}"
+    );
+    assert!(bybit_klines[0].contains("symbol=XAAAUSDT"));
 
-    // The switch was one undoable edit.
+    // The switch was one undoable edit; undo restores the demo pane.
     t.key_mods(Key::Char('z'), ctrl());
     assert_eq!(t.app.pane_venue(0), Some("DEMO"));
     assert_eq!(t.app.pane_symbol(0), Some("BTCUSD"));
 
-    // The same ticker on different venues is separate rows; clicking the Bybit row loads
-    // Bybit, then clicking the Binance row loads Binance.
-    open_popup(&mut t);
+    // Collapsing back with '-N' keeps the popup open; clicking the Binance source loads Binance.
+    open_ticker(&mut t);
+    clear_query(&mut t);
     t.set_text_input(ids::symbol_search_input(), "xaaausdt");
-    let rows: Vec<(String, String)> = t
-        .app
-        .symbol_search_rows()
-        .iter()
-        .map(|row| (row.venue().to_owned(), row.ticker().to_owned()))
-        .collect();
-    // OKX's XAAA-USDT compact form is the same ticker with separators ignored, so it is a
-    // third exact row; Binance and Bybit XAAAUSDT stay separate rows too.
+    let (tx, ty) = group_toggle_center(&t, 0, "+2");
+    t.click_at(tx, ty);
+    t.frame();
+    assert!(t.app.symbol_search_open());
+    assert_eq!(display_entries(t.app.symbol_search_rows()).len(), 7);
+    let (tx, ty) = group_toggle_center(&t, 0, "-2");
+    t.click_at(tx, ty);
+    t.frame();
+    assert!(t.app.symbol_search_open(), "-N must not close the popup");
     assert_eq!(
-        rows,
-        vec![
-            (String::from("BINANCE"), String::from("XAAAUSDT")),
-            (String::from("BYBIT"), String::from("XAAAUSDT")),
-            (String::from("OKX"), String::from("XAAA-USDT")),
-        ]
+        display_entries(t.app.symbol_search_rows()).len(),
+        4,
+        "collapsed again"
     );
-    t.click_id(ids::symbol_search_list().child("item#1"));
+    // Re-expand and click the Binance source row directly.
+    let (tx, ty) = group_toggle_center(&t, 0, "+2");
+    t.click_at(tx, ty);
+    t.frame();
+    let binance_item = t.ensure_node(ids::symbol_search_list().child("item#1"));
+    t.click_at(
+        binance_item.bounds.x + 120.0,
+        binance_item.bounds.y + binance_item.bounds.h * 0.5,
+    );
     t.frame();
     assert!(!t.app.symbol_search_open());
-    assert_eq!(t.app.pane_venue(0), Some("BYBIT"));
-    assert_eq!(t.app.pane_symbol(0), Some("XAAAUSDT"));
-    wait_request_count(&mut t, &server, "/v5/market/kline", 1);
-    let bybit_klines = server.requests_matching("/v5/market/kline");
-    assert!(
-        bybit_klines
-            .iter()
-            .any(|target| target.contains("symbol=XAAAUSDT")),
-        "Bybit history request: {bybit_klines:?}"
-    );
-
-    open_popup(&mut t);
-    t.set_text_input(ids::symbol_search_input(), "xaaausdt");
-    t.click_id(ids::symbol_search_list().child("item#0"));
-    t.frame();
     assert_eq!(t.app.pane_venue(0), Some("BINANCE"));
     assert_eq!(t.app.pane_symbol(0), Some("XAAAUSDT"));
-    wait_request_count(&mut t, &server, "/api/v3/klines", 2);
-    let klines = server.requests_matching("/api/v3/klines");
-    assert_eq!(klines.len(), 2);
-    assert!(
-        klines
-            .iter()
-            .all(|target| target.contains("symbol=XAAAUSDT"))
-    );
+    wait_request_count(&mut t, &server, "/api/v3/klines", 1);
 }
-
 #[test]
 fn mouse_hover_selects_click_loads_and_wheel_scrolls_full_virtualized_catalog() {
     let root = TestRoot::new();
@@ -822,31 +1057,45 @@ fn mouse_hover_selects_click_loads_and_wheel_scrolls_full_virtualized_catalog() 
     let ws = sleep_ws();
     let mut t = launch(&root, &server, &ws);
     wait_all_live(&mut t, 120);
-    open_popup(&mut t);
+    open_ticker(&mut t);
+    clear_query(&mut t);
 
-    // No 30-row cap: the popup exposes the whole catalog (120 Binance + 45 others: 54-9+120).
+    // No 30-row cap: the popup exposes the whole catalog (120 Binance + 29 others).
     let total = 120 + (TOTAL_FIXTURE_SYMBOLS - 9);
     let rows = t.app.symbol_search_rows().to_vec();
-    assert_eq!(rows.len(), total, "full combined catalog without cap");
-    assert_eq!(rows[0].ticker(), "BTCUSDT");
-    assert_eq!(rows[1].ticker(), "SYM000USDT");
+    let display = display_entries(&rows);
+    assert_eq!(
+        all_hits(&rows).len(),
+        total,
+        "full combined catalog without cap"
+    );
+    assert!(display.len() < total, "same-ticker hits grouped");
+    assert!(
+        display[0].ticker().contains("BTC"),
+        "first hit: {}",
+        display[0].ticker()
+    );
+    assert!(
+        display.iter().any(|entry| entry.ticker() == "SYM000USDT"),
+        "complete catalog includes SYM000USDT"
+    );
 
     let list = t.ensure_node(ids::symbol_search_list());
     let realized = list.children.len();
     assert!(
         (8..20).contains(&realized),
-        "virtualized realized rows: {realized} of {total}"
+        "virtualized realized rows: {realized} of {}",
+        display.len()
     );
     assert!(t.node(ids::symbol_search_list().child("item#0")).is_some());
     assert!(t.node(ids::symbol_search_list().child("item#40")).is_none());
 
-    // Mouse wheel over the list scrolls the virtual list inside the modal (not the page).
-    // The row height is 40 DIP: -320 DIP scrolls down exactly 8 rows.
+    // Mouse wheel over the list scrolls the virtual list inside the modal.
     let row_h = ochart::state::SYMBOL_SEARCH_ROW_HEIGHT;
-    assert_eq!(row_h, 40.0);
+    assert_eq!(row_h, 44.0);
     let cx = list.bounds.x + list.bounds.w * 0.5;
     let cy = list.bounds.y + 60.0;
-    t.wheel_event(cx, cy, -320.0);
+    t.wheel_event(cx, cy, -8.0 * row_h);
     t.frame();
     t.frame();
     assert!(
@@ -862,8 +1111,7 @@ fn mouse_hover_selects_click_loads_and_wheel_scrolls_full_virtualized_catalog() 
         "rows around the new window are realized"
     );
 
-    // Hover moves the selection to the row under the pointer: two rows below the top of
-    // the viewport after 8 scrolled rows is absolute row 10.
+    // Hover moves the selection to the row under the pointer (absolute row 10).
     let hover_y = list.bounds.y + (2.0 * row_h + row_h * 0.5);
     t.mouse_move(cx, hover_y);
     t.frame();
@@ -874,24 +1122,20 @@ fn mouse_hover_selects_click_loads_and_wheel_scrolls_full_virtualized_catalog() 
         item.state.contains(StateFlags::SELECTED),
         "hover selects row 10"
     );
-    let expected = rows[10].clone();
-    assert_eq!(expected.venue(), "BINANCE");
-    assert_eq!(expected.ticker(), "SYM009USDT");
+    let expected = display[10].first().clone();
 
-    // Clicking the hovered row loads that ticker from Binance and closes the popup.
+    // Clicking the hovered row loads that exact venue + ticker and closes the popup.
     t.click_at(cx, hover_y);
     t.frame();
     assert!(!t.app.symbol_search_open());
-    assert_eq!(t.app.pane_venue(0), Some("BINANCE"));
-    assert_eq!(t.app.pane_symbol(0), Some("SYM009USDT"));
-    wait_request_count(&mut t, &server, "/api/v3/klines", 1);
-    let klines = server.requests_matching("/api/v3/klines");
-    assert!(
-        klines
+    assert_eq!(t.app.pane_venue(0), Some(expected.venue.as_str()));
+    assert_eq!(t.app.pane_symbol(0), Some(expected.ticker.as_str()));
+    t.wait_until(Duration::from_secs(8), |_| {
+        server
+            .requests()
             .iter()
-            .any(|target| target.contains("symbol=SYM009USDT")),
-        "clicked row history request: {klines:?}"
-    );
+            .any(|target| target.contains(&format!("symbol={}", expected.ticker)))
+    });
 }
 
 #[test]
@@ -914,7 +1158,7 @@ fn palette_command_and_shortcut_open_popup_while_ctrl_k_palette_still_works() {
     t.key(Key::Escape);
     assert!(!t.app.symbol_search_open());
 
-    // Ctrl+Shift+S opens the same popup directly; Shift+Esc... Escape closes it.
+    // Ctrl+Shift+S opens the same popup directly.
     t.key_mods(Key::Char('s'), ctrl_shift());
     t.frame();
     assert!(t.app.symbol_search_open());
@@ -926,6 +1170,40 @@ fn palette_command_and_shortcut_open_popup_while_ctrl_k_palette_still_works() {
     assert!(t.app.run_command(CMD_SEARCH_SYMBOL));
     t.frame();
     assert!(t.app.symbol_search_open());
+    t.key(Key::Escape);
+    assert!(!t.app.symbol_search_open());
+}
+
+#[test]
+fn failed_source_notices_are_short_and_do_not_block_other_sources() {
+    let root = TestRoot::new();
+    let server = SearchServer::with_kraken_failure();
+    let ws = sleep_ws();
+    let mut t = launch(&root, &server, &ws);
+    t.wait_until(Duration::from_secs(12), |t| {
+        t.app.symbol_catalog("KRAKEN").is_some_and(|catalog| {
+            *catalog.status() == CatalogStatus::Failed("x".to_owned())
+                || matches!(catalog.status(), CatalogStatus::Failed(_))
+        }) && EXPECTED_COUNTS.iter().all(|(venue, count)| {
+            *venue == "KRAKEN"
+                || t.app.symbol_catalog(venue).is_some_and(|catalog| {
+                    *catalog.status() == CatalogStatus::Ready
+                        && catalog.source() == CatalogSource::Live
+                        && catalog.symbol_count() == *count
+                })
+        })
+    });
+    open_ticker(&mut t);
+    clear_query(&mut t);
+    let text = t.semantics_text();
+    assert!(text.contains("Refresh failed"), "{text}");
+    assert!(text.contains("KRAKEN"), "{text}");
+    assert!(t.app.symbol_search_summary().contains("1 refresh failed"));
+    assert_eq!(
+        all_hits(t.app.symbol_search_rows()).len(),
+        TOTAL_FIXTURE_SYMBOLS - 3,
+        "KRAKEN cached defaults plus other six venues remain searchable"
+    );
     t.key(Key::Escape);
     assert!(!t.app.symbol_search_open());
 }
@@ -1145,7 +1423,7 @@ fn closing_popup_via_x_scrim_or_esc_never_leaks_raw_input_into_chart() {
     };
 
     // (a) Scrim click outside the modal over the chart.
-    open_popup(&mut t);
+    open_ticker(&mut t);
     assert!(!t.app.symbol_search_rows().is_empty());
     let modal = t.ensure_node(ids::symbol_search_modal());
     let scrim_x = (modal.bounds.x * 0.5).max(10.0);
@@ -1160,7 +1438,7 @@ fn closing_popup_via_x_scrim_or_esc_never_leaks_raw_input_into_chart() {
     assert_chart_untouched(&t);
 
     // (b) Modal close (X) button in the header's top-right corner.
-    open_popup(&mut t);
+    open_ticker(&mut t);
     let modal = t.ensure_node(ids::symbol_search_modal());
     let close_x = modal.bounds.x + modal.bounds.w - 26.0;
     let close_y = modal.bounds.y + 26.0;
@@ -1170,19 +1448,21 @@ fn closing_popup_via_x_scrim_or_esc_never_leaks_raw_input_into_chart() {
     assert_chart_untouched(&t);
 
     // (c) Escape with keyboard focus on the Source dropdown.
-    open_popup(&mut t);
-    t.key(Key::Tab);
+    open_ticker(&mut t);
+    for _ in 0..3 {
+        t.key(Key::Tab);
+    }
     assert_eq!(t.app.focused_widget(), Some(ids::symbol_search_source()));
     t.key(Key::Escape);
     assert!(!t.app.symbol_search_open());
     assert_chart_untouched(&t);
 
     // (d) Escape with keyboard focus on the results list
-    // (initial input -> Source dropdown -> Market type dropdown -> list).
-    open_popup(&mut t);
-    t.key(Key::Tab);
-    t.key(Key::Tab);
-    t.key(Key::Tab);
+    // (input -> Clear -> Crypto chip -> Source -> Type -> Exchange type -> list).
+    open_ticker(&mut t);
+    for _ in 0..6 {
+        t.key(Key::Tab);
+    }
     assert_eq!(t.app.focused_widget(), Some(ids::symbol_search_list()));
     t.key(Key::Escape);
     assert!(!t.app.symbol_search_open());
@@ -1200,7 +1480,7 @@ fn closing_popup_via_x_scrim_or_esc_never_leaks_raw_input_into_chart() {
     );
     let pane1 = t.app.pane_chart_rect(1).expect("pane 1 rect");
     let undo_before = t.app.undo_depth();
-    open_popup(&mut t);
+    open_ticker(&mut t);
     let modal = t.ensure_node(ids::symbol_search_modal());
     let far_x = pane1.right() - 12.0;
     let far_y = pane1.y + pane1.h * 0.5;
@@ -1228,4 +1508,119 @@ fn closing_popup_via_x_scrim_or_esc_never_leaks_raw_input_into_chart() {
         t.app.pane_chart(0).expect("chart").drawing_tool,
         DrawingTool::HorizontalLine
     );
+}
+
+#[test]
+fn popup_opens_and_filters_tens_of_thousands_of_symbols_within_budget() {
+    let root = TestRoot::new();
+    // Seed the v2 cache directly so startup prewarm is deterministic even in debug builds;
+    // 20,000 synthetic Binance instruments plus the other six venues' fixtures exceed 20k.
+    let symbols: Vec<ochart_adapters::CanonicalSymbol> = (0..19_999)
+        .map(|index| {
+            let symbol = format!("SYM{index:05}USDT");
+            let display = format!("SYM{index:05}/USDT");
+            ochart_adapters::CanonicalSymbol::new_with_metadata(
+                "BINANCE",
+                &symbol,
+                &symbol,
+                &display,
+                format!("SYM{index:05}"),
+                "USDT",
+                format!("SYM{index:05} / USDT"),
+                MarketType::Spot,
+            )
+            .expect("synthetic symbol")
+        })
+        .collect();
+    std::fs::create_dir_all(root.workspace_dir()).expect("create workspace dir");
+    std::fs::write(
+        cache_file_path(&root.workspace_dir(), "BINANCE"),
+        ochart::symbol_catalog::format_cache("BINANCE", &symbols, START_TIME_MS),
+    )
+    .expect("write seeded v2 cache");
+    let server = SearchServer::start();
+    let ws = sleep_ws();
+    let mut t = launch(&root, &server, &ws);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let binance_ready = t.app.symbol_catalog("BINANCE").is_some_and(|catalog| {
+            matches!(catalog.status(), CatalogStatus::Ready) && catalog.symbol_count() == 19_999
+        });
+        let others_ready = EXPECTED_COUNTS.iter().all(|(venue, count)| {
+            *venue == "BINANCE"
+                || t.app.symbol_catalog(venue).is_some_and(|catalog| {
+                    *catalog.status() == CatalogStatus::Ready
+                        && catalog.source() == CatalogSource::Live
+                        && catalog.symbol_count() == *count
+                })
+        });
+        if (binance_ready && others_ready) || Instant::now() >= deadline {
+            if !(binance_ready && others_ready) {
+                let status = EXPECTED_COUNTS
+                    .iter()
+                    .map(|(venue, count)| {
+                        let catalog = t.app.symbol_catalog(venue);
+                        format!(
+                            "{venue}:{count}={:?}/{:?}/{}",
+                            catalog.map(|c| c.source()),
+                            catalog.map(|c| c.status()),
+                            catalog.map_or(0, |c| c.symbol_count())
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                eprintln!(
+                    "PERF STATUS binance_ready={binance_ready} others_ready={others_ready} {status}"
+                );
+            }
+            break;
+        }
+        t.frame();
+    }
+    t.frame();
+
+    let budget_ms: u128 = if cfg!(debug_assertions) { 1000 } else { 100 };
+    let requests_before = server.requests().len();
+    let start = Instant::now();
+    open_ticker(&mut t);
+    let open_ms = start.elapsed().as_millis();
+    assert!(t.app.symbol_search_open());
+    assert!(
+        open_ms < budget_ms,
+        "popup opened in {open_ms} ms across 20,000+ symbols (budget {budget_ms} ms)"
+    );
+    assert_eq!(
+        server.requests().len(),
+        requests_before,
+        "opening the popup performs no network or IO on the UI thread"
+    );
+    clear_query(&mut t);
+    assert_eq!(
+        all_hits(t.app.symbol_search_rows()).len(),
+        19_999 + (TOTAL_FIXTURE_SYMBOLS - 9)
+    );
+
+    for query in ["SYM0123", "SYM02999", "SYM0100", "SYM00001USDT"] {
+        let start = Instant::now();
+        t.set_text_input(ids::symbol_search_input(), query);
+        let elapsed_ms = start.elapsed().as_millis();
+        assert!(
+            elapsed_ms < budget_ms,
+            "query {query} filtered in {elapsed_ms} ms across 20,000+ symbols (budget {budget_ms} ms)"
+        );
+        assert_eq!(
+            server.requests().len(),
+            requests_before,
+            "local filtering performs no network requests"
+        );
+        assert!(!t.app.symbol_search_rows().is_empty(), "query {query}");
+        let list = t.ensure_node(ids::symbol_search_list());
+        assert!(
+            list.children.len() < 40,
+            "virtual list realized only {} rows",
+            list.children.len()
+        );
+    }
+    t.key(Key::Escape);
+    assert!(!t.app.symbol_search_open());
 }

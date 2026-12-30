@@ -872,25 +872,59 @@ fn golden_symbol_search_popup() {
         })
     });
     t.frame();
-    t.click_id(ids::pane_symbol(0));
+    t.click_id(ids::top_ticker());
+    t.frame();
+    t.click_id(ids::symbol_search_clear());
     t.frame();
     t.set_text_input(ids::symbol_search_input(), "btc");
     t.frame();
     t.frame();
-    assert_eq!(t.app.symbol_search_rows().len(), 9);
+    let hits: Vec<_> = t
+        .app
+        .symbol_search_rows()
+        .iter()
+        .flat_map(|row| match row {
+            ochart::symbol_search::SearchRow::Hit(hit) => vec![hit.as_ref()],
+            ochart::symbol_search::SearchRow::Group { hits, .. } => hits.iter().collect(),
+        })
+        .collect();
+    assert_eq!(hits.len(), 9);
     let text = t.semantics_text();
     for needle in [
+        "All sources",
+        "All types",
+        "All exchanges",
+        "Crypto",
+        "Clear",
+        "SPOT CRYPTO",
+        "SPOT PERP",
+        "FUTURE",
+    ] {
+        assert!(text.contains(needle), "missing {needle}: {text}");
+    }
+    let paint = t
+        .output()
+        .display_list
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            ochart_render::DisplayItem::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    for needle in [
         "Binance",
-        "Bybit",
-        "OKX",
         "Coinbase",
         "Kraken",
         "Hyperliquid",
         "Deribit",
+        "BTC",
+        "USDT",
+        "+2",
     ] {
-        assert!(text.contains(needle), "missing source {needle}: {text}");
+        assert!(paint.contains(needle), "missing painted {needle}: {paint}");
     }
-    assert!(text.contains("Spot") && text.contains("Perp") && text.contains("Future"));
     assert_golden("symbol_search_popup", &t.render());
 }
 

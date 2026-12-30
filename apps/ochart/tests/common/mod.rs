@@ -437,8 +437,10 @@ impl TestApp {
         let index = rows
             .iter()
             .position(|row| {
-                row.venue().eq_ignore_ascii_case(venue)
-                    && row.ticker().to_ascii_lowercase().contains(&needle)
+                row.primary_hit().is_some_and(|hit| {
+                    hit.venue.eq_ignore_ascii_case(venue)
+                        && hit.symbol.symbol().to_ascii_lowercase().contains(&needle)
+                })
             })
             .unwrap_or_else(|| panic!("no popup row for {venue}:{symbol}"));
         assert!(

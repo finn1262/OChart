@@ -514,7 +514,7 @@ impl App {
     }
 
     /// Current ranked rows of the symbol search popup (all sources combined).
-    pub fn symbol_search_rows(&self) -> &[crate::symbol_catalog::CatalogRow] {
+    pub fn symbol_search_rows(&self) -> &[crate::symbol_search::SearchRow] {
         &self.data.symbol_search.rows
     }
 
@@ -525,12 +525,12 @@ impl App {
 
     /// Active source filter of the symbol search popup (canonical venue code).
     pub fn symbol_search_source(&self) -> Option<&str> {
-        self.data.symbol_search.source.as_deref()
+        self.data.symbol_search.filters.source.as_deref()
     }
 
     /// Active market-type filter of the symbol search popup.
     pub fn symbol_search_market(&self) -> Option<ochart_adapters::MarketType> {
-        self.data.symbol_search.market
+        self.data.symbol_search.filters.market_type
     }
 
     /// Footer summary text of the symbol search popup (counts and refresh state).

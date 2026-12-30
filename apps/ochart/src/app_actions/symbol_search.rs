@@ -1,10 +1,39 @@
-//! Centred multi-source symbol search: open/close, live filtering, filter clamping,
-//! keyboard and pointer navigation, and loading the chosen row's venue + symbol in one edit.
+//! Centred multi-source symbol search: open/close, local filtering and grouping, keyboard and
+//! pointer navigation, group expansion, and loading the chosen venue + symbol in one edit.
 
 use super::*;
-use crate::state::{SYMBOL_SEARCH_ROW_HEIGHT, symbol_search_list_height};
-use ochart_platform::MouseButton;
-use ochart_ui::{Role, UiOutput};
+use crate::ids;
+use crate::state::{
+    DisplayRowRef, SYMBOL_SEARCH_ROW_HEIGHT, SymbolSearchState, symbol_search_list_height,
+};
+use crate::symbol_search::{self, SearchFilters, SearchRow};
+use ochart_adapters::{AssetClass, ExchangeType, MarketType};
+use ochart_platform::{InputEvent, Key, MouseButton};
+use ochart_render::DisplayItem;
+use ochart_ui::{Role, UiAction, UiOutput};
+
+/// Rebuilds the flattened display index for `state.rows` without re-running the search.
+fn rebuild_display_map(state: &mut SymbolSearchState) {
+    state.display_map.clear();
+    for (row_index, row) in state.rows.iter().enumerate() {
+        match row {
+            SearchRow::Hit(_) => state.display_map.push((row_index, None)),
+            SearchRow::Group { hits, expanded, .. } => {
+                state.display_map.push((row_index, None));
+                if *expanded {
+                    for hit_index in 0..hits.len() {
+                        state.display_map.push((row_index, Some(hit_index)));
+                    }
+                }
+            }
+        }
+    }
+    if state.display_map.is_empty() {
+        state.selected = 0;
+    } else {
+        state.selected = state.selected.min(state.display_map.len() - 1);
+    }
+}
 
 /// Role of the currently focused semantics node, if any.
 fn focused_role(out: &UiOutput) -> Option<Role> {
@@ -29,28 +58,149 @@ fn role_takes_typing(role: Option<Role>) -> bool {
     )
 }
 
+/// True when a dropdown/menu popup is open (including on the frame it closes).
+fn popup_active(out: &UiOutput) -> bool {
+    out.popup_open || crate::app::has_popup_semantics(out)
+}
+
 impl App {
-    /// Opens the centred multi-source symbol search popup with optional seed text (the first
-    /// character typed while the chart was focused). Filters reset to all sources/types and
-    /// the query input receives focus as the modal's first focus stop.
+    /// Handles all UI actions emitted while the symbol search popup is open. Returns true
+    /// when the action was consumed (so generic toolbar/dialog handlers never see it).
+    pub(crate) fn handle_symbol_search_action(&mut self, action: &UiAction, _now_ms: i64) -> bool {
+        if !self.data.symbol_search.open {
+            return false;
+        }
+        match action {
+            UiAction::Clicked(widget) => {
+                if *widget == ids::symbol_search_clear() {
+                    self.symbol_search_set_query(String::new());
+                    self.ui.select_text_all(ids::symbol_search_input());
+                    true
+                } else if *widget == ids::symbol_search_category() {
+                    let next = if self.data.symbol_search.filters.category.is_some() {
+                        None
+                    } else {
+                        self.data
+                            .symbol_search
+                            .available_categories
+                            .first()
+                            .copied()
+                    };
+                    self.set_symbol_search_category(next);
+                    true
+                } else if *widget == ids::symbol_search_category_clear() {
+                    self.set_symbol_search_category(None);
+                    true
+                } else if let Some(ticker) =
+                    self.data
+                        .symbol_search
+                        .rows
+                        .iter()
+                        .find_map(|row| match row {
+                            SearchRow::Group { ticker, .. }
+                                if *widget == ids::symbol_search_group_toggle(ticker) =>
+                            {
+                                Some(ticker.clone())
+                            }
+                            _ => None,
+                        })
+                {
+                    self.toggle_symbol_search_group(&ticker);
+                    true
+                } else {
+                    false
+                }
+            }
+            UiAction::DropdownSelected { id, index } => {
+                if *id == ids::symbol_search_source() {
+                    let source = index
+                        .checked_sub(1)
+                        .and_then(|slot| self.data.symbol_search.available_sources.get(slot))
+                        .cloned();
+                    self.set_symbol_search_source(source);
+                    true
+                } else if *id == ids::symbol_search_market() {
+                    let market = index
+                        .checked_sub(1)
+                        .and_then(|slot| self.data.symbol_search.available_market_types.get(slot))
+                        .copied();
+                    self.set_symbol_search_market(market);
+                    true
+                } else if *id == ids::symbol_search_exchange_type() {
+                    let exchange = index
+                        .checked_sub(1)
+                        .and_then(|slot| self.data.symbol_search.available_exchange_types.get(slot))
+                        .copied();
+                    self.set_symbol_search_exchange_type(exchange);
+                    true
+                } else {
+                    false
+                }
+            }
+            UiAction::TextChanged { id, text } if *id == ids::symbol_search_input() => {
+                self.symbol_search_set_query(text.clone());
+                true
+            }
+            UiAction::TextCancelled { id, .. } if *id == ids::symbol_search_input() => {
+                // Escape in the search field closes the popup on the first press.
+                self.close_symbol_search();
+                true
+            }
+            UiAction::TextSubmitted { id, .. } if *id == ids::symbol_search_input() => {
+                let selected = self.data.symbol_search.selected;
+                self.symbol_search_activate(selected);
+                true
+            }
+            UiAction::ListSelected { id, index } if *id == ids::symbol_search_list() => {
+                let count = self.data.symbol_search.display_map.len();
+                if *index < count {
+                    self.data.symbol_search.selected = *index;
+                }
+                true
+            }
+            UiAction::ListItemActivated { id, .. } if *id == ids::symbol_search_list() => {
+                // Single-click activation is handled from raw MouseDown (so '+N' toggles never
+                // activate), and keyboard Enter is handled from raw KeyDown / TextSubmitted.
+                true
+            }
+            UiAction::ModalClosed(modal) if *modal == ids::symbol_search_modal() => {
+                self.close_symbol_search();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Opens the centred symbol search popup. With `seed = None` (ticker button or command)
+    /// the query is the active pane's current symbol, fully selected so typing replaces it;
+    /// with `Some(seed)` (first character typed on the chart) the seed is the initial query.
     pub(crate) fn open_symbol_search(&mut self, seed: Option<&str>) {
         if self.data.dialog.is_some() {
             return;
         }
-        let query: String = seed
-            .unwrap_or_default()
-            .chars()
-            .filter(|character| !character.is_control())
-            .take(64)
-            .collect();
+        let query: String = match seed {
+            Some(text) => text
+                .chars()
+                .filter(|character| !character.is_control())
+                .take(64)
+                .collect(),
+            None => self.data.panes[self.data.active_index()]
+                .config
+                .symbol
+                .clone(),
+        };
         let state = &mut self.data.symbol_search;
         state.open = true;
         state.query = query;
-        state.source = None;
-        state.market = None;
+        state.filters = SearchFilters::default();
+        state.expanded.clear();
         state.selected = 0;
+        state.notices.clear();
         self.ui
             .set_text(ids::symbol_search_input(), &self.data.symbol_search.query);
+        if seed.is_none() {
+            self.ui.select_text_all(ids::symbol_search_input());
+        }
         self.ui.set_scroll_offset(ids::symbol_search_list(), 0.0);
         self.refresh_symbol_search_results(false);
         self.prewarm_symbol_catalogs();
@@ -60,72 +210,76 @@ impl App {
     /// keyboard focus to the widget that opened the modal).
     pub(crate) fn close_symbol_search(&mut self) {
         let state = &mut self.data.symbol_search;
-        state.open = false;
-        state.query.clear();
-        state.source = None;
-        state.market = None;
-        state.selected = 0;
-        state.rows.clear();
-        state.market_types.clear();
-        state.summary.clear();
+        *state = SymbolSearchState::default();
         self.ui.set_text(ids::symbol_search_input(), "");
     }
 
-    /// Recomputes rows, available market types and the footer summary for the current
-    /// query and filters. Selection is clamped to the last row; `reset_scroll` returns the
-    /// virtual list to the top after a query or filter change.
+    /// Recomputes available filter values, ranked/grouped rows, notices and footer summary
+    /// from the loaded catalogs only (no network or disk IO on the UI thread).
     pub(crate) fn refresh_symbol_search_results(&mut self, reset_scroll: bool) {
         if !self.data.symbol_search.open {
             return;
         }
-        let source = self.data.symbol_search.source.clone();
-        let market_types = self
-            .data
-            .symbol_catalog
-            .market_types_present(source.as_deref());
-        let requested_market = self.data.symbol_search.market;
-        let market = requested_market.filter(|kind| market_types.contains(kind));
-        let query = self.data.symbol_search.query.clone();
-        let rows = self
-            .data
-            .symbol_catalog
-            .search_all(&query, source.as_deref(), market);
         let catalog = &self.data.symbol_catalog;
-        let scope_total = match source.as_deref() {
+        let categories = symbol_search::available_categories(catalog);
+        let sources = symbol_search::available_sources(catalog);
+        let filters = &self.data.symbol_search.filters;
+        // Clamp persisted filters to values the loaded data actually supports.
+        let category = filters.category.filter(|value| categories.contains(value));
+        let source = filters
+            .source
+            .as_deref()
+            .and_then(|code| {
+                sources
+                    .iter()
+                    .find(|candidate| candidate.eq_ignore_ascii_case(code))
+            })
+            .cloned();
+        let scope = source.as_deref();
+        let market_types = symbol_search::available_market_types(catalog, scope);
+        let exchange_types = symbol_search::available_exchange_types(catalog, scope);
+        let market_type = filters
+            .market_type
+            .filter(|value| market_types.contains(value));
+        let exchange_type = filters
+            .exchange_type
+            .filter(|value| exchange_types.contains(value));
+        let effective = SearchFilters {
+            category,
+            source,
+            market_type,
+            exchange_type,
+        };
+        let query = self.data.symbol_search.query.clone();
+        let parsed = symbol_search::parse_query(catalog, &query);
+        let hits = symbol_search::search_symbols(catalog, &query, &effective);
+        let rows = symbol_search::group_hits(hits, &self.data.symbol_search.expanded);
+        let notices = symbol_search::failed_source_notices(catalog);
+        let scope_total = match effective.source.as_deref() {
             Some(venue) => catalog.get(venue).map_or(0, |entry| entry.symbol_count()),
             None => catalog.total_symbols(),
         };
-        let scope_sources = match source.as_deref() {
+        let scope_sources = match effective.source.as_deref() {
             Some(venue) => usize::from(
                 catalog
                     .get(venue)
                     .is_some_and(|entry| entry.symbol_count() > 0),
             ),
-            None => catalog
-                .venues()
-                .iter()
-                .filter(|venue| {
-                    catalog
-                        .get(venue)
-                        .is_some_and(|entry| entry.symbol_count() > 0)
-                })
-                .count(),
+            None => sources.len(),
         };
         let mut refreshing = 0usize;
-        let mut failed = 0usize;
         for venue in catalog.venues() {
-            if source
+            if effective
+                .source
                 .as_deref()
                 .is_some_and(|filter| !venue.eq_ignore_ascii_case(filter.trim()))
             {
                 continue;
             }
-            if let Some(entry) = catalog.get(&venue) {
-                match entry.status() {
-                    crate::symbol_catalog::CatalogStatus::Loading => refreshing += 1,
-                    crate::symbol_catalog::CatalogStatus::Failed(_) => failed += 1,
-                    _ => {}
-                }
+            if catalog.get(&venue).is_some_and(|entry| {
+                *entry.status() == crate::symbol_catalog::CatalogStatus::Loading
+            }) {
+                refreshing += 1;
             }
         }
         let sources_label = if scope_sources == 1 {
@@ -153,21 +307,31 @@ impl App {
         if refreshing > 0 {
             summary.push_str(&format!(" | refreshing {refreshing}"));
         }
-        if failed > 0 {
-            summary.push_str(&format!(" | {failed} refresh failed"));
+        if !notices.is_empty() {
+            summary.push_str(&format!(" | {} refresh failed", notices.len()));
         }
         let revision = catalog.revision();
         let state = &mut self.data.symbol_search;
-        state.market = market;
-        state.market_types = market_types;
+        state.filters = effective;
+        state.available_categories = categories;
+        state.available_sources = sources;
+        state.available_market_types = market_types;
+        state.available_exchange_types = exchange_types;
         state.rows = rows;
-        if state.rows.is_empty() {
-            state.selected = 0;
-        } else {
-            state.selected = state.selected.min(state.rows.len() - 1);
-        }
+        state.notices = notices;
         state.summary = summary;
         state.catalog_revision = revision;
+        // A `source:` prefix narrows the result set to that venue; reflect it in the dropdown
+        // scope so type/exchange options match the rows actually shown.
+        if let Some(prefix) = parsed.source.as_deref()
+            && state.filters.source.as_deref() != Some(prefix)
+        {
+            state.available_market_types =
+                symbol_search::available_market_types(catalog, Some(prefix));
+            state.available_exchange_types =
+                symbol_search::available_exchange_types(catalog, Some(prefix));
+        }
+        rebuild_display_map(state);
         if reset_scroll {
             self.ui.set_scroll_offset(ids::symbol_search_list(), 0.0);
         }
@@ -197,31 +361,73 @@ impl App {
         self.refresh_symbol_search_results(changed);
     }
 
-    /// Sets or clears the source filter (canonical venue code) and clamps the market filter
-    /// to the types the chosen source offers.
+    /// Sets or clears the source filter (canonical venue code).
     pub(crate) fn set_symbol_search_source(&mut self, source: Option<String>) {
         if !self.data.symbol_search.open {
             return;
         }
-        self.data.symbol_search.source = source;
+        self.data.symbol_search.filters.source = source;
         self.data.symbol_search.selected = 0;
         self.refresh_symbol_search_results(true);
     }
 
     /// Sets or clears the market-type filter.
-    pub(crate) fn set_symbol_search_market(&mut self, market: Option<ochart_adapters::MarketType>) {
+    pub(crate) fn set_symbol_search_market(&mut self, market: Option<MarketType>) {
         if !self.data.symbol_search.open {
             return;
         }
-        self.data.symbol_search.market = market;
+        self.data.symbol_search.filters.market_type = market;
         self.data.symbol_search.selected = 0;
         self.refresh_symbol_search_results(true);
     }
 
-    /// Moves the selected row by `delta` rows (clamped to the first/last row).
+    /// Sets or clears the exchange-type (CEX/DEX) filter.
+    pub(crate) fn set_symbol_search_exchange_type(&mut self, exchange: Option<ExchangeType>) {
+        if !self.data.symbol_search.open {
+            return;
+        }
+        self.data.symbol_search.filters.exchange_type = exchange;
+        self.data.symbol_search.selected = 0;
+        self.refresh_symbol_search_results(true);
+    }
+
+    /// Sets or clears the asset-class category filter.
+    pub(crate) fn set_symbol_search_category(&mut self, category: Option<AssetClass>) {
+        if !self.data.symbol_search.open {
+            return;
+        }
+        self.data.symbol_search.filters.category = category;
+        self.data.symbol_search.selected = 0;
+        self.refresh_symbol_search_results(true);
+    }
+
+    /// Toggles expansion of the group for `ticker` without closing the popup or re-searching.
+    pub(crate) fn toggle_symbol_search_group(&mut self, ticker: &str) {
+        let state = &mut self.data.symbol_search;
+        if !state.open {
+            return;
+        }
+        if !state.expanded.remove(ticker) {
+            state.expanded.insert(ticker.to_owned());
+        }
+        for row in &mut state.rows {
+            if let SearchRow::Group {
+                ticker: group_ticker,
+                expanded,
+                ..
+            } = row
+                && group_ticker == ticker
+            {
+                *expanded = state.expanded.contains(ticker);
+            }
+        }
+        rebuild_display_map(state);
+    }
+
+    /// Moves the selected row by `delta` rows (clamped to the first/last display row).
     pub(crate) fn symbol_search_move_selection(&mut self, delta: isize) {
         let state = &mut self.data.symbol_search;
-        let len = state.rows.len();
+        let len = state.display_map.len();
         if len == 0 {
             state.selected = 0;
             return;
@@ -233,13 +439,16 @@ impl App {
 
     /// Loads the row at `index`: closes the popup and switches the active pane to the row's
     /// exact venue and symbol in a single edit (one feed cancellation, one reset, one history
-    /// request).
+    /// request). Timeframe, indicators and saved drawings are preserved by
+    /// [`Self::set_pane_source_and_symbol`].
     pub(crate) fn symbol_search_activate(&mut self, index: usize) {
-        let Some(row) = self.data.symbol_search.rows.get(index).cloned() else {
+        let hit = self.data.symbol_search.display_row(index).and_then(|row| {
+            row.primary_hit()
+                .map(|hit| (hit.venue.clone(), hit.symbol.symbol().to_owned()))
+        });
+        let Some((venue, symbol)) = hit else {
             return;
         };
-        let venue = row.venue().to_owned();
-        let symbol = row.ticker().to_owned();
         self.close_symbol_search();
         let pane = self.data.active_index();
         let _ = self.set_pane_source_and_symbol(pane, &venue, &symbol, "Change symbol");
@@ -341,7 +550,51 @@ impl App {
             return None;
         }
         let index = row as usize;
-        (index < self.data.symbol_search.rows.len()).then_some(index)
+        (index < self.data.symbol_search.display_map.len()).then_some(index)
+    }
+
+    /// Ticker whose '+N' / '-N' control inside the hovered group row contains physical
+    /// `(x_px, y_px)`. The control is a non-focusable badge inside a virtual-list row, so its
+    /// bounds come from the painted display list rather than the row's semantics node.
+    fn symbol_search_group_toggle_at(
+        &self,
+        out: &UiOutput,
+        dpi: f32,
+        x_px: f32,
+        y_px: f32,
+    ) -> Option<String> {
+        let index = self.symbol_search_row_at(out, dpi, x_px, y_px)?;
+        let DisplayRowRef::Group {
+            ticker,
+            hits,
+            expanded,
+        } = self.data.symbol_search.display_row(index)?
+        else {
+            return None;
+        };
+        let extra = hits.len().saturating_sub(1);
+        let label = if expanded {
+            format!("-{extra}")
+        } else {
+            format!("+{extra}")
+        };
+        let row = out.find(ids::symbol_search_list().child(&format!("item#{index}")))?;
+        let scale = dpi.max(0.5);
+        let text_width = (label.chars().count() as f32 * 8.5 + 12.0) * scale;
+        for item in &out.display_list.items {
+            if let DisplayItem::Text { text, x, y, .. } = item
+                && text == &label
+                && *y >= row.bounds.y
+                && *y <= row.bounds.bottom()
+                && x_px >= *x - 10.0 * scale
+                && x_px <= *x + text_width
+                && y_px >= *y - 4.0 * scale
+                && y_px <= *y + 18.0 * scale
+            {
+                return Some(ticker.to_owned());
+            }
+        }
+        None
     }
 
     /// Raw input handled by the symbol search popup (when open) or typing on the focused
@@ -352,6 +605,20 @@ impl App {
         out: &UiOutput,
         dpi: f32,
     ) {
+        // Track modifiers so Ctrl/Alt+letter never triggers the chart-typing shortcut.
+        for event in events {
+            match event {
+                InputEvent::ModifiersChanged(mods) => self.data.symbol_search.modifiers = *mods,
+                InputEvent::KeyDown { modifiers, .. }
+                | InputEvent::KeyUp { modifiers, .. }
+                | InputEvent::MouseDown { modifiers, .. }
+                | InputEvent::MouseUp { modifiers, .. }
+                | InputEvent::Wheel { modifiers, .. } => {
+                    self.data.symbol_search.modifiers = *modifiers;
+                }
+                _ => {}
+            }
+        }
         let modal_active = out.active_modal == Some(ids::symbol_search_modal());
         if !(self.data.symbol_search.open && modal_active) {
             // The popup was just opened by an action this frame (modal appears next frame),
@@ -361,9 +628,11 @@ impl App {
             }
             let blocked = out.active_modal.is_some()
                 || out.palette_open
-                || out.popup_open
-                || has_popup_semantics(out);
-            if blocked || role_takes_typing(focused_role(out)) {
+                || popup_active(out)
+                || role_takes_typing(focused_role(out))
+                || self.data.symbol_search.modifiers.ctrl
+                || self.data.symbol_search.modifiers.alt;
+            if blocked {
                 return;
             }
             for event in events {
@@ -381,10 +650,10 @@ impl App {
             }
             return;
         }
-        // Menus/dropdowns opened from inside the popup own the keyboard and pointer (also on
-        // the frame that closes them: the option click is delivered as DropdownSelected and
+        // Dropdowns opened from inside the popup own the keyboard and pointer (also on the
+        // frame that closes them: the option click is delivered as DropdownSelected and
         // must not also be treated as a row click on the list behind the popup).
-        if out.popup_open || has_popup_semantics(out) {
+        if popup_active(out) {
             return;
         }
         let role = focused_role(out);
@@ -425,6 +694,10 @@ impl App {
                         Key::PageDown if !list_focused && !dropdown_focused => {
                             self.symbol_search_move_selection(page_rows);
                         }
+                        Key::Enter if list_focused && !dropdown_focused => {
+                            let selected = self.data.symbol_search.selected;
+                            self.symbol_search_activate(selected);
+                        }
                         Key::Backspace
                             if !search_input_focused && !dropdown_focused && !list_focused =>
                         {
@@ -451,6 +724,10 @@ impl App {
                     y,
                     ..
                 } => {
+                    if let Some(ticker) = self.symbol_search_group_toggle_at(out, dpi, *x, *y) {
+                        self.toggle_symbol_search_group(&ticker);
+                        break;
+                    }
                     if let Some(index) = self.symbol_search_row_at(out, dpi, *x, *y) {
                         self.data.symbol_search.selected = index;
                         self.symbol_search_activate(index);

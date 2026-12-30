@@ -165,6 +165,9 @@ impl App {
 
     pub(crate) fn handle_actions(&mut self, actions: &[UiAction], now_ms: i64) {
         for action in actions {
+            if self.data.symbol_search.open && self.handle_symbol_search_action(action, now_ms) {
+                continue;
+            }
             match action {
                 UiAction::Clicked(widget) => self.handle_click(*widget, now_ms),
                 UiAction::Toggled { id: widget, value } => {
@@ -174,15 +177,7 @@ impl App {
                     self.handle_text_changed(*widget, text);
                 }
                 UiAction::TextCancelled { id: widget, text } => {
-                    if *widget == ids::symbol_search_input() {
-                        // Escape in the search field closes the popup on the first press
-                        // (the toolkit reverts the buffer and emits TextCancelled).
-                        if self.data.symbol_search.open {
-                            self.close_symbol_search();
-                        }
-                    } else {
-                        self.handle_text_changed(*widget, text);
-                    }
+                    self.handle_text_changed(*widget, text);
                 }
                 UiAction::TextSubmitted { id: widget, text } => {
                     self.handle_text_submitted(*widget, text, now_ms);
@@ -195,18 +190,6 @@ impl App {
                 }
                 UiAction::SliderChanged { id: widget, value } => {
                     self.handle_slider(*widget, *value);
-                }
-                UiAction::ListSelected { id: widget, index }
-                    if *widget == ids::symbol_search_list() =>
-                {
-                    if self.data.symbol_search.open && *index < self.data.symbol_search.rows.len() {
-                        self.data.symbol_search.selected = *index;
-                    }
-                }
-                UiAction::ListItemActivated { id: widget, index }
-                    if *widget == ids::symbol_search_list() =>
-                {
-                    self.symbol_search_activate(*index);
                 }
                 UiAction::ListSelected { id: widget, index }
                 | UiAction::ListItemActivated { id: widget, index }
@@ -222,8 +205,6 @@ impl App {
                         // Done/Esc/X on the picker keeps the already-previewed colour and
                         // returns to the Chart settings dialog underneath.
                         self.close_color_picker();
-                    } else if *modal == ids::symbol_search_modal() {
-                        self.close_symbol_search();
                     } else if self.data.dialog.map(Dialog::modal_id) == Some(*modal) {
                         // Esc, the close button and scrim clicks on Chart settings cancel the
                         // preview (the snapshot taken on open is restored).
@@ -720,11 +701,7 @@ impl App {
     }
 
     fn handle_text_changed(&mut self, widget: Id, text: &str) {
-        if widget == ids::symbol_search_input() {
-            if self.data.symbol_search.open {
-                self.symbol_search_set_query(text.to_owned());
-            }
-        } else if widget == ids::import_path() {
+        if widget == ids::import_path() {
             self.data.import.path = text.to_owned();
             self.reset_import_preview();
         } else if widget == ids::import_dataset() {
@@ -817,10 +794,7 @@ impl App {
     }
 
     fn handle_text_submitted(&mut self, widget: Id, _text: &str, now_ms: i64) {
-        if widget == ids::symbol_search_input() {
-            let selected = self.data.symbol_search.selected;
-            self.symbol_search_activate(selected);
-        } else if widget == ids::drawing_text_input() {
+        if widget == ids::drawing_text_input() {
             self.apply_drawing_text();
         } else if widget == ids::drawing_prop_color()
             || widget == ids::drawing_prop_opacity()
@@ -840,24 +814,7 @@ impl App {
     }
 
     fn handle_dropdown(&mut self, widget: Id, index: usize, _now_ms: i64) {
-        if widget == ids::symbol_search_source() {
-            let source = if index == 0 {
-                None
-            } else {
-                self.data
-                    .venue_catalog
-                    .get(index - 1)
-                    .map(|info| info.code.clone())
-            };
-            self.set_symbol_search_source(source);
-        } else if widget == ids::symbol_search_market() {
-            let market = if index == 0 {
-                None
-            } else {
-                self.data.symbol_search.market_types.get(index - 1).copied()
-            };
-            self.set_symbol_search_market(market);
-        } else if widget == ids::drawing_prop_line_style() {
+        if widget == ids::drawing_prop_line_style() {
             if let Some(form) = self.data.drawing_properties.as_mut() {
                 form.line_style = index.min(ochart_engine::LineStyle::ALL.len().saturating_sub(1));
                 form.error = None;
