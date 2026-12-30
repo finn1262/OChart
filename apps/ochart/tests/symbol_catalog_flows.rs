@@ -678,10 +678,10 @@ fn catalog_failure_keeps_defaults_shows_status_row_and_retry_recovers() {
         "summary must surface the error: {summary}"
     );
     assert!(
-        t.app
-            .symbol_search_rows()
-            .iter()
-            .any(|row| row.venue() == "BINANCE" && row.ticker() == "BTCUSDT"),
+        t.app.symbol_search_rows().iter().any(|row| {
+            row.primary_hit()
+                .is_some_and(|hit| hit.venue == "BINANCE" && hit.symbol.symbol() == "BTCUSDT")
+        }),
         "default symbols stay available on failure"
     );
     t.key(Key::Escape);

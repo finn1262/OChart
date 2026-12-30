@@ -1,7 +1,7 @@
 //! Application state: settings, layout modes, panes, feed states, dialogs, import/export
 //! state, study/drawing editing state, toasts and options.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -1453,12 +1453,12 @@ pub enum SwarmCompareState {
     },
 }
 
-/// Fixed row height of the symbol search result list, in logical DIPs.
-pub const SYMBOL_SEARCH_ROW_HEIGHT: f32 = 40.0;
+/// Fixed row height of a symbol search result row, in logical DIPs.
+pub const SYMBOL_SEARCH_ROW_HEIGHT: f32 = 44.0;
 
 /// Height of the symbol search result list for a window of `logical_h` DIPs.
 pub fn symbol_search_list_height(logical_h: f32) -> f32 {
-    (logical_h * 0.5).clamp(200.0, 520.0)
+    (logical_h * 0.56).clamp(220.0, 480.0)
 }
 
 /// Centred multi-source symbol search popup state.
@@ -1466,22 +1466,89 @@ pub fn symbol_search_list_height(logical_h: f32) -> f32 {
 pub struct SymbolSearchState {
     /// Whether the popup modal is open.
     pub open: bool,
-    /// Current query (seeded by the first typed character when opened from the chart).
+    /// Current query (seeded by the first typed character or the active pane symbol).
     pub query: String,
-    /// Source filter: `None` = all sources, otherwise a canonical venue code.
-    pub source: Option<String>,
-    /// Market-type filter: `None` = all types.
-    pub market: Option<ochart_adapters::MarketType>,
-    /// Selected row index into `rows` (clamped to the last row, 0 when empty).
+    /// Active filters; `None` fields mean "all" and are clamped to loaded catalog values.
+    pub filters: crate::symbol_search::SearchFilters,
+    /// Tickers whose multi-source group is expanded to show every source.
+    pub expanded: BTreeSet<String>,
+    /// Selected row index in the flattened display list (clamped to the last row).
     pub selected: usize,
-    /// Ranked rows for `query`/`source`/`market` at `catalog_revision`.
-    pub rows: Vec<crate::symbol_catalog::CatalogRow>,
-    /// Market types offered by the market filter for the active source.
-    pub market_types: Vec<ochart_adapters::MarketType>,
+    /// Grouped presentation rows for the current query and filters at `catalog_revision`.
+    pub rows: Vec<crate::symbol_search::SearchRow>,
+    /// Maps each flattened virtual-list row to `(index in rows, optional index in a group's hits)`.
+    pub display_map: Vec<(usize, Option<usize>)>,
+    /// Categories actually present in the loaded catalogs.
+    pub available_categories: Vec<AssetClass>,
+    /// Venue codes actually present in the loaded catalogs.
+    pub available_sources: Vec<String>,
+    /// Market types actually present in the loaded catalogs for the active source.
+    pub available_market_types: Vec<ochart_adapters::MarketType>,
+    /// Exchange types actually present in the loaded catalogs for the active source.
+    pub available_exchange_types: Vec<ExchangeType>,
+    /// Short notices for sources whose background refresh failed.
+    pub notices: Vec<String>,
     /// Footer summary text cached when the rows were last recomputed.
     pub summary: String,
     /// Catalog revision the rows were computed at.
     pub catalog_revision: u64,
+    /// Keyboard modifiers from the last input frame (guards the chart-typing shortcut).
+    pub modifiers: ochart_platform::Modifiers,
+}
+
+/// One resolved row of the flattened symbol search result list.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DisplayRowRef<'a> {
+    /// Single ungrouped hit.
+    Hit(&'a crate::symbol_search::SearchHit),
+    /// Group header (collapsed or expanded) for a ticker present on several sources.
+    Group {
+        /// Shared ticker.
+        ticker: &'a str,
+        /// Hits in deterministic venue order.
+        hits: &'a [crate::symbol_search::SearchHit],
+        /// Whether the group is currently expanded.
+        expanded: bool,
+    },
+    /// One source row inside an expanded group.
+    GroupHit(&'a crate::symbol_search::SearchHit),
+}
+
+impl<'a> DisplayRowRef<'a> {
+    /// First hit represented by this row, used when activating with Enter or a row click.
+    pub(crate) fn primary_hit(self) -> Option<&'a crate::symbol_search::SearchHit> {
+        match self {
+            Self::Hit(hit) | Self::GroupHit(hit) => Some(hit),
+            Self::Group { hits, .. } => hits.first(),
+        }
+    }
+}
+
+impl SymbolSearchState {
+    /// Resolves a flattened display row index into the underlying grouped row (O(1)).
+    pub(crate) fn display_row(&self, index: usize) -> Option<DisplayRowRef<'_>> {
+        let &(row_index, hit_index) = self.display_map.get(index)?;
+        let row = self.rows.get(row_index)?;
+        match (row, hit_index) {
+            (crate::symbol_search::SearchRow::Hit(hit), None) => Some(DisplayRowRef::Hit(hit)),
+            (
+                crate::symbol_search::SearchRow::Group {
+                    ticker,
+                    hits,
+                    expanded,
+                },
+                None,
+            ) => Some(DisplayRowRef::Group {
+                ticker,
+                hits,
+                expanded: *expanded,
+            }),
+            (crate::symbol_search::SearchRow::Group { hits, .. }, Some(j)) => {
+                hits.get(j).map(DisplayRowRef::GroupHit)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Complete mutable app state shared by the shell renderer, dialogs and event handlers.
