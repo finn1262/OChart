@@ -52,7 +52,6 @@ const WS_BASE: &str = "wss://ws.kraken.com/v2";
 const FUTURES_REST_BASE: &str = "https://futures.kraken.com";
 const FUTURES_WS_BASE: &str = "wss://uws.kraken.com/v2/public";
 const DEPTH_CAP: usize = 720;
-const FUTURES_DEPTH_CAP: usize = 5_000;
 const FUTURES_CANDLE_BODY_BYTES: usize = 4 * 1024 * 1024;
 const TRADE_PAGE_MAX: usize = 1_000;
 const KEEPALIVE_MS: u64 = 30_000;
@@ -109,7 +108,7 @@ fn build_descriptor() -> Result<VenueDescriptor, AdapterError> {
         .interval(Timeframe::D1, "1440", IntervalMode::Native)
         .interval(Timeframe::W1, "10080", IntervalMode::Native)
         .history_note(
-            "Spot GET /0/public/OHLC returns up to 720 committed candles plus the current candle per interval and has no paging or end-time parameters; every spot timeframe is capped at 720 closed bars (M1 = 12 h, H1 = 30 d, D1 about 2 y, W1 about 13.8 y). Futures GET /api/charts/v1/trade/{symbol}/{resolution} serves the eight native resolutions (1m,5m,15m,30m,1h,4h,1d,1w) with a documented 5,000-candle cap and from/to unix-seconds paging; live responses currently cap at 2,000 candles per request, so OChart requests at most 5,000 bars and rejects over-cap requests explicitly instead of truncating. Native 10080-minute weekly candles open Thursday 00:00 UTC and align with OChart epoch weekly buckets.",
+            "Spot GET /0/public/OHLC returns up to 720 committed candles plus the current candle per interval and has no paging or end-time parameters. Futures GET /api/charts/v1/trade/{symbol}/{resolution} serves the eight native resolutions (1m,5m,15m,30m,1h,4h,1d,1w) with from/to unix-seconds paging; the endpoint documents up to 5,000 candles and live responses currently cap at 2,000 per request. Because VenueAdapter::max_history_bars is market-agnostic, OChart requests at most 720 bars per fetch for both spot and futures (M1 = 12 h, H1 = 30 d, D1 about 2 y, W1 about 13.8 y) and rejects over-cap requests explicitly instead of silently truncating. Native 10080-minute weekly candles open Thursday 00:00 UTC and align with OChart epoch weekly buckets.",
         )
         .trade_feed(
             TradeHistorySupport::Recent { max_trades: 1_000 },
@@ -167,8 +166,14 @@ fn expiry_from_symbol(symbol: &str) -> Option<Expiry> {
 fn expiry_from_last_trading_time(text: &str) -> Option<Expiry> {
     let trimmed = text.trim();
     let bytes = trimmed.as_bytes();
-    if bytes.len() >= 10 && bytes[4] == b'-' && bytes[7] == b'-' {
-        return Expiry::parse(&trimmed[..10]).ok();
+    if bytes.len() >= 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[..10]
+            .iter()
+            .all(|byte| byte.is_ascii_digit() || *byte == b'-')
+    {
+        return trimmed.get(..10).and_then(|date| Expiry::parse(date).ok());
     }
     let parts: Vec<&str> = trimmed
         .split(|character: char| character == ',' || character.is_whitespace())
@@ -878,7 +883,12 @@ impl VenueAdapter for KrakenAdapter {
                     .filter(|symbol| {
                         symbol.market_type() == MarketType::Perpetual && symbol.expiry().is_none()
                     })
-                    .or_else(|| futures_canonical(&upper, None))
+                    .or_else(|| {
+                        futures_canonical(&upper, None).filter(|symbol| {
+                            symbol.market_type() == MarketType::Perpetual
+                                && symbol.expiry().is_none()
+                        })
+                    })
             }
             MarketType::Future => {
                 let expected = expiry?;
@@ -1013,9 +1023,10 @@ impl VenueAdapter for KrakenAdapter {
     }
 
     fn max_history_bars(&self, _timeframe: Timeframe) -> usize {
-        // Venue-wide maximum across spot (720) and futures (5,000); the series-aware
-        // history_request and fetch_history enforce the cap of the requested market.
-        FUTURES_DEPTH_CAP
+        // max_history_bars is market-agnostic: 720 is the real spot cap and the
+        // conservative OChart per-fetch cap for futures (whose endpoint can serve more
+        // but whose responses currently cap at 2,000). Over-cap requests are rejected.
+        DEPTH_CAP
     }
 
     fn history_paginates(&self) -> bool {
@@ -1032,14 +1043,9 @@ impl VenueAdapter for KrakenAdapter {
         if limit == 0 {
             return Err(err("history limit must be at least 1"));
         }
-        let cap = if is_derivatives(series) {
-            FUTURES_DEPTH_CAP
-        } else {
-            DEPTH_CAP
-        };
-        if limit > cap {
+        if limit > DEPTH_CAP {
             return Err(err(format!(
-                "requested {limit} bars for {} but Kraken returns at most {cap} bars for this market",
+                "requested {limit} bars for {} but Kraken returns at most {DEPTH_CAP} bars per fetch",
                 series
             )));
         }
@@ -1496,17 +1502,6 @@ impl VenueAdapter for KrakenAdapter {
         end_time: Option<Time>,
         cancel: &CancelToken,
     ) -> Result<Vec<BarUpdate>, AdapterError> {
-        let cap = if is_derivatives(series) {
-            FUTURES_DEPTH_CAP
-        } else {
-            DEPTH_CAP
-        };
-        if limit > cap {
-            return Err(err(format!(
-                "requested {limit} bars for {} but Kraken returns at most {cap} bars for this market",
-                series
-            )));
-        }
         fetch_history_shared(self, client, series, limit, end_time, cancel)
     }
 
@@ -1819,10 +1814,8 @@ mod tests {
                 .is_err()
         );
         assert!(!custom.history_paginates());
-        // Venue-wide cap is the futures maximum (5,000); spot requests are capped at 720
-        // by history_request and fetch_history.
-        assert_eq!(custom.max_history_bars(Timeframe::M1), FUTURES_DEPTH_CAP);
-        assert_eq!(custom.max_history_bars(Timeframe::W1), FUTURES_DEPTH_CAP);
+        assert_eq!(custom.max_history_bars(Timeframe::M1), DEPTH_CAP);
+        assert_eq!(custom.max_history_bars(Timeframe::W1), DEPTH_CAP);
 
         let subscription = custom.live_subscription(&key(Timeframe::W1)).expect("ws");
         assert_eq!(subscription.ws_url.to_string(), "ws://127.0.0.1:9/v2");
@@ -1859,6 +1852,19 @@ mod tests {
             );
         }
         assert_eq!(expiry_from_last_trading_time("not a date"), None);
+        // Multi-byte UTF-8 must never panic on a non-boundary byte slice.
+        for malformed in [
+            "2027-03-😀",
+            "2027-03-😀T08:00:00Z",
+            "2027-03-é",
+            "😀😀😀😀",
+        ] {
+            assert_eq!(
+                expiry_from_last_trading_time(malformed),
+                None,
+                "{malformed}"
+            );
+        }
     }
 
     #[test]

@@ -119,6 +119,12 @@ fn instruments_body() -> String {
                 "base": "BTC", "quote": "USD"
             },
             {
+                "symbol": "FF_XBTUSD_270326", "type": "flexible_futures", "contractSize": 1,
+                "tradeable": true, "isExpired": false, "suspended": false,
+                "lastTradingTime": "2027-03-😀",
+                "base": "BTC", "quote": "USD"
+            },
+            {
                 "symbol": "PF_XRPUSD", "type": "flexible_futures", "contractSize": 1,
                 "tradeable": true, "isExpired": false, "suspended": false,
                 "lastTradingTime": "2027-03-26T08:00:00Z",
@@ -363,6 +369,67 @@ fn canonical_instrument_distinguishes_markets_and_rejects_expired_live() {
 }
 
 #[test]
+fn cold_cache_canonical_instrument_never_leaks_wrong_market_type() {
+    // A fresh adapter has no discovery cache: every identity request must still be filtered.
+    let adapter = KrakenAdapter::new().expect("cold kraken adapter");
+    let expiry = Expiry::parse("2027-03-26").expect("expiry");
+    assert!(
+        adapter
+            .canonical_instrument("FF_XBTUSD_270326", MarketType::Perpetual, None)
+            .is_none()
+    );
+    assert!(
+        adapter
+            .canonical_instrument("PF_XBTUSD", MarketType::Future, Some(expiry))
+            .is_none()
+    );
+    assert!(
+        adapter
+            .canonical_instrument("XBTUSD", MarketType::Perpetual, None)
+            .is_none()
+    );
+    assert!(
+        adapter
+            .canonical_instrument("XBTUSD", MarketType::Future, Some(expiry))
+            .is_none()
+    );
+    assert_eq!(
+        adapter
+            .canonical_instrument("PF_XBTUSD", MarketType::Perpetual, None)
+            .expect("perp")
+            .market_type(),
+        MarketType::Perpetual
+    );
+    assert_eq!(
+        adapter
+            .canonical_instrument("FF_XBTUSD_270326", MarketType::Future, Some(expiry))
+            .expect("dated")
+            .expiry(),
+        Some(expiry)
+    );
+}
+
+#[test]
+fn malformed_utf8_last_trading_time_does_not_panic() {
+    let adapter = adapter("http://127.0.0.1:9", "ws://127.0.0.1:9/v2");
+    for bad in ["2027-03-😀", "2027-03-😀T08:00:00Z", "😀😀😀😀"] {
+        let body = json!({
+            "result": "success",
+            "instruments": [{
+                "symbol": "FF_XBTUSD_270326", "type": "flexible_futures", "contractSize": 1,
+                "tradeable": true, "isExpired": false, "suspended": false,
+                "lastTradingTime": bad, "base": "BTC", "quote": "USD"
+            }]
+        })
+        .to_string();
+        let symbols = adapter
+            .parse_futures_instruments(body.as_bytes())
+            .expect("parse untrusted payload without panic");
+        assert!(symbols.is_empty(), "malformed date must be ignored: {bad}");
+    }
+}
+
+#[test]
 fn futures_history_requests_and_parsing_for_perp_and_dated() {
     let perp_body = futures_candles_body(T0, MINUTE, 5);
     let dated_body = futures_candles_body(T0, HOUR, 3);
@@ -440,7 +507,8 @@ fn futures_history_requests_and_parsing_for_perp_and_dated() {
     assert_eq!(closed[2].close(), 49_002.5);
     assert_eq!(requests.lock().expect("requests").len(), 2);
 
-    // Depth caps are explicit: spot 720, futures 5,000, over-cap rejected.
+    // Depth cap is explicit and market-agnostic (720), so over-cap requests are
+    // rejected for both spot and futures instead of silently truncated.
     let spot = key(MarketType::Spot, "XBTUSD", None, Timeframe::M1);
     assert!(adapter.history_request(&spot, 721, None).is_err());
     assert!(adapter.history_request(&spot, 720, None).is_ok());
@@ -449,14 +517,15 @@ fn futures_history_requests_and_parsing_for_perp_and_dated() {
             .fetch_history(&client, &spot, 721, None, &cancel)
             .is_err()
     );
-    assert!(adapter.history_request(&perp, 5_001, None).is_err());
-    assert!(adapter.history_request(&perp, 5_000, None).is_ok());
+    assert!(adapter.history_request(&perp, 721, None).is_err());
+    assert!(adapter.history_request(&perp, 720, None).is_ok());
     assert!(
         adapter
-            .fetch_history(&client, &perp, 5_001, None, &cancel)
+            .fetch_history(&client, &perp, 721, None, &cancel)
             .is_err()
     );
-    assert_eq!(adapter.max_history_bars(Timeframe::M1), 5_000);
+    assert_eq!(adapter.max_history_bars(Timeframe::M1), 720);
+    assert_eq!(adapter.max_history_bars(Timeframe::W1), 720);
 
     // A candle whose bucket is still open is marked forming.
     let now_minute = (utc_now_ms() / MINUTE) * MINUTE;
