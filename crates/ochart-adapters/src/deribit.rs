@@ -1,11 +1,16 @@
-//! Deribit keyless public market-data adapter (perpetuals and options).
+//! Deribit keyless public market-data adapter (spot, inverse/linear perpetuals and dated futures).
 //!
-//! History: GET https://www.deribit.com/api/v2/public/get_tradingview_chart_data.
-//! Live: wss://www.deribit.com/ws/api/v2 chart.trades.{instrument}.{resolution} channels. No
-//! API key, account or signature is used. Deribit's native 1D candles open at 08:00 UTC, so
-//! OChart D1 and W1 are derived from native 60-minute candles; H4 is derived from H1 too.
+//! History: GET https://www.deribit.com/api/v2/public/get_tradingview_chart_data (whose
+//! `volume` field is documented in base currency; `cost` is quote currency).
+//! Live: wss://www.deribit.com/ws/api/v2 chart.trades.{instrument}.{resolution} and
+//! trades.{instrument}.100ms channels. No API key, account or signature is used. Deribit's
+//! native 1D candles open at 08:00 UTC, so OChart D1 and W1 are derived from native
+//! 60-minute candles; H4 is derived from H1 too.
 
-use ochart_core::{BarUpdate, SeriesKey, Time, Timeframe, Trade, TradeSide};
+use ochart_core::{
+    BarUpdate, ContractStyle, Expiry, MarketType, SeriesKey, Time, Timeframe, Trade, TradeSide,
+    VolumeUnit,
+};
 use ochart_net::{CancelToken, HttpClient, HttpRequest, HttpResponse, Url};
 use ochart_sdk::AdapterError;
 use serde_json::{Value, json};
@@ -27,13 +32,13 @@ use crate::history::{
 use crate::live::{LiveAggregator, RolloverStore, feed_rollover_outcome};
 use crate::parse::{
     BarStatus, RawBar, as_array, as_object, field, now_ms, parse_json_limited, parse_json_text,
-    parse_json_value, raw_bar_from_fields, trade_from_values, updates_from_base, value_f64,
+    parse_json_value, raw_bar_from_fields, trade_from_values, updates_from_base_for, value_f64,
     value_i64, value_str,
 };
 use crate::subscription::LiveSubscription;
 use crate::symbol::{
-    CanonicalSymbol, MarketType, default_symbols_from_table, find_default_symbol,
-    has_valid_identifier_characters,
+    CanonicalSymbol, default_symbols_from_table, find_default_symbol,
+    has_valid_identifier_characters, spaced_pair_description,
 };
 
 const ID: &str = "deribit";
@@ -139,22 +144,22 @@ fn build_descriptor() -> Result<VenueDescriptor, AdapterError> {
             },
         )
         .history_note(
-            "GET /api/v2/public/get_tradingview_chart_data returns up to about 5,000 candles per request; OChart pages backwards in windows of at most 5,000 60-minute candles with a 20,000 base-bar budget per fetch. Deribit native 1D candles open at 08:00 UTC and are not UTC-day aligned, so H4, D1 and W1 are aggregated from native 60-minute candles (max 5,000 H4, 833 D1 or 119 W1 bars per fetch).",
+            "GET /api/v2/public/get_tradingview_chart_data returns up to about 5,000 candles per request and requires explicit start_timestamp and end_timestamp; OChart pages backwards in windows of at most 5,000 60-minute candles with a 20,000 base-bar budget per fetch. Deribit native 1D candles open at 08:00 UTC and are not UTC-day aligned, so H4, D1 and W1 are aggregated from native 60-minute candles (max 5,000 H4, 833 D1 or 119 W1 bars per fetch). Expired dated futures are rejected on live subscriptions.",
         )
         .trade_feed(
             TradeHistorySupport::TimeRange { max_trades: 1_000 },
-            "GET /api/v2/public/get_last_trades_by_instrument: up to 1,000 trades per request, paged backwards with end_timestamp. WS trades.<instrument>.100ms notifications carry trade_id, timestamp (ms), price, amount and direction (buy/sell).",
+            "GET /api/v2/public/get_last_trades_by_instrument: up to 1,000 trades per request, paged backwards with end_timestamp. WS trades.<instrument>.100ms notifications carry trade_id, timestamp (ms), price, amount and direction (buy/sell). Coinbase-routed spot (is_cbe_routed=true) has no public WS chart.trades or trades channel and is excluded from discovery; REST candles remain available for explicitly requested instruments.",
         )
         .rate_limit(rate)
         .terms_class(
-            "Deribit Terms/API rules: options and perpetuals venue; full redistribution clause not read in the 2026-12-25 snapshot - unverified for public display. Keyless local instance only.",
+            "Deribit Terms/API rules: derivatives and spot venue; full redistribution clause not read in the 2026-12-25 snapshot - unverified for public display. Keyless local instance only.",
         )
         .attribution_text(
             "Deribit public market data via www.deribit.com. Deribit terms apply; not affiliated with or endorsed by Deribit.",
         )
-        .docs_url("https://docs.deribit.com/#public-get_tradingview_chart_data")
+        .docs_url("https://docs.deribit.com/api-reference/market-data/public-get_tradingview_chart_data")
         .payload_notes(
-            "REST results are parallel arrays ticks, open, high, low, close, volume and include the bucket containing end_timestamp; the native 1D resolution opens at 08:00 UTC so it is not used. WS chart.trades.{instrument}.{resolution} subscription frames carry the current candle OHLCV with tick (bucket open ms) and have no closed flag: the adapter closes a bucket only when the next adjacent bucket starts and drops partially observed buckets after gaps. Derived H4/D1/W1 live bars aggregate the observed H1 rollover stream and emit closed target bars only for complete UTC buckets.",
+            "Discovery uses /api/v2/public/get_instruments?currency=any&expired=false and keeps only open, active kind=future (inverse/linear perpetuals and dated futures) and non-Coinbase-routed kind=spot instruments; options, combos and past-UTC-expiry dated futures are excluded. Dated futures carry an explicit UTC Expiry derived from expiration_timestamp and cross-checked against the name suffix, ContractStyle is Inverse for instrument_type=reversed and Linear otherwise (Spot for spot pairs), and VolumeUnit is BaseAsset because the REST/WS chart volume field is documented in base currency (cost is quote currency) while contract_size is retained as instrument metadata. REST results are parallel arrays ticks, open, high, low, close, volume and include the bucket containing end_timestamp; the native 1D resolution opens at 08:00 UTC so it is not used. WS chart.trades.{instrument}.{resolution} subscription frames carry the current candle OHLCV with tick (bucket open ms) and have no closed flag: the adapter closes a bucket only when the next adjacent bucket starts and drops partially observed buckets after gaps. Derived H4/D1/W1 live bars aggregate the observed H1 rollover stream and emit closed target bars only for complete UTC buckets.",
         )
         .build()
 }
@@ -272,32 +277,185 @@ impl DeribitAdapter {
     }
 }
 
-/// Derives description and market type from a Deribit instrument name: `*-PERPETUAL`
-/// instruments are perpetuals; every other name (for example `BTC-27MAR26`) is a dated
-/// future. `from_defaults` keeps the shorter base asset of the offline fallback table.
-fn instrument_metadata(symbol: CanonicalSymbol, from_defaults: bool) -> CanonicalSymbol {
-    let name = symbol.symbol().to_owned();
-    let base = symbol.base().to_owned();
-    if name.ends_with("-PERPETUAL") {
-        return symbol.with_metadata(format!("{base} Perpetual"), MarketType::Perpetual);
+const MONTHS: [&str; 12] = [
+    "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+];
+
+/// Parses a Deribit dated-contract suffix such as `1JAN27` or `27MAR26` into a UTC expiry.
+fn parse_expiry_suffix(text: &str) -> Option<Expiry> {
+    let bytes = text.as_bytes();
+    if !(5..=7).contains(&bytes.len()) || !bytes.iter().all(u8::is_ascii_alphanumeric) {
+        return None;
     }
-    if from_defaults {
-        return symbol.with_metadata(format!("{base} Perpetual"), MarketType::Perpetual);
+    let split = bytes.len() - 5;
+    if split == 0
+        || split > 2
+        || !bytes[..split].iter().all(u8::is_ascii_digit)
+        || !bytes[split..split + 3].iter().all(u8::is_ascii_uppercase)
+        || !bytes[split + 3..].iter().all(u8::is_ascii_digit)
+    {
+        return None;
     }
-    match name.split_once('-') {
-        Some((_, expiry)) if !expiry.is_empty() => {
-            symbol.with_metadata(format!("{base} {expiry} Future"), MarketType::Future)
+    let day: i64 = std::str::from_utf8(&bytes[..split]).ok()?.parse().ok()?;
+    let month = MONTHS
+        .iter()
+        .position(|month| month.as_bytes() == &bytes[split..split + 3])?
+        + 1;
+    let year = 2_000
+        + std::str::from_utf8(&bytes[split + 3..])
+            .ok()?
+            .parse::<i64>()
+            .ok()?;
+    Expiry::parse(&format!("{year:04}-{month:02}-{day:02}")).ok()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeribitMarket {
+    Spot,
+    Perpetual,
+    Future,
+}
+
+/// Canonical identity parsed from a Deribit instrument name (no API metadata needed).
+struct ParsedInstrument {
+    symbol: String,
+    base: String,
+    quote: String,
+    display_name: String,
+    description: String,
+    market: DeribitMarket,
+    expiry: Option<Expiry>,
+    style: ContractStyle,
+}
+
+/// Splits a Deribit base/quote prefix (`BTC`, `BTC_USDC`) into its canonical parts.
+fn split_base_quote(prefix: &str) -> Option<(String, String, ContractStyle)> {
+    if let Some((base, quote)) = prefix.split_once('_') {
+        if base.is_empty() || quote.is_empty() {
+            return None;
         }
-        _ => symbol.with_metadata(format!("{base} Future"), MarketType::Future),
+        Some((base.to_owned(), quote.to_owned(), ContractStyle::Linear))
+    } else {
+        Some((prefix.to_owned(), "USD".to_owned(), ContractStyle::Inverse))
     }
 }
 
-/// Options share the `Future` market-type bucket (v1 has no separate Option badge); the
-/// description carries the full instrument name plus the `Option` label so search results
-/// are honest about the contract type.
-fn option_metadata(symbol: CanonicalSymbol) -> CanonicalSymbol {
-    let name = symbol.symbol().to_owned();
-    symbol.with_metadata(format!("{name} Option"), MarketType::Future)
+/// Parses a Deribit instrument name into full market identity.
+///
+/// Accepted shapes: `BASE_QUOTE` (spot), `BASE[-QUOTE]-PERPETUAL` and
+/// `BASE[-QUOTE]-<D><MON><YY>` (dated futures). Options and combos, which have a strike
+/// and call/put suffix after the expiry, are rejected.
+fn parse_instrument_name(input: &str) -> Option<ParsedInstrument> {
+    let alias = find_default_symbol(VENUE, DEFAULT_SYMBOLS, input);
+    let symbol = alias
+        .as_ref()
+        .map(|found| found.symbol().to_owned())
+        .unwrap_or_else(|| input.trim().to_ascii_uppercase());
+    if symbol.len() < 3
+        || symbol.len() > 48
+        || !has_valid_identifier_characters(&symbol, &['-', '_'])
+    {
+        return None;
+    }
+    let Some((head, tail)) = symbol.split_once('-') else {
+        let (base, quote) = symbol.split_once('_')?;
+        if base.is_empty() || quote.is_empty() {
+            return None;
+        }
+        let display_name = format!("{base}/{quote}");
+        let description = spaced_pair_description(&display_name);
+        return Some(ParsedInstrument {
+            base: base.to_owned(),
+            quote: quote.to_owned(),
+            symbol,
+            display_name,
+            description,
+            market: DeribitMarket::Spot,
+            expiry: None,
+            style: ContractStyle::Spot,
+        });
+    };
+    // Options and option combos carry at least one more '-' segment after the expiry.
+    if tail.contains('-') || tail.is_empty() {
+        return None;
+    }
+    let (base, quote, name_style) = split_base_quote(head)?;
+    if tail == "PERPETUAL" {
+        let display_name = format!("{base}/{quote}");
+        let description = if head.contains('_') {
+            format!("{base}_{quote} Perpetual")
+        } else {
+            format!("{base} Perpetual")
+        };
+        return Some(ParsedInstrument {
+            description,
+            base,
+            quote,
+            symbol,
+            display_name,
+            market: DeribitMarket::Perpetual,
+            expiry: None,
+            style: name_style,
+        });
+    }
+    let expiry = parse_expiry_suffix(tail)?;
+    let display_name = format!("{base}/{quote}");
+    Some(ParsedInstrument {
+        description: format!("{base} {tail} Future"),
+        base,
+        quote,
+        symbol,
+        display_name,
+        market: DeribitMarket::Future,
+        expiry: Some(expiry),
+        style: name_style,
+    })
+}
+
+/// Builds a full-identity canonical symbol from parsed instrument parts and venue metadata.
+///
+/// Deribit's chart API documents `volume` as base currency (`cost` is quote currency), so
+/// `VolumeUnit::BaseAsset` needs no multiplier; `contract_size` stays as instrument metadata.
+fn build_canonical(
+    parsed: ParsedInstrument,
+    market_type: MarketType,
+    expiry: Option<Expiry>,
+    contract_style: ContractStyle,
+    contract_size: Option<f64>,
+) -> Option<CanonicalSymbol> {
+    CanonicalSymbol::for_instrument(
+        VENUE,
+        &parsed.symbol,
+        &parsed.symbol,
+        &parsed.display_name,
+        &parsed.base,
+        &parsed.quote,
+        &parsed.description,
+        market_type,
+        expiry,
+        contract_style,
+        VolumeUnit::BaseAsset,
+        contract_size,
+    )
+    .ok()
+}
+
+fn canonical_from_name(input: &str) -> Option<CanonicalSymbol> {
+    let parsed = parse_instrument_name(input)?;
+    let market_type = match parsed.market {
+        DeribitMarket::Spot => MarketType::Spot,
+        DeribitMarket::Perpetual => MarketType::Perpetual,
+        DeribitMarket::Future => MarketType::Future,
+    };
+    let expiry = parsed.expiry;
+    let style = parsed.style;
+    build_canonical(parsed, market_type, expiry, style, None)
+}
+
+fn is_legacy_default_perpetual(symbol: &str) -> bool {
+    DEFAULT_SYMBOLS
+        .iter()
+        .any(|(name, _, _, _, _)| *name == symbol)
 }
 
 impl VenueAdapter for DeribitAdapter {
@@ -306,38 +464,54 @@ impl VenueAdapter for DeribitAdapter {
     }
 
     fn default_symbols(&self) -> Vec<CanonicalSymbol> {
-        // The offline fallback table lists only perpetual contracts.
+        // The offline fallback table lists only inverse/linear perpetual contracts.
         default_symbols_from_table(VENUE, DEFAULT_SYMBOLS)
             .into_iter()
-            .map(|symbol| instrument_metadata(symbol, true))
+            .filter_map(|symbol| canonical_from_name(symbol.symbol()))
             .collect()
     }
 
     fn canonical_symbol(&self, input: &str) -> Option<CanonicalSymbol> {
-        if let Some(found) = find_default_symbol(VENUE, DEFAULT_SYMBOLS, input) {
-            return Some(instrument_metadata(found, true));
+        canonical_from_name(input)
+    }
+
+    fn canonical_instrument(
+        &self,
+        input: &str,
+        market_type: MarketType,
+        expiry: Option<Expiry>,
+    ) -> Option<CanonicalSymbol> {
+        let parsed = parse_instrument_name(input)?;
+        let style = parsed.style;
+        match (market_type, expiry) {
+            (MarketType::Spot, None) => {
+                if parsed.market == DeribitMarket::Spot {
+                    return build_canonical(parsed, MarketType::Spot, None, style, None);
+                }
+                // Pre-#97 legacy SeriesKey::new keys for Deribit carried no market type and
+                // resolved the offline default perpetuals. Keep those exact names compatible;
+                // every other instrument requires an explicit market type and expiry.
+                if is_legacy_default_perpetual(&parsed.symbol) {
+                    return build_canonical(parsed, MarketType::Perpetual, None, style, None);
+                }
+                None
+            }
+            (MarketType::Perpetual, None) if parsed.market == DeribitMarket::Perpetual => {
+                build_canonical(parsed, MarketType::Perpetual, None, style, None)
+            }
+            (MarketType::Future, Some(expiry))
+                if parsed.market == DeribitMarket::Future && parsed.expiry == Some(expiry) =>
+            {
+                build_canonical(parsed, MarketType::Future, Some(expiry), style, None)
+            }
+            _ => None,
         }
-        let symbol = input.trim().to_ascii_uppercase();
-        if symbol.len() < 3
-            || symbol.len() > 48
-            || !symbol.contains('-')
-            || !has_valid_identifier_characters(&symbol, &['-', '_'])
-        {
-            return None;
-        }
-        let base = symbol.split('-').next().unwrap_or("");
-        if base.is_empty() || !has_valid_identifier_characters(base, &['_']) {
-            return None;
-        }
-        let canonical = CanonicalSymbol::builtin(VENUE, &symbol, &symbol, &symbol, base, "");
-        Some(instrument_metadata(canonical, false))
     }
 
     fn symbols_request(&self) -> Option<HttpRequest> {
         // All unexpired currencies and kinds in one bounded call: Deribit's full list
-        // (futures, perpetuals and options) is about 3.9 MiB, well inside the 24 MiB cap.
-        // Filtering by kind=future here would silently drop the entire options book even
-        // though canonical_symbol and chart/live subscriptions support option names.
+        // (spot, futures, perpetuals and options) is about 3.9 MiB, well inside the 24 MiB cap.
+        // parse_symbols filters to spot and futures so options never enter discovery.
         let url = endpoint_url(
             format!(
                 "{}/api/v2/public/get_instruments?currency=any&expired=false",
@@ -368,7 +542,7 @@ impl VenueAdapter for DeribitAdapter {
                 "instrument_name",
             )?;
             let kind = value_str(field(entry, "kind", ID, "instrument")?, ID, "kind")?;
-            if kind != "future" && kind != "option" {
+            if kind != "future" && kind != "spot" {
                 continue;
             }
             let state = value_str(field(entry, "state", ID, "instrument")?, ID, "state")?;
@@ -382,16 +556,73 @@ impl VenueAdapter for DeribitAdapter {
             if !active {
                 continue;
             }
-            if let Some(canonical) = self.canonical_symbol(name) {
-                // Preserve the exact venue-native name when canonical uppercasing changes a
-                // strike suffix such as `4d8`, while keeping the canonical uppercase symbol
-                // as the OChart SeriesKey identifier.
-                let canonical = canonical.with_venue_symbol(name).unwrap_or(canonical);
-                let canonical = if kind == "option" {
-                    option_metadata(canonical)
-                } else {
-                    instrument_metadata(canonical, false)
+            // Deribit documents that Coinbase-routed spot has no public chart.trades or
+            // trades WS channel; exclude those pairs from live discovery to avoid dead streams.
+            if kind == "spot"
+                && entry
+                    .get("is_cbe_routed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            {
+                continue;
+            }
+            let Some(parsed) = parse_instrument_name(name) else {
+                continue;
+            };
+            let expected_kind = match parsed.market {
+                DeribitMarket::Spot => "spot",
+                DeribitMarket::Perpetual | DeribitMarket::Future => "future",
+            };
+            if kind != expected_kind {
+                continue;
+            }
+            if let Some(base) = entry.get("base_currency").and_then(Value::as_str)
+                && !base.eq_ignore_ascii_case(&parsed.base)
+            {
+                continue;
+            }
+            if let Some(quote) = entry.get("quote_currency").and_then(Value::as_str)
+                && !quote.eq_ignore_ascii_case(&parsed.quote)
+            {
+                continue;
+            }
+            let expiry = if parsed.market == DeribitMarket::Future {
+                let Some(from_name) = parsed.expiry else {
+                    continue;
                 };
+                if let Some(timestamp) = entry.get("expiration_timestamp") {
+                    let millis = value_i64(timestamp, ID, "expiration_timestamp")?;
+                    if Expiry::from_utc_ms(millis) != Some(from_name) {
+                        continue;
+                    }
+                }
+                if from_name.is_expired_at(now_ms()) {
+                    continue;
+                }
+                Some(from_name)
+            } else {
+                None
+            };
+            let contract_style = match entry.get("instrument_type").and_then(Value::as_str) {
+                Some("reversed") => ContractStyle::Inverse,
+                Some(_) if parsed.market != DeribitMarket::Spot => ContractStyle::Linear,
+                _ => parsed.style,
+            };
+            let contract_size = match entry.get("contract_size") {
+                Some(size) => value_f64(size, ID, "contract_size")
+                    .ok()
+                    .filter(|size| size.is_finite() && *size > 0.0),
+                None => None,
+            };
+            let market_type = match parsed.market {
+                DeribitMarket::Spot => MarketType::Spot,
+                DeribitMarket::Perpetual => MarketType::Perpetual,
+                DeribitMarket::Future => MarketType::Future,
+            };
+            if let Some(canonical) =
+                build_canonical(parsed, market_type, expiry, contract_style, contract_size)
+            {
+                let canonical = canonical.with_venue_symbol(name).unwrap_or(canonical);
                 candidates.push(canonical);
             }
         }
@@ -482,7 +713,14 @@ impl VenueAdapter for DeribitAdapter {
         Self::check_rpc_error(object)?;
         let result = field(object, "result", ID, "chart data")?;
         let bars = Self::parse_chart_result(result)?;
-        updates_from_base(series, plan.base_timeframe, plan.target_timeframe, bars, ID)
+        updates_from_base_for(
+            series,
+            Some(&plan.canonical),
+            plan.base_timeframe,
+            plan.target_timeframe,
+            bars,
+            ID,
+        )
     }
 
     fn live_subscription(&self, series: &SeriesKey) -> Result<LiveSubscription, AdapterError> {
@@ -1109,16 +1347,36 @@ mod tests {
             .canonical_symbol("btc_usdc-perpetual")
             .expect("generic");
         assert_eq!(generic.symbol(), "BTC_USDC-PERPETUAL");
-        assert_eq!(generic.base(), "BTC_USDC");
+        assert_eq!(generic.base(), "BTC");
+        assert_eq!(generic.quote(), "USDC");
+        assert_eq!(generic.market_type(), MarketType::Perpetual);
+        assert_eq!(generic.contract_style(), ContractStyle::Linear);
         let generic = adapter
             .canonical_symbol("wif-perpetual")
             .expect("generic perpetual");
         assert_eq!(generic.symbol(), "WIF-PERPETUAL");
         assert_eq!(generic.base(), "WIF");
-        let option = adapter
-            .canonical_symbol("BTC-27MAR26-100000-C")
-            .expect("option");
-        assert_eq!(option.symbol(), "BTC-27MAR26-100000-C");
+        assert_eq!(generic.quote(), "USD");
+        assert_eq!(generic.contract_style(), ContractStyle::Inverse);
+        let spot = adapter.canonical_symbol("btc_usdt").expect("spot");
+        assert_eq!(spot.symbol(), "BTC_USDT");
+        assert_eq!(spot.market_type(), MarketType::Spot);
+        assert_eq!(spot.contract_style(), ContractStyle::Spot);
+        assert_eq!(spot.display_name(), "BTC/USDT");
+        let dated = adapter
+            .canonical_symbol("btc-1jan27")
+            .expect("dated future");
+        assert_eq!(dated.symbol(), "BTC-1JAN27");
+        assert_eq!(dated.market_type(), MarketType::Future);
+        assert_eq!(
+            dated.expiry(),
+            Some(Expiry::parse("2027-01-01").expect("expiry"))
+        );
+        assert_eq!(dated.contract_style(), ContractStyle::Inverse);
+        assert_eq!(dated.description(), "BTC 1JAN27 Future");
+        assert!(adapter.canonical_symbol("BTC-27MAR26-100000-C").is_none());
+        assert!(adapter.canonical_symbol("BTC-1JAN27-C").is_none());
+        assert!(adapter.canonical_symbol("BTC-32JAN27").is_none());
         assert!(adapter.canonical_symbol("BTC").is_none());
         assert!(adapter.canonical_symbol("-BAD").is_none());
         assert!(adapter.canonical_symbol("BTC PERP").is_none());

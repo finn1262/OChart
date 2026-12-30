@@ -34,7 +34,7 @@
       "quote_currency": "USDC"
     },
     {
-      "instrument_name": "BTC-27MAR26",
+      "instrument_name": "BTC-27MAR28",
       "kind": "future",
       "state": "open",
       "is_active": true,
@@ -42,7 +42,7 @@
       "quote_currency": "USD"
     },
     {
-      "instrument_name": "XBBB-25DEC26",
+      "instrument_name": "XBBB_USDC-25DEC28",
       "kind": "future",
       "state": "open",
       "is_active": true,
