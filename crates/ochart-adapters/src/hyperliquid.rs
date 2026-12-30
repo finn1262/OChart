@@ -460,6 +460,23 @@ impl VenueAdapter for HyperliquidAdapter {
         }
     }
 
+    fn fetch_symbols(
+        &self,
+        client: &HttpClient,
+        cancel: &CancelToken,
+    ) -> Result<Vec<CanonicalSymbol>, AdapterError> {
+        if self.rest_base == REST_BASE {
+            // Production Hyperliquid exposes perps (`meta`) and spot (`spotMeta`); discovery
+            // returns both. Custom/mock endpoints keep legacy perps-only discovery.
+            return self.fetch_all_markets_symbols(client, cancel);
+        }
+        let Some(request) = self.symbols_request() else {
+            return Err(err("symbol discovery is not supported"));
+        };
+        let response = send_symbols_request(self, client, &request, cancel, "symbol discovery")?;
+        self.parse_symbols(&response.body)
+    }
+
     fn symbols_request(&self) -> Option<HttpRequest> {
         self.info_post(json!({"type": "meta"}), "meta").ok()
     }
