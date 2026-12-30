@@ -1,14 +1,20 @@
-//! Kraken keyless public market-data adapter.
+//! Kraken keyless public market-data adapter for spot, perpetual and dated futures.
 //!
-//! History: GET https://api.kraken.com/0/public/OHLC (up to 720 committed candles plus the
-//! current candle). Live: wss://ws.kraken.com/v2 ohlc channel. No API key, account or
-//! signature is used. Kraken's 1-week interval (10080 minutes) opens Thursday 00:00 UTC,
-//! which matches OChart's epoch-aligned weekly buckets.
+//! Spot history: GET https://api.kraken.com/0/public/OHLC (720 committed candles plus the
+//! current candle); spot live: wss://ws.kraken.com/v2 ohlc/trade channels. Futures history:
+//! GET https://futures.kraken.com/api/charts/v1/trade/{symbol}/{resolution}; futures live:
+//! Unified WebSocket wss://uws.kraken.com/v2/public ohlc/trade channels with
+//! asset_class "derivatives". No API key, account or signature is used. Kraken's 1-week
+//! interval (10080 minutes) opens Thursday 00:00 UTC, matching OChart's epoch-aligned
+//! weekly buckets.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use ochart_core::{BarUpdate, ClosedBar, SeriesKey, Time, Timeframe, Trade, TradeSide};
+use ochart_core::{
+    BarUpdate, ClosedBar, ContractStyle, Expiry, MarketType, SeriesKey, Time, Timeframe, Trade,
+    TradeSide, VolumeUnit,
+};
 use ochart_net::{CancelToken, HttpClient, HttpRequest, HttpResponse, Url};
 use ochart_sdk::AdapterError;
 use serde_json::Value;
@@ -20,7 +26,7 @@ use crate::descriptor::{
 };
 use crate::discovery::{
     MAX_SERVER_TIME_BODY_BYTES, MAX_SYMBOLS_PAGE_BYTES, finalize_symbols, require_positive,
-    require_success, server_time_get, symbols_get,
+    require_success, send_symbols_request, server_time_get, symbols_get,
 };
 use crate::history::{
     HistoryThrottle, endpoint_url, fetch_history as fetch_history_shared,
@@ -29,9 +35,9 @@ use crate::history::{
 };
 use crate::live::{Rollover, RolloverOutcome};
 use crate::parse::{
-    BarStatus, RawBar, as_array, as_object, field, parse_json_limited, parse_json_text,
-    parse_json_value, parse_rfc3339_ms, raw_bar_from_fields, seconds_to_ms, trade_from_values,
-    updates_from_base, value_f64, value_i64, value_str,
+    BarStatus, RawBar, as_array, as_object, field, normalize_volume, now_ms, parse_json_limited,
+    parse_json_text, parse_json_value, parse_rfc3339_ms, raw_bar_from_fields, seconds_to_ms,
+    trade_from_values, updates_from_base_for, value_bool, value_f64, value_i64, value_str,
 };
 use crate::subscription::LiveSubscription;
 use crate::symbol::{
@@ -43,7 +49,10 @@ const ID: &str = "kraken";
 const VENUE: &str = "KRAKEN";
 const REST_BASE: &str = "https://api.kraken.com";
 const WS_BASE: &str = "wss://ws.kraken.com/v2";
+const FUTURES_REST_BASE: &str = "https://futures.kraken.com";
+const FUTURES_WS_BASE: &str = "wss://uws.kraken.com/v2/public";
 const DEPTH_CAP: usize = 720;
+const FUTURES_CANDLE_BODY_BYTES: usize = 4 * 1024 * 1024;
 const TRADE_PAGE_MAX: usize = 1_000;
 const KEEPALIVE_MS: u64 = 30_000;
 const KEEPALIVE_TEXT: &str = "{\"method\":\"ping\"}";
@@ -99,24 +108,173 @@ fn build_descriptor() -> Result<VenueDescriptor, AdapterError> {
         .interval(Timeframe::D1, "1440", IntervalMode::Native)
         .interval(Timeframe::W1, "10080", IntervalMode::Native)
         .history_note(
-            "GET /0/public/OHLC returns up to 720 committed candles plus the current candle per interval and has no paging or end-time parameters. Every timeframe is capped at 720 closed bars (M1 = 12 h, H1 = 30 d, D1 about 2 y, W1 about 13.8 y). Requests above 720 bars are rejected explicitly instead of truncated. Native 10080-minute weekly candles open Thursday 00:00 UTC and align with OChart epoch weekly buckets.",
+            "Spot GET /0/public/OHLC returns up to 720 committed candles plus the current candle per interval and has no paging or end-time parameters. Futures GET /api/charts/v1/trade/{symbol}/{resolution} serves the eight native resolutions (1m,5m,15m,30m,1h,4h,1d,1w) with from/to unix-seconds paging; the endpoint documents up to 5,000 candles and live responses currently cap at 2,000 per request. Because VenueAdapter::max_history_bars is market-agnostic, OChart requests at most 720 bars per fetch for both spot and futures (M1 = 12 h, H1 = 30 d, D1 about 2 y, W1 about 13.8 y) and rejects over-cap requests explicitly instead of silently truncating. Native 10080-minute weekly candles open Thursday 00:00 UTC and align with OChart epoch weekly buckets.",
         )
         .trade_feed(
             TradeHistorySupport::Recent { max_trades: 1_000 },
-            "GET /0/public/Trades?pair=<pair>&count=<N>: newest up to 1,000 trades per request; there is no end-time cursor, so older tick history cannot be paged. WS v2 trade channel rows carry symbol, side (buy/sell), price, qty, trade_id and RFC3339 timestamp.",
+            "Spot GET /0/public/Trades?pair=<pair>&count=<N>: newest up to 1,000 trades per request; there is no end-time cursor, so older tick history cannot be paged. Spot ws.kraken.com/v2 and derivatives uws.kraken.com/v2/public trade channel rows carry symbol, side (buy/sell), price, qty, trade_id and RFC3339 timestamp; derivatives have no public REST trade-history endpoint, so tick history is live-stream-only for PF/FF instruments.",
         )
         .rate_limit(rate)
         .terms_class(
             "Kraken Global Terms of Service (2 Dec 2026): content only for your own benefit; no third-party apps interacting with content without written consent; no scraping. Keyless local instance only.",
         )
         .attribution_text(
-            "Kraken public market data via api.kraken.com and ws.kraken.com. Kraken Terms of Service apply; not affiliated with or endorsed by Kraken.",
+            "Kraken public market data via api.kraken.com, ws.kraken.com, futures.kraken.com and uws.kraken.com. Kraken Terms of Service apply; not affiliated with or endorsed by Kraken.",
         )
         .docs_url("https://docs.kraken.com/api/docs/rest-api/get-ohlc-data")
         .payload_notes(
-            "REST result rows are [time (seconds), open, high, low, close, vwap, volume, count] ascending under a pair key such as XXBTZUSD; the final row is the current forming candle. WS v2 ohlc messages (snapshot/update) carry interval_begin RFC3339 timestamps; snapshots list closed candles then the current candle, updates refine the current candle, and the next interval implicitly completes the previous one. The adapter tracks rollover state and never closes a bucket after a gap. WebSocket symbols use BTC/USD style while REST pairs use XBTUSD; canonical XBTUSD maps to BTC/USD on WS.",
+            "Spot REST rows are [time (seconds), open, high, low, close, vwap, volume, count] ascending under a pair key such as XXBTZUSD; the final row is the current forming candle. Futures REST returns {candles:[{time (ms), open, high, low, close, volume}], more_candles} ascending; from/to query paging uses unix seconds. Spot WS v2 uses BTC/USD-style symbols while REST pairs use XBTUSD; canonical XBTUSD maps to BTC/USD. Futures use Unified WS wss://uws.kraken.com/v2/public with asset_class 'derivatives' and venue symbols such as PF_XBTUSD or FF_XBTUSD_270326 (legacy futures.ws/v1 has no ohlc feed and retires 2027-03-01). Both ohlc streams carry interval_begin RFC3339 timestamps (interval in minutes; 'timestamp' is deprecated); snapshots list closed candles then the current candle, updates refine it, and the next adjacent interval completes the previous bucket. The adapter tracks rollover state and never closes a bucket after a gap. Futures contracts are inverse-settled with base-asset candle volume; expiry is parsed from lastTradingTime (ISO or human month-name format) and cross-checked against the FF_*_YYMMDD symbol date.",
         )
         .build()
+}
+
+/// Calendar month names used by Kraken's human-readable `lastTradingTime` field.
+const MONTH_NAMES: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+/// Parses the `YYMMDD` settlement date from a `FF_<BASE><QUOTE>_<YYMMDD>` venue symbol.
+fn expiry_from_symbol(symbol: &str) -> Option<Expiry> {
+    let rest = symbol.strip_prefix("FF_")?;
+    let (_, date) = rest.rsplit_once('_')?;
+    let bytes = date.as_bytes();
+    if bytes.len() != 6 || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let yy = i64::from(bytes[0] - b'0') * 10 + i64::from(bytes[1] - b'0');
+    let month = i64::from(bytes[2] - b'0') * 10 + i64::from(bytes[3] - b'0');
+    let day = i64::from(bytes[4] - b'0') * 10 + i64::from(bytes[5] - b'0');
+    Expiry::parse(&format!("{:04}-{month:02}-{day:02}", 2_000 + yy)).ok()
+}
+
+/// Parses a futures `lastTradingTime` settlement date in ISO, month-name or numeric US form.
+///
+/// The derivatives instruments endpoint has served both `2027-03-26T08:00:00Z` and
+/// `Friday, March 26, 2027 8:00:00 AM`; only the calendar date is authoritative for
+/// OChart's UTC `Expiry`.
+fn expiry_from_last_trading_time(text: &str) -> Option<Expiry> {
+    let trimmed = text.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[..10]
+            .iter()
+            .all(|byte| byte.is_ascii_digit() || *byte == b'-')
+    {
+        return trimmed.get(..10).and_then(|date| Expiry::parse(date).ok());
+    }
+    let parts: Vec<&str> = trimmed
+        .split(|character: char| character == ',' || character.is_whitespace())
+        .filter(|part| !part.is_empty())
+        .collect();
+    for (index, part) in parts.iter().enumerate() {
+        if let Some(month) = MONTH_NAMES
+            .iter()
+            .position(|month| month.eq_ignore_ascii_case(part))
+            .map(|position| position + 1)
+        {
+            let day = parts.get(index + 1)?.parse::<u32>().ok()?;
+            let year = parts.get(index + 2)?.parse::<i64>().ok()?;
+            return Expiry::parse(&format!("{year:04}-{month:02}-{day:02}")).ok();
+        }
+    }
+    let date = trimmed.split_whitespace().next()?;
+    let mut fields = date.split('/');
+    let month = fields.next()?.parse::<u32>().ok()?;
+    let day = fields.next()?.parse::<u32>().ok()?;
+    let year = fields.next()?.parse::<i64>().ok()?;
+    if fields.next().is_some() {
+        return None;
+    }
+    Expiry::parse(&format!("{year:04}-{month:02}-{day:02}")).ok()
+}
+
+/// Converts Kraken's legacy spot asset codes to the current display codes.
+fn display_base(base: &str) -> &str {
+    match base {
+        "XBT" => "BTC",
+        "XDG" => "DOGE",
+        other => other,
+    }
+}
+
+/// Builds the full-identity canonical symbol for a `PF_*` perpetual or `FF_*_YYMMDD` future.
+///
+/// Both `canonical_symbol` and futures discovery use this constructor so base, quote and
+/// display labels round-trip exactly. Kraken flexible futures are inverse-settled and report
+/// candle volume in base-asset units; `contract_size` comes from the instruments endpoint
+/// when discovered and stays `None` for offline lookups.
+fn futures_canonical(symbol: &str, contract_size: Option<f64>) -> Option<CanonicalSymbol> {
+    let symbol = symbol.trim().to_ascii_uppercase();
+    let (market_type, expiry, pair) = if let Some(pair) = symbol.strip_prefix("PF_") {
+        (MarketType::Perpetual, None, pair)
+    } else if symbol.starts_with("FF_") {
+        let expiry = expiry_from_symbol(&symbol)?;
+        let rest = symbol.strip_prefix("FF_")?;
+        let (pair, _) = rest.rsplit_once('_')?;
+        (MarketType::Future, Some(expiry), pair)
+    } else {
+        return None;
+    };
+    let (base, quote) = split_quote_suffix(pair, QUOTE_ASSETS)?;
+    if !has_valid_identifier_characters(&base, &[]) || base.is_empty() {
+        return None;
+    }
+    let display = format!("{}/{quote}", display_base(&base));
+    let description = match (market_type, expiry) {
+        (MarketType::Perpetual, _) => format!("{} / {quote} Perpetual", display_base(&base)),
+        (MarketType::Future, Some(expiry)) => {
+            format!("{} / {quote} {expiry} Future", display_base(&base))
+        }
+        _ => return None,
+    };
+    CanonicalSymbol::for_instrument(
+        VENUE,
+        &symbol,
+        &symbol,
+        &display,
+        &base,
+        &quote,
+        &description,
+        market_type,
+        expiry,
+        ContractStyle::Inverse,
+        VolumeUnit::BaseAsset,
+        contract_size,
+    )
+    .ok()
+}
+
+/// Maps an OChart timeframe to the native Kraken Futures chart resolution.
+fn futures_resolution(timeframe: Timeframe) -> Option<&'static str> {
+    match timeframe {
+        Timeframe::M1 => Some("1m"),
+        Timeframe::M5 => Some("5m"),
+        Timeframe::M15 => Some("15m"),
+        Timeframe::M30 => Some("30m"),
+        Timeframe::H1 => Some("1h"),
+        Timeframe::H4 => Some("4h"),
+        Timeframe::D1 => Some("1d"),
+        Timeframe::W1 => Some("1w"),
+        Timeframe::Ticks(_) => None,
+    }
+}
+
+/// True when the requested symbol resolves to a derivatives instrument.
+fn is_derivatives(series: &SeriesKey) -> bool {
+    series.market_type() != MarketType::Spot
 }
 
 struct KrakenState {
@@ -145,13 +303,17 @@ impl KrakenLive {
     }
 }
 
-/// Keyless Kraken spot market-data adapter.
+/// Keyless Kraken market-data adapter covering spot, perpetual and dated futures.
 pub struct KrakenAdapter {
     descriptor: VenueDescriptor,
     rest_base: String,
     ws_base: String,
+    futures_rest_base: String,
+    futures_ws_base: String,
     throttle: HistoryThrottle,
     live: KrakenLive,
+    /// Full instrument metadata learned from futures discovery, keyed by uppercase symbol.
+    futures_metadata: Mutex<HashMap<String, CanonicalSymbol>>,
 }
 
 struct KrakenRow {
@@ -173,28 +335,60 @@ impl KrakenAdapter {
         Self::with_endpoints(REST_BASE, WS_BASE)
     }
 
-    /// Creates the adapter against custom REST and WebSocket base URLs.
+    /// Creates the adapter against custom spot REST and WebSocket base URLs.
     ///
     /// Intended for local mock servers in tests and for diagnostics; production callers use
-    /// [KrakenAdapter::new].
+    /// [KrakenAdapter::new]. Futures endpoints default to the production Kraken Futures hosts
+    /// when the spot production bases are given, and to `rest_base`/`ws_base` for custom
+    /// bases so local mock servers can serve both markets.
     ///
     /// # Errors
     ///
     /// Returns an adapter error when a base URL is invalid or uses the wrong scheme.
     pub fn with_endpoints(rest_base: &str, ws_base: &str) -> Result<Self, AdapterError> {
+        let futures_rest = if rest_base.trim().trim_end_matches('/') == REST_BASE {
+            FUTURES_REST_BASE
+        } else {
+            rest_base
+        };
+        let futures_ws = if ws_base.trim().trim_end_matches('/') == WS_BASE {
+            FUTURES_WS_BASE
+        } else {
+            ws_base
+        };
+        Self::with_all_endpoints(rest_base, ws_base, futures_rest, futures_ws)
+    }
+
+    /// Creates the adapter against custom spot and futures REST/WebSocket base URLs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an adapter error when a base URL is invalid or uses the wrong scheme.
+    pub fn with_all_endpoints(
+        rest_base: &str,
+        ws_base: &str,
+        futures_rest_base: &str,
+        futures_ws_base: &str,
+    ) -> Result<Self, AdapterError> {
         let descriptor = build_descriptor()?;
         let rest_base = validate_rest_base(rest_base, ID)?;
         let ws_base = validate_ws_base(ws_base, ID)?;
+        let futures_rest_base = validate_rest_base(futures_rest_base, ID)?;
+        let futures_ws_base = validate_ws_base(futures_ws_base, ID)?;
         let throttle = HistoryThrottle::new(ID, descriptor.primary_rate_limit()?)?;
         Ok(Self {
             descriptor,
             rest_base,
             ws_base,
+            futures_rest_base,
+            futures_ws_base,
             throttle,
             live: KrakenLive::new(),
+            futures_metadata: Mutex::new(HashMap::new()),
         })
     }
 
+    /// Builds the spot WebSocket pair name (BTC/USD, DOGE/USD) from a canonical spot symbol.
     fn ws_symbol(canonical: &CanonicalSymbol) -> Result<String, AdapterError> {
         let quote = canonical.quote();
         if quote.is_empty() {
@@ -213,6 +407,33 @@ impl KrakenAdapter {
             canonical.base()
         };
         Ok(format!("{base}/{quote}"))
+    }
+
+    /// Returns the expected and legacy/alternate stream symbols for one canonical instrument.
+    fn stream_symbols(canonical: &CanonicalSymbol) -> (String, String) {
+        if canonical.market_type() != MarketType::Spot {
+            return (
+                canonical.venue_symbol().to_owned(),
+                canonical.venue_symbol().to_owned(),
+            );
+        }
+        let expected = Self::ws_symbol(canonical).unwrap_or_default();
+        let alternate = if canonical.base().eq_ignore_ascii_case("XBT")
+            || canonical.base().eq_ignore_ascii_case("XDG")
+        {
+            format!("{}/{}", canonical.base(), canonical.quote())
+        } else {
+            expected.clone()
+        };
+        (expected, alternate)
+    }
+
+    fn cached_futures_canonical(&self, symbol: &str) -> Option<CanonicalSymbol> {
+        let guard = self
+            .futures_metadata
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.get(&symbol.to_ascii_uppercase()).cloned()
     }
 
     fn parse_rest_row(row: &Value, status: BarStatus) -> Result<RawBar, AdapterError> {
@@ -235,6 +456,7 @@ impl KrakenAdapter {
     fn parse_ws_row(
         row: &Value,
         timeframe: Timeframe,
+        canonical: &CanonicalSymbol,
         expected_symbol: &str,
         alternate_symbol: &str,
         expected_interval: i64,
@@ -256,8 +478,14 @@ impl KrakenAdapter {
         let high = value_f64(field(object, "high", ID, "ws ohlc")?, ID, "ws ohlc high")?;
         let low = value_f64(field(object, "low", ID, "ws ohlc")?, ID, "ws ohlc low")?;
         let close = value_f64(field(object, "close", ID, "ws ohlc")?, ID, "ws ohlc close")?;
-        let volume = value_f64(
-            field(object, "volume", ID, "ws ohlc")?,
+        let volume = normalize_volume(
+            value_f64(
+                field(object, "volume", ID, "ws ohlc")?,
+                ID,
+                "ws ohlc volume",
+            )?,
+            canonical.volume_unit(),
+            canonical.contract_size(),
             ID,
             "ws ohlc volume",
         )?;
@@ -330,6 +558,265 @@ impl KrakenAdapter {
     }
 }
 
+impl KrakenAdapter {
+    /// Builds a bounded GET request for the derivatives instruments list.
+    pub fn futures_instruments_request(&self) -> Option<HttpRequest> {
+        let url = endpoint_url(
+            format!("{}/derivatives/api/v3/instruments", self.futures_rest_base),
+            ID,
+            "futures instruments",
+        )
+        .ok()?;
+        Some(symbols_get(url, MAX_SYMBOLS_PAGE_BYTES))
+    }
+
+    /// Parses the derivatives instruments list into full-identity tradable contracts.
+    ///
+    /// Only `flexible_futures` entries with `tradeable == true`, `isExpired == false`,
+    /// `suspended != true`, a positive `contractSize` and a settlement date agreeing with
+    /// the `FF_*_YYMMDD` symbol are accepted. Perpetuals (`PF_*`) must have no
+    /// `lastTradingTime`. Discovered contract sizes are cached for later canonical lookups.
+    ///
+    /// # Errors
+    ///
+    /// Returns an adapter error for malformed, oversized or unsuccessful payloads.
+    pub fn parse_futures_instruments(
+        &self,
+        body: &[u8],
+    ) -> Result<Vec<CanonicalSymbol>, AdapterError> {
+        let value = parse_json_limited(body, ID, "futures instruments", MAX_SYMBOLS_PAGE_BYTES)?;
+        let object = as_object(&value, ID, "futures instruments")?;
+        if object.get("result").and_then(Value::as_str) != Some("success") {
+            return Err(err("futures instruments endpoint did not report success"));
+        }
+        let instruments = as_array(
+            field(object, "instruments", ID, "futures instruments")?,
+            ID,
+            "futures instruments array",
+        )?;
+        let mut candidates = Vec::new();
+        let mut metadata = HashMap::new();
+        for entry in instruments {
+            let entry = as_object(entry, ID, "futures instrument")?;
+            if entry.get("type").and_then(Value::as_str) != Some("flexible_futures") {
+                continue;
+            }
+            if !value_bool(
+                field(entry, "tradeable", ID, "futures instrument")?,
+                ID,
+                "tradeable",
+            )? {
+                continue;
+            }
+            if value_bool(
+                field(entry, "isExpired", ID, "futures instrument")?,
+                ID,
+                "isExpired",
+            )? {
+                continue;
+            }
+            if entry
+                .get("suspended")
+                .is_some_and(|value| value.as_bool() == Some(true))
+            {
+                continue;
+            }
+            let symbol_text = value_str(
+                field(entry, "symbol", ID, "futures instrument")?,
+                ID,
+                "instrument symbol",
+            )?;
+            let Some(symbol) = futures_canonical(symbol_text, None) else {
+                continue;
+            };
+            let api_base = entry.get("base").and_then(Value::as_str).unwrap_or("");
+            let api_quote = entry.get("quote").and_then(Value::as_str).unwrap_or("");
+            let base_matches = api_base.is_empty()
+                || api_base.eq_ignore_ascii_case(symbol.base())
+                || api_base.eq_ignore_ascii_case(display_base(symbol.base()));
+            let quote_matches =
+                api_quote.is_empty() || api_quote.eq_ignore_ascii_case(symbol.quote());
+            if !base_matches || !quote_matches {
+                continue;
+            }
+            let last_trading = entry
+                .get("lastTradingTime")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty());
+            match symbol.market_type() {
+                MarketType::Perpetual => {
+                    if last_trading.is_some() {
+                        continue;
+                    }
+                }
+                MarketType::Future => {
+                    let Some(date) = last_trading.and_then(expiry_from_last_trading_time) else {
+                        continue;
+                    };
+                    if Some(date) != symbol.expiry() {
+                        continue;
+                    }
+                }
+                MarketType::Spot => continue,
+            }
+            let Ok(contract_size) = value_f64(
+                field(entry, "contractSize", ID, "futures instrument")?,
+                ID,
+                "contractSize",
+            ) else {
+                continue;
+            };
+            if !contract_size.is_finite() || contract_size <= 0.0 {
+                continue;
+            }
+            let (expiry, style, unit) = (
+                symbol.expiry(),
+                symbol.contract_style(),
+                symbol.volume_unit(),
+            );
+            let Ok(symbol) =
+                symbol.with_instrument_metadata(expiry, style, unit, Some(contract_size))
+            else {
+                continue;
+            };
+            metadata.insert(symbol.symbol().to_ascii_uppercase(), symbol.clone());
+            candidates.push(symbol);
+        }
+        let mut guard = self
+            .futures_metadata
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.extend(metadata);
+        drop(guard);
+        Ok(finalize_symbols(self, candidates))
+    }
+
+    /// Fetches and parses the complete tradable Kraken Futures instrument list.
+    ///
+    /// # Errors
+    ///
+    /// Returns an adapter error when cancelled, throttled out, the HTTP request fails, or
+    /// the response is malformed.
+    pub fn fetch_futures_symbols(
+        &self,
+        client: &HttpClient,
+        cancel: &CancelToken,
+    ) -> Result<Vec<CanonicalSymbol>, AdapterError> {
+        let Some(request) = self.futures_instruments_request() else {
+            return Err(err("cannot build futures instruments request"));
+        };
+        let response = send_symbols_request(self, client, &request, cancel, "futures discovery")?;
+        self.parse_futures_instruments(&response.body)
+    }
+
+    fn fetch_spot_symbols(
+        &self,
+        client: &HttpClient,
+        cancel: &CancelToken,
+    ) -> Result<Vec<CanonicalSymbol>, AdapterError> {
+        let Some(request) = self.symbols_request() else {
+            return Err(err("cannot build spot symbol discovery request"));
+        };
+        let response = send_symbols_request(self, client, &request, cancel, "symbol discovery")?;
+        self.parse_symbols(&response.body)
+    }
+
+    /// Fetches spot and futures instruments as one deduplicated, full-identity catalog.
+    ///
+    /// Kraken serves spot and derivatives from separate REST hosts, so this method performs
+    /// one bounded request per host.
+    ///
+    /// # Errors
+    ///
+    /// Returns an adapter error when either discovery request or parse fails.
+    pub fn fetch_all_symbols(
+        &self,
+        client: &HttpClient,
+        cancel: &CancelToken,
+    ) -> Result<Vec<CanonicalSymbol>, AdapterError> {
+        let mut symbols = self.fetch_spot_symbols(client, cancel)?;
+        symbols.extend(self.fetch_futures_symbols(client, cancel)?);
+        Ok(finalize_symbols(self, symbols))
+    }
+
+    fn parse_futures_candles(
+        &self,
+        series: &SeriesKey,
+        body: &[u8],
+        plan: &crate::adapter::SeriesPlan,
+    ) -> Result<Vec<BarUpdate>, AdapterError> {
+        let value = parse_json_limited(body, ID, "futures candles", FUTURES_CANDLE_BODY_BYTES)?;
+        let object = as_object(&value, ID, "futures candles")?;
+        let rows = as_array(
+            field(object, "candles", ID, "futures candles")?,
+            ID,
+            "candles",
+        )?;
+        let duration = plan
+            .base_timeframe
+            .duration_ms()
+            .ok_or_else(|| err("tick timeframes are not supported by candle streams"))?;
+        let now = now_ms();
+        let last_index = rows.len().saturating_sub(1);
+        let mut bars = Vec::with_capacity(rows.len());
+        for (index, row) in rows.iter().enumerate() {
+            let candle = as_object(row, ID, "futures candle")?;
+            let time = value_i64(
+                field(candle, "time", ID, "futures candle")?,
+                ID,
+                "candle time",
+            )?;
+            let open = value_f64(
+                field(candle, "open", ID, "futures candle")?,
+                ID,
+                "candle open",
+            )?;
+            let high = value_f64(
+                field(candle, "high", ID, "futures candle")?,
+                ID,
+                "candle high",
+            )?;
+            let low = value_f64(
+                field(candle, "low", ID, "futures candle")?,
+                ID,
+                "candle low",
+            )?;
+            let close = value_f64(
+                field(candle, "close", ID, "futures candle")?,
+                ID,
+                "candle close",
+            )?;
+            let volume = value_f64(
+                field(candle, "volume", ID, "futures candle")?,
+                ID,
+                "candle volume",
+            )?;
+            let status =
+                if !rows.is_empty() && index == last_index && time.saturating_add(duration) > now {
+                    BarStatus::Forming
+                } else {
+                    BarStatus::Closed
+                };
+            bars.push(raw_bar_from_fields(
+                time,
+                [open, high, low, close, volume],
+                status,
+                ID,
+                "futures candle",
+            )?);
+        }
+        updates_from_base_for(
+            series,
+            Some(&plan.canonical),
+            plan.base_timeframe,
+            plan.target_timeframe,
+            bars,
+            ID,
+        )
+    }
+}
+
 impl VenueAdapter for KrakenAdapter {
     fn descriptor(&self) -> &VenueDescriptor {
         &self.descriptor
@@ -342,6 +829,12 @@ impl VenueAdapter for KrakenAdapter {
     fn canonical_symbol(&self, input: &str) -> Option<CanonicalSymbol> {
         if let Some(found) = find_default_symbol(VENUE, DEFAULT_SYMBOLS, input) {
             return Some(found);
+        }
+        let upper = input.trim().to_ascii_uppercase();
+        if upper.starts_with("PF_") || upper.starts_with("FF_") {
+            return self
+                .cached_futures_canonical(&upper)
+                .or_else(|| futures_canonical(&upper, None));
         }
         let compact: String = input
             .trim()
@@ -367,6 +860,51 @@ impl VenueAdapter for KrakenAdapter {
         ))
     }
 
+    fn canonical_instrument(
+        &self,
+        input: &str,
+        market_type: MarketType,
+        expiry: Option<Expiry>,
+    ) -> Option<CanonicalSymbol> {
+        let upper = input.trim().to_ascii_uppercase();
+        match market_type {
+            MarketType::Spot => {
+                if expiry.is_some() {
+                    return None;
+                }
+                let symbol = self.canonical_symbol(input)?;
+                (symbol.market_type() == MarketType::Spot).then_some(symbol)
+            }
+            MarketType::Perpetual => {
+                if expiry.is_some() {
+                    return None;
+                }
+                self.cached_futures_canonical(&upper)
+                    .filter(|symbol| {
+                        symbol.market_type() == MarketType::Perpetual && symbol.expiry().is_none()
+                    })
+                    .or_else(|| {
+                        futures_canonical(&upper, None).filter(|symbol| {
+                            symbol.market_type() == MarketType::Perpetual
+                                && symbol.expiry().is_none()
+                        })
+                    })
+            }
+            MarketType::Future => {
+                let expected = expiry?;
+                self.cached_futures_canonical(&upper)
+                    .filter(|symbol| {
+                        symbol.market_type() == MarketType::Future
+                            && symbol.expiry() == Some(expected)
+                    })
+                    .or_else(|| {
+                        futures_canonical(&upper, None)
+                            .filter(|symbol| symbol.expiry() == Some(expected))
+                    })
+            }
+        }
+    }
+
     fn symbols_request(&self) -> Option<HttpRequest> {
         let url = endpoint_url(
             format!("{}/0/public/AssetPairs", self.rest_base),
@@ -375,6 +913,21 @@ impl VenueAdapter for KrakenAdapter {
         )
         .ok()?;
         Some(symbols_get(url, MAX_SYMBOLS_PAGE_BYTES))
+    }
+
+    fn fetch_symbols(
+        &self,
+        client: &HttpClient,
+        cancel: &CancelToken,
+    ) -> Result<Vec<CanonicalSymbol>, AdapterError> {
+        if self.futures_rest_base == FUTURES_REST_BASE {
+            // Production Kraken exposes spot and derivatives on two fixed hosts, so the
+            // complete tradable catalog spans both. Custom/mock endpoints keep the legacy
+            // single-request spot discovery; callers can use fetch_all_symbols explicitly.
+            self.fetch_all_symbols(client, cancel)
+        } else {
+            self.fetch_spot_symbols(client, cancel)
+        }
     }
 
     fn parse_symbols(&self, body: &[u8]) -> Result<Vec<CanonicalSymbol>, AdapterError> {
@@ -470,6 +1023,9 @@ impl VenueAdapter for KrakenAdapter {
     }
 
     fn max_history_bars(&self, _timeframe: Timeframe) -> usize {
+        // max_history_bars is market-agnostic: 720 is the real spot cap and the
+        // conservative OChart per-fetch cap for futures (whose endpoint can serve more
+        // but whose responses currently cap at 2,000). Over-cap requests are rejected.
         DEPTH_CAP
     }
 
@@ -481,7 +1037,7 @@ impl VenueAdapter for KrakenAdapter {
         &self,
         series: &SeriesKey,
         limit: usize,
-        _end_time: Option<Time>,
+        end_time: Option<Time>,
     ) -> Result<HttpRequest, AdapterError> {
         let plan = plan_series(self, series)?;
         if limit == 0 {
@@ -489,16 +1045,38 @@ impl VenueAdapter for KrakenAdapter {
         }
         if limit > DEPTH_CAP {
             return Err(err(format!(
-                "requested {limit} bars for {} but Kraken OHLC returns at most {DEPTH_CAP} closed bars",
+                "requested {limit} bars for {} but Kraken returns at most {DEPTH_CAP} bars per fetch",
                 series
             )));
         }
-        let url = format!(
-            "{}/0/public/OHLC?pair={}&interval={}",
-            self.rest_base,
-            plan.canonical.venue_symbol(),
-            plan.support.venue_interval()
-        );
+        let url = if is_derivatives(series) {
+            let resolution = futures_resolution(series.timeframe())
+                .ok_or_else(|| err("unsupported Kraken Futures resolution"))?;
+            let mut url = format!(
+                "{}/api/charts/v1/trade/{}/{}",
+                self.futures_rest_base,
+                plan.canonical.venue_symbol(),
+                resolution
+            );
+            if let Some(end) = end_time {
+                let duration = series
+                    .timeframe()
+                    .duration_ms()
+                    .ok_or_else(|| err("tick timeframes are not supported by candle streams"))?;
+                let to = end / 1_000;
+                let window = (limit as i64 + 1).saturating_mul(duration / 1_000);
+                let from = to.saturating_sub(window).max(0);
+                url.push_str(&format!("?from={from}&to={to}"));
+            }
+            url
+        } else {
+            format!(
+                "{}/0/public/OHLC?pair={}&interval={}",
+                self.rest_base,
+                plan.canonical.venue_symbol(),
+                plan.support.venue_interval()
+            )
+        };
         let url: Url = endpoint_url(url, ID, "OHLC")?;
         Ok(history_get(url, ID))
     }
@@ -509,6 +1087,9 @@ impl VenueAdapter for KrakenAdapter {
         body: &[u8],
     ) -> Result<Vec<BarUpdate>, AdapterError> {
         let plan = plan_series(self, series)?;
+        if is_derivatives(series) {
+            return self.parse_futures_candles(series, body, &plan);
+        }
         let value = parse_json_value(body, ID, "OHLC")?;
         let object = as_object(&value, ID, "OHLC")?;
         if let Some(errors) = object.get("error").and_then(Value::as_array)
@@ -538,21 +1119,38 @@ impl VenueAdapter for KrakenAdapter {
             };
             bars.push(Self::parse_rest_row(row, status)?);
         }
-        updates_from_base(series, plan.base_timeframe, plan.target_timeframe, bars, ID)
+        updates_from_base_for(
+            series,
+            Some(&plan.canonical),
+            plan.base_timeframe,
+            plan.target_timeframe,
+            bars,
+            ID,
+        )
     }
 
     fn live_subscription(&self, series: &SeriesKey) -> Result<LiveSubscription, AdapterError> {
         let plan = plan_series(self, series)?;
-        let ws_symbol = Self::ws_symbol(&plan.canonical)?;
         let interval = plan
             .support
             .venue_interval()
             .parse::<u32>()
             .map_err(|_| err("invalid Kraken interval metadata"))?;
-        let url = endpoint_url(self.ws_base.clone(), ID, "ws")?;
-        let subscribe = format!(
-            "{{\"method\":\"subscribe\",\"params\":{{\"channel\":\"ohlc\",\"symbol\":[\"{ws_symbol}\"],\"interval\":{interval}}}}}"
-        );
+        let (url, subscribe) = if is_derivatives(series) {
+            let url = endpoint_url(self.futures_ws_base.clone(), ID, "futures ws")?;
+            let subscribe = format!(
+                "{{\"method\":\"subscribe\",\"params\":{{\"channel\":\"ohlc\",\"asset_class\":\"derivatives\",\"symbol\":[\"{}\"],\"interval\":{interval}}}}}",
+                plan.canonical.venue_symbol()
+            );
+            (url, subscribe)
+        } else {
+            let ws_symbol = Self::ws_symbol(&plan.canonical)?;
+            let url = endpoint_url(self.ws_base.clone(), ID, "ws")?;
+            let subscribe = format!(
+                "{{\"method\":\"subscribe\",\"params\":{{\"channel\":\"ohlc\",\"symbol\":[\"{ws_symbol}\"],\"interval\":{interval}}}}}"
+            );
+            (url, subscribe)
+        };
         Ok(LiveSubscription::new(
             url,
             Vec::new(),
@@ -605,15 +1203,7 @@ impl VenueAdapter for KrakenAdapter {
         }
         let data = as_array(field(object, "data", ID, "ws ohlc")?, ID, "ws ohlc data")?;
         let timeframe = plan.target_timeframe;
-        let ws_symbol = Self::ws_symbol(&plan.canonical)?;
-        let legacy_xbt = plan.canonical.base().eq_ignore_ascii_case("XBT")
-            || (plan.canonical.base().eq_ignore_ascii_case("BTC")
-                && plan.canonical.symbol().starts_with("XBT"));
-        let alternate = if legacy_xbt {
-            format!("XBT/{}", plan.canonical.quote())
-        } else {
-            ws_symbol.clone()
-        };
+        let (ws_symbol, alternate) = Self::stream_symbols(&plan.canonical);
         let expected_interval = plan
             .support
             .venue_interval()
@@ -621,9 +1211,14 @@ impl VenueAdapter for KrakenAdapter {
             .map_err(|_| err("invalid Kraken interval metadata"))?;
         let mut rows = Vec::new();
         for row in data {
-            if let Some(row) =
-                Self::parse_ws_row(row, timeframe, &ws_symbol, &alternate, expected_interval)?
-            {
+            if let Some(row) = Self::parse_ws_row(
+                row,
+                timeframe,
+                &plan.canonical,
+                &ws_symbol,
+                &alternate,
+                expected_interval,
+            )? {
                 rows.push(row);
             }
         }
@@ -659,11 +1254,21 @@ impl VenueAdapter for KrakenAdapter {
 
     fn trade_subscription(&self, series: &SeriesKey) -> Result<LiveSubscription, AdapterError> {
         let canonical = plan_trade_series(self, series)?;
-        let ws_symbol = Self::ws_symbol(&canonical)?;
-        let url = endpoint_url(self.ws_base.clone(), ID, "trade ws")?;
-        let subscribe = format!(
-            "{{\"method\":\"subscribe\",\"params\":{{\"channel\":\"trade\",\"symbol\":[\"{ws_symbol}\"],\"snapshot\":false}}}}"
-        );
+        let (url, subscribe) = if canonical.market_type() != MarketType::Spot {
+            let url = endpoint_url(self.futures_ws_base.clone(), ID, "futures trade ws")?;
+            let subscribe = format!(
+                "{{\"method\":\"subscribe\",\"params\":{{\"channel\":\"trade\",\"asset_class\":\"derivatives\",\"symbol\":[\"{}\"],\"snapshot\":false}}}}",
+                canonical.venue_symbol()
+            );
+            (url, subscribe)
+        } else {
+            let ws_symbol = Self::ws_symbol(&canonical)?;
+            let url = endpoint_url(self.ws_base.clone(), ID, "trade ws")?;
+            let subscribe = format!(
+                "{{\"method\":\"subscribe\",\"params\":{{\"channel\":\"trade\",\"symbol\":[\"{ws_symbol}\"],\"snapshot\":false}}}}"
+            );
+            (url, subscribe)
+        };
         Ok(LiveSubscription::new(
             url,
             Vec::new(),
@@ -715,12 +1320,7 @@ impl VenueAdapter for KrakenAdapter {
             return Ok(Vec::new());
         }
         let data = as_array(field(object, "data", ID, "ws trade")?, ID, "ws trade data")?;
-        let ws_symbol = Self::ws_symbol(&canonical)?;
-        let alternate = if canonical.base().eq_ignore_ascii_case("XBT") {
-            format!("XBT/{}", canonical.quote())
-        } else {
-            ws_symbol.clone()
-        };
+        let (ws_symbol, alternate) = Self::stream_symbols(&canonical);
         let mut trades = Vec::with_capacity(data.len());
         for row in data {
             let entry = as_object(row, ID, "ws trade row")?;
@@ -784,6 +1384,12 @@ impl VenueAdapter for KrakenAdapter {
         end_time: Option<Time>,
     ) -> Result<HttpRequest, AdapterError> {
         let canonical = plan_trade_series(self, series)?;
+        if canonical.market_type() != MarketType::Spot {
+            return Err(err(format!(
+                "Kraken Futures has no public REST trade-history endpoint for {}; use the Unified WS trade stream for tick bars",
+                canonical.symbol()
+            )));
+        }
         if limit == 0 {
             return Err(err("trade-history limit must be at least 1"));
         }
@@ -811,7 +1417,13 @@ impl VenueAdapter for KrakenAdapter {
         series: &SeriesKey,
         body: &[u8],
     ) -> Result<Vec<Trade>, AdapterError> {
-        let _ = plan_trade_series(self, series)?;
+        let canonical = plan_trade_series(self, series)?;
+        if canonical.market_type() != MarketType::Spot {
+            return Err(err(format!(
+                "Kraken Futures has no public REST trade-history parser for {}",
+                canonical.symbol()
+            )));
+        }
         let value = parse_json_value(body, ID, "Trades")?;
         let object = as_object(&value, ID, "Trades")?;
         if let Some(errors) = object.get("error").and_then(Value::as_array)
@@ -1202,8 +1814,8 @@ mod tests {
                 .is_err()
         );
         assert!(!custom.history_paginates());
-        assert_eq!(custom.max_history_bars(Timeframe::M1), 720);
-        assert_eq!(custom.max_history_bars(Timeframe::W1), 720);
+        assert_eq!(custom.max_history_bars(Timeframe::M1), DEPTH_CAP);
+        assert_eq!(custom.max_history_bars(Timeframe::W1), DEPTH_CAP);
 
         let subscription = custom.live_subscription(&key(Timeframe::W1)).expect("ws");
         assert_eq!(subscription.ws_url.to_string(), "ws://127.0.0.1:9/v2");
@@ -1215,6 +1827,66 @@ mod tests {
         );
         assert_eq!(subscription.keepalive_interval_ms, Some(30_000));
         assert_eq!(custom.keepalive_message(), Some(r#"{"method":"ping"}"#));
+    }
+
+    #[test]
+    fn expiry_parsing_handles_iso_human_and_numeric_dates() {
+        let expected = Expiry::parse("2027-03-26").expect("expiry");
+        assert_eq!(expiry_from_symbol("FF_XBTUSD_270326"), Some(expected));
+        assert_eq!(
+            expiry_from_symbol("FF_SOLUSD_270625"),
+            Expiry::parse("2027-06-25").ok()
+        );
+        assert_eq!(expiry_from_symbol("PF_XBTUSD"), None);
+        assert_eq!(expiry_from_symbol("FF_XBTUSD_270332"), None);
+        for text in [
+            "2027-03-26T08:00:00Z",
+            "Friday, March 26, 2027 8:00:00 AM",
+            "3/26/2027 8:00:00 AM",
+            "03/26/2027 08:00:00",
+        ] {
+            assert_eq!(
+                expiry_from_last_trading_time(text),
+                Some(expected),
+                "{text}"
+            );
+        }
+        assert_eq!(expiry_from_last_trading_time("not a date"), None);
+        // Multi-byte UTF-8 must never panic on a non-boundary byte slice.
+        for malformed in [
+            "2027-03-😀",
+            "2027-03-😀T08:00:00Z",
+            "2027-03-é",
+            "😀😀😀😀",
+        ] {
+            assert_eq!(
+                expiry_from_last_trading_time(malformed),
+                None,
+                "{malformed}"
+            );
+        }
+    }
+
+    #[test]
+    fn futures_canonical_symbols_carry_full_identity() {
+        let perp = futures_canonical("PF_XBTUSD", Some(1.0)).expect("perp");
+        assert_eq!(perp.symbol(), "PF_XBTUSD");
+        assert_eq!(perp.market_type(), MarketType::Perpetual);
+        assert_eq!(perp.expiry(), None);
+        assert_eq!(perp.base(), "XBT");
+        assert_eq!(perp.quote(), "USD");
+        assert_eq!(perp.display_name(), "BTC/USD");
+        assert_eq!(perp.description(), "BTC / USD Perpetual");
+        assert_eq!(perp.contract_style(), ContractStyle::Inverse);
+        assert_eq!(perp.volume_unit(), VolumeUnit::BaseAsset);
+        assert_eq!(perp.contract_size(), Some(1.0));
+
+        let future = futures_canonical("FF_XBTUSD_270326", Some(1.0)).expect("future");
+        assert_eq!(future.market_type(), MarketType::Future);
+        assert_eq!(future.expiry(), Expiry::parse("2027-03-26").ok());
+        assert_eq!(future.description(), "BTC / USD 2027-03-26 Future");
+        assert!(futures_canonical("PF_INVALID", None).is_none());
+        assert!(futures_canonical("FF_XBTUSD_BAD", None).is_none());
     }
 
     #[test]
