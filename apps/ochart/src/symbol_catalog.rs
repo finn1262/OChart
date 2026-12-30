@@ -949,16 +949,32 @@ pub fn load_cached_catalogs(
                 continue;
             }
         };
-        // Validate core identity fields against the adapter's canonical mapping while
-        // preserving v2 metadata (market type, description and venue-native identifier).
-        // Legacy v1 lines already carry derived spot metadata from `parse_cache`.
+        // Validate core identity fields against the adapter's canonical mapping. v2 lines
+        // keep their stored metadata (market type, description, venue-native identifier);
+        // legacy v1 lines carried no metadata, so upgrade them from the adapter's canonical
+        // mapping while preserving their stored venue-native identifier when valid.
+        let legacy_v1 = text
+            .lines()
+            .next()
+            .and_then(|header| header.split('\t').nth(1))
+            == Some(CACHE_FORMAT_VERSION_V1);
         let symbols = match provider.adapter(venue) {
             Some(adapter) => symbols
                 .into_iter()
-                .filter(|symbol| {
-                    adapter
-                        .canonical_symbol(symbol.symbol())
-                        .is_some_and(|mapped| symbol.matches_canonical_identity(&mapped))
+                .filter_map(|symbol| {
+                    let canonical = adapter.canonical_symbol(symbol.symbol())?;
+                    if !symbol.matches_canonical_identity(&canonical) {
+                        return None;
+                    }
+                    if legacy_v1 {
+                        Some(
+                            canonical
+                                .with_venue_symbol(symbol.venue_symbol())
+                                .unwrap_or(canonical),
+                        )
+                    } else {
+                        Some(symbol)
+                    }
                 })
                 .collect::<Vec<_>>(),
             None => symbols,

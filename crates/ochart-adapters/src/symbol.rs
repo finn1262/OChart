@@ -197,7 +197,7 @@ impl CanonicalSymbol {
     /// Some venues use case-sensitive instrument names (for example a Deribit option strike
     /// written as `4d8`) while the canonical symbol is uppercased. Discovery keeps the native
     /// name in `venue_symbol` so logging and diagnostics retain the exact venue identifier.
-    pub(crate) fn with_venue_symbol(&self, venue_symbol: &str) -> Result<Self, AdapterError> {
+    pub fn with_venue_symbol(&self, venue_symbol: &str) -> Result<Self, AdapterError> {
         Self::new_with_metadata(
             self.venue.clone(),
             self.symbol.clone(),
