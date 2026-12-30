@@ -1,10 +1,17 @@
-//! Hyperliquid keyless public market-data adapter (perpetuals).
+//! Hyperliquid keyless public market-data adapter (perpetuals and spot).
 //!
-//! History: POST https://api.hyperliquid.xyz/info with type candleSnapshot. Live:
-//! wss://api.hyperliquid.xyz/ws candle subscription. No API key, account or signature is
-//! used. Only the most recent 5,000 candles per interval are available.
+//! Perpetuals come from POST /info {"type":"meta"} and spot pairs from
+//! POST /info {"type":"spotMeta"}. Spot candles and streams use the venue's spot coin:
+//! `@<index>` for non-canonical pairs (for example `@107` for HYPE/USDC) or the pair
+//! name (`PURR/USDC`) for canonical pairs. History: POST https://api.hyperliquid.xyz/info
+//! with type candleSnapshot. Live: wss://api.hyperliquid.xyz/ws candle/trades subscriptions.
+//! No API key, account or signature is used. Only the most recent 5,000 candles per interval
+//! are available. Hyperliquid lists no dated futures.
 
-use ochart_core::{BarUpdate, SeriesKey, Time, Timeframe, Trade, TradeSide};
+use std::collections::HashMap;
+use std::sync::RwLock;
+
+use ochart_core::{BarUpdate, Expiry, MarketType, SeriesKey, Time, Timeframe, Trade, TradeSide};
 use ochart_net::{CancelToken, HttpClient, HttpRequest, HttpResponse, Url};
 use ochart_sdk::AdapterError;
 use serde_json::{Value, json};
@@ -16,7 +23,7 @@ use crate::descriptor::{
 };
 use crate::discovery::{
     MAX_SERVER_TIME_BODY_BYTES, MAX_SYMBOLS_PAGE_BYTES, finalize_symbols, parse_http_date_ms,
-    server_time_post, symbols_post,
+    send_symbols_request, server_time_post, symbols_post,
 };
 use crate::history::{
     HistoryThrottle, endpoint_url, fetch_history as fetch_history_shared, history_post,
@@ -25,13 +32,13 @@ use crate::history::{
 use crate::live::{RolloverStore, outcome_to_updates};
 use crate::parse::{
     BarStatus, RawBar, as_array, as_object, field, now_ms, parse_json_limited, parse_json_text,
-    parse_json_value, raw_bar_from_fields, trade_from_values, updates_from_base, value_f64,
+    parse_json_value, raw_bar_from_fields, trade_from_values, updates_from_base_for, value_f64,
     value_i64, value_str,
 };
 use crate::subscription::LiveSubscription;
 use crate::symbol::{
-    CanonicalSymbol, MarketType, default_symbols_from_table, find_default_symbol,
-    has_valid_identifier_characters,
+    CanonicalSymbol, default_symbols_from_table, find_default_symbol,
+    has_valid_identifier_characters, spaced_pair_description,
 };
 
 const ID: &str = "hyperliquid";
@@ -41,6 +48,36 @@ const WS_BASE: &str = "wss://api.hyperliquid.xyz/ws";
 const DEPTH_CAP: usize = 5_000;
 const KEEPALIVE_MS: u64 = 50_000;
 const KEEPALIVE_TEXT: &str = "{\"method\":\"ping\"}";
+/// Defensive cap on cached `spotMeta` pair labels (live universe has ~363 pairs).
+const MAX_SPOT_PAIRS: usize = 10_000;
+
+/// Human-readable pair label resolved from `spotMeta` tokens for a `@<index>` coin.
+#[derive(Debug, Clone)]
+struct SpotPairInfo {
+    display_name: String,
+    base: String,
+    quote: String,
+}
+
+/// True for a Hyperliquid spot coin: `@<index>` or `<BASE>/<QUOTE>`. Perpetual names
+/// never carry `/` and never start with `@`, so spot and perp identities cannot collide.
+fn is_spot_coin(input: &str) -> bool {
+    if let Some(index) = input.strip_prefix('@') {
+        return !index.is_empty()
+            && index.len() <= 6
+            && index.bytes().all(|byte| byte.is_ascii_digit());
+    }
+    match input.split_once('/') {
+        Some((base, quote)) => {
+            !base.is_empty()
+                && !quote.is_empty()
+                && !quote.contains('/')
+                && has_valid_identifier_characters(base, &[])
+                && has_valid_identifier_characters(quote, &[])
+        }
+        None => false,
+    }
+}
 
 const DEFAULT_SYMBOLS: &[(&str, &str, &str, &str, &str)] = &[
     ("BTC", "BTC", "BTC-PERP", "BTC", "USD"),
@@ -82,7 +119,7 @@ fn build_descriptor() -> Result<VenueDescriptor, AdapterError> {
         .interval(Timeframe::D1, "1d", IntervalMode::Native)
         .interval(Timeframe::W1, "1w", IntervalMode::Native)
         .history_note(
-            "POST /info candleSnapshot returns at most the most recent 5,000 candles per interval (M1 about 3.5 days, H1 about 208 days). Every timeframe is capped at 5,000 bars per fetch and larger requests are rejected explicitly. All eight OChart timeframes are native; the 1w interval opens Thursday 00:00 UTC and aligns with OChart epoch weekly buckets.",
+            "POST /info candleSnapshot returns at most the most recent 5,000 candles per interval (M1 about 3.5 days, H1 about 208 days) for both perpetual (meta) and spot (spotMeta) coins. Spot non-canonical pairs use @<index> coin names and canonical pairs use their pair name (for example PURR/USDC). Every timeframe is capped at 5,000 bars per fetch and larger requests are rejected explicitly. All eight OChart timeframes are native; the 1w interval opens Thursday 00:00 UTC and aligns with OChart epoch weekly buckets.",
         )
         .trade_feed(
             TradeHistorySupport::StreamOnly,
@@ -97,18 +134,21 @@ fn build_descriptor() -> Result<VenueDescriptor, AdapterError> {
         )
         .docs_url("https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint")
         .payload_notes(
-            "REST candleSnapshot returns [{t, T, s, i, o, h, l, c, v, n}] ascending with string OHLCV values; the request window includes the buckets containing startTime and endTime and the response is capped at the latest 5,000 candles. WS candle frames carry the same object plus subscriptionResponse acknowledgements and carry no closed flag: the adapter tracks bucket rollover and emits a closed bar only when the next adjacent bucket starts; updates jumping over a bucket are dropped as a gap rather than closed partially.",
+            "REST candleSnapshot returns [{t, T, s, i, o, h, l, c, v, n}] ascending with string OHLCV values; s echoes the requested perpetual name, spot @<index> coin or canonical spot pair name. The request window includes the buckets containing startTime and endTime and the response is capped at the latest 5,000 candles. WS candle frames carry the same object plus subscriptionResponse acknowledgements and carry no closed flag: the adapter tracks bucket rollover and emits a closed bar only when the next adjacent bucket starts; updates jumping over a bucket are dropped as a gap rather than closed partially.",
         )
         .build()
 }
 
-/// Keyless Hyperliquid perpetuals market-data adapter.
+/// Keyless Hyperliquid perpetuals and spot market-data adapter.
 pub struct HyperliquidAdapter {
     descriptor: VenueDescriptor,
     rest_base: String,
     ws_base: String,
     throttle: HistoryThrottle,
     rollover: RolloverStore,
+    /// Bounded `spotMeta` coin -> pair label cache so `canonical_symbol("@<index>")`
+    /// reproduces the human-readable description produced by discovery.
+    spot_pairs: RwLock<HashMap<String, SpotPairInfo>>,
 }
 
 impl HyperliquidAdapter {
@@ -140,6 +180,7 @@ impl HyperliquidAdapter {
             ws_base,
             throttle,
             rollover: RolloverStore::new(),
+            spot_pairs: RwLock::new(HashMap::new()),
         })
     }
 
@@ -170,6 +211,193 @@ impl HyperliquidAdapter {
             context,
         )
     }
+
+    fn info_post(&self, body: Value, context: &str) -> Result<HttpRequest, AdapterError> {
+        let url = endpoint_url(format!("{}/info", self.rest_base), ID, context)?;
+        let body = serde_json::to_vec(&body)
+            .map_err(|error| err(format!("failed to encode {context} request body: {error}")))?;
+        Ok(symbols_post(url, body, MAX_SYMBOLS_PAGE_BYTES))
+    }
+
+    fn spot_symbol(&self, coin: &str) -> Option<CanonicalSymbol> {
+        let cached = self
+            .spot_pairs
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(coin)
+            .cloned();
+        let (display_name, base, quote) = match cached {
+            Some(info) => (info.display_name, info.base, info.quote),
+            None => match coin.split_once('/') {
+                Some((base, quote)) => (coin.to_owned(), base.to_owned(), quote.to_owned()),
+                None => (coin.to_owned(), String::new(), String::new()),
+            },
+        };
+        let description = spaced_pair_description(&display_name);
+        CanonicalSymbol::new_with_metadata(
+            VENUE,
+            coin,
+            coin,
+            display_name,
+            base,
+            quote,
+            description,
+            MarketType::Spot,
+        )
+        .ok()
+    }
+
+    fn remember_spot_pair(&self, coin: &str, display_name: &str, base: &str, quote: &str) {
+        let mut pairs = self
+            .spot_pairs
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if pairs.len() >= MAX_SPOT_PAIRS || pairs.contains_key(coin) {
+            return;
+        }
+        pairs.insert(
+            coin.to_owned(),
+            SpotPairInfo {
+                display_name: display_name.to_owned(),
+                base: base.to_owned(),
+                quote: quote.to_owned(),
+            },
+        );
+    }
+
+    /// Builds the bounded `POST /info {"type":"spotMeta"}` instrument-list request.
+    pub fn spot_symbols_request(&self) -> Option<HttpRequest> {
+        self.info_post(json!({"type": "spotMeta"}), "spotMeta").ok()
+    }
+
+    /// Parses one `spotMeta` response into canonical spot symbols and caches their pair labels.
+    ///
+    /// Non-canonical pairs use `@<index>` as both canonical and venue coin; their
+    /// `<BASE>/<QUOTE>` display name is resolved from the `tokens` array. Canonical
+    /// pairs such as `PURR/USDC` keep their pair name as the coin.
+    ///
+    /// # Errors
+    ///
+    /// Returns an adapter error for malformed or oversized payloads.
+    pub fn parse_spot_symbols(&self, body: &[u8]) -> Result<Vec<CanonicalSymbol>, AdapterError> {
+        let value = parse_json_limited(body, ID, "spotMeta", MAX_SYMBOLS_PAGE_BYTES)?;
+        let object = as_object(&value, ID, "spotMeta")?;
+        let tokens = as_array(
+            field(object, "tokens", ID, "spotMeta")?,
+            ID,
+            "spotMeta tokens",
+        )?;
+        // The tokens array is sparse: its index field (not array position) is referenced by
+        // universe[].tokens. Malformed, negative, oversized or duplicate entries are ignored.
+        let mut token_by_index: HashMap<usize, String> = HashMap::with_capacity(tokens.len());
+        for row in tokens {
+            let Ok(entry) = as_object(row, ID, "spotMeta token") else {
+                continue;
+            };
+            let Some(name) = entry.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(index) = entry
+                .get("index")
+                .and_then(Value::as_i64)
+                .and_then(|index| usize::try_from(index).ok())
+            else {
+                continue;
+            };
+            if token_by_index.len() >= MAX_SPOT_PAIRS || !has_valid_identifier_characters(name, &[])
+            {
+                continue;
+            }
+            token_by_index
+                .entry(index)
+                .or_insert_with(|| name.to_owned());
+        }
+        let universe = as_array(
+            field(object, "universe", ID, "spotMeta")?,
+            ID,
+            "spotMeta universe",
+        )?;
+        let mut candidates = Vec::with_capacity(universe.len());
+        for row in universe {
+            let entry = as_object(row, ID, "spotMeta asset")?;
+            let coin = value_str(
+                field(entry, "name", ID, "spotMeta asset")?,
+                ID,
+                "spotMeta name",
+            )?;
+            if !is_spot_coin(coin) {
+                continue;
+            }
+            let (display_name, base, quote) = if let Some((base, quote)) = coin.split_once('/') {
+                (coin.to_owned(), base.to_owned(), quote.to_owned())
+            } else {
+                let Ok(pair_tokens) = as_array(
+                    entry.get("tokens").unwrap_or(&Value::Null),
+                    ID,
+                    "spotMeta pair tokens",
+                ) else {
+                    continue;
+                };
+                let lookup = |token: Option<&Value>| {
+                    token
+                        .and_then(Value::as_i64)
+                        .and_then(|index| usize::try_from(index).ok())
+                        .and_then(|index| token_by_index.get(&index))
+                };
+                let (Some(base_name), Some(quote_name)) =
+                    (lookup(pair_tokens.first()), lookup(pair_tokens.get(1)))
+                else {
+                    continue;
+                };
+                (
+                    format!("{base_name}/{quote_name}"),
+                    base_name.clone(),
+                    quote_name.clone(),
+                )
+            };
+            let description = spaced_pair_description(&display_name);
+            let Ok(canonical) = CanonicalSymbol::new_with_metadata(
+                VENUE,
+                coin,
+                coin,
+                display_name.clone(),
+                base.clone(),
+                quote.clone(),
+                description,
+                MarketType::Spot,
+            ) else {
+                continue;
+            };
+            // Cache before finalize_symbols so canonical_symbol reproduces the same label.
+            self.remember_spot_pair(coin, &display_name, &base, &quote);
+            candidates.push(canonical);
+        }
+        Ok(finalize_symbols(self, candidates))
+    }
+
+    /// Fetches the complete tradable catalog from both `meta` (perpetuals) and
+    /// `spotMeta` (spot pairs), returning full-identity canonical symbols.
+    ///
+    /// The trait's default `fetch_symbols` stays perps-only for compatibility with existing
+    /// shared discovery tests; production symbol catalogs use this method to list both markets.
+    ///
+    /// # Errors
+    ///
+    /// Returns an adapter error on cancellation, HTTP failure, throttling or malformed payloads.
+    pub fn fetch_all_markets_symbols(
+        &self,
+        client: &HttpClient,
+        cancel: &CancelToken,
+    ) -> Result<Vec<CanonicalSymbol>, AdapterError> {
+        let mut candidates = self.fetch_symbols(client, cancel)?;
+        let request = self
+            .spot_symbols_request()
+            .ok_or_else(|| err("spotMeta request is unavailable"))?;
+        let response =
+            send_symbols_request(self, client, &request, cancel, "spot symbol discovery")?;
+        candidates.extend(self.parse_spot_symbols(&response.body)?);
+        Ok(finalize_symbols(self, candidates))
+    }
 }
 
 /// Marks a Hyperliquid universe symbol as a perpetual with a `<NAME> Perpetual` description.
@@ -184,7 +412,7 @@ impl VenueAdapter for HyperliquidAdapter {
     }
 
     fn default_symbols(&self) -> Vec<CanonicalSymbol> {
-        // Every Hyperliquid universe entry is a perpetual contract.
+        // Offline defaults remain perpetuals; spot pairs are discovered from spotMeta live.
         default_symbols_from_table(VENUE, DEFAULT_SYMBOLS)
             .into_iter()
             .map(perpetual_metadata)
@@ -192,10 +420,13 @@ impl VenueAdapter for HyperliquidAdapter {
     }
 
     fn canonical_symbol(&self, input: &str) -> Option<CanonicalSymbol> {
+        let trimmed = input.trim();
+        if is_spot_coin(trimmed) {
+            return self.spot_symbol(trimmed);
+        }
         if let Some(found) = find_default_symbol(VENUE, DEFAULT_SYMBOLS, input) {
             return Some(perpetual_metadata(found));
         }
-        let trimmed = input.trim();
         if !has_valid_identifier_characters(trimmed, &['@', '-']) || trimmed.len() > 20 {
             return None;
         }
@@ -204,10 +435,33 @@ impl VenueAdapter for HyperliquidAdapter {
         )))
     }
 
+    fn canonical_instrument(
+        &self,
+        input: &str,
+        market_type: MarketType,
+        expiry: Option<Expiry>,
+    ) -> Option<CanonicalSymbol> {
+        // Hyperliquid offers no dated futures.
+        if expiry.is_some() {
+            return None;
+        }
+        let trimmed = input.trim();
+        match market_type {
+            MarketType::Spot if is_spot_coin(trimmed) => self
+                .spot_symbol(trimmed)
+                .filter(|symbol| symbol.market_type() == MarketType::Spot),
+            // Pre-existing legacy spot keys (SeriesKey::new) refer to Hyperliquid perpetuals;
+            // resolve_canonical rejects explicit Spot keys that resolve to a Perpetual.
+            MarketType::Spot => self.canonical_symbol(input),
+            MarketType::Perpetual => self
+                .canonical_symbol(input)
+                .filter(|symbol| symbol.market_type() == MarketType::Perpetual),
+            MarketType::Future => None,
+        }
+    }
+
     fn symbols_request(&self) -> Option<HttpRequest> {
-        let url = endpoint_url(format!("{}/info", self.rest_base), ID, "meta").ok()?;
-        let body = serde_json::to_vec(&json!({"type": "meta"})).ok()?;
-        Some(symbols_post(url, body, MAX_SYMBOLS_PAGE_BYTES))
+        self.info_post(json!({"type": "meta"}), "meta").ok()
     }
 
     fn parse_symbols(&self, body: &[u8]) -> Result<Vec<CanonicalSymbol>, AdapterError> {
@@ -353,7 +607,14 @@ impl VenueAdapter for HyperliquidAdapter {
                 "candleSnapshot",
             )?);
         }
-        updates_from_base(series, plan.base_timeframe, plan.target_timeframe, bars, ID)
+        updates_from_base_for(
+            series,
+            Some(&plan.canonical),
+            plan.base_timeframe,
+            plan.target_timeframe,
+            bars,
+            ID,
+        )
     }
 
     fn live_subscription(&self, series: &SeriesKey) -> Result<LiveSubscription, AdapterError> {
