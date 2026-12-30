@@ -100,18 +100,15 @@ fn meta_payload() -> Vec<u8> {
 }
 
 fn spot_meta_payload() -> Vec<u8> {
-    // Real spotMeta addresses the tokens array positionally; HYPE is token 150 while the
-    // HYPE/USDC pair is @107.
-    let tokens = (0..151)
-        .map(|index| match index {
-            0 => json!({"name": "USDC", "index": 0}),
-            1 => json!({"name": "PURR", "index": 1}),
-            150 => json!({"name": "HYPE", "index": 150}),
-            other => json!({"name": format!("TOK{other}"), "index": other}),
-        })
-        .collect::<Vec<_>>();
+    // Real spotMeta tokens are sparse: array position differs from the token's index field
+    // (HYPE is token 150 at array position 3, while HYPE/USDC is pair @107).
     json!({
-        "tokens": tokens,
+        "tokens": [
+            {"name": "USDC", "index": 0},
+            {"name": "PURR", "index": 1},
+            {"name": "FILLER", "index": 7},
+            {"name": "HYPE", "index": 150}
+        ],
         "universe": [
             {"name": "PURR/USDC", "tokens": [1, 0], "index": 0, "isCanonical": true},
             {"name": "@107", "tokens": [150, 0], "index": 107, "isCanonical": false},
@@ -345,6 +342,60 @@ fn spot_meta_discovery_resolves_indexed_pair_labels_and_round_trips() {
 }
 
 #[test]
+fn spot_meta_resolves_sparse_token_indices_and_ignores_malformed_entries() {
+    let adapter = HyperliquidAdapter::new().expect("adapter");
+    // Synthetic sparse-index payload: positions differ from index values, duplicates keep
+    // the first entry, and negative/oversized/missing/malformed indices never panic.
+    let payload = json!({
+        "tokens": [
+            {"name": "USDC", "index": 0},
+            {"name": "SPCXD", "index": 610},
+            {"name": "WARS", "index": 479},
+            {"name": "FIRST", "index": 48},
+            {"name": "SECOND", "index": 48},
+            {"name": "NEG", "index": -1},
+            {"name": 123, "index": 77},
+            {"name": "NOINDEX"},
+            {"name": "HUGE", "index": u64::MAX}
+        ],
+        "universe": [
+            {"name": "@465", "tokens": [610, 0], "index": 465},
+            {"name": "@367", "tokens": [479, 0], "index": 367},
+            {"name": "@48", "tokens": [48, 0], "index": 48},
+            {"name": "@1", "tokens": [-1, 0], "index": 1},
+            {"name": "@2", "tokens": [77, 0], "index": 2},
+            {"name": "@3", "tokens": [42, 0], "index": 3},
+            {"name": "@4", "tokens": [u64::MAX, 0], "index": 4},
+            {"name": "@5", "tokens": [610], "index": 5},
+            {"name": "@6", "index": 6},
+            {"name": "PURR/USDC", "tokens": [1, 0], "index": 0, "isCanonical": true}
+        ]
+    })
+    .to_string()
+    .into_bytes();
+    let symbols = adapter
+        .parse_spot_symbols(&payload)
+        .expect("sparse spotMeta");
+    assert_eq!(
+        symbols.iter().map(|s| s.symbol()).collect::<Vec<_>>(),
+        vec!["@367", "@465", "@48", "PURR/USDC"]
+    );
+    assert_discovery_contract(&adapter, &symbols);
+    let description = |symbol: &str| {
+        symbols
+            .iter()
+            .find(|candidate| candidate.symbol() == symbol)
+            .expect("symbol")
+            .description()
+            .to_owned()
+    };
+    assert_eq!(description("@465"), "SPCXD / USDC");
+    assert_eq!(description("@367"), "WARS / USDC");
+    assert_eq!(description("@48"), "FIRST / USDC");
+    assert_eq!(description("PURR/USDC"), "PURR / USDC");
+}
+
+#[test]
 fn fetch_all_markets_symbols_combines_meta_and_spot_meta() {
     let (server, requests) = start_info_server(vec![
         ("meta", "200 OK", meta_payload()),
@@ -504,10 +555,22 @@ fn malformed_spot_meta_payloads_are_rejected() {
         b"{}",
         br#"{"tokens":[]}"#,
         br#"{"universe":[]}"#,
-        br#"{"tokens":[{"name":1}],"universe":[]}"#,
-        br#"{"tokens":[{"name":"USDC"}],"universe":[{"name":"@1"}]}"#,
+        br#"{"tokens":[],"universe":[{"name":1,"tokens":[0,0]}]}"#,
     ] {
         assert!(adapter.parse_spot_symbols(body).is_err(), "{body:?}");
+    }
+    // Malformed individual token or universe rows are skipped safely, not fatal.
+    for body in [
+        &br#"{"tokens":[{"name":1}],"universe":[]}"#[..],
+        br#"{"tokens":[{"name":"USDC"}],"universe":[{"name":"@1"}]}"#,
+    ] {
+        assert!(
+            adapter
+                .parse_spot_symbols(body)
+                .expect("skips malformed rows")
+                .is_empty(),
+            "{body:?}"
+        );
     }
 }
 

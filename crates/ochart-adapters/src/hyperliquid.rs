@@ -287,15 +287,30 @@ impl HyperliquidAdapter {
             ID,
             "spotMeta tokens",
         )?;
-        let mut token_names = Vec::with_capacity(tokens.len());
+        // The tokens array is sparse: its index field (not array position) is referenced by
+        // universe[].tokens. Malformed, negative, oversized or duplicate entries are ignored.
+        let mut token_by_index: HashMap<usize, String> = HashMap::with_capacity(tokens.len());
         for row in tokens {
-            let entry = as_object(row, ID, "spotMeta token")?;
-            let name = value_str(
-                field(entry, "name", ID, "spotMeta token")?,
-                ID,
-                "spotMeta token name",
-            )?;
-            token_names.push(name.to_owned());
+            let Ok(entry) = as_object(row, ID, "spotMeta token") else {
+                continue;
+            };
+            let Some(name) = entry.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(index) = entry
+                .get("index")
+                .and_then(Value::as_i64)
+                .and_then(|index| usize::try_from(index).ok())
+            else {
+                continue;
+            };
+            if token_by_index.len() >= MAX_SPOT_PAIRS || !has_valid_identifier_characters(name, &[])
+            {
+                continue;
+            }
+            token_by_index
+                .entry(index)
+                .or_insert_with(|| name.to_owned());
         }
         let universe = as_array(
             field(object, "universe", ID, "spotMeta")?,
@@ -316,32 +331,24 @@ impl HyperliquidAdapter {
             let (display_name, base, quote) = if let Some((base, quote)) = coin.split_once('/') {
                 (coin.to_owned(), base.to_owned(), quote.to_owned())
             } else {
-                let pair_tokens = as_array(
-                    field(entry, "tokens", ID, "spotMeta asset")?,
+                let Ok(pair_tokens) = as_array(
+                    entry.get("tokens").unwrap_or(&Value::Null),
                     ID,
                     "spotMeta pair tokens",
-                )?;
-                let Some(base_name) = pair_tokens
-                    .first()
-                    .and_then(Value::as_i64)
-                    .and_then(|index| usize::try_from(index).ok())
-                    .and_then(|index| token_names.get(index))
+                ) else {
+                    continue;
+                };
+                let lookup = |token: Option<&Value>| {
+                    token
+                        .and_then(Value::as_i64)
+                        .and_then(|index| usize::try_from(index).ok())
+                        .and_then(|index| token_by_index.get(&index))
+                };
+                let (Some(base_name), Some(quote_name)) =
+                    (lookup(pair_tokens.first()), lookup(pair_tokens.get(1)))
                 else {
                     continue;
                 };
-                let Some(quote_name) = pair_tokens
-                    .get(1)
-                    .and_then(Value::as_i64)
-                    .and_then(|index| usize::try_from(index).ok())
-                    .and_then(|index| token_names.get(index))
-                else {
-                    continue;
-                };
-                if !has_valid_identifier_characters(base_name, &[])
-                    || !has_valid_identifier_characters(quote_name, &[])
-                {
-                    continue;
-                }
                 (
                     format!("{base_name}/{quote_name}"),
                     base_name.clone(),
