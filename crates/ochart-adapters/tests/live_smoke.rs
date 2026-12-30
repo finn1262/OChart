@@ -659,22 +659,21 @@ fn verify_matrix_cell(
     cell: &MatrixCell,
     client: &HttpClient,
     cancel: &CancelToken,
-) -> Option<MatrixCounts> {
+) -> MatrixCounts {
     let started = Instant::now();
     let id = format!("{} {}", cell.venue, cell.label);
     let adapter = adapter_for_venue(cell.venue).unwrap_or_else(|| panic!("{id}: adapter missing"));
     let expiry = cell
         .expiry
         .map(|date| Expiry::parse(date).unwrap_or_else(|error| panic!("{id}: {error}")));
-    let Some(canonical) = adapter.canonical_instrument(cell.input, cell.market_type, expiry) else {
-        // The #96 source PRs can land in any order; report cells whose adapter has not
-        // landed on this commit honestly instead of pretending they were verified.
-        println!(
-            "LIVE MATRIX PENDING {id} ({}): canonical_instrument returned None - source market support not on this commit",
-            cell.input
-        );
-        return None;
-    };
+    let canonical = adapter
+        .canonical_instrument(cell.input, cell.market_type, expiry)
+        .unwrap_or_else(|| {
+            panic!(
+                "{id}: canonical_instrument({}) returned None - full market support required",
+                cell.input
+            )
+        });
     assert_eq!(
         canonical.market_type(),
         cell.market_type,
@@ -784,7 +783,7 @@ fn verify_matrix_cell(
         .unwrap_or_else(|error| panic!("{id} {series}: WS connect failed: {error}"));
     let mut ws_messages = 0usize;
     let mut ws_updates = 0usize;
-    let mut last_issue: Option<String> = None;
+    let last_issue: Option<String> = None;
     let deadline = Instant::now() + Duration::from_secs(if cell.require_ws { 14 } else { 4 });
     let msg_cap = if cell.require_ws { 24 } else { 8 };
     while ws_messages < msg_cap && ws_updates == 0 && Instant::now() < deadline {
@@ -808,14 +807,31 @@ fn verify_matrix_cell(
                         }
                         ws_updates += list.len();
                     }
-                    Err(error) => last_issue = Some(error.message().to_owned()),
+                    Err(error) => {
+                        let issue = format!("WS parse failed: {}", error.message());
+                        cancel_ws.cancel();
+                        let _ = socket.close();
+                        let _ = guard.join();
+                        panic!("{id} {series}: {issue}");
+                    }
                 }
             }
             Ok(Some(WsMessage::Ping(_) | WsMessage::Pong(_) | WsMessage::Binary(_))) => {}
-            Ok(Some(WsMessage::Close { .. })) | Ok(None) => {}
+            Ok(Some(WsMessage::Close { code, reason })) => {
+                let issue = format!("server closed the socket: {code:?} {reason}");
+                cancel_ws.cancel();
+                let _ = socket.close();
+                let _ = guard.join();
+                panic!("{id} {series}: {issue}");
+            }
+            // Idle read timeout: no candle frame yet, but the socket is healthy.
+            Ok(None) => {}
             Err(error) => {
-                last_issue = Some(error.to_string());
-                break;
+                let issue = format!("WS read failed: {error}");
+                cancel_ws.cancel();
+                let _ = socket.close();
+                let _ = guard.join();
+                panic!("{id} {series}: {issue}");
             }
         }
     }
@@ -828,18 +844,18 @@ fn verify_matrix_cell(
     );
     if ws_updates == 0 {
         println!(
-            "LIVE MATRIX IDLE {id} {series}: ws_messages={ws_messages} note={}",
+            "LIVE MATRIX IDLE {id} {series}: ws_messages={ws_messages} note={} last_issue={last_issue:?}",
             cell.idle_note
         );
     }
-    Some(MatrixCounts {
+    MatrixCounts {
         m1_closed,
         m1_forming,
         w1_closed,
         ws_messages,
         ws_updates,
         elapsed_ms: started.elapsed().as_millis(),
-    })
+    }
 }
 
 /// Opt-in comprehensive live verification matrix for every working cell of the #96
@@ -861,15 +877,14 @@ fn live_market_matrix_all_venues() {
     let client = HttpClient::new();
     let cancel = CancelToken::new();
     let started = Instant::now();
+    let cells = matrix_cells();
+    assert_eq!(cells.len(), 20, "expected 20 working #96 matrix cells");
     let mut verified = 0usize;
-    let mut pending = 0usize;
+    let pending = 0usize;
     let mut idle = 0usize;
 
-    for cell in matrix_cells() {
-        let Some(counts) = verify_matrix_cell(&cell, &client, &cancel) else {
-            pending += 1;
-            continue;
-        };
+    for cell in cells {
+        let counts = verify_matrix_cell(&cell, &client, &cancel);
         verified += 1;
         if counts.ws_updates == 0 {
             idle += 1;
@@ -898,8 +913,8 @@ fn live_market_matrix_all_venues() {
         "hyperliquid: dated futures must not be offered"
     );
     assert!(
-        verified >= 10,
-        "expected at least the 10 merged spot/perp/future cells, got {verified}"
+        pending == 0 && verified == 20,
+        "expected all 20 working #96 cells verified with none pending, got verified={verified} pending={pending}"
     );
     println!(
         "LIVE MATRIX COMPLETE: verified={verified} pending={pending} idle_ws={idle} not_offered=1 (hyperliquid future) elapsed_ms={}",
