@@ -354,8 +354,27 @@ fn pane_header(
                 }
                 // Clicking the pane header symbol opens the centred multi-source symbol
                 // search (same flat text metrics as a label, focusable button semantics).
+                let symbol_label =
+                    if pane.config.market_type == ochart_adapters::MarketType::Spot
+                        && pane.config.expiry.is_none()
+                    {
+                        pane.config.symbol.clone()
+                    } else {
+                        match pane.config.expiry {
+                            Some(expiry) => format!(
+                                "{} {} ({expiry})",
+                                pane.config.symbol,
+                                pane.config.market_type.label()
+                            ),
+                            None => format!(
+                                "{} {}",
+                                pane.config.symbol,
+                                pane.config.market_type.label()
+                            ),
+                        }
+                    };
                 ui.tooltip("Search symbols (Ctrl+Shift+S)", |ui| {
-                    ui.link_button(ids::pane_symbol(index), &pane.config.symbol);
+                    ui.link_button(ids::pane_symbol(index), &symbol_label);
                 });
                 ui.caption(&format!(
                     "{} {}",

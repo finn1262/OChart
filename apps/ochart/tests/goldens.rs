@@ -896,9 +896,9 @@ fn golden_symbol_search_popup() {
         "All exchanges",
         "Crypto",
         "Clear",
-        "SPOT CRYPTO",
-        "SPOT PERP",
-        "FUTURE",
+        "Spot",
+        "Perp",
+        "Future",
     ] {
         assert!(text.contains(needle), "missing {needle}: {text}");
     }

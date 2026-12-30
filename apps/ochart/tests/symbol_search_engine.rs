@@ -13,7 +13,9 @@ use ochart::symbol_search::{
     available_market_types, available_sources, compact_key, failed_source_notices, group_hits,
     parse_query, search_symbols,
 };
-use ochart_adapters::{AssetClass, CanonicalSymbol, ExchangeType, MarketType};
+use ochart_adapters::{
+    AssetClass, CanonicalSymbol, ContractStyle, ExchangeType, Expiry, MarketType, VolumeUnit,
+};
 
 fn venue(code: &str, exchange_type: ExchangeType) -> VenueInfo {
     VenueInfo {
@@ -640,4 +642,101 @@ fn fifty_thousand_synthetic_symbols_filter_locally_under_100_ms() {
         elapsed < budget,
         "multi-word search took {elapsed:?} (budget {budget:?})"
     );
+}
+#[test]
+fn identical_ticker_spot_perp_and_future_are_distinct_searchable_identities() {
+    let info = vec![venue("BINANCE", ExchangeType::Centralized)];
+    let mut store = SymbolCatalogStore::from_venue_info(&info);
+    let expiry = Expiry::parse("2026-03-27").expect("expiry");
+    let spot = CanonicalSymbol::for_instrument(
+        "BINANCE",
+        "BTCUSDT",
+        "BTCUSDT",
+        "BTC/USDT",
+        "BTC",
+        "USDT",
+        "BTC / USDT",
+        MarketType::Spot,
+        None,
+        ContractStyle::Spot,
+        VolumeUnit::BaseAsset,
+        None,
+    )
+    .expect("spot");
+    let perp = CanonicalSymbol::for_instrument(
+        "BINANCE",
+        "BTCUSDT",
+        "BTCUSDT",
+        "BTC/USDT PERP",
+        "BTC",
+        "USDT",
+        "BTC Perpetual",
+        MarketType::Perpetual,
+        None,
+        ContractStyle::Linear,
+        VolumeUnit::BaseAsset,
+        None,
+    )
+    .expect("perp");
+    let future = CanonicalSymbol::for_instrument(
+        "BINANCE",
+        "BTCUSDT",
+        "BTCUSDT_270326",
+        "BTC/USDT 27MAR26",
+        "BTC",
+        "USDT",
+        "BTC 27MAR26 Future",
+        MarketType::Future,
+        Some(expiry),
+        ContractStyle::Linear,
+        VolumeUnit::Contracts,
+        Some(100.0),
+    )
+    .expect("future");
+    store.apply_cache(
+        "BINANCE",
+        vec![future.clone(), spot.clone(), perp.clone()],
+        1,
+    );
+
+    assert_eq!(
+        available_market_types(&store, Some("BINANCE")),
+        vec![MarketType::Spot, MarketType::Perpetual, MarketType::Future]
+    );
+    let all = search_symbols(&store, "BTCUSDT", &SearchFilters::default());
+    assert_eq!(all.len(), 3, "one row per full instrument identity");
+    assert_eq!(
+        all.iter()
+            .map(|hit| (hit.symbol.market_type(), hit.symbol.expiry()))
+            .collect::<Vec<_>>(),
+        vec![
+            (MarketType::Spot, None),
+            (MarketType::Perpetual, None),
+            (MarketType::Future, Some(expiry)),
+        ]
+    );
+    let filtered = search_symbols(
+        &store,
+        "BTCUSDT",
+        &SearchFilters {
+            market_type: Some(MarketType::Perpetual),
+            ..SearchFilters::default()
+        },
+    );
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].symbol, perp);
+    let dated = search_symbols(
+        &store,
+        "BTCUSDT",
+        &SearchFilters {
+            market_type: Some(MarketType::Future),
+            ..SearchFilters::default()
+        },
+    );
+    assert_eq!(dated.len(), 1);
+    assert_eq!(dated[0].symbol, future);
+
+    let rows = group_hits(all, &BTreeSet::new());
+    assert_eq!(rows.len(), 3, "same-source identities are never collapsed");
+    assert_eq!(rows[0].primary_hit().map(|hit| &hit.symbol), Some(&spot));
 }

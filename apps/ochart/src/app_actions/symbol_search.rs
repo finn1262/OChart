@@ -438,33 +438,43 @@ impl App {
     }
 
     /// Loads the row at `index`: closes the popup and switches the active pane to the row's
-    /// exact venue and symbol in a single edit (one feed cancellation, one reset, one history
-    /// request). Timeframe, indicators and saved drawings are preserved by
-    /// [`Self::set_pane_source_and_symbol`].
+    /// exact venue, market type, symbol and expiry in a single edit (one feed cancellation,
+    /// one reset, one history request). Timeframe, indicators and saved drawings are preserved
+    /// by [`Self::set_pane_instrument`].
     pub(crate) fn symbol_search_activate(&mut self, index: usize) {
-        let hit = self.data.symbol_search.display_row(index).and_then(|row| {
-            row.primary_hit()
-                .map(|hit| (hit.venue.clone(), hit.symbol.symbol().to_owned()))
-        });
-        let Some((venue, symbol)) = hit else {
+        let hit = self
+            .data
+            .symbol_search
+            .display_row(index)
+            .and_then(|row| row.primary_hit().cloned());
+        let Some(hit) = hit else {
             return;
         };
         self.close_symbol_search();
         let pane = self.data.active_index();
-        let _ = self.set_pane_source_and_symbol(pane, &venue, &symbol, "Change symbol");
+        let _ = self.set_pane_instrument(
+            pane,
+            &hit.venue,
+            hit.symbol.symbol(),
+            hit.symbol.market_type(),
+            hit.symbol.expiry(),
+            "Change symbol",
+        );
     }
 
-    /// Switches pane `index` to the exact live `venue` and `symbol` in one undoable edit.
+    /// Switches pane `index` to one exact live instrument identity in a single undoable edit.
     ///
-    /// Unlike calling the venue and symbol setters one after the other, the pane runtime is
-    /// cancelled/reset once and its history requested once for the final series. Re-selecting
-    /// the same live venue+symbol retries an offline feed. Returns true when the pane shows
-    /// the requested series afterwards.
-    pub(crate) fn set_pane_source_and_symbol(
+    /// Full identity (venue, market type, symbol and dated-futures expiry) determines the
+    /// pane's [`crate::state::PaneConfig::series_key`], so spot and perpetual contracts sharing
+    /// a ticker never share a feed, cache, drawing or setting. Re-selecting the same full
+    /// identity retries an offline feed.
+    pub(crate) fn set_pane_instrument(
         &mut self,
         index: usize,
         venue: &str,
         symbol: &str,
+        market_type: MarketType,
+        expiry: Option<ochart_adapters::Expiry>,
         label: &str,
     ) -> bool {
         if self.block_replay_pane_reset(index, &format!("Changing the symbol ({label})")) {
@@ -487,6 +497,8 @@ impl App {
         }
         if pane.config.venue == target
             && pane.config.symbol == symbol
+            && pane.config.market_type == market_type
+            && pane.config.expiry == expiry
             && pane.config.dataset.is_none()
         {
             let _ = self.retry_pane_feed(index);
@@ -504,6 +516,8 @@ impl App {
         };
         pane.config.venue = target.clone();
         pane.config.symbol = symbol.to_owned();
+        pane.config.market_type = market_type;
+        pane.config.expiry = expiry;
         pane.config.dataset = None;
         if pane.config.timeframe.is_tick() && !target_supports_trades {
             pane.config.timeframe = Timeframe::M1;

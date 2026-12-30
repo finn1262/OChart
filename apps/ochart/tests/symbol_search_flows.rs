@@ -4,7 +4,7 @@
 //! source/type/exchange-type filters from loaded catalogs only; virtualized grouped rows with
 //! highlighted matches, OChart vector badges, market badges and source names; '+N' group
 //! expansion, keyboard and pointer navigation, failed-source notices and local filtering
-//! latency; loading the chosen venue + symbol in one edit; cache v2 / v1 compatibility and
+//! latency; loading the chosen venue + symbol in one edit; cache v3 / v2 / v1 compatibility and
 //! startup prewarm of every live venue. All payloads are synthetic provider-shaped fixtures
 //! served by a local mock.
 
@@ -25,11 +25,13 @@ use ochart::commands::{CMD_LAYOUT_HORIZONTAL, CMD_SEARCH_SYMBOL};
 use ochart::ids;
 use ochart::live_feed::AdapterProvider;
 use ochart::state::AppOptions;
-use ochart::symbol_catalog::{CatalogSource, CatalogStatus, cache_file_path, parse_cache};
+use ochart::symbol_catalog::{
+    CatalogSource, CatalogStatus, cache_file_path, format_cache, parse_cache,
+};
 use ochart::symbol_search::{SearchHit, SearchRow};
 use ochart_adapters::{
-    BinanceAdapter, BybitAdapter, CoinbaseAdapter, DeribitAdapter, HyperliquidAdapter,
-    KrakenAdapter, MarketType, OkxAdapter, VenueAdapter,
+    BinanceAdapter, BybitAdapter, CanonicalSymbol, CoinbaseAdapter, ContractStyle, DeribitAdapter,
+    Expiry, HyperliquidAdapter, KrakenAdapter, MarketType, OkxAdapter, VenueAdapter, VolumeUnit,
 };
 use ochart_engine::DrawingTool;
 use ochart_platform::{InputEvent, Key, Modifiers};
@@ -597,7 +599,7 @@ fn ticker_click_opens_centred_popup_with_current_symbol_selected_and_esc_restore
         "All sources",
         "All types",
         "All exchanges",
-        "SPOT CRYPTO",
+        "Spot",
         "Binance",
         "Bybit",
         "Coinbase",
@@ -626,8 +628,8 @@ fn ticker_click_opens_centred_popup_with_current_symbol_selected_and_esc_restore
     for needle in [
         "USDC Perpetual",
         "XAAA  Perpetual",
-        "SPOT PERP",
-        "SPOT CRYPTO",
+        "Perp",
+        "Spot",
         "Deribit",
         "Hyperliquid",
     ] {
@@ -826,7 +828,7 @@ fn category_source_type_and_exchange_filters_expose_only_loaded_values() {
             .all(|hit| hit.venue == "DERIBIT" && hit.market == MarketType::Future)
     );
     let paint = painted_text(&t);
-    assert!(paint.contains("FUTURE") && paint.contains("BTC 27MAR26 Future"));
+    assert!(paint.contains("Future") && paint.contains("BTC 27MAR26 Future"));
 
     // Source filter order comes from available_sources (sorted venue codes):
     // 1 Binance, 2 Bybit, 3 Coinbase, 4 Deribit, 5 Hyperliquid, 6 Kraken, 7 OKX.
@@ -1209,7 +1211,7 @@ fn failed_source_notices_are_short_and_do_not_block_other_sources() {
 }
 
 #[test]
-fn startup_prewarms_every_venue_writes_v2_caches_reloads_without_fetch_and_reads_v1() {
+fn startup_prewarms_every_venue_writes_v3_caches_reloads_without_fetch_and_reads_v1() {
     let root = TestRoot::new();
     let ws = sleep_ws();
     let started = START_TIME_MS;
@@ -1247,14 +1249,14 @@ fn startup_prewarms_every_venue_writes_v2_caches_reloads_without_fetch_and_reads
                 .len(),
             1
         );
-        // Hyperliquid meta discovery is POST /info; the write cache also contains v2 files.
+        // Hyperliquid meta discovery is POST /info; the write cache also contains v3 files.
         let workspace = root.workspace_dir();
         for (venue, count) in EXPECTED_COUNTS {
             let path = cache_file_path(&workspace, venue);
             let text = std::fs::read_to_string(&path)
                 .unwrap_or_else(|error| panic!("{venue} cache: {error}"));
             assert!(
-                text.starts_with(&format!("ochart-symbol-cache\tv2\t{venue}\t")),
+                text.starts_with(&format!("ochart-symbol-cache\tv3\t{venue}\t")),
                 "{venue} cache header: {}",
                 text.lines().next().unwrap_or_default()
             );
@@ -1288,14 +1290,14 @@ fn startup_prewarms_every_venue_writes_v2_caches_reloads_without_fetch_and_reads
             .expect("hyperliquid cache");
     }
 
-    // Second run with fresh v2 caches: all venues load from cache; no discovery request.
+    // Second run with fresh v3 caches: all venues load from cache; no discovery request.
     {
         let server = SearchServer::start();
         let mut t = launch(&root, &server, &ws);
         t.frame_n(6);
         assert!(
             server.requests().is_empty(),
-            "fresh v2 caches must not fetch: {:?}",
+            "fresh v3 caches must not fetch: {:?}",
             server.requests()
         );
         for (venue, count) in EXPECTED_COUNTS {
@@ -1314,7 +1316,7 @@ fn startup_prewarms_every_venue_writes_v2_caches_reloads_without_fetch_and_reads
         assert_eq!(perp.description(), "BTC Perpetual");
     }
 
-    // Third run: a legacy v1 cache still loads (metadata upgraded from the adapter) and a v2
+    // Third run: a legacy v1 cache still loads (metadata upgraded from the adapter) and a v3
     // file with an unknown market type is quarantined like any other corrupt cache.
     {
         let workspace = root.workspace_dir();
@@ -1331,9 +1333,9 @@ fn startup_prewarms_every_venue_writes_v2_caches_reloads_without_fetch_and_reads
         }
         std::fs::write(cache_file_path(&workspace, "DERIBIT"), v1).expect("write v1 cache");
         let corrupt = hyperliquid_cache.replacen("\tperp\t", "\toption\t", 1);
-        assert_ne!(corrupt, hyperliquid_cache, "v2 cache carries perp fields");
+        assert_ne!(corrupt, hyperliquid_cache, "v3 cache carries perp fields");
         std::fs::write(cache_file_path(&workspace, "HYPERLIQUID"), corrupt)
-            .expect("write corrupt v2 cache");
+            .expect("write corrupt v3 cache");
 
         let server = SearchServer::start();
         let mut t = launch(&root, &server, &ws);
@@ -1365,11 +1367,11 @@ fn startup_prewarms_every_venue_writes_v2_caches_reloads_without_fetch_and_reads
         let warnings = t.app.load_warnings().join("\n");
         assert!(
             warnings.contains("Symbol catalog cache for HYPERLIQUID was corrupt"),
-            "corrupt v2 cache warning: {warnings}"
+            "corrupt v3 cache warning: {warnings}"
         );
         assert!(
             workspace.join("symbols-hyperliquid.cache.corrupt").exists(),
-            "corrupt v2 cache quarantined"
+            "corrupt v3 cache quarantined"
         );
         // With the corrupt cache quarantined the startup prewarm refetches Hyperliquid.
         t.wait_until(Duration::from_secs(12), |t| {
@@ -1513,7 +1515,7 @@ fn closing_popup_via_x_scrim_or_esc_never_leaks_raw_input_into_chart() {
 #[test]
 fn popup_opens_and_filters_tens_of_thousands_of_symbols_within_budget() {
     let root = TestRoot::new();
-    // Seed the v2 cache directly so startup prewarm is deterministic even in debug builds;
+    // Seed the v3 cache directly so startup prewarm is deterministic even in debug builds;
     // 20,000 synthetic Binance instruments plus the other six venues' fixtures exceed 20k.
     let symbols: Vec<ochart_adapters::CanonicalSymbol> = (0..19_999)
         .map(|index| {
@@ -1537,7 +1539,7 @@ fn popup_opens_and_filters_tens_of_thousands_of_symbols_within_budget() {
         cache_file_path(&root.workspace_dir(), "BINANCE"),
         ochart::symbol_catalog::format_cache("BINANCE", &symbols, START_TIME_MS),
     )
-    .expect("write seeded v2 cache");
+    .expect("write seeded v3 cache");
     let server = SearchServer::start();
     let ws = sleep_ws();
     let mut t = launch(&root, &server, &ws);
@@ -1623,4 +1625,185 @@ fn popup_opens_and_filters_tens_of_thousands_of_symbols_within_budget() {
     }
     t.key(Key::Escape);
     assert!(!t.app.symbol_search_open());
+}
+#[test]
+fn full_identity_labels_filter_and_selection_never_collide_spot_perp_future() {
+    let root = TestRoot::new();
+    std::fs::create_dir_all(root.workspace_dir()).expect("workspace dir");
+    let expiry = Expiry::parse("2026-03-27").expect("expiry");
+    let spot = CanonicalSymbol::new_with_metadata(
+        "BINANCE",
+        "BTCUSDT",
+        "BTCUSDT",
+        "BTC/USDT",
+        "BTC",
+        "USDT",
+        "BTC / USDT",
+        MarketType::Spot,
+    )
+    .expect("spot");
+    // Core identity fields match BinanceAdapter::canonical_symbol so load_cached_catalogs
+    // validates all three rows; market metadata and description distinguish them.
+    let perp = CanonicalSymbol::new_with_metadata(
+        "BINANCE",
+        "BTCUSDT",
+        "BTCUSDT",
+        "BTC/USDT",
+        "BTC",
+        "USDT",
+        "BTC Perpetual",
+        MarketType::Perpetual,
+    )
+    .expect("perp");
+    let future = CanonicalSymbol::for_instrument(
+        "BINANCE",
+        "BTCUSDT",
+        "BTCUSDT_270326",
+        "BTC/USDT",
+        "BTC",
+        "USDT",
+        "BTC 27MAR26 Future",
+        MarketType::Future,
+        Some(expiry),
+        ContractStyle::Linear,
+        VolumeUnit::BaseAsset,
+        None,
+    )
+    .expect("future");
+    // Seed a v3 cache so all three BINANCE BTCUSDT identities coexist while the other
+    // six venues load their fixture catalogs from the local mock server.
+    std::fs::write(
+        cache_file_path(&root.workspace_dir(), "BINANCE"),
+        format_cache("BINANCE", &[spot, perp, future], START_TIME_MS),
+    )
+    .expect("write seeded v3 cache");
+
+    let server = SearchServer::start();
+    let ws = sleep_ws();
+    let mut t = launch(&root, &server, &ws);
+    t.wait_until(Duration::from_secs(12), |t| {
+        EXPECTED_COUNTS.iter().all(|(venue, count)| {
+            *venue == "BINANCE"
+                || t.app.symbol_catalog(venue).is_some_and(|catalog| {
+                    catalog.source() == CatalogSource::Live && catalog.symbol_count() == *count
+                })
+        })
+    });
+    assert_eq!(
+        t.app
+            .symbol_catalog("BINANCE")
+            .expect("binance")
+            .symbol_count(),
+        3
+    );
+
+    open_ticker(&mut t);
+    clear_query(&mut t);
+    t.set_text_input(ids::symbol_search_input(), "binance:btcusdt");
+    let hits = all_hits(t.app.symbol_search_rows());
+    assert_eq!(
+        hits.len(),
+        3,
+        "spot, perp and dated future are distinct rows"
+    );
+    let paint = painted_text(&t);
+    for needle in ["Spot", "Perp", "Future", "2026-03-27", "Binance"] {
+        assert!(paint.contains(needle), "missing {needle:?} in: {paint}");
+    }
+    clear_query(&mut t);
+
+    // Source-scoped market-type dropdown offers only the types present in that catalog:
+    // BINANCE has all three, HYPERLIQUID only Perp.
+    t.choose_dropdown(ids::symbol_search_source(), 1);
+    assert_eq!(t.app.symbol_search_source(), Some("BINANCE"));
+    t.click_id(ids::symbol_search_market());
+    for index in [1, 2, 3] {
+        assert!(
+            t.node(ids::symbol_search_market().child(&format!("option#{index}")))
+                .is_some(),
+            "Binance offers market option #{index}"
+        );
+    }
+    assert!(
+        t.node(ids::symbol_search_market().child("option#4"))
+            .is_none(),
+        "no fourth market type"
+    );
+    t.click_id(ids::symbol_search_market().child("option#3"));
+    assert_eq!(t.app.symbol_search_market(), Some(MarketType::Future));
+    assert_eq!(all_hits(t.app.symbol_search_rows()).len(), 1);
+    t.choose_dropdown(ids::symbol_search_market(), 0);
+    assert_eq!(t.app.symbol_search_market(), None);
+
+    t.choose_dropdown(ids::symbol_search_source(), 5);
+    assert_eq!(t.app.symbol_search_source(), Some("HYPERLIQUID"));
+    t.click_id(ids::symbol_search_market());
+    assert!(
+        t.node(ids::symbol_search_market().child("option#1"))
+            .is_some()
+    );
+    assert!(
+        t.node(ids::symbol_search_market().child("option#2"))
+            .is_none(),
+        "Hyperliquid offers no Spot/Future type"
+    );
+    t.click_id(ids::symbol_search_market().child("option#1"));
+    assert_eq!(t.app.symbol_search_market(), Some(MarketType::Perpetual));
+    t.choose_dropdown(ids::symbol_search_market(), 0);
+    t.choose_dropdown(ids::symbol_search_source(), 0);
+
+    t.set_text_input(ids::symbol_search_input(), "binance:btcusdt");
+
+    // Activating each identity sets full pane identity and updates visible labels without
+    // colliding on the shared BTCUSDT ticker.
+    let row_for = |t: &TestApp, market: MarketType| -> usize {
+        t.app
+            .symbol_search_rows()
+            .iter()
+            .position(|row| {
+                row.primary_hit()
+                    .is_some_and(|hit| hit.symbol.market_type() == market)
+            })
+            .unwrap_or_else(|| panic!("no {market:?} row in symbol search"))
+    };
+
+    let perp_row = row_for(&t, MarketType::Perpetual);
+    t.click_id(ids::symbol_search_list().child(&format!("item#{perp_row}")));
+    t.frame();
+    assert!(!t.app.symbol_search_open());
+    assert_eq!(t.app.pane_venue(0), Some("BINANCE"));
+    assert_eq!(t.app.pane_symbol(0), Some("BTCUSDT"));
+    assert_eq!(
+        t.ensure_node(ids::top_ticker()).name,
+        "BINANCE: BTCUSDT Perp"
+    );
+    assert_eq!(t.ensure_node(ids::pane_symbol(0)).name, "BTCUSDT Perp");
+
+    open_ticker(&mut t);
+    clear_query(&mut t);
+    t.set_text_input(ids::symbol_search_input(), "binance:btcusdt");
+    let spot_row = row_for(&t, MarketType::Spot);
+    t.click_id(ids::symbol_search_list().child(&format!("item#{spot_row}")));
+    t.frame();
+    assert_eq!(t.app.pane_venue(0), Some("BINANCE"));
+    assert_eq!(t.app.pane_symbol(0), Some("BTCUSDT"));
+    assert_eq!(t.ensure_node(ids::top_ticker()).name, "BINANCE: BTCUSDT");
+    assert_eq!(t.ensure_node(ids::pane_symbol(0)).name, "BTCUSDT");
+
+    open_ticker(&mut t);
+    clear_query(&mut t);
+    t.set_text_input(ids::symbol_search_input(), "binance:btcusdt");
+    let future_row = row_for(&t, MarketType::Future);
+    t.click_id(ids::symbol_search_list().child(&format!("item#{future_row}")));
+    t.frame();
+    assert_eq!(t.app.pane_venue(0), Some("BINANCE"));
+    assert_eq!(t.app.pane_symbol(0), Some("BTCUSDT"));
+    assert_eq!(
+        t.ensure_node(ids::top_ticker()).name,
+        "BINANCE: BTCUSDT Future (2026-03-27)"
+    );
+    assert_eq!(
+        t.ensure_node(ids::pane_symbol(0)).name,
+        "BTCUSDT Future (2026-03-27)"
+    );
 }
