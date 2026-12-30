@@ -25,7 +25,7 @@ pub const MAX_SECRET_ID_LEN: usize = 128;
 /// The fields mirror [`ochart_core::SeriesKey`] as strings so the type is serde-friendly. Use
 /// [`AlertSeriesKey::new`] or [`AlertSeriesKey::from_series_key`] to build valid values and
 /// [`AlertSeriesKey::to_series_key`] to convert back.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AlertSeriesKey {
     /// Exchange or data-source identifier, for example `DEMO` or `BINANCE`.
@@ -38,6 +38,18 @@ pub struct AlertSeriesKey {
     pub market_type: String,
     /// UTC settlement date (`YYYY-MM-DD`) of a dated futures contract, when applicable.
     pub expiry: Option<String>,
+}
+
+impl Default for AlertSeriesKey {
+    fn default() -> Self {
+        Self {
+            venue: String::new(),
+            symbol: String::new(),
+            timeframe: String::new(),
+            market_type: MarketType::Spot.id().to_owned(),
+            expiry: None,
+        }
+    }
 }
 
 impl AlertSeriesKey {

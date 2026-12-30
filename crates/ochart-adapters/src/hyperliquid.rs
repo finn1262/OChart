@@ -384,12 +384,31 @@ impl HyperliquidAdapter {
     /// # Errors
     ///
     /// Returns an adapter error on cancellation, HTTP failure, throttling or malformed payloads.
+    /// Fetches the perpetual universe from `meta` only (no spot fan-out).
+    fn fetch_perp_symbols(
+        &self,
+        client: &HttpClient,
+        cancel: &CancelToken,
+    ) -> Result<Vec<CanonicalSymbol>, AdapterError> {
+        let Some(request) = self.symbols_request() else {
+            return Err(err("symbol discovery is not supported"));
+        };
+        let response = send_symbols_request(self, client, &request, cancel, "symbol discovery")?;
+        Ok(finalize_symbols(self, self.parse_symbols(&response.body)?))
+    }
+
+    /// Fetches both perpetual (`meta`) and spot (`spotMeta`) instruments.
+    ///
+    /// # Errors
+    ///
+    /// Returns an adapter error when discovery is cancelled, throttled out, or a payload is
+    /// malformed.
     pub fn fetch_all_markets_symbols(
         &self,
         client: &HttpClient,
         cancel: &CancelToken,
     ) -> Result<Vec<CanonicalSymbol>, AdapterError> {
-        let mut candidates = self.fetch_symbols(client, cancel)?;
+        let mut candidates = self.fetch_perp_symbols(client, cancel)?;
         let request = self
             .spot_symbols_request()
             .ok_or_else(|| err("spotMeta request is unavailable"))?;
@@ -470,11 +489,7 @@ impl VenueAdapter for HyperliquidAdapter {
             // returns both. Custom/mock endpoints keep legacy perps-only discovery.
             return self.fetch_all_markets_symbols(client, cancel);
         }
-        let Some(request) = self.symbols_request() else {
-            return Err(err("symbol discovery is not supported"));
-        };
-        let response = send_symbols_request(self, client, &request, cancel, "symbol discovery")?;
-        self.parse_symbols(&response.body)
+        self.fetch_perp_symbols(client, cancel)
     }
 
     fn symbols_request(&self) -> Option<HttpRequest> {

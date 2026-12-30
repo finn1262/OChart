@@ -808,3 +808,28 @@ fn live_smoke_hyperliquid_markets() {
         );
     }
 }
+
+/// Opt-in live regression: trait discovery on production endpoints must return both
+/// perpetual and spot markets without recursing back into the multi-market helper.
+#[test]
+#[ignore = "opt-in live network smoke test; set OCHART_LIVE_SMOKE=1 and run with --ignored"]
+fn production_trait_discovery_includes_perps_and_spot() {
+    if std::env::var("OCHART_LIVE_SMOKE").ok().as_deref() != Some("1") {
+        return;
+    }
+    let adapter = HyperliquidAdapter::new().expect("production adapter");
+    let via_trait: &dyn VenueAdapter = &adapter;
+    let symbols = via_trait
+        .fetch_symbols(&HttpClient::new(), &CancelToken::new())
+        .expect("production discovery");
+    let perps = symbols
+        .iter()
+        .filter(|s| s.market_type() == MarketType::Perpetual)
+        .count();
+    let spots = symbols
+        .iter()
+        .filter(|s| s.market_type() == MarketType::Spot)
+        .count();
+    assert!(perps > 0 && spots > 0, "perps={perps} spots={spots}");
+    println!("PRODUCTION DISCOVERY OK perps={perps} spots={spots}");
+}
