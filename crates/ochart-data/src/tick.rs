@@ -92,7 +92,7 @@ pub struct TickUpdate {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct TradeFingerprint {
+pub(crate) struct TradeFingerprint {
     time: Time,
     price_bits: u64,
     quantity_bits: u64,
@@ -111,6 +111,47 @@ impl TradeFingerprint {
             price_bits: trade.price().to_bits(),
             quantity_bits: trade.quantity().to_bits(),
             side,
+        }
+    }
+}
+
+/// Bounded duplicate detector shared by tick and range bar builders.
+#[derive(Default)]
+pub(crate) struct TradeDedupe {
+    seen_ids: VecDeque<String>,
+    seen_id_set: HashSet<String>,
+    seen_fingerprints: VecDeque<TradeFingerprint>,
+    seen_fingerprint_set: HashSet<TradeFingerprint>,
+}
+
+impl TradeDedupe {
+    /// True when the venue id or canonical fingerprint was already recorded.
+    pub(crate) fn is_duplicate(&self, trade: &Trade) -> bool {
+        let duplicate_id = trade.id().is_some_and(|id| self.seen_id_set.contains(id));
+        duplicate_id
+            || self
+                .seen_fingerprint_set
+                .contains(&TradeFingerprint::of(trade))
+    }
+
+    /// Records an accepted trade, evicting the oldest entries past [`TICK_DEDUPE_MEMORY`].
+    pub(crate) fn record(&mut self, trade: &Trade) {
+        if let Some(id) = trade.id() {
+            self.seen_ids.push_back(id.to_owned());
+            self.seen_id_set.insert(id.to_owned());
+            if self.seen_ids.len() > TICK_DEDUPE_MEMORY
+                && let Some(oldest) = self.seen_ids.pop_front()
+            {
+                self.seen_id_set.remove(&oldest);
+            }
+        }
+        let fingerprint = TradeFingerprint::of(trade);
+        self.seen_fingerprints.push_back(fingerprint);
+        self.seen_fingerprint_set.insert(fingerprint);
+        if self.seen_fingerprints.len() > TICK_DEDUPE_MEMORY
+            && let Some(oldest) = self.seen_fingerprints.pop_front()
+        {
+            self.seen_fingerprint_set.remove(&oldest);
         }
     }
 }
@@ -185,10 +226,7 @@ impl CurrentBar {
 /// Incremental N-trade bar builder with bounded duplicate memory.
 pub struct TickBarBuilder {
     ticks_per_bar: u32,
-    seen_ids: VecDeque<String>,
-    seen_id_set: HashSet<String>,
-    seen_fingerprints: VecDeque<TradeFingerprint>,
-    seen_fingerprint_set: HashSet<TradeFingerprint>,
+    dedupe: TradeDedupe,
     current: Option<CurrentBar>,
     last_closed_time: Option<Time>,
     first_trade_time: Option<Time>,
@@ -210,10 +248,7 @@ impl TickBarBuilder {
         }
         Ok(Self {
             ticks_per_bar,
-            seen_ids: VecDeque::new(),
-            seen_id_set: HashSet::new(),
-            seen_fingerprints: VecDeque::new(),
-            seen_fingerprint_set: HashSet::new(),
+            dedupe: TradeDedupe::default(),
             current: None,
             last_closed_time: None,
             first_trade_time: None,
@@ -308,28 +343,11 @@ impl TickBarBuilder {
             last_trade_time: self.last_trade_time,
         };
         for trade in ordered {
-            let fingerprint = TradeFingerprint::of(trade);
-            let duplicate_id = trade.id().is_some_and(|id| self.seen_id_set.contains(id));
-            if duplicate_id || self.seen_fingerprint_set.contains(&fingerprint) {
+            if self.dedupe.is_duplicate(trade) {
                 update.duplicates += 1;
                 continue;
             }
-            if let Some(id) = trade.id() {
-                self.seen_ids.push_back(id.to_owned());
-                self.seen_id_set.insert(id.to_owned());
-                if self.seen_ids.len() > TICK_DEDUPE_MEMORY
-                    && let Some(oldest) = self.seen_ids.pop_front()
-                {
-                    self.seen_id_set.remove(&oldest);
-                }
-            }
-            self.seen_fingerprints.push_back(fingerprint);
-            self.seen_fingerprint_set.insert(fingerprint);
-            if self.seen_fingerprints.len() > TICK_DEDUPE_MEMORY
-                && let Some(oldest) = self.seen_fingerprints.pop_front()
-            {
-                self.seen_fingerprint_set.remove(&oldest);
-            }
+            self.dedupe.record(trade);
             if let Some(current) = &self.current {
                 if trade.time() < current.first_trade_time {
                     // Older than the open forming bar: applying it would rewrite the bar's
@@ -438,6 +456,11 @@ pub fn build_aligned_tick_bars(
 
 /// Sorts trades ascending by time and deterministic id tie-break and removes exact duplicates
 /// (matching venue id, or identical `(time, price, quantity, side)` fingerprint).
+///
+/// Finite input slices use unbounded exact sets: unlike the bounded streaming builders
+/// ([`TickBarBuilder`], `crate::range::RangeBarBuilder`), a duplicate encountered after more
+/// than [`TICK_DEDUPE_MEMORY`] trades in a history page must still be removed so aligned
+/// backfills and older-history paging never produce duplicate bars.
 pub fn sorted_unique_trades(trades: &[Trade]) -> Vec<Trade> {
     let mut ordered: Vec<Trade> = trades.to_vec();
     ordered.sort_by(compare_trades);
@@ -459,7 +482,7 @@ pub fn sorted_unique_trades(trades: &[Trade]) -> Vec<Trade> {
     out
 }
 
-fn compare_trades(left: &Trade, right: &Trade) -> std::cmp::Ordering {
+pub(crate) fn compare_trades(left: &Trade, right: &Trade) -> std::cmp::Ordering {
     left.time()
         .cmp(&right.time())
         .then_with(|| compare_ids(left.id(), right.id()))

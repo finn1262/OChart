@@ -234,8 +234,8 @@ FETCH OPTIONS:
     --source <id>        Data source identifier (only: placeholder) [default: placeholder]
     --venue <name>       Venue identifier [default: DEMO]
     --symbol <name>      Symbol identifier [default: BTCUSD]
-    --timeframe <tf>     One of: 1m, 5m, 15m, 30m, 1h, 4h, 1d, 1w [default: 1m]
-                         (tick <N>T bars need a live venue trade feed and are not fetchable here)
+    --timeframe <tf>     Any supported Timeframe code, e.g. 1s, 5m, 2h, 1d, 3M [default: 1m]
+                         (tick <N>T and range <N>R bars need a live venue trade feed and are not fetchable here)
     --bars <count>       Closed history bars, 0..=100000 [default: 120]
     --end-time-ms <ms>   As-of cutoff in UTC epoch milliseconds [default: 2026-01-01T00:00:00Z]
     -h, --help           Show this help
@@ -373,9 +373,9 @@ fn parse_fetch(args: &[String]) -> Result<Command, CliError> {
                 let parsed = value
                     .parse::<Timeframe>()
                     .map_err(|error| CliError::new(error.to_string()))?;
-                if parsed.is_tick() {
+                if parsed.is_trade_defined() {
                     return Err(CliError::new(format!(
-                        "timeframe '{value}': tick bars need a live venue trade feed; the offline fetch command only supports time timeframes"
+                        "timeframe '{value}': tick and range bars need a live venue trade feed; the offline fetch command only supports time timeframes"
                     )));
                 }
                 timeframe = parsed;
@@ -734,7 +734,11 @@ mod tests {
         assert!(parse(&["fetch", "--bars", "-1"]).is_err());
         assert!(parse(&["fetch", "--bars", "100001"]).is_err());
         assert!(parse(&["fetch", "--bars", "100000"]).is_ok());
-        assert!(parse(&["fetch", "--timeframe", "2h"]).is_err());
+        assert!(parse(&["fetch", "--timeframe", "2h"]).is_ok());
+        assert!(parse(&["fetch", "--timeframe", "2x"]).is_err());
+        let range_error =
+            parse(&["fetch", "--timeframe", "10R"]).expect_err("offline fetch rejects range");
+        assert!(range_error.message().contains("live venue trade feed"));
         let tick_error =
             parse(&["fetch", "--timeframe", "10T"]).expect_err("offline fetch rejects tick");
         assert!(

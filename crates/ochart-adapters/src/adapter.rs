@@ -142,15 +142,61 @@ pub(crate) fn plan_trade_series<A: VenueAdapter + ?Sized>(
     Ok(canonical)
 }
 
+/// Validates a trade-derived range or second series against an adapter's trade feed.
+///
+/// Unlike [`plan_trade_series`], this accepts non-tick trade-defined intervals so the UI can
+/// report honest capability without confusing them with the raw-trade REST/WebSocket endpoints.
+pub(crate) fn plan_trade_capability<A: VenueAdapter + ?Sized>(
+    adapter: &A,
+    series: &SeriesKey,
+) -> Result<CanonicalSymbol, AdapterError> {
+    let descriptor = adapter.descriptor();
+    if series.venue() != descriptor.venue_code() {
+        return Err(AdapterError::new(format!(
+            "{}: series venue '{}' does not belong to this adapter (expected '{}')",
+            descriptor.id(),
+            series.venue(),
+            descriptor.venue_code()
+        )));
+    }
+    let canonical = resolve_canonical(adapter, series)?;
+    let timeframe = series.timeframe();
+    if timeframe.is_range() {
+        let count = timeframe.range_count().unwrap_or(0);
+        if !(ochart_core::MIN_RANGES_PER_BAR..=ochart_core::MAX_RANGES_PER_BAR).contains(&count) {
+            return Err(AdapterError::new(format!(
+                "{}: range bar size must be between {} and {} minimum ticks (got {count})",
+                descriptor.id(),
+                ochart_core::MIN_RANGES_PER_BAR,
+                ochart_core::MAX_RANGES_PER_BAR
+            )));
+        }
+    }
+    if !descriptor.supports_trades() {
+        return Err(AdapterError::new(format!(
+            "{}: {} timeframe {} is unavailable because this venue has no public trade feed ({})",
+            descriptor.id(),
+            if timeframe.is_range() {
+                "range"
+            } else {
+                "second"
+            },
+            timeframe.code(),
+            descriptor.trade_history_note()
+        )));
+    }
+    Ok(canonical)
+}
+
 /// Validates a series against an adapter and resolves its mapping.
 pub(crate) fn plan_series<A: VenueAdapter + ?Sized>(
     adapter: &A,
     series: &SeriesKey,
 ) -> Result<SeriesPlan, AdapterError> {
     let descriptor = adapter.descriptor();
-    if series.timeframe().is_tick() {
+    if series.timeframe().is_trade_defined() {
         return Err(AdapterError::new(format!(
-            "{}: timeframe {} is a tick interval, not a candle interval; use trade_subscription, parse_ws_trades and fetch_trade_history",
+            "{}: timeframe {} is a trade-defined interval, not a candle interval; use trade_subscription, parse_ws_trades and fetch_trade_history",
             descriptor.id(),
             series.timeframe().code()
         )));
@@ -167,14 +213,15 @@ pub(crate) fn plan_series<A: VenueAdapter + ?Sized>(
     let canonical = resolve_canonical(adapter, series)?;
     let support = descriptor
         .interval(series.timeframe())
+        .cloned()
+        .or_else(|| descriptor.derived_interval(series.timeframe()))
         .ok_or_else(|| {
             AdapterError::new(format!(
                 "{}: timeframe {} is not supported",
                 descriptor.id(),
                 series.timeframe().code()
             ))
-        })?
-        .clone();
+        })?;
     let base_timeframe = support.base_timeframe();
     Ok(SeriesPlan {
         canonical,
@@ -283,11 +330,19 @@ pub trait VenueAdapter: Send + Sync {
     ///
     /// Returns an adapter error when the venue, symbol or timeframe is not supported.
     fn validate_series(&self, series: &SeriesKey) -> Result<(), AdapterError> {
-        if series.timeframe().is_tick() {
-            plan_trade_series(self, series).map(|_| ())
-        } else {
-            plan_series(self, series).map(|_| ())
+        let timeframe = series.timeframe();
+        if timeframe.is_tick() {
+            return plan_trade_series(self, series).map(|_| ());
         }
+        if timeframe.is_range() || timeframe.is_seconds() {
+            // Second candles are candle-derived when the venue maps them explicitly; otherwise
+            // seconds and all range bars require a raw trade feed. No bars are synthesized.
+            if !timeframe.is_range() && self.descriptor().derived_interval(timeframe).is_some() {
+                return plan_series(self, series).map(|_| ());
+            }
+            return plan_trade_capability(self, series).map(|_| ());
+        }
+        plan_series(self, series).map(|_| ())
     }
 
     /// Hard cap on closed bars fetch_history accepts for a timeframe.

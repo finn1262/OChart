@@ -268,7 +268,7 @@ fn futures_resolution(timeframe: Timeframe) -> Option<&'static str> {
         Timeframe::H4 => Some("4h"),
         Timeframe::D1 => Some("1d"),
         Timeframe::W1 => Some("1w"),
-        Timeframe::Ticks(_) => None,
+        _ => None,
     }
 }
 

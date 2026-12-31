@@ -233,12 +233,14 @@ impl LiveAggregator {
         target_tf: Timeframe,
         update: BaseUpdate,
     ) -> Result<Vec<BarUpdate>, AdapterError> {
-        let Some(duration) = target_tf.duration_ms() else {
+        if target_tf.duration_ms().is_none() {
             return Err(adapter_error(
                 self.adapter,
-                format!("tick timeframe {target_tf} is not supported by candle aggregation"),
+                format!(
+                    "trade-defined timeframe {target_tf} is not supported by candle aggregation"
+                ),
             ));
-        };
+        }
         let mut guard = self
             .states
             .lock()
@@ -289,7 +291,12 @@ impl LiveAggregator {
         let Some(target_bucket) = target_tf.bucket_start(latest) else {
             return Ok(Vec::new());
         };
-        if let Some(previous_bucket) = target_bucket.checked_sub(duration) {
+        // Use the true previous bucket start (calendar months vary in length) so base bars
+        // from a 31-day month are not evicted before their monthly target bar closes.
+        let previous_bucket = target_bucket
+            .checked_sub(1)
+            .and_then(|just_before| target_tf.bucket_start(just_before));
+        if let Some(previous_bucket) = previous_bucket {
             state.closed_base.retain(|time, _| *time >= previous_bucket);
             if state
                 .forming_base
@@ -612,5 +619,42 @@ mod tests {
         if let BarUpdate::Forming(_, bar) = &updates[0] {
             assert_eq!(bar.time(), next_day);
         }
+    }
+    #[test]
+    fn aggregator_closes_31_day_calendar_month_before_february_starts() {
+        let aggregator = LiveAggregator::new("test");
+        let monthly = series(Timeframe::Months(1));
+        let day = 86_400_000;
+        let jan1 = 1_767_225_600_000_i64;
+        let feb1 = jan1 + 31 * day;
+        let mut closed_month = None;
+        for day_index in 0..31 {
+            let updates = aggregator
+                .apply(
+                    &monthly,
+                    Timeframe::D1,
+                    Timeframe::Months(1),
+                    base_closed(jan1 + day_index * day, 100.0 + day_index as f64),
+                )
+                .expect("apply");
+            for update in updates {
+                if let BarUpdate::Closed(_, bar) = update {
+                    closed_month = Some(bar);
+                }
+            }
+        }
+        let closed = closed_month.expect("January closes on day 31, not day 30");
+        assert_eq!(closed.time(), jan1);
+        assert_eq!(closed.volume(), 31.0);
+        let forming = aggregator
+            .apply(
+                &monthly,
+                Timeframe::D1,
+                Timeframe::Months(1),
+                base_forming(feb1, 200.0),
+            )
+            .expect("February forming");
+        assert_eq!(forming.len(), 1);
+        assert!(matches!(&forming[0], BarUpdate::Forming(_, bar) if bar.time() == feb1));
     }
 }

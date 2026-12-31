@@ -11,7 +11,7 @@
 
 use std::fmt;
 
-use ochart_core::{ClosedBar, FormingBar, Timeframe};
+use ochart_core::{ClosedBar, FormingBar, SessionCalendar, Timeframe};
 
 use crate::normalize::normalize_closed_bars;
 
@@ -122,45 +122,105 @@ pub fn try_aggregate_with_forming(
     closed: &[ClosedBar],
     forming: Option<&FormingBar>,
 ) -> Result<(Vec<ClosedBar>, Option<FormingBar>), AggregationError> {
+    try_aggregate_with_forming_and_session(source_tf, target_tf, closed, forming, None)
+}
+
+/// Aggregates closed and forming bars using exchange session-aligned bucket boundaries.
+///
+/// Passing `None` uses the default UTC epoch/calendar bucketing described in
+/// [`try_aggregate_with_forming`]. Passing `Some(session)` aligns weekly, monthly, daily and
+/// sub-day boundaries to that exchange session calendar (see [`SessionCalendar`]).
+///
+/// # Errors
+///
+/// Returns [`AggregationError::UnsupportedPair`] when `target_tf` is shorter than
+/// `source_tf` or is not a whole multiple of it.
+pub fn try_aggregate_with_forming_and_session(
+    source_tf: Timeframe,
+    target_tf: Timeframe,
+    closed: &[ClosedBar],
+    forming: Option<&FormingBar>,
+    session: Option<&SessionCalendar>,
+) -> Result<(Vec<ClosedBar>, Option<FormingBar>), AggregationError> {
     let ratio =
         aggregation_ratio(source_tf, target_tf).ok_or(AggregationError::UnsupportedPair {
             source: source_tf,
             target: target_tf,
         })?;
     let sorted = normalize_closed_bars(closed.iter().copied()).into_bars();
-    let forming_out = forming.and_then(|bar| aggregate_forming(source_tf, target_tf, &sorted, bar));
-    let closed_out = if ratio == 1 {
+    let forming_out =
+        forming.and_then(|bar| aggregate_forming(source_tf, target_tf, &sorted, bar, session));
+    let closed_out = if ratio == 1 && session.is_none() {
         sorted
     } else {
-        aggregate_sorted(source_tf, target_tf, ratio, &sorted)
+        aggregate_sorted(source_tf, target_tf, &sorted, session)
     };
     Ok((closed_out, forming_out))
+}
+
+/// Fallible session-aligned form of [`aggregate_closed`].
+pub fn try_aggregate_closed_with_session(
+    source_tf: Timeframe,
+    target_tf: Timeframe,
+    bars: &[ClosedBar],
+    session: Option<&SessionCalendar>,
+) -> Result<Vec<ClosedBar>, AggregationError> {
+    try_aggregate_with_forming_and_session(source_tf, target_tf, bars, None, session)
+        .map(|(closed, _)| closed)
+}
+
+/// Aggregates closed source bars using session-aligned bucket boundaries.
+pub fn aggregate_closed_with_session(
+    source_tf: Timeframe,
+    target_tf: Timeframe,
+    bars: &[ClosedBar],
+    session: Option<&SessionCalendar>,
+) -> Vec<ClosedBar> {
+    try_aggregate_closed_with_session(source_tf, target_tf, bars, session).unwrap_or_default()
+}
+
+/// Aggregates closed and forming bars using session-aligned bucket boundaries.
+pub fn aggregate_with_forming_and_session(
+    source_tf: Timeframe,
+    target_tf: Timeframe,
+    closed: &[ClosedBar],
+    forming: Option<&FormingBar>,
+    session: Option<&SessionCalendar>,
+) -> (Vec<ClosedBar>, Option<FormingBar>) {
+    try_aggregate_with_forming_and_session(source_tf, target_tf, closed, forming, session)
+        .unwrap_or((Vec::new(), None))
+}
+
+fn bounds(
+    timeframe: Timeframe,
+    time: i64,
+    session: Option<&SessionCalendar>,
+) -> Option<(i64, i64)> {
+    match session {
+        Some(session) => timeframe.bucket_bounds_with_session(time, session),
+        None => timeframe.bucket_bounds(time),
+    }
+}
+
+fn start_of(timeframe: Timeframe, time: i64, session: Option<&SessionCalendar>) -> Option<i64> {
+    bounds(timeframe, time, session).map(|(start, _)| start)
 }
 
 fn aggregate_sorted(
     source_tf: Timeframe,
     target_tf: Timeframe,
-    ratio: usize,
     sorted: &[ClosedBar],
+    session: Option<&SessionCalendar>,
 ) -> Vec<ClosedBar> {
-    let Some(source_duration) = source_tf.duration_ms() else {
-        return Vec::new();
-    };
-    let Some(target_duration) = target_tf.duration_ms() else {
-        return Vec::new();
-    };
     let mut output = Vec::new();
     let mut index = 0usize;
     while index < sorted.len() {
         let Some(first) = sorted.get(index) else {
             break;
         };
-        let Some(bucket) = target_tf.bucket_start(first.time()) else {
+        let Some((bucket, bucket_end)) = bounds(target_tf, first.time(), session) else {
             index += 1;
             continue;
-        };
-        let Some(bucket_end) = bucket.checked_add(target_duration) else {
-            break;
         };
         let start = index;
         while index < sorted.len() && sorted.get(index).is_some_and(|bar| bar.time() < bucket_end) {
@@ -169,7 +229,7 @@ fn aggregate_sorted(
         let Some(group) = sorted.get(start..index) else {
             break;
         };
-        if let Some(bar) = combine_closed_group(bucket, source_duration, ratio, group) {
+        if let Some(bar) = combine_closed_group(source_tf, bucket, bucket_end, group, session) {
             output.push(bar);
         }
     }
@@ -177,25 +237,27 @@ fn aggregate_sorted(
 }
 
 fn combine_closed_group(
+    source_tf: Timeframe,
     bucket: i64,
-    source_duration: i64,
-    ratio: usize,
+    bucket_end: i64,
     group: &[ClosedBar],
+    session: Option<&SessionCalendar>,
 ) -> Option<ClosedBar> {
-    if group.len() != ratio {
-        return None;
-    }
+    let mut cursor = bucket;
     let mut open = 0.0;
     let mut high = f64::NEG_INFINITY;
     let mut low = f64::INFINITY;
     let mut close = 0.0;
     let mut volume = 0.0;
     for (slot, bar) in group.iter().enumerate() {
-        let slot_index = i64::try_from(slot).ok()?;
-        let offset = bar.time().checked_sub(bucket)?;
-        if offset % source_duration != 0 || offset / source_duration != slot_index {
+        if bar.time() != cursor {
             return None;
         }
+        let (_, next) = bounds(source_tf, cursor, session)?;
+        if next > bucket_end {
+            return None;
+        }
+        cursor = next;
         if slot == 0 {
             open = bar.open();
         }
@@ -208,6 +270,9 @@ fn combine_closed_group(
         close = bar.close();
         volume += bar.volume();
     }
+    if cursor != bucket_end {
+        return None;
+    }
     ClosedBar::new(bucket, open, high, low, close, volume).ok()
 }
 
@@ -216,10 +281,11 @@ fn aggregate_forming(
     target_tf: Timeframe,
     sorted: &[ClosedBar],
     forming: &FormingBar,
+    session: Option<&SessionCalendar>,
 ) -> Option<FormingBar> {
     // Ignore forming bars that are not aligned to the source timeframe grid: they are not valid
     // source bars and could otherwise collide with a complete closed target bucket.
-    if source_tf.bucket_start(forming.time()) != Some(forming.time()) {
+    if start_of(source_tf, forming.time(), session) != Some(forming.time()) {
         return None;
     }
     if let Some(last) = sorted.last()
@@ -227,8 +293,7 @@ fn aggregate_forming(
     {
         return None;
     }
-    let bucket = target_tf.bucket_start(forming.time())?;
-    let bucket_end = bucket.checked_add(target_tf.duration_ms()?)?;
+    let (bucket, bucket_end) = bounds(target_tf, forming.time(), session)?;
     let start = sorted.partition_point(|bar| bar.time() < bucket);
     let mut open = forming.open();
     let mut high = forming.high();
