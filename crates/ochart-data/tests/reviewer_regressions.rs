@@ -88,11 +88,24 @@ fn session_sub_day_bounds_are_dst_safe_and_never_look_ahead() {
     assert!(start <= spring, "bucket start in the future (lookahead)");
 
     // Dense 5-minute sweep across both 2026 US DST transitions.
-    let sweeps: [(i64, i64); 2] = [
-        (1_772_916_000_000, 1_772_976_000_000), // 2026-03-08T05:00Z .. 22:00Z
-        (1_793_346_000_000, 1_793_406_000_000), // 2026-11-01T04:00Z .. 21:00Z
+    let sweeps: [(i64, i64, i64); 2] = [
+        // (from, to, exact DST transition instant that must lie inside the sweep)
+        (
+            1_772_946_000_000,
+            1_773_007_200_000,
+            1_772_953_200_000, // 2026-03-08T07:00Z spring-forward
+        ),
+        (
+            1_793_505_600_000,
+            1_793_566_800_000,
+            1_793_512_800_000, // 2026-11-01T06:00Z fall-back
+        ),
     ];
-    for (from, to) in sweeps {
+    for (from, to, transition) in sweeps {
+        assert!(
+            from <= transition && transition <= to,
+            "sweep {from}..{to} must straddle the DST transition {transition}"
+        );
         let mut time = from;
         while time <= to {
             for tf in [

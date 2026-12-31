@@ -611,7 +611,7 @@ impl VenueDescriptor {
     /// Returns a deterministic derived candle mapping for an extended time timeframe.
     ///
     /// Any time timeframe outside the eight explicitly mapped legacy intervals is aggregated
-    /// from the venue's finest suitable mapped candle base and reported as
+    /// from the venue's coarsest suitable native mapped candle base and reported as
     /// [`IntervalMode::Derived`]. Tick, range and trade-derived second timeframes have no
     /// candle mapping and are described by [`Self::trade_history`] and
     /// [`Self::extended_interval_source`] instead.
