@@ -5,8 +5,11 @@
 mod common;
 
 use common::*;
-use ochart_engine::{Chart, ChartTheme, InputModifiers, PriceScale, Watermark, format_countdown};
-use ochart_render::{Color, DisplayItem, Rect, TextAlign};
+use ochart_engine::{
+    Chart, ChartEvent, ChartTheme, InputModifiers, MagnetMode, PriceScale, SeriesData, SeriesKind,
+    TimeScale, WEAK_MAGNET_PIXELS, Watermark, format_countdown,
+};
+use ochart_render::{Color, DisplayItem, Point, Rect, TextAlign};
 
 const WIDTH: u32 = 600;
 const HEIGHT: u32 = 380;
@@ -1059,4 +1062,307 @@ fn golden_minimal_chart_hidden_scales_grid_crosshair_price_line() {
         InputModifiers::NONE,
     );
     golden("minimal_chart_hidden_scales.png", &chart);
+}
+
+// ---- TradingView interaction parity (P1) --------------------------------------------------
+
+fn plot_bottom(chart: &Chart) -> f32 {
+    chart.plot_rect(0).map(|rect| rect.bottom()).unwrap_or(0.0)
+}
+
+fn center(rect: Rect) -> Point {
+    Point::new(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5)
+}
+
+fn parity_chart(bar_count: usize) -> Chart {
+    let bars = common::synthetic_bars(bar_count, common::golden_start_ms(), 60_000, 100.0, 0.002);
+    let mut chart = Chart::new(
+        Rect::new(0.0, 0.0, 1200.0, 700.0),
+        SeriesData::new("DEMO:BTCUSD", SeriesKind::Candles, bars),
+    );
+    chart.panes[0].time_scale = TimeScale::with_bar_width(8.0);
+    chart.fit_time_all();
+    chart.refresh_scales();
+    chart
+}
+
+#[test]
+fn p1_time_axis_drag_stretches_and_compresses_without_panning() {
+    use ochart_engine::{ChartEvent, TimeAxisControl};
+
+    let mut chart = parity_chart(200);
+    let layout = chart.layout();
+    let axis = layout.time_axis;
+    let press = Point::new(axis.x + 300.0, axis.y + axis.h * 0.5);
+    let before = chart.transform(0).expect("transform");
+    let anchor_index =
+        before
+            .time
+            .x_to_index(press.x, before.plot.x, before.plot.w, before.total_bars);
+
+    assert_eq!(chart.pointer_down(press, InputModifiers::NONE), None);
+    assert!(chart.time_axis_controls);
+    assert_eq!(chart.time_axis_control_rects().len(), 3);
+    assert!(
+        chart
+            .time_axis_control_at(center(chart.time_axis_control_rects()[1].0))
+            .is_some()
+    );
+
+    let moved = chart.pointer_move(Point::new(press.x + 60.0, press.y), InputModifiers::NONE);
+    assert_eq!(moved, Some(ChartEvent::ViewChanged));
+    let wider = chart.transform(0).expect("transform");
+    assert!(
+        wider.time.bar_width > before.time.bar_width,
+        "drag right widens time scale: {} -> {}",
+        before.time.bar_width,
+        wider.time.bar_width
+    );
+    let anchor_after = wider
+        .time
+        .x_to_index(press.x, wider.plot.x, wider.plot.w, wider.total_bars);
+    assert!(
+        (anchor_after - anchor_index).abs() < 0.05,
+        "time-axis drag must not pan the bar under the anchor: {anchor_index} -> {anchor_after}"
+    );
+
+    // Dragging back to the press x restores the original bar width exactly (no drift).
+    assert_eq!(
+        chart.pointer_move(press, InputModifiers::NONE),
+        Some(ChartEvent::ViewChanged)
+    );
+    assert!((chart.transform(0).unwrap().time.bar_width - before.time.bar_width).abs() < 1e-4);
+
+    // Drag left compresses the time scale (narrower bars).
+    assert_eq!(
+        chart.pointer_move(Point::new(press.x - 60.0, press.y), InputModifiers::NONE),
+        Some(ChartEvent::ViewChanged)
+    );
+    assert!(chart.transform(0).unwrap().time.bar_width < before.time.bar_width);
+    chart.pointer_up(Point::new(press.x - 60.0, press.y), InputModifiers::NONE);
+    assert!(
+        chart.time_axis_controls,
+        "controls remain visible after the drag"
+    );
+
+    // Clicking the reset control hides them and fits the time scale.
+    let reset_rect = chart
+        .time_axis_control_rects()
+        .into_iter()
+        .find(|(_, control)| *control == TimeAxisControl::Reset)
+        .expect("reset control")
+        .0;
+    assert_eq!(
+        chart.pointer_down(center(reset_rect), InputModifiers::NONE),
+        None
+    );
+    assert!(!chart.time_axis_controls);
+    assert!(chart.transform(0).unwrap().time.bar_width <= before.time.bar_width);
+}
+
+#[test]
+fn p1_price_axis_drag_freezes_only_the_dragged_pane() {
+    use ochart_engine::{ChartEvent, PaneId, PaneModel};
+
+    let mut chart = parity_chart(200);
+    let mut second = PaneModel::new(
+        PaneId(2),
+        "SECOND",
+        parity_chart(200).panes[0].series.clone(),
+    );
+    second.price_scale = PriceScale::manual(50.0, 300.0).expect("manual");
+    chart.add_pane(second);
+    let layout = chart.layout();
+    let axis = layout.plots[0].price_axis;
+    let before_range = {
+        let s = chart.transform(0).unwrap().price;
+        (s.min, s.max)
+    };
+    let other_before = chart.panes[1].price_scale.clone();
+    let press = Point::new(axis.x + axis.w * 0.5, axis.y + axis.h * 0.5);
+
+    assert_eq!(chart.pointer_down(press, InputModifiers::NONE), None);
+    assert_eq!(
+        chart.pointer_move(Point::new(press.x, press.y - 50.0), InputModifiers::NONE),
+        Some(ChartEvent::ViewChanged)
+    );
+    chart.pointer_up(Point::new(press.x, press.y - 50.0), InputModifiers::NONE);
+    let scale = &chart.panes[0].price_scale;
+    assert!(!scale.auto, "price-axis drag turns auto-scale off");
+    assert!(scale.max - scale.min < before_range.1 - before_range.0);
+    assert_eq!(
+        chart.panes[1].price_scale, other_before,
+        "other panes are independent"
+    );
+
+    // Double-click / A re-enables auto-scale and fits visible bars again.
+    assert_eq!(chart.toggle_auto_scale(0), Some(true));
+    assert!(chart.panes[0].price_scale.auto);
+    chart.pointer_move(press, InputModifiers::NONE);
+}
+
+#[test]
+fn p1_weak_magnet_and_ctrl_toggle_respect_threshold() {
+    let mut chart = parity_chart(200);
+    let tf = chart.transform(0).expect("transform");
+    let bar20 = chart.panes[0].series.sample_at(20).expect("bar");
+    let x = tf.index_to_x(20.0);
+    let y_near = tf.price_to_y(bar20.high) + 3.0;
+    let mut y_far = tf.price_to_y(bar20.high) + 40.0;
+    while y_far < plot_bottom(&chart)
+        && [bar20.open, bar20.high, bar20.low, bar20.close]
+            .iter()
+            .any(|price| (tf.price_to_y(*price) - y_far).abs() <= WEAK_MAGNET_PIXELS + 2.0)
+    {
+        y_far += 1.0;
+    }
+
+    chart.set_magnet_mode(MagnetMode::Weak);
+    assert_eq!(chart.magnet_mode(), MagnetMode::Weak);
+    assert!(chart.magnet, "bool API stays in sync with magnet mode");
+    chart.pointer_move(Point::new(x, y_near), InputModifiers::NONE);
+    let info = chart.crosshair_info().expect("crosshair");
+    assert!(info.snapped_to_ohlc, "weak magnet snaps within threshold");
+    assert_eq!(info.price, bar20.high);
+
+    chart.pointer_move(Point::new(x, y_far), InputModifiers::NONE);
+    let info = chart.crosshair_info().expect("crosshair");
+    assert!(
+        !info.snapped_to_ohlc,
+        "weak magnet stays free past threshold"
+    );
+    assert!((info.price - tf.y_to_price(y_far)).abs() < 1e-6);
+
+    // Ctrl temporarily forces strong snapping at the same pointer position; releasing Ctrl
+    // immediately restores the free price without another mouse move.
+    assert!(chart.set_snap_modifier(true));
+    let info = chart.crosshair_info().expect("crosshair");
+    assert!(info.snapped_to_ohlc);
+    assert!(chart.set_snap_modifier(false));
+    let info = chart.crosshair_info().expect("crosshair");
+    assert!(!info.snapped_to_ohlc);
+    assert!((info.price - tf.y_to_price(y_far)).abs() < 1e-6);
+    chart.set_magnet(false);
+    assert_eq!(chart.magnet_mode(), MagnetMode::Off);
+}
+
+#[test]
+fn p1_display_list_for_frame_reuses_base_and_matches_full_list() {
+    let mut chart = parity_chart(10_000);
+    let plot = chart.plot_rect(0).expect("plot");
+    chart.pointer_move(
+        Point::new(plot.x + 200.0, plot.y + 150.0),
+        InputModifiers::NONE,
+    );
+    let first = chart.display_list_for_frame();
+    let full = chart.build_display_list();
+    if first.items.len() != full.items.len() {
+        panic!(
+            "len {} vs {}\ncached tail={:#?}\nfull tail={:#?}",
+            first.items.len(),
+            full.items.len(),
+            &first.items[first.items.len().saturating_sub(8)..],
+            &full.items[full.items.len().saturating_sub(8)..]
+        );
+    }
+    for (i, (a, b)) in first.items.iter().zip(full.items.iter()).enumerate() {
+        if a != b {
+            panic!("first diff at {i}:\n  cached={a:?}\n  full  ={b:?}");
+        }
+    }
+
+    for step in 0..12usize {
+        chart.pointer_move(
+            Point::new(plot.x + 220.0 + step as f32 * 6.0, plot.y + 160.0),
+            InputModifiers::NONE,
+        );
+        let cached = chart.display_list_for_frame();
+        let full = chart.build_display_list();
+        assert_eq!(
+            cached.items.len(),
+            full.items.len(),
+            "step {step} length mismatch"
+        );
+        for (i, (a, b)) in cached.items.iter().zip(full.items.iter()).enumerate() {
+            if a != b {
+                panic!("step {step} first diff at {i}:\n  cached={a:?}\n  full  ={b:?}");
+            }
+        }
+    }
+    // A view change invalidates the cached base list.
+    assert!(chart.zoom_in());
+    assert_eq!(
+        chart.display_list_for_frame().items,
+        chart.build_display_list().items
+    );
+}
+
+#[test]
+fn p1_shift_wheel_pans_and_panning_is_one_to_one() {
+    let mut chart = parity_chart(10_000);
+    chart.panes[0].time_scale = TimeScale::with_bar_width(8.0);
+    let tf = chart.transform(0).expect("transform");
+    let plot = tf.plot;
+    let anchor = Point::new(plot.x + 300.0, plot.y + 150.0);
+    let offset_before = chart.panes[0].time_scale.right_offset;
+    assert_eq!(
+        chart.wheel(anchor, 120.0, InputModifiers::shift()),
+        Some(ChartEvent::ViewChanged)
+    );
+    assert!(chart.panes[0].time_scale.right_offset < offset_before);
+    assert!((chart.panes[0].time_scale.bar_width - tf.time.bar_width).abs() < 1e-6);
+
+    // 1:1 pointer pan: the bar under a fixed pixel shifts by exactly dx / bar_width.
+    let before_x = chart.transform(0).unwrap().time.x_to_index(
+        anchor.x,
+        plot.x,
+        plot.w,
+        chart.panes[0].series.total_slots(),
+    );
+    chart.pointer_down(anchor, InputModifiers::NONE);
+    assert_eq!(
+        chart.pointer_move(Point::new(anchor.x + 40.0, anchor.y), InputModifiers::NONE),
+        Some(ChartEvent::ViewChanged)
+    );
+    chart.pointer_up(Point::new(anchor.x + 40.0, anchor.y), InputModifiers::NONE);
+    let after = chart.transform(0).unwrap();
+    let after_x = after
+        .time
+        .x_to_index(anchor.x, plot.x, plot.w, after.total_bars);
+    assert!(
+        ((before_x - after_x) - 40.0 / after.time.bar_width).abs() < 1e-3,
+        "pan drift: expected {:.4}, got {:.4}",
+        40.0 / after.time.bar_width,
+        before_x - after_x
+    );
+}
+
+#[test]
+fn p1_keyboard_view_helpers_and_scale_modes() {
+    use ochart_engine::PriceScaleMode;
+
+    let mut chart = parity_chart(10_000);
+    let before = chart.panes[0].time_scale.right_offset;
+    assert!(chart.pan_by_bars(1.0));
+    assert!((chart.panes[0].time_scale.right_offset - before - 1.0).abs() < 1e-4);
+    assert!(chart.jump_to_first());
+    let first_offset = chart.panes[0].time_scale.right_offset;
+    assert!(first_offset < before);
+    assert!(chart.jump_to_last());
+    assert_eq!(
+        chart.panes[0].time_scale.right_offset,
+        TimeScale::DEFAULT_RIGHT_OFFSET
+    );
+
+    assert_eq!(chart.toggle_log_scale(0), Some(true));
+    assert!(chart.panes[0].price_scale.log);
+    assert_eq!(chart.toggle_log_scale(0), Some(false));
+    assert_eq!(chart.toggle_invert_scale(0), Some(true));
+    assert!(chart.panes[0].price_scale.invert);
+    assert!(chart.set_price_scale_mode(0, PriceScaleMode::Percent));
+    assert_eq!(chart.panes[0].price_scale.mode, PriceScaleMode::Percent);
+    assert_eq!(chart.toggle_auto_scale(0), Some(false));
+    assert!(!chart.panes[0].price_scale.auto);
+    assert_eq!(chart.toggle_auto_scale(0), Some(true));
+    assert!(chart.panes[0].price_scale.auto);
 }

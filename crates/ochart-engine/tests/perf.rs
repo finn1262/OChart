@@ -282,3 +282,70 @@ fn bench_100k_bars_frame_build_and_cpu_rasterize() {
         0,
     );
 }
+
+fn build_10k_chart() -> Chart {
+    let bars = big_bars(10_000);
+    let closes: Vec<f64> = bars.iter().map(ClosedBar::close).collect();
+    let theme = ochart_engine::ChartTheme::dark();
+    let mut chart = Chart::new(
+        Rect::new(0.0, 0.0, WIDTH as f32, HEIGHT as f32),
+        SeriesData::new("DEMO:BTCUSD", SeriesKind::Candles, bars),
+    );
+    chart.panes[0].add_study(StudyPlot::overlay(
+        "sma",
+        "sma20",
+        "SMA 20",
+        PlotKind::Line,
+        theme.series[1],
+        sma(&closes, 20),
+    ));
+    chart.refresh_scales();
+    chart
+}
+
+#[test]
+#[ignore = "benchmark: run with --release --ignored --nocapture"]
+fn bench_10k_bars_crosshair_movement() {
+    use ochart_engine::InputModifiers;
+    use ochart_render::Point;
+
+    let mut chart = build_10k_chart();
+    let plot = chart.plot_rect(0).expect("plot");
+    let _ = chart.build_display_list();
+    let mut full_samples = Vec::new();
+    let mut items = 0usize;
+    for step in 0..60usize {
+        let x = plot.x + 60.0 + step as f32 * 4.0;
+        let y = plot.y + plot.h * (0.3 + 0.4 * (step as f32 / 60.0).sin().abs());
+        chart.pointer_move(Point::new(x, y), InputModifiers::NONE);
+        let started = Instant::now();
+        let list = chart.build_display_list();
+        full_samples.push(started.elapsed());
+        items = list.items.len();
+    }
+    report(
+        "10k-bar crosshair move: full build_display_list",
+        full_samples,
+        items,
+    );
+
+    let mut cached_chart = build_10k_chart();
+    let cached_plot = cached_chart.plot_rect(0).expect("plot");
+    let _ = cached_chart.display_list_for_frame();
+    let mut cached_samples = Vec::new();
+    let mut cached_items = 0usize;
+    for step in 0..60usize {
+        let x = cached_plot.x + 60.0 + step as f32 * 4.0;
+        let y = cached_plot.y + cached_plot.h * (0.3 + 0.4 * (step as f32 / 60.0).sin().abs());
+        cached_chart.pointer_move(Point::new(x, y), InputModifiers::NONE);
+        let started = Instant::now();
+        let list = cached_chart.display_list_for_frame();
+        cached_samples.push(started.elapsed());
+        cached_items = list.items.len();
+    }
+    report(
+        "10k-bar crosshair move: display_list_for_frame (cached base)",
+        cached_samples,
+        cached_items,
+    );
+}
