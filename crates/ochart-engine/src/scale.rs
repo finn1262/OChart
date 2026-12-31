@@ -177,11 +177,11 @@ impl PriceScale {
     /// logarithmic mapping is only applied while both effective bounds are positive.
     pub fn set_log(&mut self, log: bool) {
         self.log = log;
-        self.mode = if log {
-            PriceScaleMode::Logarithmic
-        } else {
-            PriceScaleMode::Regular
-        };
+        if log {
+            self.mode = PriceScaleMode::Logarithmic;
+        } else if self.mode == PriceScaleMode::Logarithmic {
+            self.mode = PriceScaleMode::Regular;
+        }
     }
 
     /// Enables or disables the inverted (low-at-top) price mapping.
@@ -392,8 +392,14 @@ impl PriceScale {
         if !delta_y.is_finite() || delta_y == 0.0 || !height.is_finite() || height <= 0.0 {
             return false;
         }
-        let new_min = self.y_to_price(top + height - delta_y, top, height);
-        let new_max = self.y_to_price(top - delta_y, top, height);
+        let price_at_top = self.y_to_price(top - delta_y, top, height);
+        let price_at_bottom = self.y_to_price(top + height - delta_y, top, height);
+        // An inverted axis maps low prices to the top, so the top/bottom samples swap roles.
+        let (new_min, new_max) = if self.invert {
+            (price_at_top, price_at_bottom)
+        } else {
+            (price_at_bottom, price_at_top)
+        };
         if !new_min.is_finite() || !new_max.is_finite() || new_max <= new_min {
             return false;
         }
@@ -1118,5 +1124,22 @@ mod tests {
         assert_eq!(scale.mode, PriceScaleMode::Logarithmic);
         assert!(scale.log);
         assert_eq!(scale.display_label(110.0, 2, Some(100.0)), "110.00");
+    }
+    #[test]
+    fn inverted_price_pan_shifts_range_and_switches_to_manual() {
+        let mut scale = PriceScale::manual(100.0, 200.0)
+            .expect("manual")
+            .with_invert(true);
+        let before = scale.price_to_y(150.0, 0.0, 100.0);
+        assert!((before - 50.0).abs() < 1e-4);
+        assert!(scale.pan_pixels(10.0, 0.0, 100.0));
+        assert!(!scale.auto);
+        assert!((scale.min - 90.0).abs() < 1e-4);
+        assert!((scale.max - 190.0).abs() < 1e-4);
+        // The dragged content moves with the pointer delta in pixel space.
+        assert!((scale.price_to_y(150.0, 0.0, 100.0) - 60.0).abs() < 1e-4);
+        assert!((scale.y_to_price(50.0, 0.0, 100.0) - 140.0).abs() < 1e-4);
+        assert!(!scale.pan_pixels(f32::NAN, 0.0, 100.0));
+        assert!(!scale.pan_pixels(0.0, 0.0, 100.0));
     }
 }

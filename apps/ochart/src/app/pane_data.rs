@@ -1329,8 +1329,9 @@ impl App {
                     model.series.extend_closed(&pane_rt.bars[old_len..]);
                     model.series.set_forming(forming);
                 } else {
-                    model.series.bars.clone_from(&pane_rt.bars);
+                    model.series.replace_bars(pane_rt.bars.clone());
                     model.series.set_forming(forming);
+                    pane_rt.chart.invalidate_display_cache();
                 }
             }
             pane_rt.chart.refresh_scales();

@@ -685,9 +685,7 @@ impl App {
                 true
             }
             Key::Home | Key::End => {
-                if selection_blocks_arrows {
-                    return false;
-                }
+                // P2-30 reserves arrow keys for drawing nudge, not Home/End.
                 if key == Key::Home {
                     chart.jump_to_first();
                 } else {

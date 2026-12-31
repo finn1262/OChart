@@ -304,6 +304,7 @@ impl BaseDisplayKey {
                 );
             }
             key.u64(series.bars.len() as u64);
+            key.u64(series.revision);
             if let Some(forming) = &series.forming {
                 key.f64(forming.time() as f64);
                 key.f64(forming.open());
@@ -328,6 +329,12 @@ impl BaseDisplayKey {
                 key.string(&study.label);
                 key.u64(study.placement as u64);
                 key.u64(study.kind as u64);
+                key.u64(
+                    u64::from(study.color.r) << 24
+                        | u64::from(study.color.g) << 16
+                        | u64::from(study.color.b) << 8
+                        | u64::from(study.color.a),
+                );
                 key.u64(u64::from(study.visible));
                 key.u64(study.values.len() as u64);
                 for value in &study.values {
@@ -704,6 +711,17 @@ impl Chart {
                 pane.price_scale.max = fitted.max;
             }
         }
+        // Visible scales and in-place history replacements can change candles, grid and
+        // price-axis labels; never reuse the cached base display list after a refresh.
+        self.invalidate_display_cache();
+    }
+
+    /// Invalidates the cached non-crosshair display list.
+    ///
+    /// Call after mutating public engine fields in place (for example `series.bars`) when the
+    /// mutation does not go through a revision-bumping `SeriesData` method or `refresh_scales`.
+    pub fn invalidate_display_cache(&mut self) {
+        self.base_display_cache = None;
     }
 
     /// Applies a coalesced live update batch to pane `pane_index`'s main series in place.

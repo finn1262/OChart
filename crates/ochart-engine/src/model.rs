@@ -118,6 +118,11 @@ pub struct SeriesData {
     pub key: String,
     /// Series renderer style.
     pub kind: SeriesKind,
+    /// Monotonic revision bumped on every in-place series mutation.
+    ///
+    /// The engine display-list cache uses this to detect bar replacements that preserve the
+    /// bar count, last sample and forming bar (for example gap-heal history merges).
+    pub revision: u64,
     /// Closed bars in ascending time order.
     pub bars: Vec<ClosedBar>,
     /// Optional provisional forming bar after the last closed bar.
@@ -139,6 +144,7 @@ impl SeriesData {
         Self {
             key: key.into(),
             kind,
+            revision: 0,
             bars,
             forming: None,
             color: None,
@@ -238,6 +244,7 @@ impl SeriesData {
         {
             self.forming = None;
         }
+        self.revision = self.revision.wrapping_add(1);
         true
     }
 
@@ -261,7 +268,19 @@ impl SeriesData {
     /// No closed history is cloned or reallocated. Callers that come from a validated
     /// `SeriesStore` pass the store's current forming bar.
     pub fn set_forming(&mut self, forming: Option<FormingBar>) {
-        self.forming = forming;
+        if self.forming != forming {
+            self.forming = forming;
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    /// Replaces the closed history in place and bumps [`SeriesData::revision`].
+    ///
+    /// Used by gap-heal and history replacement paths that must not silently leave a stale
+    /// cached display list when a same-length replacement changes interior bars.
+    pub fn replace_bars(&mut self, bars: Vec<ClosedBar>) {
+        self.bars = bars;
+        self.revision = self.revision.wrapping_add(1);
     }
 }
 
