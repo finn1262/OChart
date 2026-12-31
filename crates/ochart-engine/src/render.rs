@@ -15,6 +15,7 @@ use crate::drawing::{
     HANDLE_RADIUS, LineStyle, PlotTransform, ellipse_points, fibonacci_level_label,
     fibonacci_level_price, handle_anchor_indices, position_levels, ray_endpoint, text_bounds,
 };
+use crate::geometry::{GeometryPalette, generate_geometry};
 use crate::layout::{
     ChartLayout, PaneLayout, StudyPaneLayout, compute_layout, effective_price_scale,
 };
@@ -157,7 +158,7 @@ fn build_base_display_list(chart: &Chart) -> DisplayList {
             .cloned()
             .unwrap_or_else(|| effective_price_scale(pane, pane_layout.main_plot));
         let tf = PlotTransform::new(pane_layout.main_plot, pane.time_scale, scale, &pane.series);
-        render_drawings(&mut list, chart, &tf, theme);
+        render_drawings(&mut list, chart, &tf, &chart.panes[0].series, theme);
         if let Some(pending) = &chart.pending {
             render_pending(&mut list, pending, &tf, pane, theme);
         }
@@ -1483,7 +1484,13 @@ fn draw_styled_rect_outline(
     draw_styled_segment(list, bottom_left, top_left, color, width, style);
 }
 
-fn render_drawings(list: &mut DisplayList, chart: &Chart, tf: &PlotTransform, theme: &ChartTheme) {
+fn render_drawings(
+    list: &mut DisplayList,
+    chart: &Chart,
+    tf: &PlotTransform,
+    series: &crate::model::SeriesData,
+    theme: &ChartTheme,
+) {
     let plot = tf.plot;
     if !plot.is_finite_non_empty() {
         return;
@@ -1497,6 +1504,7 @@ fn render_drawings(list: &mut DisplayList, chart: &Chart, tf: &PlotTransform, th
                 chart.selection == Some(drawing.id),
                 tf,
                 plot,
+                Some(series),
                 theme,
             );
         }
@@ -1542,6 +1550,7 @@ fn render_drawing_body(
     selected: bool,
     tf: &PlotTransform,
     plot: Rect,
+    series: Option<&crate::model::SeriesData>,
     theme: &ChartTheme,
 ) {
     let points: Vec<Point> = drawing
@@ -1837,6 +1846,12 @@ fn render_drawing_body(
                         true,
                     );
                 }
+            }
+        }
+        _ => {
+            let palette = GeometryPalette::from_drawing(drawing, tf, theme, selected);
+            for primitive in generate_geometry(drawing, tf, series, &palette) {
+                primitive.emit(list);
             }
         }
     }
@@ -2152,7 +2167,34 @@ fn render_pending(
             render_position_body(list, &temp, start, end, color, tf, plot, theme);
         }
         _ => {
-            let _ = pane;
+            let mut anchors = if pending.points.len() >= 2 {
+                pending.points.clone()
+            } else {
+                vec![pending.start, pending.current]
+            };
+            if !matches!(
+                pending.tool.spec().placement,
+                crate::PlacementMode::Sequential(_)
+            ) && anchors.len() < pending.tool.anchor_count()
+            {
+                let _ = pane;
+            } else {
+                let preview = Drawing::new(
+                    DrawingId::new(0),
+                    pending.tool,
+                    std::mem::take(&mut anchors),
+                )
+                .with_style(
+                    DrawingStyle::new()
+                        .with_color(color)
+                        .with_fill_alpha(30)
+                        .with_show_labels(false),
+                );
+                let palette = GeometryPalette::from_drawing(&preview, tf, theme, false);
+                for primitive in generate_geometry(&preview, tf, Some(&pane.series), &palette) {
+                    primitive.emit(list);
+                }
+            }
         }
     }
     list.pop_clip();
