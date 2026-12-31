@@ -11,7 +11,7 @@
 - Interval menu observed directly: grouped SECONDS/MINUTES/HOURS/DAYS/TICKS/RANGES exactly as in P3-01..P3-06, plus textbox "Search or add: 5m, 2h, 1D" and "Edit list" with checkboxes and star buttons for favourites. Custom intervals (e.g. 7m) are paywalled on the live site, so custom-entry behaviour is specified from the help/docs rather than live interaction.
 - Object tree (right panel): tabs "Object tree" / "Data window", buttons "Create a group of drawings", "Clone, Copy", "Move to", "Manage layout drawings".
 
-## OChart audit (2026-12-31, HEAD 6598ead)
+## OChart audit (2026-12-31, HEAD `6598ead`; updated for `d52582c` below)
 - Git repo root is `app/`; workspace root docs are local-only and never tracked.
 - Stack: 22-package Rust workspace (18 crates + apps/ochart + xtask + 2 SDK examples), edition 2024, `#![forbid(unsafe_code)]` except approved backend crates, D3D11/DirectWrite/Win32 only in backend crates. No new runtime dependencies outside D8 allowlist.
 - Interaction: `ochart-engine/src/chart.rs`, `scale.rs`, `layout.rs`, `render.rs`; app routing `apps/ochart/src/app_input.rs`, `app/mod.rs`, `app/chart_build.rs`, `gfx_loop.rs`.
@@ -21,3 +21,8 @@
 - Timeframes: `ochart-core/src/timeframe.rs` supports 8 time intervals + Ticks(u32); `ochart-data/src/aggregate.rs` time aggregation; `ochart-data/src/tick.rs` TickBarBuilder; `ochart-adapters/src/descriptor.rs` trade capabilities per venue.
 - Gaps: no seconds (1s..45s), no 2m/3m/45m/2h/3h/3M/6M/12M, no ranges (1R..1000R), no favourites, no custom time interval entry, no session-aware alignment.
 - Gates: `cargo xtask check|build|test-ui|bench|package|verify` from `app/`; CI required check; protected `main` needs PR + 1 approving review (same-account caveat: independent reviewer agent posts review comments; owner waiver / temporary enforce_admins toggle used historically).
+
+## Post-audit implementation (2026-12-31, `main` @ `d52582c`)
+- **#124 / PR #133 (P1):** axis drag/reset/auto-scale, price-scale modes and context menu, keyboard chart navigation, weak/strong magnet sensitivity, bottom time-axis zoom controls (partial), and the cached crosshair-only display-list path (`docs/engine.md`, `docs/shortcuts.md`, `docs/user-guide.md`, `docs/benchmarks.md` section 5.5). CI `check` green (run 52965608769).
+- **#126 / PR #132 (P3-A foundation):** full `Timeframe` catalogue, DST-safe `SessionCalendar` hooks, `RangeBarBuilder`, derived-interval capability declarations (`docs/adapters.md` section 11, `docs/data-format.md` section 5). CI `check` green (run 52968966626).
+- **Still open:** #125 (P2-A tool catalogue), #127 (P2-B drawing UX), #128 (P3-B dropdown/favourites/custom intervals), #129 (P3-C session/OHLCV accuracy), #130 (running-app parity QA next to TradingView, fresh clone and release). See `docs/parity.md` for the status contract.
