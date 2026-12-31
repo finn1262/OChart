@@ -261,21 +261,21 @@ reverts; changing a study input revalidates the draft immediately.
 
 | Input | Action |
 |---|---|
-| Mouse move over the plot | Crosshair whose vertical line and time-axis tag snap to the nearest bar-slot centre, including extrapolated empty slots to the right of the last candle (left of the data clamps to slot 0); the horizontal line and price-axis tag follow the cursor freely. The pane header OHLC readout, bottom status OHLC/change and crosshair-aware study legend follow the hovered bar (values before warmup show `--`) while over existing bars, and return to the latest bar over empty slots, after the pointer leaves the chart, on the window mouse-leave event, or on focus loss. Hold `Ctrl` to snap the crosshair price to the nearest OHLC of the bar under the pointer (empty slots have no candle and stay free); releasing `Ctrl` returns to the free price and tag at the same pixel immediately (no mouse move needed). |
-| Mouse wheel | Zoom time around the pointer. |
-| `Ctrl` + wheel | Zoom the price axis of the pane (switches it to a manual scale). |
-| Left drag on empty plot (Select tool) | Pan the visible bars. |
-| Click a pane body or header | Activate that pane. |
-| Tool + clicks/drag | Trend line, Ray, Horizontal line, Vertical line, Rectangle, Fibonacci, Text and Measure create data-space drawings on the primary pane (two-click tools arm a preview; `Shift` constrains trend line/ray angles to 45 degrees; the Text tool opens the text dialog; the tool returns to Select after placing). Hold `Ctrl` while placing points to snap each point (and the live preview) to the nearest OHLC of the bar under the pointer; releasing `Ctrl` restores free preview movement immediately at the same pixel. `Esc` cancels a pending preview and returns to Select. |
-| Click a drawing (Select tool) | Select it; its anchor handles (8x8 squares) appear. Clicking the chart also clears keyboard focus from any text/numeric field. |
-| Right-click a drawing | Select it and open the context menu: **Delete drawing**, **Remove all drawings**. Right-click empty canvas offers **Remove all drawings** when the drawing set is non-empty. `Esc` or a left click away closes the menu; the right-click never starts a drag or creates a drawing. |
-| `Ctrl` + click a drawing | Toggle it in the multi-selection when the press releases without moving past the 3 px click threshold. A `Ctrl` press that moves past the threshold is a snapped drag instead, and `Ctrl`+drag on a selected drawing's anchor handle resizes that handle with snapping. |
-| Drag a drawing body | Move the drawing (or the whole multi-selection by the same data-space delta); one undo step per drag. Hold `Ctrl` while dragging to land the grabbed point on the nearest OHLC of the bar under the pointer, translating every selected drawing by the same data-space delta; releasing `Ctrl` mid-drag returns all of them to free movement immediately without committing. |
-| Drag an anchor handle | Resize that anchor (`Shift` keeps the 45-degree constraint for lines/rays; hold `Ctrl` to snap the handle exactly to the nearest OHLC/bar time of the bar under the pointer, release to return to the free target immediately). |
-| `MAG` / Settings magnet | Persistent always-snap mode: snap drawing anchors (create, resize, body move) and the crosshair price to the nearest OHLC of the bar under the pointer with or without `Ctrl`. Default off: free movement, hold `Ctrl` to snap. Losing window focus counts as releasing `Ctrl`. |
-| Chart settings dialog | Opens from the top-bar **Chart settings** button, the **Chart settings...** button in Settings or the palette command `app.chart_settings`. Left vertical tab list (**Symbol**, **Status line**, **Scales and lines**, **Canvas**): click a tab or focus the list and press `Up`/`Down`/`Left`/`Right`/`Home`/`End` to switch tabs. Every edit previews live on all panes; **OK** commits and persists, **Cancel**/`Esc` (also the close button or scrim click) reverts to the snapshot taken on open, and **Reset defaults** resets the preview to the theme defaults and UTC timezone (Cancel still restores the snapshot; OK commits the defaults). Colour rows show a swatch and a hex value button that opens the colour picker modal: `Tab` moves through preset swatches, the hex field, opacity slider/numeric input, **Use theme default** and **Done**; `Space`/`Enter` activates; `Esc` closes only the picker (inside the focused hex field `Esc` reverts the text first); invalid hex shows `Invalid colour: ...` and keeps the previous preview; **Use theme default** clears the override. |
-| Bottom status strip | Shows the active pane's hovered/latest bar as `O … H … L … C … +change (+%)%` while **Show status line OHLC** is on (default); the countdown under the last-price tag follows **Show countdown** and **Show last-price line**. |
-
+| Mouse move over the plot | Crosshair whose vertical line and time-axis tag snap to the nearest bar-slot centre, including extrapolated empty slots to the right of the last candle (left of the data clamps to slot 0); the horizontal line and price-axis tag follow the cursor freely and show a `+` prefix while free. The pane header OHLC readout, bottom status OHLC/change and crosshair-aware study legend follow the hovered bar (values before warmup show `--`) while over existing bars, and return to the latest bar over empty slots, after the pointer leaves the chart, on the window mouse-leave event, or on focus loss. Hold `Ctrl` to snap the crosshair price to the nearest OHLC of the bar under the pointer (empty slots have no candle and stay free); releasing `Ctrl` returns to the free price and tag at the same pixel immediately (no mouse move needed). |
+| Left drag on empty plot (Select tool) | Pan the visible bars and price range 1:1 with the pointer; pointer capture keeps panning while the pointer leaves the chart/window. |
+| Mouse wheel | Zoom time around the pointer (10% per notch). |
+| `Ctrl` + wheel | Zoom the price axis of the pane around the cursor price (switches that pane to a manual scale). |
+| `Shift` + wheel | Pan horizontally (positive delta = older bars). |
+| Drag bottom time axis | Stretch (drag right) / compress (drag left) the time scale around the press position without panning; reveals `- / + / Reset` controls at the right end of the time axis. Double-click the time axis to fit all bars. |
+| Drag right price axis | Stretch (drag up) / compress (drag down) that pane's price scale and turn `Auto` off; other panes stay independent. Double-click the price axis to re-enable auto-fit. |
+| Right-click right price axis | Open the price-scale menu: **Auto**, **Invert scale** (`Alt+I`), **Regular**, **Percent** (`Alt+P`), **Indexed to 100**, **Logarithmic** (`Alt+L`), **Labels and lines settings...**. |
+| `A` | Toggle auto price scale on the active pane. |
+| `ArrowLeft` / `ArrowRight` | Move the chart 1 bar older / newer (when no drawing is selected and replay is inactive). |
+| `Ctrl` + `ArrowLeft` / `ArrowRight` | Move 10 bars older / newer. |
+| `Ctrl` + `ArrowUp` / `Ctrl` + `ArrowDown` | Zoom in / out. |
+| `Alt+Shift+ArrowLeft` / `Alt+Shift+ArrowRight`, `Home` / `End` | Jump to the first / last bar. |
+| `Alt+R` / `Ctrl+0` | Reset the whole chart view (default bar width, auto price scales). |
+| `Alt+L` / `Alt+I` / `Alt+P` | Toggle logarithmic scale / invert scale / percent labels on the active pane. |
 Drawings are bound to the pane slot they were drawn on and persist in the workspace document as
 data-space anchors (UTC milliseconds + price, prices rounded to four decimals on save). Invalid
 saved drawing or study records are skipped with a visible recovery notice and Details dialog.
@@ -318,5 +318,4 @@ saved drawing or study records are skipped with a visible recovery notice and De
 
 ## Not yet implemented
 
-Keyboard chart crosshair navigation (arrow-key crosshair movement and re-anchoring) and an
-in-app shortcuts screen remain follow-ups; see [docs/accessibility.md](accessibility.md).
+An in-app shortcuts screen remains a follow-up; see [docs/accessibility.md](accessibility.md).

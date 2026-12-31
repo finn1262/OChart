@@ -230,34 +230,36 @@ between panes, not shared handles; mutating `pane.time_scale` directly is always
 
 ### 5.1 `PriceScale`
 
-Fields: `auto` (default true), `min`, `max`, `log` (default false), `padding` (default 0.08, the
-fraction of the data range added on each side; clamped to `0..=0.5` when fitting).
+Fields: `auto` (default true), `min`, `max`, `log` (default false, kept in sync with `mode`),
+`invert` (default false), `mode` (`PriceScaleMode::Regular` default; `Regular`, `Percent`,
+`IndexedTo100`, `Logarithmic`), `padding` (default 0.08, the fraction of the data range added on
+each side; clamped to `0..=0.5` when fitting).
 
 - `PriceScale::new()`: auto, linear, `0.0..=1.0` placeholder until fitted.
 - `PriceScale::manual(min, max) -> Option<Self>`: manual linear scale if finite and `max > min`.
 - `set_manual(min, max) -> bool`: validates, sets `auto = false`; failure leaves the scale intact.
 - `enable_auto()`: re-enables auto-fitting from visible data.
+- `set_log(bool)` / `set_mode(PriceScaleMode)` / `set_invert(bool)` (and `with_invert`):
+  logarithmic mapping, axis label mode and low-at-top inverted mapping.
+- `display_label(price, decimals, reference) -> String`: formats tick, last-price and crosshair
+  tags for the current mode. `Regular` and `Logarithmic` keep raw price labels; `Percent` and
+  `IndexedTo100` format relative to `reference` (typically the pane's last close).
 - `auto_fit(low, high)`: orders bounds, widens flat ranges, applies padding (in log space when
   `log` is set). Non-finite bounds reset to `0.0..=1.0`. With `log = true`, a low ≤ 0 is clamped
   to `high * 1e-3`; a range with `high <= 0` falls back to `0.01..=1.0`.
 - `sanitized() -> (f64, f64)`: finite bounds with `max > min` (degenerate bounds are widened).
 - `price_to_y(price, top, height) -> f32` / `y_to_price(y, top, height) -> f64`: higher prices map
-  to smaller y; prices outside the range extrapolate beyond the plot. Non-finite prices map to
-  the vertical midpoint. On a log scale non-positive prices map to the bottom edge (linear
-  fallback whenever the effective bounds are not positive). Non-finite `top` is treated as 0;
-  `height <= 0` returns `top` from `price_to_y` and the midpoint price from `y_to_price`.
+  to smaller y unless `invert` is set (then low prices sit at the top); prices outside the range
+  extrapolate beyond the plot. Non-finite prices map to the vertical midpoint. On a log scale
+  non-positive prices map to the bottom edge (linear fallback whenever the effective bounds are
+  not positive). Non-finite `top` is treated as 0; `height <= 0` returns `top` from `price_to_y`
+  and the midpoint price from `y_to_price`.
 - `zoom_at(anchor_y, factor, top, height) -> bool`: zooms around the price under `anchor_y`
-  (`factor > 1` zooms in), and switches to manual mode. Works in log space for log scales.
+  (`factor > 1` zooms in), and switches to manual mode. Works in log space for log scales and is
+  bijective for inverted scales.
 - `pan_pixels(delta_y, top, height) -> bool`: drags the content by `delta_y` px (positive = down)
   and switches to manual; correct for log scales because it converts through `y_to_price`.
 - `decimals_hint() -> u32`: `ochart_core::format::decimals_for_range(min, max)`.
-
-Auto-fit range: visible bars (`TimeScale::data_range`) use `low/high` of each sample (forming
-included); visible, finite `Overlay` study values extend the range. If no bar is visible (panned
-past the data) the last bar's range is used; with no data the scale is left at its placeholder
-range. Overlay values can therefore expand the scale; own-pane values never affect the main
-scale.
-
 ### 5.2 `TimeScale`
 
 Fields: `bar_width` (default 8 px, used clamped to `0.5..=80`), `right_offset` (default 6 slots,
@@ -363,6 +365,10 @@ produces the same item list, byte for byte. The engine never measures text; labe
 with `TextAlign::Right/Center` inside fixed-width boxes and approximate widths are used only for
 tag backgrounds and drawing hit-test boxes (`0.72 * font_px` per character). Text styles use
 family `"Segoe UI"` with `theme.axis_font_px` (11 px) or the drawing's font size.
+`Chart::display_list_for_frame(&mut self)` caches the non-crosshair base list behind a compact
+two-stream FNV fingerprint of chart/view/data state and appends only `build_crosshair_overlay()`
+plus `build_chrome_display_list()` on hover, so moving the crosshair never rebuilds candles or
+study plots; its output is byte-identical to `build_display_list()`.
 
 Paint order:
 
@@ -536,13 +542,28 @@ is `magnet || snap_modifier || modifiers.ctrl` on pointer events. Input methods 
   the time scale zooms around the cursor x (clamped to the pane's plot) on the pane under the
   cursor, and on every pane when `sync_time` is set; the bar under the cursor stays under it.
   With Ctrl the price axis of the pane under the cursor zooms around the cursor y (inside the
-  plot) and switches to a manual scale.
+  plot) and switches to a manual scale. With Shift the time scale pans horizontally by
+  `notches * 24` px (positive = older bars) without zooming.
 - Drag pan (`Select` on empty plot space) and `pan_by_pixels`: positive delta_x (drag right)
-  moves the content right and reveals older bars. `pan_by_bars(delta)`: positive moves forward
-  to newer bars. `zoom_by(factor)` zooms around the active pane's plot centre; `zoom_in` /
-  `zoom_out` are 1.25 / 0.8 helpers for keyboard shortcuts.
+  moves the content right and reveals older bars by exactly `delta_x` px (1:1, no rounding
+  drift); pointer capture in the platform layer keeps active drags running outside the chart.
+  `pan_by_bars(delta)`: positive moves forward to newer bars. `zoom_by(factor)` zooms around the
+  active pane's plot centre; `zoom_in` / `zoom_out` are 1.25 / 0.8 helpers for keyboard shortcuts.
+- **Time-axis drag:** pressing on the bottom time axis starts a `TimeScale` drag anchored at the
+  press x and press bar width; horizontal drag multiplies bar width by `exp(dx / 100)` (stretch
+  right, compress left) with no horizontal pan, and dragging back to the press x restores the
+  original width exactly. While (and shortly after) dragging, `time_axis_controls` shows the
+  `- / + / Reset` buttons from `time_axis_control_rects()` / `time_axis_control_at(pixel)`.
+- **Price-axis drag:** pressing on a pane's right price axis starts a `PriceScale` drag anchored
+  at the press y using `effective_price_scale` as its start scale; dragging up stretches the
+  scale (`exp(-dy / 100)` zoom factor around the press y), sets `auto = false` and leaves other
+  panes' price scales independent.
 - `fit_time_all()` fits all bars in every pane (copying the primary scale when `sync_time`);
-  `reset_view()` also re-enables auto price scales and refreshes them.
+  `jump_to_first()` / `jump_to_last()` place the oldest/newest bar at the plot edge;
+  `toggle_auto_scale(pane)`, `toggle_log_scale(pane)`, `toggle_invert_scale(pane)` and
+  `set_price_scale_mode(pane, PriceScaleMode)` drive the axis menu and keyboard shortcuts;
+  `reset_view()` also re-enables auto price scales and refreshes them and hides time-axis
+  controls.
 - **Splitter drag:** `drag_splitter` converts the vertical pixel delta into new height weights
   for the two adjacent panes, keeping the lower pane at least `min(72 px, half the combined
   height)` and preserving the sum of their weights.
@@ -568,7 +589,11 @@ snapshots. `delete_drawing` returns the removed `Drawing` as a convenience.
   the cursor freely; when effective snapping (`magnet || snap_modifier || modifiers.ctrl`) is on
   and an existing bar slot lies under the raw cursor, the price snaps to the nearest of its
   open/high/low/close through the shared `snap_pixel` helper. Empty extrapolated slots have no
-  candle and therefore stay free even with Ctrl. The last raw pointer pixel is stored, so
+  candle and therefore stay free even with Ctrl. A free price tag carries a `+` prefix; an
+  OHLC-snapped tag does not. Persistent sensitivity is `MagnetMode::{Off, Weak, Strong}`
+  (`set_magnet_mode`, `magnet_mode`; the existing `magnet` bool maps to Off/Strong);
+  `Weak` snaps only within `WEAK_MAGNET_PIXELS` (8 px) of an OHLC level, while Ctrl always
+  engages `Strong` until released. The last raw pointer pixel is stored, so
   `set_snap_modifier` re-snaps or releases the crosshair price immediately without another
   pointer move.
 - `Chart::crosshair_info() -> Option<CrosshairInfo>` returns `pane`, `bar_index` (the snapped

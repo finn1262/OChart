@@ -449,18 +449,29 @@ to the next candle's duration.
   readout, bottom status OHLC/change and study legend. The vertical line and time-axis label
   snap to the nearest bar centre (clamped to slot 0 on the left, and extrapolated across the
   empty slots to the right of the last candle using the bar spacing); the horizontal line and
-  price-axis tag follow the cursor freely. Hold `Ctrl` to snap the price to the nearest OHLC of
-  the bar under the pointer (empty slots stay free; releasing `Ctrl` reverts immediately
-  without moving the mouse). Over empty slots the header/status readouts and study legend return
-  to the latest bar; after the pointer leaves the chart or window, or the window loses focus,
-  the crosshair and its axis tags clear and the readouts return to the latest bar. Wheel zooms
-  time; `Ctrl`+wheel zooms the price axis; left-drag on empty plot pans with the Select tool.
-- **Keyboard:** `Ctrl+=` zoom in, `Ctrl+-` zoom out, `Ctrl+0` reset view, `Esc` cancels a
-  pending drawing preview / interaction and returns to Select. Keyboard chart crosshair
-  navigation is still a follow-up ([docs/accessibility.md](accessibility.md)).
-- The engine supports linear and logarithmic price scales, auto-fit and manual price zoom;
-  candles never rely on colour alone (hollow up candles, solid down candles, doji ticks).
-
+  price-axis tag follow the cursor freely and show a `+` prefix while free. Hold `Ctrl` to snap
+  the price to the nearest OHLC of the bar under the pointer (empty slots stay free; releasing
+  `Ctrl` reverts immediately without moving the mouse). Over empty slots the header/status
+  readouts and study legend return to the latest bar; after the pointer leaves the chart or
+  window, or the window loses focus, the crosshair and its axis tags clear and the readouts
+  return to the latest bar. Wheel zooms time around the cursor; `Ctrl`+wheel zooms that pane's
+  price axis around the cursor price (switching auto-scale off); `Shift`+wheel pans horizontally;
+  left-drag on empty plot pans 1:1 with pointer capture outside the chart.
+- **Axes:** drag the bottom time axis to stretch/compress the time scale without panning (the
+  `-`, `+` and `Reset` controls appear at the axis's right end); double-click the time axis to fit
+  all bars. Drag the right price axis to stretch/compress that pane's price scale and turn
+  `Auto` off (other panes stay independent); double-click it to re-enable auto-fit. Right-click
+  the price axis for **Auto**, **Invert scale** (`Alt+I`), **Regular**, **Percent** (`Alt+P`),
+  **Indexed to 100**, **Logarithmic** (`Alt+L`) and **Labels and lines settings...**. Press `A`
+  to toggle auto price fitting.
+- **Keyboard:** `Left`/`Right` move 1 bar; `Ctrl+Left`/`Right` move 10 bars;
+  `Ctrl+Up`/`Down` zoom in/out; `Alt+Shift+Left`/`Right` or `Home`/`End` jump to the first/last
+  bar; `Alt+R` or `Ctrl+0` resets the whole view; `Alt+L` toggles logarithmic scale; `Alt+I`
+  inverts the price scale; `A` toggles auto-scale; `Esc` cancels a pending drawing preview.
+  While a drawing is selected, arrow keys are reserved for drawing nudge.
+- The engine supports linear, logarithmic, percent and indexed price labels, inverted mapping,
+  auto-fit and manual price zoom; candles never rely on colour alone (hollow up candles, solid
+  down candles, doji ticks).
 ## 6. Layouts and panes
 
 ![Four-pane OChart layout](images/layout-four-panes.png)

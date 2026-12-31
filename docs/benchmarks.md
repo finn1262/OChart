@@ -296,9 +296,36 @@ thread. Automated tests cover correctness and exact trade counts (10-trade close
 bars, 15-trade older-page alignment), not throughput budgets; a tick-feed latency/throughput probe
 against real venue trade streams remains an optional follow-up.
 
+### 5.5 Crosshair-only display-list path (issue #124, P1-12)
+
+`Chart::display_list_for_frame(&mut self)` caches the non-crosshair base display list behind a
+two-stream FNV fingerprint of chart, view and data state; moving the crosshair appends only
+`build_crosshair_overlay()` plus `build_chrome_display_list()` and never rebuilds candles,
+grid or study plots. Visible-range-only culling remains in force.
+
+Source: `cargo test -p ochart-engine --release --test perf -- --ignored --nocapture
+bench_10k_bars_crosshair_movement` on the reference machine, release profile, 1920x1080,
+10,000 synthetic 1m candles + 1 SMA(20) overlay, 60 frames with `pointer_move` before each
+display-list build (1,436 items per frame). Nearest-rank percentiles:
+
+| Measurement (10,000 bars) | p50 | p95 | p99 | Max | Mean |
+|---|---:|---:|---:|---:|---:|
+| Before: full `build_display_list()` on crosshair move | 0.287 ms | 0.503 ms | 0.572 ms | 2.121 ms | 0.331 ms |
+| Before (repeat run): full `build_display_list()` | 0.340 ms | 0.484 ms | 0.523 ms | 0.532 ms | 0.342 ms |
+| After: `display_list_for_frame()` (cached base) | 0.238 ms | 0.300 ms | 0.312 ms | 0.381 ms | 0.238 ms |
+
+The cached path first used a Debug-formatting fingerprint and was then optimized to an
+allocation-free numeric FNV fingerprint plus exact `PartialEq` checks on theme, drawings,
+watermark, countdown, timezone and pending preview. A later shared-desktop run (CPU ~100% from
+parallel worktree checks) measured full build p50=0.385 / p95=0.562 / p99=0.743 ms versus cached
+p50=0.270 / p95=0.396 / p99=3.535 ms (one OS scheduling outlier; p50/p95 remain lower). The
+dominant remaining cost is cloning the cached base `DisplayList` (~1,436 items); candle, grid
+and study-plot computation is skipped. `p1_display_list_for_frame_reuses_base_and_matches_full_list`
+verifies byte-identical output against `build_display_list()` across crosshair moves and after a
+view change (cache invalidation).
 ## 6. Coverage, limits and what remains open
 
-- **Covered here:** fixture generation/validation/normalization/5m rollup/lookup/CSV I/O (section 2); engine display-list emission and CPU interpreter/rasterizer cost (section 3); built-in study incremental and forming-preview cost plus deterministic swarm speedup (section 4); app-level CPU frame build + display-list + D3D11 submission/Present timings, working set, cold start and final GPU readback for 100k + 3 overlays and 4 x 10k (section 5.1); live first-batch history latency on a mock and on the Binance/Coinbase public endpoints (issue #52) plus cached/uncached first paint, symbol/timeframe switches, WebSocket send-to-chart updates, offline cached behavior and restart/TTL cache flows on mock servers and all seven public venues (issue #57, section 5.2) and coalesced newest-bar updates, the network/processing/render split, update-cost scaling at 299 vs 20,000 bars, burst coalescing and streaming-pan frame costs (issue #71, section 5.3); tick timeframes are covered by correctness tests only (section 5.4). Release budget assertions exist for incremental studies (<= 10 ms average & p95, passing) and display-list emission stays far below 16.7 ms.
+- **Covered here:** fixture generation/validation/normalization/5m rollup/lookup/CSV I/O (section 2); engine display-list emission and CPU interpreter/rasterizer cost (section 3); built-in study incremental and forming-preview cost plus deterministic swarm speedup (section 4); app-level CPU frame build + display-list + D3D11 submission/Present timings, working set, cold start and final GPU readback for 100k + 3 overlays and 4 x 10k (section 5.1); live first-batch history latency on a mock and on the Binance/Coinbase public endpoints (issue #52) plus cached/uncached first paint, symbol/timeframe switches, WebSocket send-to-chart updates, offline cached behavior and restart/TTL cache flows on mock servers and all seven public venues (issue #57, section 5.2) and coalesced newest-bar updates, the network/processing/render split, update-cost scaling at 299 vs 20,000 bars, burst coalescing and streaming-pan frame costs (issue #71, section 5.3); tick timeframes are covered by correctness tests only (section 5.4), and the 10k-bar crosshair-only display-list path is measured in section 5.5. Release budget assertions exist for incremental studies (<= 10 ms average & p95, passing) and display-list emission stays far below 16.7 ms.
 - **Not measured in these harnesses:** GPU-synced per-frame execution time (no D3D11 timestamp queries; `Present(0)` return time includes DXGI/DWM pacing), 100%-DPI 1920x1080 and multi-vendor GPU/DPI runs, live bar update-to-paint p95 <= 16.7 ms, end-to-end 100k-row CSV/JSON import through the app UI (crate-level import tests exist, not this harness), clean install to first chart <= 2 minutes, 8-hour leak check, and real 1-hour per-venue live soak (including keepalive and gap-heal behavior against every real venue). These remain M9/manual release checks or are not claimed here.
 - **Packaging size budget:** the portable zip 30 MiB limit is enforced by `cargo xtask package` (see [docs/testing.md](testing.md)), not by this benchmark harness.
 - **Method notes:** the fixture harness measures single-process single-thread operations with small sample counts (15/10/7 measured iterations for 10k/100k/1M) and reports percentiles by R-7 interpolation; engine/indicator measurements come from release tests with their own seeds/iteration counts; app-level benchmarks are 240-frame shared-desktop runs with nearest-rank percentiles, three single-pane runs and two four-pane runs. CPU/GPU frequency, background load, DPI and OS scheduling shift timings run to run.
