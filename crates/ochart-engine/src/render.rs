@@ -2167,32 +2167,45 @@ fn render_pending(
             render_position_body(list, &temp, start, end, color, tf, plot, theme);
         }
         _ => {
-            let mut anchors = if pending.points.len() >= 2 {
-                pending.points.clone()
-            } else {
-                vec![pending.start, pending.current]
-            };
-            if !matches!(
-                pending.tool.spec().placement,
-                crate::PlacementMode::Sequential(_)
-            ) && anchors.len() < pending.tool.anchor_count()
+            if let crate::PlacementMode::Sequential(count) = pending.tool.spec().placement
+                && pending.points.len() < count
             {
-                let _ = pane;
+                // Live preview on intermediate sequential clicks: draw the anchors placed so far
+                // plus a segment to the cursor until the final click creates the full geometry.
+                let mut progress: Vec<Point> = pending
+                    .points
+                    .iter()
+                    .map(|anchor| tf.anchor_to_point(anchor))
+                    .filter(|point| point.is_finite())
+                    .collect();
+                progress.push(end);
+                if progress.len() >= 2 {
+                    list.polyline(progress, color, 1.5, false);
+                }
             } else {
-                let preview = Drawing::new(
-                    DrawingId::new(0),
-                    pending.tool,
-                    std::mem::take(&mut anchors),
-                )
-                .with_style(
-                    DrawingStyle::new()
-                        .with_color(color)
-                        .with_fill_alpha(30)
-                        .with_show_labels(false),
-                );
-                let palette = GeometryPalette::from_drawing(&preview, tf, theme, false);
-                for primitive in generate_geometry(&preview, tf, Some(&pane.series), &palette) {
-                    primitive.emit(list);
+                let mut anchors = if pending.points.len() >= 2 {
+                    pending.points.clone()
+                } else {
+                    vec![pending.start, pending.current]
+                };
+                if anchors.len() < pending.tool.anchor_count() {
+                    let _ = pane;
+                } else {
+                    let preview = Drawing::new(
+                        DrawingId::new(0),
+                        pending.tool,
+                        std::mem::take(&mut anchors),
+                    )
+                    .with_style(
+                        DrawingStyle::new()
+                            .with_color(color)
+                            .with_fill_alpha(30)
+                            .with_show_labels(false),
+                    );
+                    let palette = GeometryPalette::from_drawing(&preview, tf, theme, false);
+                    for primitive in generate_geometry(&preview, tf, Some(&pane.series), &palette) {
+                        primitive.emit(list);
+                    }
                 }
             }
         }

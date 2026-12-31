@@ -8,9 +8,9 @@ use std::collections::BTreeSet;
 use ochart_core::ClosedBar;
 use ochart_engine::geometry::{GeometryPalette, generate_geometry, hit_test_geometry};
 use ochart_engine::{
-    Chart, ChartTheme, DataAnchor, Drawing, DrawingHit, DrawingId, DrawingTool, InputModifiers,
-    LineStyle, MagnetMode, PlacementMode, PlotTransform, SeriesData, SeriesKind, ToolCategory,
-    WEAK_MAGNET_PIXELS, drag_move_anchors_with_mode, handle_anchor_indices, hit_test,
+    Chart, ChartTheme, DataAnchor, Drawing, DrawingHit, DrawingId, DrawingStyle, DrawingTool,
+    InputModifiers, LineStyle, MagnetMode, PlacementMode, PlotTransform, SeriesData, SeriesKind,
+    ToolCategory, WEAK_MAGNET_PIXELS, drag_move_anchors_with_mode, handle_anchor_indices, hit_test,
     snap_pixel_with_mode,
 };
 use ochart_render::{Color, Point, Rect};
@@ -206,6 +206,8 @@ fn catalogue_tools_support_hit_test_handles_move_resize_clone_delete_and_undo() 
     let cloned_anchor2 = tf.anchor_to_point(&chart.drawing(cloned).unwrap().anchors[2]);
     chart.set_drawing_tool(DrawingTool::Select);
     chart.select_drawing(Some(cloned));
+    let before_resize = chart.snapshot_drawings();
+    let original_clone_anchor2 = chart.drawing(cloned).unwrap().anchors[2];
     chart.pointer_down(cloned_anchor2, InputModifiers::NONE);
     chart.pointer_move(
         Point::new(cloned_anchor2.x, cloned_anchor2.y - 20.0),
@@ -215,16 +217,130 @@ fn catalogue_tools_support_hit_test_handles_move_resize_clone_delete_and_undo() 
         Point::new(cloned_anchor2.x, cloned_anchor2.y - 20.0),
         InputModifiers::NONE,
     );
+    let after_resize = chart.snapshot_drawings();
     assert_ne!(
         chart.drawing(cloned).unwrap().anchors[2],
         chart.drawing(id).unwrap().anchors[2]
     );
+    // Undo and redo the handle resize through Chart's snapshot/restore API (app undo stack).
+    chart.restore_drawings(before_resize);
+    assert_eq!(
+        chart.drawing(cloned).unwrap().anchors[2],
+        original_clone_anchor2
+    );
+    chart.restore_drawings(after_resize);
+    assert_ne!(
+        chart.drawing(cloned).unwrap().anchors[2],
+        original_clone_anchor2
+    );
+    let styled = DrawingStyle::new()
+        .with_color(Color::rgba(20, 120, 240, 255))
+        .with_width(3.0);
+    assert!(chart.set_drawing_style(cloned, styled.clone()));
+    assert_eq!(chart.drawing(cloned).unwrap().style, styled);
+    assert!(chart.set_drawing_visible(cloned, false));
+    assert!(hit_test(chart.drawing(cloned).unwrap(), &tf, mid, 6.0).is_none());
+    assert!(chart.set_drawing_visible(cloned, true));
     assert!(chart.set_drawing_locked(cloned, true));
     assert!(hit_test(chart.drawing(cloned).unwrap(), &tf, mid, 6.0).is_none());
     assert!(chart.set_drawing_locked(cloned, false));
+    let before_delete = chart.snapshot_drawings();
     assert!(chart.delete_drawing(cloned).is_some());
     assert!(chart.delete_drawing(id).is_some());
     assert!(chart.drawings.is_empty());
+    // Undo both deletes and redo them.
+    chart.restore_drawings(before_delete);
+    assert_eq!(chart.drawings.len(), 2);
+    assert_eq!(chart.drawing(cloned).unwrap().style, styled);
+    chart.restore_drawings(Vec::new());
+    assert!(chart.drawings.is_empty());
+}
+
+#[test]
+fn catalogue_path_and_freehand_creation_and_lifecycle() {
+    let mut chart = chart_with(80);
+    let tf = transform(&chart);
+    let palette = palette();
+    let a = tf.anchor_to_point(&DataAnchor::new(300_000, 101.0));
+    let b = tf.anchor_to_point(&DataAnchor::new(600_000, 104.0));
+    let c = tf.anchor_to_point(&DataAnchor::new(900_000, 102.0));
+
+    // Path placement (Polyline): sequential clicks + finish_pending.
+    assert_eq!(DrawingTool::Polyline.spec().placement, PlacementMode::Path);
+    chart.set_drawing_tool(DrawingTool::Polyline);
+    chart.pointer_down(Point::new(a.x, a.y), InputModifiers::NONE);
+    chart.pointer_down(Point::new(b.x, b.y), InputModifiers::NONE);
+    assert!(chart.drawings.is_empty());
+    chart.pointer_down(Point::new(c.x, c.y), InputModifiers::NONE);
+    assert!(chart.has_pending());
+    assert!(matches!(
+        chart.finish_pending(),
+        Some(ochart_engine::ChartEvent::DrawingCreated(_))
+    ));
+    let poly = chart.drawings[0].clone();
+    assert_eq!(poly.tool, DrawingTool::Polyline);
+    assert_eq!(poly.anchors.len(), 3);
+    assert_eq!(handle_anchor_indices(&poly), vec![0, 1, 2]);
+    let geometry = generate_geometry(&poly, &tf, None, &palette);
+    assert!(!geometry.is_empty());
+    let mid = Point::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+    assert_eq!(hit_test(&poly, &tf, mid, 6.0), Some(DrawingHit::Body));
+    let before_poly = chart.snapshot_drawings();
+    assert!(chart.set_drawing_visible(poly.id, false));
+    assert!(chart.set_drawing_visible(poly.id, true));
+    assert!(chart.delete_drawing(poly.id).is_some());
+    chart.restore_drawings(before_poly);
+    assert_eq!(chart.drawings.len(), 1);
+
+    // Curve and DoubleCurve share the Path placement and validation base.
+    for tool in [DrawingTool::Curve, DrawingTool::DoubleCurve] {
+        assert_eq!(tool.spec().placement, PlacementMode::Path);
+        let anchors = vec![
+            DataAnchor::new(300_000, 101.0),
+            DataAnchor::new(600_000, 104.0),
+            DataAnchor::new(900_000, 102.0),
+        ];
+        let id = chart
+            .create_drawing(tool, anchors)
+            .expect("valid path tool");
+        let drawing = chart.drawing(id).unwrap().clone();
+        assert!(drawing.is_valid());
+        assert!(!generate_geometry(&drawing, &tf, None, &palette).is_empty());
+    }
+
+    // Freehand placement (Highlighter): drag samples anchors and release creates the drawing.
+    assert_eq!(
+        DrawingTool::Highlighter.spec().placement,
+        PlacementMode::Freehand
+    );
+    chart.set_drawing_tool(DrawingTool::Highlighter);
+    chart.pointer_down(Point::new(a.x, a.y), InputModifiers::NONE);
+    chart.pointer_move(Point::new(a.x + 12.0, a.y + 8.0), InputModifiers::NONE);
+    chart.pointer_move(Point::new(a.x + 24.0, a.y + 16.0), InputModifiers::NONE);
+    assert!(matches!(
+        chart.pointer_up(Point::new(a.x + 36.0, a.y + 24.0), InputModifiers::NONE),
+        Some(ochart_engine::ChartEvent::DrawingCreated(_))
+    ));
+    let highlighter = chart
+        .drawings
+        .iter()
+        .find(|d| d.tool == DrawingTool::Highlighter)
+        .expect("highlighter created")
+        .clone();
+    assert!(highlighter.anchors.len() >= 3);
+    assert_eq!(
+        handle_anchor_indices(&highlighter),
+        vec![0, highlighter.anchors.len() - 1]
+    );
+    assert!(highlighter.style.stroke_width() >= 6.0);
+    assert!(!generate_geometry(&highlighter, &tf, None, &palette).is_empty());
+    let before_highlighter = chart.snapshot_drawings();
+    assert!(chart.delete_drawing(highlighter.id).is_some());
+    chart.restore_drawings(before_highlighter);
+    assert_eq!(
+        chart.drawing(highlighter.id).unwrap().tool,
+        DrawingTool::Highlighter
+    );
 }
 
 #[test]
