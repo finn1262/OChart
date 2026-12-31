@@ -451,7 +451,8 @@ pub struct Chart {
     /// When true (the platform snap modifier - Ctrl, or Cmd on macOS - is held), drawing points
     /// and the crosshair price snap to the nearest OHLC of the bar under the cursor while the
     /// modifier is held. Change it through [`Chart::set_snap_modifier`] so the active point is
-    /// re-evaluated immediately. Effective snapping is `magnet || snap_modifier`.
+    /// re-evaluated immediately. Holding Ctrl temporarily engages [`MagnetMode::Strong`] on top
+    /// of the persistent [`MagnetMode`] (`Off`, `Weak` or `Strong`).
     snap_modifier: bool,
     /// Display timezone name (view-only). Must be a bundled zone; unknown names fall back to UTC.
     pub timezone: String,
@@ -1203,7 +1204,8 @@ impl Chart {
     ///   click stores the start anchor, the second click completes the drawing (Shift constrains
     ///   trendline/ray angles). A click with a different tool restarts the pending drawing.
     ///
-    /// Effective snapping (`magnet`, the held snap modifier, or Ctrl in `modifiers`) snaps
+    /// Effective magnet mode (persistent `MagnetMode`, or `Strong` while Ctrl/the snap modifier
+    /// is held) snaps
     /// anchors to the nearest bar and its nearest OHLC price through [`snap_pixel`].
     pub fn pointer_down(&mut self, pixel: Point, modifiers: InputModifiers) -> Option<ChartEvent> {
         if !pixel.is_finite() || self.panes.is_empty() {
@@ -1462,8 +1464,8 @@ impl Chart {
     /// Processes a pointer move at raw `pixel`. Returns [`ChartEvent::DrawingModified`],
     /// [`ChartEvent::ViewChanged`] or the active pane change when the move had an effect.
     ///
-    /// Drawing moves and resizes honor the effective snap state (`magnet || snap modifier ||
-    /// modifiers.ctrl`) through [`snap_pixel`]: a resized handle snaps to the nearest OHLC of
+    /// Drawing moves and resizes honor the effective [`MagnetMode`] (including `Weak` sensitivity
+    /// and the temporary `Strong` Ctrl toggle) through [`snap_pixel_with_mode`]: a resized handle snaps to the nearest OHLC of
     /// the bar under the cursor and a dragged body lands its grabbed point on that OHLC while
     /// preserving the drawing's shape. Free movement is the default.
     pub fn pointer_move(&mut self, pixel: Point, modifiers: InputModifiers) -> Option<ChartEvent> {
@@ -1818,7 +1820,8 @@ impl Chart {
 
     /// Sets whether the platform snap modifier (Ctrl, or Cmd on macOS) is currently held.
     ///
-    /// Effective snapping is `magnet || snap_modifier`. When the state changes, the active point
+    /// Holding Ctrl temporarily engages [`MagnetMode::Strong`] on top of the persistent
+    /// magnet mode. When the state changes, the active point
     /// is re-evaluated immediately from the last raw pointer pixel - a pending preview anchor,
     /// an active handle resize or body drag, or the hover crosshair - so releasing the modifier
     /// returns to free movement without waiting for another pointer move, and pressing it

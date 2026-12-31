@@ -744,8 +744,13 @@ fourteen `ALL` rail entries and all thirteen legacy `DRAWING_TOOLS` storage ids 
   `Line`, `Polyline`/polygon, `Rect` and `Text` primitives across five family modules
   (`trend`, `fib_gann`, `patterns`, `measurement`, `shapes`). `GeometryPrimitive::emit` converts
   them to `DisplayList` items and `hit_test_geometry` supplies shared body hit-testing for every
-  catalogue tool. Series-derived overlays (regression trend, bars pattern, ghost feed, anchored
-  VWAP, volume profiles) read only bars at or before their anchor time: no lookahead.
+  catalogue tool. Series-derived drawing overlays (`regression trend`, `bars pattern`, `ghost
+  feed`, `anchored VWAP`, volume profiles) generate deterministic visual geometry from their
+  data-space anchor ranges over loaded bars: anchored VWAP, anchored volume profile and ghost
+  feed accumulate or project forward from their start anchor, and Bars pattern copies a source
+  bar range to a destination time. They never use data beyond loaded bars and never feed
+  indicator or bar-close alert calculations; the no-lookahead invariant applies to indicator and
+  bar-`t` computations, which remain unchanged.
 - `MagnetMode::{Off, Weak, Strong}` applies to creation, whole-drawing moves, handle resizes,
   pending previews and snap re-evaluation via `snap_pixel_with_mode` and
   `drag_move_anchors_with_mode`; `Weak` snaps only within `WEAK_MAGNET_PIXELS` (8 px) of OHLC,

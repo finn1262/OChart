@@ -1554,7 +1554,8 @@ impl DrawingTool {
             storage_id,
             placement,
             max_anchors: match placement {
-                PlacementMode::Path | PlacementMode::Freehand => crate::drawing::PATH_MAX_ANCHORS,
+                PlacementMode::Path => crate::drawing::PATH_MAX_ANCHORS,
+                PlacementMode::Freehand => crate::drawing::BRUSH_MAX_ANCHORS,
                 _ => anchor_count,
             },
             anchor_count,

@@ -111,12 +111,8 @@ pub(super) fn generate(
                 } else {
                     ratio as f32
                 };
-                let span = end_x - start_x;
                 let p0 = Point::new(start_x, origin.y + slope * (start_x - origin.x));
                 let p1 = Point::new(end_x, origin.y + slope * (end_x - origin.x));
-                if drawing.tool == DrawingTool::FibWedge {
-                    let _ = (span, dx);
-                }
                 if let Some(primitive) = line(p0, p1, pal, pal.width) {
                     out.push(primitive);
                 }
