@@ -950,8 +950,41 @@ compatibility, and exposes honest capability for every extended interval:
   builds them deterministically with the same dedupe and late-drop rules as tick bars. History
   limits in `TradeHistorySupport` apply to range and second bars too: older bars are never
   invented, interpolated or backfilled from candles.
-- Exchange session alignment hooks (`ochart_core::SessionCalendar` and
-  `ochart_data::aggregate_*_with_session`) let future venue/symbol session rules align D/W/M
-  boundaries to a local session open and week-start weekday instead of naive UTC multiples.
-  Wave-1 crypto venues continue to use UTC epoch/calendar buckets, matching their documented
-  `1Dutc`/`1Wutc`-style boundaries; sub-day and daily derived candles remain deterministic.
+- Exchange session alignment is wired through `VenueDescriptor::session_calendar()` and
+  `VenueAdapter::session_calendar()` into `parse_history`, `fetch_history`, `LiveAggregator`
+  and `aggregate_batch` using `ochart_core::SessionCalendar` and
+  `ochart_data::try_aggregate_with_forming_and_session`. Wave-1 crypto venues now align
+  D/W/M boundaries to their observed exchange sessions (see section 12) instead of naive
+  epoch multiples; stored timestamps remain UTC epoch ms.
+- `max_history_bars` resolves both explicit and `derived_interval` mappings, so custom
+  candle-derived intervals (for example `2h` from Coinbase `ONE_HOUR`) receive their real
+  base-bar budget instead of 0.
+
+## 12. P3-B session rules, native intervals and OHLCV accuracy (issue #129)
+
+**Observed 2026-12-31** from official exchange docs and small keyless REST probes (open-time weekday/minute and instrument tick rules; no venue payload or price data committed, ADR 0004):
+
+| Venue | Session calendar (`SessionCalendar`) | Derived W1 open | Native daily/weekly codes | `FOUR_HOUR` / native 4h |
+|---|---|---|---|---|
+| Binance | `SessionCalendar::utc()` (UTC 00:00, Monday week) | Monday 00:00 UTC | `1d`, `1w` | `4h` native |
+| Bybit | `SessionCalendar::utc()` | Monday 00:00 UTC | `D`, `W` | `240` native |
+| OKX | `SessionCalendar::utc()` | Monday 00:00 UTC | `1Dutc`, `1Wutc` | `4H` native |
+| Coinbase | `SessionCalendar::utc()` | Monday 00:00 UTC (from `ONE_DAY`) | `ONE_DAY` (no native weekly) | **`FOUR_HOUR` native** (was derived from `ONE_HOUR`) |
+| Deribit | `SessionCalendar::new("UTC", 480, Weekday::Monday)` | Monday 08:00 UTC | `1` (H1 base); native `1D` / `720` / `360` open 08:00 UTC | derived from `60` |
+| Kraken | `SessionCalendar::new("UTC", 0, Weekday::Thursday)` | Thursday 00:00 UTC | `1440`, `10080` | `240` native |
+| Hyperliquid | `SessionCalendar::new("UTC", 0, Weekday::Thursday)` | Thursday 00:00 UTC | `1d`, `1w` | `4h` native |
+
+Adapters set the calendar on their descriptor builder and pass it to session-aware parsing, history bucket validation and live aggregation. Coinbase H4 now uses the observed native `FOUR_HOUR` granularity; `max_history_bars` supports custom derived intervals via `derived_interval`. Exact native interval lists, minimum-tick metadata sources and honest trade-history gaps are in [docs/data-sources.md](data-sources.md) section 3.
+
+### Opt-in live accuracy harness
+
+`crates/ochart-adapters/tests/ohlcv_accuracy.rs` is ignored by default and runs only with `OCHART_LIVE_SMOKE=1`:
+
+```powershell
+$env:OCHART_LIVE_SMOKE = "1"
+cargo test -p ochart-adapters --test ohlcv_accuracy --locked -- --ignored --nocapture --test-threads=1
+```
+
+Four tests: `live_ohlcv_accuracy_all_venues` aggregates M1 candles into `5m/15m/1h/4h` with the venue session calendar and compares OHLCV against the exchange's own native candles for the same symbol and market type within `2 * min_tick`, plus checks D1/W1 session alignment; `live_tick_range_consistency_all_venues` builds `10T` and `10R` bars from raw trades and checks exact counts, threshold and batch/incremental agreement; `live_forming_bar_consistency_all_venues` checks REST vs WebSocket forming-bar alignment. All output is counts, mismatches and timings only (no prices, payloads or files). Real observed results are recorded in [docs/testing.md](testing.md) section 3.10, including the Deribit dated-future higher-resolution candle discrepancy.
+
+**Honest limits:** exchanges publish no native tick or range candles, so `nT`/`nR` accuracy is verified against raw trades and the threshold rule, not against an exchange tick/range candle. Kraken Futures has no public REST trade history and Hyperliquid is stream-only, so their tick/range REST backfill cannot be checked (`TICK RANGE SKIP`). `nR` requires the correct symbol minimum tick; Hyperliquid's effective tick is dynamic (5 significant figures plus `6 - szDecimals` decimals for perps) and is not a fixed constant.

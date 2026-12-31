@@ -12,8 +12,8 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use ochart_core::{
-    BarUpdate, ClosedBar, ContractStyle, Expiry, MarketType, SeriesKey, Time, Timeframe, Trade,
-    TradeSide, VolumeUnit,
+    BarUpdate, ClosedBar, ContractStyle, Expiry, MarketType, SeriesKey, SessionCalendar, Time,
+    Timeframe, Trade, TradeSide, VolumeUnit, Weekday,
 };
 use ochart_net::{CancelToken, HttpClient, HttpRequest, HttpResponse, Url};
 use ochart_sdk::AdapterError;
@@ -37,7 +37,8 @@ use crate::live::{Rollover, RolloverOutcome};
 use crate::parse::{
     BarStatus, RawBar, as_array, as_object, field, normalize_volume, now_ms, parse_json_limited,
     parse_json_text, parse_json_value, parse_rfc3339_ms, raw_bar_from_fields, seconds_to_ms,
-    trade_from_values, updates_from_base_for, value_bool, value_f64, value_i64, value_str,
+    trade_from_values, updates_from_base_for_with_session, value_bool, value_f64, value_i64,
+    value_str,
 };
 use crate::subscription::LiveSubscription;
 use crate::symbol::{
@@ -107,6 +108,10 @@ fn build_descriptor() -> Result<VenueDescriptor, AdapterError> {
         .interval(Timeframe::H4, "240", IntervalMode::Native)
         .interval(Timeframe::D1, "1440", IntervalMode::Native)
         .interval(Timeframe::W1, "10080", IntervalMode::Native)
+        .session_calendar(
+            SessionCalendar::new("UTC", 0, Weekday::Thursday)
+                .expect("UTC Thursday weekly session"),
+        )
         .history_note(
             "Spot GET /0/public/OHLC returns up to 720 committed candles plus the current candle per interval and has no paging or end-time parameters. Futures GET /api/charts/v1/trade/{symbol}/{resolution} serves the eight native resolutions (1m,5m,15m,30m,1h,4h,1d,1w) with from/to unix-seconds paging; the endpoint documents up to 5,000 candles and live responses currently cap at 2,000 per request. Because VenueAdapter::max_history_bars is market-agnostic, OChart requests at most 720 bars per fetch for both spot and futures (M1 = 12 h, H1 = 30 d, D1 about 2 y, W1 about 13.8 y) and rejects over-cap requests explicitly instead of silently truncating. Native 10080-minute weekly candles open Thursday 00:00 UTC and align with OChart epoch weekly buckets.",
         )
@@ -806,13 +811,14 @@ impl KrakenAdapter {
                 "futures candle",
             )?);
         }
-        updates_from_base_for(
+        updates_from_base_for_with_session(
             series,
             Some(&plan.canonical),
             plan.base_timeframe,
             plan.target_timeframe,
             bars,
             ID,
+            self.session_calendar(),
         )
     }
 }
@@ -1119,13 +1125,14 @@ impl VenueAdapter for KrakenAdapter {
             };
             bars.push(Self::parse_rest_row(row, status)?);
         }
-        updates_from_base_for(
+        updates_from_base_for_with_session(
             series,
             Some(&plan.canonical),
             plan.base_timeframe,
             plan.target_timeframe,
             bars,
             ID,
+            self.session_calendar(),
         )
     }
 

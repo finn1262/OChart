@@ -535,7 +535,10 @@ fn history_uses_full_identity_and_base_asset_volume_without_multiplier() {
 
 #[test]
 fn derived_daily_bars_aggregate_base_volume_without_contract_multiplier() {
-    let ticks: Vec<i64> = (0..48).map(|hour| T0 + hour * HOUR).collect();
+    let session_open = 8 * HOUR; // Deribit native 1D opens 08:00 UTC
+    let ticks: Vec<i64> = (0..48)
+        .map(|hour| T0 + session_open + hour * HOUR)
+        .collect();
     let open: Vec<f64> = (0..48).map(|hour| 100.0 + hour as f64).collect();
     let body = rpc(json!({
         "ticks": ticks,
@@ -562,7 +565,7 @@ fn derived_daily_bars_aggregate_base_volume_without_contract_multiplier() {
         match &updates[0] {
             BarUpdate::Closed(returned, bar) => {
                 assert_eq!(returned, &daily);
-                assert_eq!(bar.time(), T0);
+                assert_eq!(bar.time(), T0 + session_open);
                 assert_eq!(
                     bar.volume(),
                     24.0,

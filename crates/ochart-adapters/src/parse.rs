@@ -4,8 +4,10 @@ use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::symbol::CanonicalSymbol;
-use ochart_core::{BarUpdate, ClosedBar, FormingBar, SeriesKey, Time, Timeframe, VolumeUnit};
-use ochart_data::{AggregationError, can_aggregate, try_aggregate_with_forming};
+use ochart_core::{
+    BarUpdate, ClosedBar, FormingBar, SeriesKey, SessionCalendar, Time, Timeframe, VolumeUnit,
+};
+use ochart_data::{AggregationError, can_aggregate, try_aggregate_with_forming_and_session};
 use ochart_sdk::AdapterError;
 use serde_json::{Map, Value};
 
@@ -425,11 +427,38 @@ pub fn updates_from_base_for(
     bars: Vec<RawBar>,
     adapter: &str,
 ) -> Result<Vec<BarUpdate>, AdapterError> {
+    updates_from_base_for_with_session(
+        series,
+        canonical,
+        base_tf,
+        target_tf,
+        bars,
+        adapter,
+        SessionCalendar::utc(),
+    )
+}
+
+/// Session-aligned form of [`updates_from_base_for`] used by adapters whose exchange session
+/// boundaries differ from epoch UTC buckets.
+///
+/// # Errors
+///
+/// Returns an adapter error for invalid or unnormalisable volume, invalid OHLCV values or
+/// unsupported aggregation.
+pub fn updates_from_base_for_with_session(
+    series: &SeriesKey,
+    canonical: Option<&CanonicalSymbol>,
+    base_tf: Timeframe,
+    target_tf: Timeframe,
+    bars: Vec<RawBar>,
+    adapter: &str,
+    session: SessionCalendar,
+) -> Result<Vec<BarUpdate>, AdapterError> {
     let Some(canonical) = canonical else {
-        return updates_from_base(series, base_tf, target_tf, bars, adapter);
+        return updates_from_base(series, base_tf, target_tf, bars, adapter, session);
     };
     if canonical.volume_unit() == VolumeUnit::BaseAsset {
-        return updates_from_base(series, base_tf, target_tf, bars, adapter);
+        return updates_from_base(series, base_tf, target_tf, bars, adapter, session);
     }
     let mut normalized = Vec::with_capacity(bars.len());
     for bar in bars {
@@ -442,7 +471,7 @@ pub fn updates_from_base_for(
         )?;
         normalized.push(RawBar { volume, ..bar });
     }
-    updates_from_base(series, base_tf, target_tf, normalized, adapter)
+    updates_from_base(series, base_tf, target_tf, normalized, adapter, session)
 }
 /// Converts base-interval venue candles into target-timeframe updates.
 ///
@@ -456,6 +485,7 @@ pub(crate) fn updates_from_base(
     target_tf: Timeframe,
     bars: Vec<RawBar>,
     adapter: &str,
+    session: SessionCalendar,
 ) -> Result<Vec<BarUpdate>, AdapterError> {
     let bars = normalize_raw_bars(bars);
     if base_tf == target_tf {
@@ -499,9 +529,14 @@ pub(crate) fn updates_from_base(
     {
         forming_base = None;
     }
-    let (closed_targets, forming_target) =
-        try_aggregate_with_forming(base_tf, target_tf, &closed_base, forming_base.as_ref())
-            .map_err(|error| aggregation_error(adapter, error))?;
+    let (closed_targets, forming_target) = try_aggregate_with_forming_and_session(
+        base_tf,
+        target_tf,
+        &closed_base,
+        forming_base.as_ref(),
+        Some(&session),
+    )
+    .map_err(|error| aggregation_error(adapter, error))?;
     let mut updates =
         Vec::with_capacity(closed_targets.len() + usize::from(forming_target.is_some()));
     for bar in closed_targets {
@@ -520,8 +555,9 @@ pub(crate) fn aggregate_batch(
     closed: &[ClosedBar],
     forming: Option<&FormingBar>,
     adapter: &str,
+    session: SessionCalendar,
 ) -> Result<(Vec<ClosedBar>, Option<FormingBar>), AdapterError> {
-    try_aggregate_with_forming(base_tf, target_tf, closed, forming)
+    try_aggregate_with_forming_and_session(base_tf, target_tf, closed, forming, Some(&session))
         .map_err(|error| aggregation_error(adapter, error))
 }
 
@@ -804,8 +840,15 @@ mod tests {
                 .expect("bar")
             })
             .collect();
-        let updates = updates_from_base(&series, Timeframe::M1, Timeframe::M5, base, "test")
-            .expect("aggregate");
+        let updates = updates_from_base(
+            &series,
+            Timeframe::M1,
+            Timeframe::M5,
+            base,
+            "test",
+            SessionCalendar::utc(),
+        )
+        .expect("aggregate");
         assert_eq!(updates.len(), 3);
         assert!(!updates[0].is_forming());
         assert!(!updates[1].is_forming());
@@ -837,18 +880,30 @@ mod tests {
             Timeframe::M1,
             raw.clone(),
             "test",
+            SessionCalendar::utc(),
         )
         .expect("native");
         assert_eq!(native.len(), 1);
         assert!(matches!(&native[0], BarUpdate::Closed(key, _) if key == &native_series));
 
-        assert!(updates_from_base(&series, Timeframe::H1, Timeframe::M5, raw, "test").is_err());
+        assert!(
+            updates_from_base(
+                &series,
+                Timeframe::H1,
+                Timeframe::M5,
+                raw,
+                "test",
+                SessionCalendar::utc(),
+            )
+            .is_err()
+        );
         let batch = aggregate_batch(
             Timeframe::M1,
             Timeframe::M5,
             &[ClosedBar::new(0, 10.0, 12.0, 9.0, 11.0, 1.0).expect("bar")],
             None,
             "test",
+            SessionCalendar::utc(),
         )
         .expect("batch");
         assert!(batch.0.is_empty());

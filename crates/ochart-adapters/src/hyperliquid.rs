@@ -11,7 +11,10 @@
 use std::collections::HashMap;
 use std::sync::RwLock;
 
-use ochart_core::{BarUpdate, Expiry, MarketType, SeriesKey, Time, Timeframe, Trade, TradeSide};
+use ochart_core::{
+    BarUpdate, Expiry, MarketType, SeriesKey, SessionCalendar, Time, Timeframe, Trade, TradeSide,
+    Weekday,
+};
 use ochart_net::{CancelToken, HttpClient, HttpRequest, HttpResponse, Url};
 use ochart_sdk::AdapterError;
 use serde_json::{Value, json};
@@ -32,8 +35,8 @@ use crate::history::{
 use crate::live::{RolloverStore, outcome_to_updates};
 use crate::parse::{
     BarStatus, RawBar, as_array, as_object, field, now_ms, parse_json_limited, parse_json_text,
-    parse_json_value, raw_bar_from_fields, trade_from_values, updates_from_base_for, value_f64,
-    value_i64, value_str,
+    parse_json_value, raw_bar_from_fields, trade_from_values, updates_from_base_for_with_session,
+    value_f64, value_i64, value_str,
 };
 use crate::subscription::LiveSubscription;
 use crate::symbol::{
@@ -118,6 +121,10 @@ fn build_descriptor() -> Result<VenueDescriptor, AdapterError> {
         .interval(Timeframe::H4, "4h", IntervalMode::Native)
         .interval(Timeframe::D1, "1d", IntervalMode::Native)
         .interval(Timeframe::W1, "1w", IntervalMode::Native)
+        .session_calendar(
+            SessionCalendar::new("UTC", 0, Weekday::Thursday)
+                .expect("UTC Thursday weekly session"),
+        )
         .history_note(
             "POST /info candleSnapshot returns at most the most recent 5,000 candles per interval (M1 about 3.5 days, H1 about 208 days) for both perpetual (meta) and spot (spotMeta) coins. Spot non-canonical pairs use @<index> coin names and canonical pairs use their pair name (for example PURR/USDC). Every timeframe is capped at 5,000 bars per fetch and larger requests are rejected explicitly. All eight OChart timeframes are native; the 1w interval opens Thursday 00:00 UTC and aligns with OChart epoch weekly buckets.",
         )
@@ -639,13 +646,14 @@ impl VenueAdapter for HyperliquidAdapter {
                 "candleSnapshot",
             )?);
         }
-        updates_from_base_for(
+        updates_from_base_for_with_session(
             series,
             Some(&plan.canonical),
             plan.base_timeframe,
             plan.target_timeframe,
             bars,
             ID,
+            self.session_calendar(),
         )
     }
 

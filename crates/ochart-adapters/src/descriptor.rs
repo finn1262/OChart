@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use ochart_core::Timeframe;
+use ochart_core::{SessionCalendar, Timeframe};
 use ochart_net::RateLimiter;
 use ochart_sdk::AdapterError;
 
@@ -516,6 +516,7 @@ pub struct VenueDescriptor {
     supports_history: bool,
     supports_live: bool,
     intervals: Vec<IntervalSupport>,
+    session_calendar: SessionCalendar,
     history_note: String,
     trade_history: TradeHistorySupport,
     trade_history_note: String,
@@ -548,6 +549,7 @@ impl VenueDescriptor {
             supports_history: true,
             supports_live: true,
             intervals: Vec::new(),
+            session_calendar: SessionCalendar::utc(),
             history_note: String::new(),
             trade_history: TradeHistorySupport::None,
             trade_history_note: String::new(),
@@ -599,6 +601,15 @@ impl VenueDescriptor {
     /// OChart timeframes supported by the adapter in ascending duration order.
     pub fn intervals(&self) -> &[IntervalSupport] {
         &self.intervals
+    }
+
+    /// Exchange session calendar used to align aggregated candle boundaries.
+    ///
+    /// Defaults to [`SessionCalendar::utc`] (UTC midnight open, Monday-start calendar weeks);
+    /// venues whose native daily/weekly candles open at a different UTC minute or weekday set
+    /// their observed session calendar explicitly. Stored bar times remain UTC epoch ms.
+    pub const fn session_calendar(&self) -> SessionCalendar {
+        self.session_calendar
     }
 
     /// Returns the interval mapping for a timeframe, when supported.
@@ -790,6 +801,7 @@ pub struct VenueDescriptorBuilder {
     supports_history: bool,
     supports_live: bool,
     intervals: Vec<IntervalSupport>,
+    session_calendar: SessionCalendar,
     history_note: String,
     trade_history: TradeHistorySupport,
     trade_history_note: String,
@@ -833,6 +845,12 @@ impl VenueDescriptorBuilder {
             venue_interval: venue_interval.into(),
             mode,
         });
+        self
+    }
+
+    /// Sets the exchange session calendar used for aligned candle aggregation.
+    pub fn session_calendar(mut self, session: SessionCalendar) -> Self {
+        self.session_calendar = session;
         self
     }
 
@@ -979,6 +997,7 @@ impl VenueDescriptorBuilder {
             supports_history: self.supports_history,
             supports_live: self.supports_live,
             intervals,
+            session_calendar: self.session_calendar,
             history_note: self.history_note,
             trade_history: self.trade_history,
             trade_history_note: self.trade_history_note,
