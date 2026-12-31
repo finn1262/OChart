@@ -48,6 +48,8 @@
 pub mod chart;
 pub mod countdown;
 pub mod drawing;
+pub mod drawing_catalogue;
+pub mod geometry;
 pub mod layout;
 pub mod model;
 mod render;
@@ -66,12 +68,18 @@ pub use drawing::{
     DataAnchor, Drawing, DrawingHit, DrawingId, DrawingStyle, DrawingTool, ELLIPSE_SEGMENTS,
     FIBONACCI_LEVELS, HANDLE_HIT_TOLERANCE, HANDLE_RADIUS, LineStyle, MagnetMode, MeasureStats,
     PATH_MAX_ANCHORS, PlotTransform, PositionLevels, SnapResult, WEAK_MAGNET_PIXELS,
-    constrain_angle, drag_move_anchors, ellipse_contains, ellipse_points, fibonacci_level_label,
-    fibonacci_level_price, fibonacci_levels, fibonacci_price, fibonacci_prices,
-    handle_anchor_indices, handle_positions, hit_handle, hit_test, measure_stats, position_levels,
-    ray_endpoint, resize_drawing_handle, resize_drawing_handle_to_anchor, snap_anchor, snap_pixel,
-    snap_pixel_with_mode, text_bounds, translate_drawing,
+    constrain_angle, drag_move_anchors, drag_move_anchors_with_mode, ellipse_contains,
+    ellipse_points, fibonacci_level_label, fibonacci_level_price, fibonacci_levels,
+    fibonacci_price, fibonacci_prices, handle_anchor_indices, handle_positions, hit_handle,
+    hit_test, measure_stats, position_levels, ray_endpoint, resize_drawing_handle,
+    resize_drawing_handle_to_anchor, snap_anchor, snap_pixel, snap_pixel_with_mode, text_bounds,
+    translate_drawing,
 };
+pub use drawing_catalogue::{
+    DEFAULT_STYLE, DrawingParams, FILLED_LABELS_STYLE, FILLED_STYLE, HIGHLIGHTER_STYLE,
+    LABELS_STYLE, PlacementMode, ToolCategory, ToolSpec, ToolStylePreset, drawing_with_style,
+};
+pub use geometry::{GeometryPalette, GeometryPrimitive, generate_geometry, hit_test_geometry};
 pub use layout::{ChartLayout, MIN_PANE_HEIGHT, PaneLayout, StudyPaneLayout, compute_layout};
 pub use model::{
     BarData, PaneId, PaneModel, PlotKind, PlotPlacement, SeriesData, SeriesKind, StudyPlot,

@@ -5,7 +5,11 @@
 //! price). Pixel coordinates are derived through a [`PlotTransform`], so drawings survive pan,
 //! zoom, scale changes and window resizes, and extrapolate cleanly beyond the data range.
 
+use std::collections::BTreeMap;
+
 use ochart_render::{Point, Rect};
+
+use crate::drawing_catalogue::DrawingParams;
 
 use crate::model::SeriesData;
 use crate::scale::{PriceScale, TimeScale, series_bar_step_ms};
@@ -34,7 +38,13 @@ pub const BRUSH_MAX_ANCHORS: usize = 64;
 /// Minimum pointer distance in pixels between two sampled Brush anchors.
 pub const BRUSH_SAMPLE_DISTANCE: f32 = 5.0;
 
-/// Tools available on the drawing toolbar.
+/// Tools available on the drawing toolbar and in the full TradingView-parity catalogue.
+///
+/// The first fourteen variants keep their historical names, order and serialized storage ids so
+/// existing workspaces, favourites and CPU goldens stay byte-identical. All other variants cover
+/// the P2-01..P2-19 catalogue; cursor modes and the Eraser are non-drawing tools handled by the
+/// application, while every other variant is a persisted data-space drawing driven by
+/// [`crate::drawing_catalogue::ToolSpec`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum DrawingTool {
     /// Selection / pan tool (creates nothing).
@@ -67,10 +77,226 @@ pub enum DrawingTool {
     LongPosition,
     /// Two-click short position tool: entry plus target/stop level with reward and risk zones.
     ShortPosition,
+
+    // P2-01 Cursors (non-persisted cursor modes, handled by the app).
+    /// Free crosshair cursor mode (no drawing created).
+    CrossCursor,
+    /// Horizontal-line cursor mode (no drawing created).
+    HorizontalCursor,
+    /// Vertical-line cursor mode (no drawing created).
+    VerticalCursor,
+    /// Dot cursor mode (no drawing created).
+    DotCursor,
+    /// Arrow cursor mode (no drawing created).
+    ArrowCursor,
+    /// Demonstration/presentation cursor mode (no drawing created).
+    Demonstration,
+    /// Magic cursor mode (no drawing created).
+    Magic,
+    /// Eraser tool: removes drawings under the stroke (handled by the app).
+    Eraser,
+
+    // P2-02 Trend tools — Lines.
+    /// Two-point line plus an inline price/time delta label.
+    InfoLine,
+    /// Line extended infinitely in both directions through two points.
+    ExtendedLine,
+    /// Two-point trend angle with 45-degree guide fan and angle label.
+    TrendAngle,
+    /// Horizontal ray from the first anchor through the second anchor's direction.
+    HorizontalRay,
+    /// Horizontal and vertical level lines through one anchor.
+    Crossline,
+
+    // P2-03 Trend tools — Channels.
+    /// Three-anchor parallel channel with midline.
+    ParallelChannel,
+    /// Regression channel fitted to closes between two time anchors.
+    RegressionTrend,
+    /// Three-anchor flat top/bottom channel with diagonal connector.
+    FlatTopBottom,
+    /// Three-anchor disjoint parallel channel.
+    DisjointChannel,
+
+    // P2-04 Trend tools — Pitchforks.
+    /// Classic three-point pitchfork (Andrews fork).
+    Pitchfork,
+    /// Schiff three-point pitchfork.
+    SchiffPitchfork,
+    /// Modified Schiff three-point pitchfork.
+    ModifiedSchiffPitchfork,
+    /// Inside three-point pitchfork.
+    InsidePitchfork,
+
+    // P2-05 Gann and Fibonacci — Fibonacci.
+    /// Three-anchor trend-based Fibonacci extension.
+    TrendBasedFibExtension,
+    /// Two-anchor parallel Fibonacci price channel.
+    FibChannel,
+    /// Two-anchor Fibonacci time zone vertical lines.
+    FibTimeZone,
+    /// Two-anchor Fibonacci speed resistance fan.
+    FibSpeedResistanceFan,
+    /// Three-anchor trend-based Fibonacci time extensions.
+    TrendBasedFibTime,
+    /// Two-anchor concentric Fibonacci circles.
+    FibCircles,
+    /// Two-anchor Fibonacci spiral.
+    FibSpiral,
+    /// Two-anchor Fibonacci speed resistance arcs.
+    FibSpeedResistanceArcs,
+    /// Two-anchor converging Fibonacci wedge.
+    FibWedge,
+    /// Three-anchor Fibonacci pitchfan.
+    Pitchfan,
+
+    // P2-06 Gann and Fibonacci — Gann.
+    /// Two-anchor Gann price/time box grid.
+    GannBox,
+    /// One-anchor fixed-increment Gann square.
+    GannSquareFixed,
+    /// Two-anchor Gann square with 45-degree diagonals.
+    GannSquare,
+    /// One-anchor Gann 1x1/2x1/1x2/4x1/1x4/8x1/1x8 fan.
+    GannFan,
+
+    // P2-07 Patterns — Chart patterns.
+    /// Five-anchor XABCD harmonic pattern.
+    XABCDPattern,
+    /// Five-anchor Cypher harmonic pattern.
+    CypherPattern,
+    /// Five-anchor head and shoulders pattern.
+    HeadAndShoulders,
+    /// Four-anchor ABCD harmonic pattern.
+    ABCDPattern,
+    /// Three-anchor triangle pattern.
+    TrianglePattern,
+    /// Six-anchor three drives pattern.
+    ThreeDrivesPattern,
+
+    // P2-08 Patterns — Elliott waves.
+    /// Five-anchor Elliott impulse wave (1-2-3-4-5).
+    ElliottImpulse,
+    /// Three-anchor Elliott correction wave (A-B-C).
+    ElliottCorrection,
+    /// Five-anchor Elliott triangle wave (A-B-C-D-E).
+    ElliottTriangle,
+    /// Four-anchor Elliott double combo wave (W-X-Y).
+    ElliottDoubleCombo,
+    /// Six-anchor Elliott triple combo wave (W-X-Y-X-Z).
+    ElliottTripleCombo,
+
+    // P2-09 Patterns — Cycles.
+    /// Two-anchor repeating vertical cyclic lines.
+    CyclicLines,
+    /// One-anchor repeating time-cycle lines.
+    TimeCycles,
+    /// Two-anchor sine wave line.
+    SineLine,
+
+    // P2-10 Forecasting and measurement — Forecasting.
+    /// Three-anchor position forecast with reward/risk projections.
+    PositionForecast,
+    /// Three-anchor bars pattern copied from a source range to a destination time.
+    BarsPattern,
+    /// Two-anchor ghost feed derived from shifted visible bars.
+    GhostFeed,
+    /// Two-anchor sector fan projection.
+    Sector,
+
+    // P2-11 Forecasting and measurement — Volume-based.
+    /// One-anchor anchored VWAP curve.
+    AnchoredVwap,
+    /// Two-anchor fixed-range volume profile.
+    FixedRangeVolumeProfile,
+    /// One-anchor anchored volume profile.
+    AnchoredVolumeProfile,
+
+    // P2-12 Forecasting and measurement — Measurers.
+    /// Two-anchor horizontal price range with delta label.
+    PriceRange,
+    /// Two-anchor vertical date range with bar count label.
+    DateRange,
+    /// Two-anchor date-and-price range box with both labels.
+    DateAndPriceRange,
+
+    // P2-13 Options strategies.
+    /// Long call payoff diagram anchored at strike/entry.
+    LongCall,
+    /// Short put payoff diagram anchored at strike/entry.
+    ShortPut,
+    /// Long put payoff diagram anchored at strike/entry.
+    LongPut,
+    /// Short call payoff diagram anchored at strike/entry.
+    ShortCall,
+
+    // P2-14 Geometric shapes — Brushes.
+    /// Wide translucent freehand highlighter stroke.
+    Highlighter,
+
+    // P2-15 Geometric shapes — Arrows.
+    /// One-anchor arrow marker glyph.
+    ArrowMarker,
+    /// Two-anchor arrow with arrowhead at the second anchor.
+    Arrow,
+    /// One-anchor upward arrow mark.
+    ArrowMarkUp,
+    /// One-anchor downward arrow mark.
+    ArrowMarkDown,
+
+    // P2-16 Geometric shapes — Shapes.
+    /// Three-anchor rotated rectangle.
+    RotatedRectangle,
+    /// Two-anchor ellipse (alias of the Circle geometry family with its own tool identity).
+    Ellipse,
+    /// Multi-vertex open polyline.
+    Polyline,
+    /// Three-anchor triangle polygon.
+    Triangle,
+    /// Three-anchor arc through start, through-point and end.
+    Arc,
+    /// Multi-anchor smooth open curve.
+    Curve,
+    /// Multi-anchor double smooth curve offset around a centreline.
+    DoubleCurve,
+
+    // P2-17 Annotation tools — Text and notes.
+    /// One-anchor rounded note box.
+    Note,
+    /// One-anchor price-axis note with connector.
+    PriceNote,
+    /// One-anchor pin with stem and text bubble.
+    Pin,
+    /// One-anchor table card with rows and columns from parameters.
+    Table,
+    /// Two-anchor callout box with leader line.
+    Callout,
+    /// One-anchor speech-bubble comment.
+    Comment,
+    /// One-anchor price-axis label.
+    PriceLabel,
+    /// One-anchor horizontal signpost.
+    Signpost,
+    /// One-anchor flag marker.
+    FlagMark,
+
+    // P2-18 Annotation tools — Content (local equivalents; no community posting).
+    /// One-anchor local image frame annotation.
+    Image,
+    /// One-anchor local post note card.
+    Post,
+    /// One-anchor local idea note card.
+    Idea,
+
+    // P2-19 Icons.
+    /// One-anchor OChart-native vector glyph icon.
+    Icon,
 }
 
 impl DrawingTool {
-    /// The thirteen drawing tools (everything except `Select`).
+    /// The thirteen legacy drawing tools (everything except `Select`). Kept stable for the
+    /// existing flat rail, saved workspaces and goldens; use [`Self::CATALOGUE`] for the full
+    /// P2-01..P2-19 tool list.
     pub const DRAWING_TOOLS: [Self; 13] = [
         Self::Trendline,
         Self::Ray,
@@ -88,7 +314,8 @@ impl DrawingTool {
     ];
 
     /// All toolbar tools starting with `Select`. The first nine entries keep their historical
-    /// rail indices; the newer tools follow.
+    /// rail indices; the newer tools follow. Full catalogue flyouts use [`Self::CATALOGUE`] and
+    /// [`crate::ToolCategory`].
     pub const ALL: [Self; 14] = [
         Self::Select,
         Self::Trendline,
@@ -106,36 +333,32 @@ impl DrawingTool {
         Self::ShortPosition,
     ];
 
-    /// True for the thirteen drawing tools; false for `Select`.
+    /// True for persisted drawing tools; false for `Select`, cursor modes and the Eraser.
     pub const fn is_drawing(self) -> bool {
-        !matches!(self, Self::Select)
+        self.is_persisted_drawing()
     }
 
     /// True when creating the drawing needs two clicks (trendline, ray, rectangle, circle,
-    /// Fibonacci, measure, long/short position).
+    /// Fibonacci, measure, long/short position and other two-point catalogue tools).
     pub const fn requires_two_clicks(self) -> bool {
-        matches!(
-            self,
-            Self::Trendline
-                | Self::Ray
-                | Self::Rectangle
-                | Self::Circle
-                | Self::Fibonacci
-                | Self::Measure
-                | Self::LongPosition
-                | Self::ShortPosition
-        )
+        self.spec().is_two_click()
     }
 
     /// True when creating the drawing needs a single click (horizontal line, vertical line,
-    /// text).
+    /// text and other one-point catalogue tools).
     pub const fn is_one_click(self) -> bool {
-        matches!(self, Self::HorizontalLine | Self::VerticalLine | Self::Text)
+        matches!(
+            self.spec().placement,
+            crate::drawing_catalogue::PlacementMode::OneClick
+        )
     }
 
     /// True for the click-to-add-vertices Path tool.
     pub const fn is_path(self) -> bool {
-        matches!(self, Self::Path)
+        matches!(
+            self.spec().placement,
+            crate::drawing_catalogue::PlacementMode::Path
+        )
     }
 
     /// True for the freehand drag Brush tool.
@@ -148,69 +371,38 @@ impl DrawingTool {
         matches!(self, Self::LongPosition | Self::ShortPosition)
     }
 
-    /// True when the tool stores a variable number of anchors (Path, Brush).
+    /// True when the tool stores a variable number of anchors (Path, Brush, Highlighter,
+    /// Polyline, Curve and DoubleCurve).
     pub const fn has_variable_anchors(self) -> bool {
-        matches!(self, Self::Path | Self::Brush)
+        matches!(
+            self.spec().placement,
+            crate::drawing_catalogue::PlacementMode::Path
+                | crate::drawing_catalogue::PlacementMode::Freehand
+        )
     }
 
-    /// Number of data anchors a finished drawing of this tool stores (0 for `Select`; Path and
-    /// Brush report their minimum of two anchors and accept up to [`Self::max_anchors`]).
+    /// Number of data anchors a finished drawing of this tool stores (`0` for `Select` and
+    /// cursor modes; Path, Brush and other variable tools report their minimum of two anchors
+    /// and accept up to [`Self::max_anchors`]).
     pub const fn anchor_count(self) -> usize {
-        match self {
-            Self::Select => 0,
-            Self::HorizontalLine | Self::VerticalLine | Self::Text => 1,
-            Self::Trendline
-            | Self::Ray
-            | Self::Rectangle
-            | Self::Fibonacci
-            | Self::Measure
-            | Self::Circle
-            | Self::LongPosition
-            | Self::ShortPosition
-            | Self::Path
-            | Self::Brush => 2,
-        }
+        self.spec().anchor_count
     }
 
     /// Maximum anchor count accepted by [`Self::valid_anchor_count`].
     pub const fn max_anchors(self) -> usize {
-        match self {
-            Self::Path => PATH_MAX_ANCHORS,
-            Self::Brush => BRUSH_MAX_ANCHORS,
-            other => other.anchor_count(),
-        }
+        self.spec().max_anchors
     }
 
     /// True when `count` anchors are valid for this tool.
     pub const fn valid_anchor_count(self, count: usize) -> bool {
-        if self.has_variable_anchors() {
-            count >= self.anchor_count() && count <= self.max_anchors()
-        } else {
-            count == self.anchor_count()
-        }
+        self.spec().valid_anchor_count(count)
     }
 
     /// Human-readable tool name.
     pub const fn label(self) -> &'static str {
-        match self {
-            Self::Select => "Select",
-            Self::Trendline => "Trendline",
-            Self::Ray => "Ray",
-            Self::HorizontalLine => "Horizontal line",
-            Self::VerticalLine => "Vertical line",
-            Self::Rectangle => "Rectangle",
-            Self::Fibonacci => "Fibonacci",
-            Self::Text => "Text",
-            Self::Measure => "Measure",
-            Self::Circle => "Circle",
-            Self::Path => "Path",
-            Self::Brush => "Brush",
-            Self::LongPosition => "Long position",
-            Self::ShortPosition => "Short position",
-        }
+        self.spec().name
     }
 }
-
 /// Stroke pattern of a drawing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum LineStyle {
@@ -424,6 +616,8 @@ pub struct Drawing {
     pub locked: bool,
     /// Hidden drawings are not drawn and cannot be hit-tested.
     pub visible: bool,
+    /// Optional forward-compatible geometry parameters keyed by snake_case names.
+    pub params: DrawingParams,
 }
 
 impl Drawing {
@@ -437,6 +631,7 @@ impl Drawing {
             text: None,
             locked: false,
             visible: true,
+            params: BTreeMap::new(),
         }
     }
 
@@ -462,6 +657,42 @@ impl Drawing {
     pub fn with_visible(mut self, visible: bool) -> Self {
         self.visible = visible;
         self
+    }
+
+    /// Sets the geometry parameters.
+    pub fn with_params(mut self, params: DrawingParams) -> Self {
+        self.params = params;
+        self
+    }
+
+    /// Sets one geometry parameter.
+    pub fn with_param(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.params.insert(key.into(), value.into());
+        self
+    }
+
+    /// Returns a geometry parameter value by key.
+    pub fn param(&self, key: &str) -> Option<&str> {
+        self.params.get(key).map(String::as_str)
+    }
+
+    /// Parses a numeric geometry parameter (`f64`), falling back to `default` on missing or
+    /// non-finite values.
+    pub fn param_f64(&self, key: &str, default: f64) -> f64 {
+        self.params
+            .get(key)
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|value| value.is_finite())
+            .unwrap_or(default)
+    }
+
+    /// Parses a positive integer geometry parameter, falling back to `default`.
+    pub fn param_usize(&self, key: &str, default: usize) -> usize {
+        self.params
+            .get(key)
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|&value| value > 0)
+            .unwrap_or(default)
     }
 
     /// Returns the anchor at `index`.
@@ -803,7 +1034,11 @@ pub fn handle_anchor_indices(drawing: &Drawing) -> Vec<usize> {
     if count == 0 {
         return Vec::new();
     }
-    if drawing.tool == DrawingTool::Brush && count > 2 {
+    if matches!(
+        drawing.tool.spec().placement,
+        crate::drawing_catalogue::PlacementMode::Freehand
+    ) && count > 2
+    {
         vec![0, count - 1]
     } else {
         (0..count).collect()
@@ -981,6 +1216,11 @@ fn body_hit(drawing: &Drawing, tf: &PlotTransform, pixel: Point, tolerance: f32)
             Some(rect) => rect.inset(-tolerance).contains(pixel.x, pixel.y),
             None => false,
         },
+        _ => {
+            let palette = crate::geometry::GeometryPalette::for_hit_test();
+            let primitives = crate::geometry::generate_geometry(drawing, tf, None, &palette);
+            crate::geometry::hit_test_geometry(&primitives, pixel, tolerance)
+        }
     }
 }
 
@@ -1267,9 +1507,39 @@ pub fn drag_move_anchors(
     grab: DataAnchor,
     snap_enabled: bool,
 ) -> Vec<DataAnchor> {
+    drag_move_anchors_with_mode(
+        start_anchors,
+        tf,
+        series,
+        press,
+        last,
+        grab,
+        if snap_enabled {
+            MagnetMode::Strong
+        } else {
+            MagnetMode::Off
+        },
+    )
+}
+
+/// Computes the anchors of a drawing dragged by its body with explicit magnet sensitivity.
+///
+/// [`MagnetMode::Strong`] always lands the grabbed point on the nearest OHLC of the bar under
+/// `last`, [`MagnetMode::Weak`] only does so when within [`WEAK_MAGNET_PIXELS`], and
+/// [`MagnetMode::Off`] moves freely by the raw pixel delta. In every case the whole drawing
+/// translates by the same data-space delta so its shape is preserved.
+pub fn drag_move_anchors_with_mode(
+    start_anchors: &[DataAnchor],
+    tf: &PlotTransform,
+    series: &SeriesData,
+    press: Point,
+    last: Point,
+    grab: DataAnchor,
+    mode: MagnetMode,
+) -> Vec<DataAnchor> {
     let mut anchors = start_anchors.to_vec();
-    if snap_enabled {
-        let snapped = snap_pixel(series, tf, last, true);
+    if mode.is_enabled() {
+        let snapped = snap_pixel_with_mode(series, tf, last, mode);
         if snapped.snapped_to_ohlc && snapped.anchor.is_finite() && grab.is_finite() {
             let time_delta = snapped.anchor.time.saturating_sub(grab.time);
             let price_delta = snapped.anchor.price - grab.price;
