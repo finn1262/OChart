@@ -668,6 +668,13 @@ pub struct DrawingContextMenu {
     pub target: Option<DrawingId>,
 }
 
+/// Price-axis right-click context-menu target: the pane whose price scale the menu edits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PriceScaleContextMenu {
+    /// Pane slot the menu was opened on.
+    pub pane: usize,
+}
+
 /// Modal dialogs owned by the app.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Dialog {
@@ -1662,6 +1669,8 @@ pub(crate) struct AppData {
     pub swarm_compare_error: Option<String>,
     pub selected_drawings: Vec<DrawingId>,
     pub context_menu: Option<DrawingContextMenu>,
+    /// Price-axis context menu target, when open.
+    pub price_scale_menu: Option<PriceScaleContextMenu>,
     pub drawing_clipboard: Vec<Drawing>,
     pub drawing_text_draft: String,
     pub drawing_text_target: Option<(usize, DrawingId)>,
@@ -1797,6 +1806,7 @@ impl AppData {
             swarm_compare_error: None,
             selected_drawings: Vec::new(),
             context_menu: None,
+            price_scale_menu: None,
             drawing_clipboard: Vec::new(),
             drawing_text_draft: String::new(),
             drawing_text_target: None,

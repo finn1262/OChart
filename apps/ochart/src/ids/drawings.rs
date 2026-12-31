@@ -143,6 +143,46 @@ pub fn ctx_hide_drawing() -> Id {
     ochart_ui::id("ctx.chart.hide")
 }
 
+/// Price-axis right-click context menu id.
+pub fn price_scale_context_menu() -> Id {
+    ochart_ui::id("ctx.price_scale")
+}
+
+/// Context menu item: auto-fit the price scale to visible data.
+pub fn ctx_price_auto() -> Id {
+    ochart_ui::id("ctx.price_scale.auto")
+}
+
+/// Context menu item: invert the price scale (Alt+I).
+pub fn ctx_price_invert() -> Id {
+    ochart_ui::id("ctx.price_scale.invert")
+}
+
+/// Context menu item: regular price scale.
+pub fn ctx_price_regular() -> Id {
+    ochart_ui::id("ctx.price_scale.regular")
+}
+
+/// Context menu item: percentage price scale (Alt+P).
+pub fn ctx_price_percent() -> Id {
+    ochart_ui::id("ctx.price_scale.percent")
+}
+
+/// Context menu item: price scale indexed to 100.
+pub fn ctx_price_indexed() -> Id {
+    ochart_ui::id("ctx.price_scale.indexed")
+}
+
+/// Context menu item: logarithmic price scale (Alt+L).
+pub fn ctx_price_log() -> Id {
+    ochart_ui::id("ctx.price_scale.log")
+}
+
+/// Context menu item: open Chart settings on the Scales and lines tab.
+pub fn ctx_price_labels_lines() -> Id {
+    ochart_ui::id("ctx.price_scale.labels_lines")
+}
+
 /// Drawing text editor modal id.
 pub fn dlg_drawing_text() -> Id {
     ochart_ui::id("dlg.drawing_text")

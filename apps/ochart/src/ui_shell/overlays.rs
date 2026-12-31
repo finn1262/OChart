@@ -1,6 +1,7 @@
 //! Floating overlays rendered above the shell (toasts, chart context menu).
 
 use super::*;
+use ochart_engine::PriceScaleMode;
 
 /// Declares the chart right-click context menu. The toolkit shows it only while
 /// `Ui::open_context_menu` targets it; item enabled states follow the live context state.
@@ -47,6 +48,55 @@ pub(super) fn drawing_context_menu(ui: &mut UiFrame<'_>, data: &AppData) {
         ui.menu_item_with(
             ids::ctx_remove_all_drawings(),
             MenuItemOptions::new("Remove all drawings").enabled(has_drawings),
+        );
+    });
+}
+
+/// Declares the price-axis right-click context menu (matching the chart's price-scale modes).
+pub(super) fn price_scale_context_menu(ui: &mut UiFrame<'_>, data: &AppData) {
+    let Some(menu) = data.price_scale_menu else {
+        return;
+    };
+    let Some(pane) = data.panes.get(menu.pane) else {
+        return;
+    };
+    let scale = pane.chart.panes.first().map(|p| &p.price_scale);
+    let inverted = scale.is_some_and(|scale| scale.invert);
+    let mode = scale.map(|scale| scale.mode);
+    ui.context_menu(ids::price_scale_context_menu(), |ui| {
+        ui.menu_item_with(ids::ctx_price_auto(), MenuItemOptions::new("Auto"));
+        ui.menu_item_with(
+            ids::ctx_price_invert(),
+            MenuItemOptions::new("Invert scale")
+                .shortcut("Alt+I")
+                .checked(inverted),
+        );
+        ui.menu_separator();
+        ui.menu_item_with(
+            ids::ctx_price_regular(),
+            MenuItemOptions::new("Regular").checked(mode == Some(PriceScaleMode::Regular)),
+        );
+        ui.menu_item_with(
+            ids::ctx_price_percent(),
+            MenuItemOptions::new("Percent")
+                .shortcut("Alt+P")
+                .checked(mode == Some(PriceScaleMode::Percent)),
+        );
+        ui.menu_item_with(
+            ids::ctx_price_indexed(),
+            MenuItemOptions::new("Indexed to 100")
+                .checked(mode == Some(PriceScaleMode::IndexedTo100)),
+        );
+        ui.menu_item_with(
+            ids::ctx_price_log(),
+            MenuItemOptions::new("Logarithmic")
+                .shortcut("Alt+L")
+                .checked(mode == Some(PriceScaleMode::Logarithmic)),
+        );
+        ui.menu_separator();
+        ui.menu_item_with(
+            ids::ctx_price_labels_lines(),
+            MenuItemOptions::new("Labels and lines settings..."),
         );
     });
 }
