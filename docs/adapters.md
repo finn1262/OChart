@@ -917,3 +917,38 @@ the check requires at least one closed bar.
     windows still scroll the dropdown). The centred symbol search popup is uncapped: it is a
     virtualized list over every cached row of all sources, narrowed only by the query and the
     source/market filters.
+
+## 11. P3 interval catalogue, derived timeframes and trade-bar capability (issue #126)
+
+`Timeframe` now covers seconds (`1s..45s`), minutes (`1m..45m`), hours (`1h..4h`),
+days-and-longer (`1D, 1W, 1M, 3M, 6M, 12M`), ticks (`1T..1000T`), ranges (`1R..1000R`) and
+validated custom `<N>s`, `<N>m`, `<N>h`, `<N>D`, `<N>T`, `<N>R` intervals (see
+[docs/data-format.md](data-format.md) section 5). Every venue descriptor keeps its eight
+explicitly mapped legacy timeframes in `intervals()` / `interval()` for storage and cache
+compatibility, and exposes honest capability for every extended interval:
+
+- `VenueDescriptor::derived_interval(timeframe)` returns a deterministic
+  `IntervalSupport` with `IntervalMode::Derived { base }` pointing at the venue's finest
+  suitable mapped candle base for any other time timeframe (for example `2m` from `1m`,
+  `2h` from `1h`, `3M` from `1d`). `VenueAdapter::validate_series` and `history_cap_for`
+  use this mapping; OHLCV is aggregated only from complete source buckets with no invented bars.
+- `VenueDescriptor::extended_interval_source(timeframe)` reports `ExtendedIntervalSource::Candle
+  { base }`, `Trades` (tick, range or second interval from raw trades) or `Unsupported`.
+  The UI can disable unsupported intervals with an explicit reason and show the trade-history
+  coverage note (`trade_history_note()`) for trade-derived ones.
+- `TradeHistorySupport::supports_tick_bars`, `supports_range_bars`, `supports_second_bars`,
+  `supports_history`, `paginates` and `max_trades` describe honestly what is reachable:
+  Binance and Deribit page time-ranged trade history (`TimeRange`), Bybit, OKX, Kraken and
+  Coinbase serve recent trades only (`Recent`, no older paging), Hyperliquid is stream-only
+  (`StreamOnly`, no REST backfill), and `None` means no trade feed. No venue claims a native
+  second-candle or range-bar REST endpoint without one; those intervals are derived from raw
+  trades only within the declared coverage.
+- Range bars (`nR`) require the symbol's minimum tick size plus raw trades; `ochart-data::range`
+  builds them deterministically with the same dedupe and late-drop rules as tick bars. History
+  limits in `TradeHistorySupport` apply to range and second bars too: older bars are never
+  invented, interpolated or backfilled from candles.
+- Exchange session alignment hooks (`ochart_core::SessionCalendar` and
+  `ochart_data::aggregate_*_with_session`) let future venue/symbol session rules align D/W/M
+  boundaries to a local session open and week-start weekday instead of naive UTC multiples.
+  Wave-1 crypto venues continue to use UTC epoch/calendar buckets, matching their documented
+  `1Dutc`/`1Wutc`-style boundaries; sub-day and daily derived candles remain deterministic.

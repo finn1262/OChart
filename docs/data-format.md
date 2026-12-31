@@ -244,3 +244,48 @@ Cancellation is polled before every row and again at finish through `CancelFlag`
   (including older bars that fill gaps), keeps identical overlaps once, and reports conflicting
   overlaps according to `MergePolicy` (`KeepExisting`, `PreferFetched`, atomic
   `RejectConflicts`).
+
+## 5. Full interval catalogue, session alignment and range bars (P3)
+
+`ochart-core::Timeframe` covers the complete TradingView-style interval catalogue:
+
+| Group | Canonical codes | Helper |
+| --- | --- | --- |
+| SECONDS | `1s, 5s, 10s, 15s, 30s, 45s` | `Timeframe::SECONDS_PRESETS` |
+| MINUTES | `1m, 2m, 3m, 5m, 10m, 15m, 30m, 45m` | `Timeframe::MINUTES_PRESETS` |
+| HOURS | `1h, 2h, 3h, 4h` | `Timeframe::HOURS_PRESETS` |
+| DAYS | `1D, 1W, 1M, 3M, 6M, 12M` | `Timeframe::DAY_PRESETS` |
+| TICKS | `1T, 10T, 100T, 1000T` | `Timeframe::TICK_PRESETS` |
+| RANGES | `1R, 10R, 100R, 1000R` | `Timeframe::RANGE_PRESETS` |
+
+- `Timeframe::GROUPS` and `Timeframe::ALL_PRESETS` provide the grouped and flat dropdown
+  catalogue; `Timeframe::DEFAULT_FAVORITES` is `1m, 5m, 15m, 1h, 4h, 1D, 1W, 1M`.
+- `Timeframe::code()` remains the canonical storage/cache key (legacy `1d`/`1w` stay lowercase);
+  `Timeframe::display_code()` returns the uppercase UI labels (`1D`, `1W`, `1M`, `3M`, `6M`, `12M`).
+- `FromStr` accepts arbitrary validated `<N>s` (1..=86400), `<N>m` (1..=10000), `<N>h`
+  (1..=2400), `<N>D` (1..=36500), `<N>M` (1..=120), `<N>T` and `<N>R` (1..=1,000,000), plus
+  `1D`/`1W` label aliases. All values are checked; no leading zeros, signs, decimals or
+  whitespace are accepted. `is_seconds()`, `is_range()`, `is_tick()`, `is_calendar()`,
+  `range_count()`, `tick_count()` and `duration_ms()` expose the kind and nominal duration.
+- **Bucket boundaries:** `bucket_start`/`bucket_bounds` align fixed-duration timeframes to the
+  Unix epoch (preserving legacy Thursday-aligned `W1`), and align calendar-month intervals to
+  January-based month multiples with exact Gregorian month lengths. Session-aligned hooks
+  `bucket_start_with_session`/`bucket_bounds_with_session` and
+  `aggregate_closed_with_session`/`aggregate_with_forming_and_session` accept a
+  `SessionCalendar` (bundled IANA timezone, local session open minute, week-start weekday)
+  for exchanges whose daily, weekly or monthly boundaries do not sit at UTC midnight.
+- **Aggregation:** `ochart-data` still emits only complete buckets (one contiguous closed source
+  bar per source slot, verified via source bucket bounds) and one provisional forming bucket
+  newer than the last closed source bar. Calendar months aggregate from daily bars using exact
+  month boundaries (31-day January, 28-day February, ...), never 30-day approximations.
+- **Range bars (`crates/ochart-data/src/range.rs`):** `RangeBarBuilder`, `build_range_history`
+  and `build_aligned_range_bars` build `nR` bars from validated raw `Trade` values in minimum-tick
+  units (`threshold = n * min_tick`, with a `1e-9` relative tolerance for decimal prices). A bar
+  opens at the first trade's price (`reference = open`), closes on the first subsequent trade at
+  or beyond `reference ± threshold`, sets close to the triggering trade price, high/low to trade
+  price extrema, volume to summed base quantity and open time to the first trade time (nudged by
+  +1 ms only on a same-millisecond clash with the previous closed bar time, so timestamps stay
+  strictly ascending). Trades are sorted deterministically and deduplicated by venue id or
+  canonical `(time, price, quantity, side)` fingerprint over a bounded 8,192-entry window;
+  trades older than the open forming bar are dropped as late. Range bars are never synthesized
+  from candles, and no history is invented or interpolated.
