@@ -140,7 +140,7 @@ fn symbol_search_timeframe_switch_regenerates_demo_data() {
     assert!(t.output().find(ids::top_ticker()).is_some());
 
     // Timeframe dropdown: index 4 is 1h.
-    t.choose_dropdown(ids::top_timeframe(), 4);
+    t.choose_timeframe(Timeframe::H1);
     t.wait_ready();
     assert_eq!(t.app.pane_timeframe(0), Some(Timeframe::H1));
     assert_eq!(t.app.pane_bar_count(0), BARS);
@@ -511,7 +511,7 @@ fn command_stack_undo_redo_more_than_100_edits() {
 
     // Pane symbol/timeframe edits and watchlist edits are undoable too.
     let mut t2 = TestApp::launch(&TestRoot::new(), 120);
-    t2.choose_dropdown(ids::top_timeframe(), 1);
+    t2.choose_timeframe(Timeframe::M5);
     t2.wait_ready();
     assert_eq!(t2.app.pane_timeframe(0), Some(Timeframe::M5));
     t2.key_mods(Key::Char('z'), ctrl());
@@ -598,7 +598,7 @@ fn ui_thread_blocking_probe_sees_only_worker_threads() {
     // Switch symbol and timeframe, add a watchlist symbol.
     assert!(t.app.set_pane_symbol("ETHUSD"));
     t.wait_ready();
-    t.choose_dropdown(ids::top_timeframe(), 2);
+    t.choose_timeframe(Timeframe::M15);
     t.wait_ready();
     t.click_id(ids::wl_add());
     t.wait_ready();
@@ -938,7 +938,7 @@ fn layout_panes_and_settings_restore_from_workspace() {
     let mut t = TestApp::launch(&root, 140);
     assert!(t.app.set_pane_symbol("ETHUSD")); // ETHUSD
     t.wait_ready();
-    t.choose_dropdown(ids::top_timeframe(), 4); // 1h
+    t.choose_timeframe(Timeframe::H1); // 1h
     t.wait_ready();
     t.key_mods(Key::Char('2'), ctrl_shift()); // 2 vertical
     t.wait_ready();

@@ -756,8 +756,15 @@ impl App {
         // (X, scrim, or Esc with focus on a dropdown/list) clears the open state inside
         // handle_actions, but the closing raw event must never reach the chart below.
         let symbol_search_was_open = self.data.symbol_search.open;
+        let timeframe_menu_was_open = self.data.timeframe_menu.open;
         self.handle_actions(&actions, now_ms);
-        self.handle_chart_input(events, &out, dpi, symbol_search_was_open);
+        self.handle_chart_input(
+            events,
+            &out,
+            dpi,
+            symbol_search_was_open,
+            timeframe_menu_was_open,
+        );
         self.attach_charts(&mut out, dpi);
         self.maybe_request_older_history();
         self.data.now_ms = now_ms;
@@ -887,9 +894,9 @@ impl App {
             self.ui.set_text(ids::drawing_prop_width(), &form.width);
             self.ui.set_text(ids::drawing_prop_text(), &form.text);
         }
-        if self.data.dialog == Some(Dialog::TickCount) {
+        if self.data.timeframe_menu.open {
             self.ui
-                .set_text(ids::tick_count_input(), &self.data.tick_count_draft);
+                .set_text(ids::tf_search_input(), &self.data.timeframe_menu.search);
         }
         if self.data.dialog == Some(Dialog::AlertEditor)
             && let Some(editor) = &self.data.alert_ui.editor
@@ -1062,10 +1069,6 @@ impl App {
         }
         if self.data.dialog == Some(Dialog::DrawingProperties) {
             self.data.drawing_properties = None;
-        }
-        if self.data.dialog == Some(Dialog::TickCount) {
-            self.data.tick_count_draft.clear();
-            self.data.tick_count_error = None;
         }
         if self.data.dialog == Some(Dialog::WorkspaceImportConfirm) {
             self.data.export.pending_workspace = None;
@@ -1420,14 +1423,24 @@ impl App {
             .is_some_and(|pane| pane.history_exhausted)
     }
 
-    /// Current draft text of the Custom tick bar size dialog.
-    pub fn tick_count_dialog_draft(&self) -> &str {
-        &self.data.tick_count_draft
+    /// Whether the grouped timeframe dropdown is open.
+    pub fn timeframe_menu_open(&self) -> bool {
+        self.data.timeframe_menu.open
     }
 
-    /// Current validation error of the Custom tick bar size dialog, when invalid.
-    pub fn tick_count_dialog_error(&self) -> Option<&str> {
-        self.data.tick_count_error.as_deref()
+    /// Starred interval favourites of the current app preferences.
+    pub fn timeframe_favourites(&self) -> &[Timeframe] {
+        &self.data.settings.timeframe_favourites
+    }
+
+    /// Search / custom interval draft shown in the timeframe menu.
+    pub fn timeframe_search_draft(&self) -> &str {
+        &self.data.timeframe_menu.search
+    }
+
+    /// Inline validation or capability error shown in the timeframe menu.
+    pub fn timeframe_search_error(&self) -> Option<&str> {
+        self.data.timeframe_menu.error.as_deref()
     }
 
     /// Cumulative coalescing counters for live WebSocket update batches.

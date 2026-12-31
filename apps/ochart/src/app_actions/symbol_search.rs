@@ -519,7 +519,7 @@ impl App {
         pane.config.market_type = market_type;
         pane.config.expiry = expiry;
         pane.config.dataset = None;
-        if pane.config.timeframe.is_tick() && !target_supports_trades {
+        if crate::trade_bars::uses_trade_feed(pane.config.timeframe) && !target_supports_trades {
             pane.config.timeframe = Timeframe::M1;
         }
         self.reset_pane_runtime(index);
@@ -619,6 +619,10 @@ impl App {
         out: &UiOutput,
         dpi: f32,
     ) {
+        // The grouped timeframe menu owns typing while it is open.
+        if self.data.timeframe_menu.open {
+            return;
+        }
         // Track modifiers so Ctrl/Alt+letter never triggers the chart-typing shortcut.
         for event in events {
             match event {

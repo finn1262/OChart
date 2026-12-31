@@ -24,8 +24,8 @@ pub enum PersistRequest {
         document: Box<WorkspaceDocument>,
         /// Whether to also write an atomic snapshot after saving the journal record.
         snapshot: bool,
-        /// UI-only preferences written to the sidecar atomically.
-        settings: AppSettings,
+        /// UI-only preferences written to the sidecar atomically (boxed to keep variants compact).
+        settings: Box<AppSettings>,
         /// Whether the watchlist column is visible.
         show_watchlist: bool,
         /// UI clock timestamp of the request.
@@ -246,7 +246,7 @@ impl PersistManager {
                 seq,
                 document: Box::new(document),
                 snapshot,
-                settings,
+                settings: Box::new(settings),
                 show_watchlist,
                 now_ms,
                 alert_state,

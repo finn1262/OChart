@@ -182,13 +182,10 @@ at 1024x640.
 
 ### Top bar
 
-- **OChart** brand, **Symbol search** field, **Venue** dropdown (`DEMO` or one of the seven
-  wave-1 keyless venues), **Symbol** dropdown (filtered demo symbols for `DEMO`, or the active
-  live venue's discovered symbol catalog for a live venue; with an empty search it shows the
-  active pane symbol) and **Timeframe** dropdown (`1m`, `5m`,
-  `15m`, `30m`, `1h`, `4h`, `1d`, `1w`) for the active pane. The Venue tooltip shows the
-  current venue's attribution, terms, rate-limit summary and docs URL; the Symbol tooltip shows
-  the catalog source, symbol count and loading/error state.
+- **OChart** brand, single **ticker button** (`VENUE: SYMBOL`, opens the centred multi-source
+  symbol search) and **Timeframe** button showing the active pane's interval (opens the grouped
+  interval dropdown with custom entry and Edit list favourites described in section 4). The
+  ticker tooltip explains how to change the symbol and source.
 - **Indicator** menu: lists the nine built-in studies with their placement (Overlay / Own pane);
   choosing one adds it to the active pane immediately.
 - **Layout** menu: single, 2 vertical, 2 horizontal, 4 grid with checkmarks and shortcut hints.
@@ -393,25 +390,42 @@ to the next candle's duration.
   workers at a time); fresh caches are reused without contacting the venue, stale caches are
   refreshed stale-while-revalidate, and failed venues wait for an explicit retry (selecting the
   venue, opening the picker status row, or picking a symbol from search).
-- **Timeframes:** `1m`, `5m`, `15m`, `30m`, `1h`, `4h`, `1d`, `1w` from the top-bar
-  dropdown. Stored timestamps are UTC epoch milliseconds. The demo feed serves closed history
+- **Timeframes and the grouped interval menu:** click the top-bar interval button to open a
+  TradingView-style dropdown with the textbox **"Search or add: 5m, 2h, 1D"**, an **Edit list**
+  toggle, and six grouped sections: **SECONDS** (`1s, 5s, 10s, 15s, 30s, 45s`), **MINUTES**
+  (`1m, 2m, 3m, 5m, 10m, 15m, 30m, 45m`), **HOURS** (`1h, 2h, 3h, 4h`), **DAYS**
+  (`1D, 1W, 1M, 3M, 6M, 12M`), **TICKS** (`1T, 10T, 100T, 1000T`) and **RANGES**
+  (`1R, 10R, 100R, 1000R`). The compact menu also shows a **FAVOURITES** section (defaults
+  `1m, 5m, 15m, 1h, 4h, 1D, 1W, 1M`) and a check mark on the active interval. **Edit list**
+  shows checkboxes (which grouped presets appear in the compact menu) and star buttons
+  (favourites); both are persisted in `app-prefs.conf` across restarts. Unavailable intervals
+  are dimmed with an inline capability note and tooltip explanation rather than silently
+  ignored. Stored timestamps remain UTC epoch milliseconds; the demo feed serves closed history
   only; live venue panes also render the venue's provisional forming bar until the closed bar
   finalizes it exactly once.
-- **Tick timeframes (`1T`, `10T`, `100T`, `1000T`, Custom):** the timeframe dropdown lists
-  four built-in tick presets and **Custom...** below the eight time timeframes. A tick bar
-  closes exactly on its Nth trade (open = first trade price, high/low = extremes, close = Nth
-  trade price, volume = summed trade quantity); the bar open time is the first trade time,
-  nudged forward by 1 ms only when two bars would otherwise share the same millisecond. Tick
-  entries are **disabled (dimmed)** on DEMO and DATASET panes and for any source without a
-  public trade feed, because tick bars need a live venue trade feed. Choosing **Custom...**
-  opens the **Custom tick bar size** dialog for a whole number of trades per bar from 1 to
-  1,000,000 (Enter or Apply confirms, Esc or Cancel closes, invalid input keeps the dialog open
-  with an inline error). Switching from a tick pane to DEMO (or another source without a trade
-  feed) falls back to `1m`.
-  - The pane header shows a compact tick caption such as `Tick 3/10 · 2026-01-01 00:09 UTC`
-    (forming trade count / bar size and the UTC time the loaded history begins); its tooltip
-    carries the honest history note. A dashed vertical boundary with a **History begins** tag
-    marks where loaded tick history starts (at the first loaded trade / oldest loaded tick bar).
+- **Custom interval entry:** the search textbox accepts arbitrary validated `<N>s`, `<N>m`,
+  `<N>h`, `<N>D`, `<N>W`, `<N>M`, `<N>T` and `<N>R` intervals (bounds: seconds 1-86400, minutes
+  1-10000, hours 1-2400, days 1-36500, weeks 1-5214, calendar months 1-120, ticks and ranges
+  1-1000000), plus bare integer minutes (`5` = `5m`). Press **Enter** to apply; invalid or
+  unsupported text shows an inline error and leaves the timeframe unchanged. Typing a number or
+  `,` on the chart opens this entry box seeded with the typed digits (TradingView's number-key /
+  Comma interval shortcut).
+- **Trade-derived intervals (seconds, ticks, ranges):** second candles, tick bars and range bars
+  are built strictly from the venue's raw trade feed (`ochart-data` tick/range builders and
+  OChart's second-candle builder), never synthesized or interpolated from candles. A tick bar
+  closes on its Nth trade (open = first trade price, high/low = extremes, close = Nth trade
+  price, volume = summed quantity); a range bar closes when price moves `N` minimum ticks from
+  the bar's reference (first trade price); a second candle buckets trades into UTC epoch second
+  slots. Range bars infer the symbol's minimum price increment from distinct observed trade
+  prices and wait for trades when no increment can be observed — no synthetic tick size or bars
+  are invented. Second/tick/range entries are **disabled (dimmed)** on DEMO and DATASET panes
+  and for any source without a public trade feed, with an explicit capability note. Switching
+  from a trade-derived pane to a source without a trade feed falls back to `1m`.
+  - The pane header shows a compact caption such as `Tick 3/10 · 2026-01-01 00:09 UTC` or
+    `Range 4 trades / 10R · 2026-01-01 00:09 UTC` (forming progress and the UTC time loaded
+    history begins); its tooltip carries the honest history note. A dashed vertical boundary with
+    a **History begins** tag marks where loaded trade history starts (at the first loaded trade /
+    oldest loaded bar), so limited or live-only coverage is never disguised as full history.
   - A live venue pane loads a recent-trade snapshot first (up to the venue cap: 1,000 trades
     for Binance/Bybit/Kraken/Deribit, 500 for OKX, 100 for Coinbase's public market ticker) and
     then builds bars live from the
@@ -419,21 +433,19 @@ to the next candle's duration.
     use trade ids (`t:<id>`); every trade is deduplicated by id **and** exact
     `(time, price, quantity, side)` fingerprint, so identical fills are counted once across the
     snapshot, live stream and reconnect refill (a multi-fill aggregate row can still differ from
-    individual live fills at the boundary). After any tick reconnect, live trades are buffered
+    individual live fills at the boundary). After any trade reconnect, live trades are buffered
     while the trade-history gap refill is in flight and then merged with the refetched trades in
-    chronological order, so a fast post-reconnect trade cannot open or close a bar before missed
-    trades are applied. Binance and Deribit accept an end-time cursor, so panning/zooming to
-    the left edge pages older tick bars in (aligned to complete N-trade bars). Bybit, OKX and
-    Kraken expose only recent trades, and Coinbase's public market ticker returns a snapshot
-    capped at 100 trades; OChart does not page older tick bars on those four venues, so the pane
-    stops pagination with a note instead of guessing. Hyperliquid has no public REST trade
-    history: its tick bars start from the first live trade, and trades missed while disconnected
-    cannot be backfilled (the pane says so explicitly after a reconnect).
-  - Tick bars close on trade count, not elapsed time, so the candle-close countdown is hidden on
-    tick panes. The time axis still shows UTC times for each bar open; crosshair, drawings and
-    alerts evaluate closed tick bars like any other closed bars (alerts treat consecutive tick
-    bars as adjacent). Cached tick history reloads instantly on revisits like time-frame bars.
-- **Venues:** the **Venue** dropdown selects `DEMO` (default, no network) or any of the seven
+    chronological order. Binance and Deribit accept an end-time cursor, so panning/zooming to
+    the left edge pages older trade bars in. Bybit, OKX and Kraken expose only recent trades and
+    Coinbase's public market ticker caps snapshots at 100 trades; OChart stops pagination with a
+    note instead of guessing. Hyperliquid has no public REST trade history: its bars start from
+    the first live trade, and trades missed while disconnected cannot be backfilled (the pane
+    says so explicitly after a reconnect).
+  - Tick and range bars close on trade activity, not elapsed time, so the candle-close countdown
+    is hidden for those panes; second candles keep their normal countdown. The time axis still
+    shows UTC times for each bar open; crosshair, drawings and alerts evaluate closed bars like
+    any other closed bars (alerts treat consecutive tick/range bars as adjacent). Cached history
+    reloads instantly on revisits like time-frame bars.- **Venues:** the **Venue** dropdown selects `DEMO` (default, no network) or any of the seven
   wave-1 keyless venues: **BINANCE**, **BYBIT**, **OKX**, **COINBASE**, **KRAKEN**,
   **HYPERLIQUID**, **DERIBIT**. Switching venue keeps the current symbol when it is in the
   destination venue's discovered/cached catalog (or its canonical defaults); otherwise it picks

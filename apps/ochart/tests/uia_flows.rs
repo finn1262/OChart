@@ -114,13 +114,13 @@ fn projection_maps_shell_semantics_to_a_valid_uia_tree() {
     let eth_row = rows.iter().find(|row| row.name.contains("ETHUSD")).unwrap();
     assert_eq!(eth_row.selected, Some(false));
 
-    // Dropdowns/combos carry value text; checkboxes expose checked state + Toggle action.
+    // The timeframe picker is a button opening the grouped interval menu; its name carries
+    // the active display code. Checkboxes expose checked state + Toggle action.
     let timeframe = tree
         .node(ids::top_timeframe().raw())
-        .expect("timeframe dropdown");
-    assert_eq!(timeframe.role, UiaRole::ComboBox);
-    assert!(timeframe.value.is_some());
-    assert!(timeframe.supports_value());
+        .expect("timeframe button");
+    assert_eq!(timeframe.role, UiaRole::Button);
+    assert!(timeframe.name.contains("1m"));
 
     t.app.run_command(CMD_SETTINGS);
     t.frame();

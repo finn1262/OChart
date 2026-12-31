@@ -79,7 +79,7 @@ pub(super) fn build_chart(
     let mut series = SeriesData::new(key, SeriesKind::Candles, bars.to_vec())
         .with_volume(true)
         .with_forming(forming)
-        .with_irregular_time(config.timeframe.is_tick());
+        .with_irregular_time(config.timeframe.is_trade_defined());
     // Headroom so the first appended live closed bars extend the existing history buffer in
     // place instead of reallocating on the first closed update (amortized O(1) appends).
     series.bars.reserve(64);
@@ -170,12 +170,21 @@ impl App {
             // held (the press path already calls set_snap_modifier; this is a no-op then).
             let _ = pane.chart.set_snap_modifier(snap_held);
             pane.chart.countdown = countdowns[index];
-            pane.chart.history_start = if pane.config.timeframe.is_tick() {
+            pane.chart.history_start = if crate::trade_bars::uses_trade_feed(pane.config.timeframe)
+            {
                 pane.tick_history_start_ms.map(|time| {
                     let stamp =
                         ochart_core::civil::TimeZone::utc().format(time, "%Y-%m-%d %H:%M UTC");
-                    ochart_engine::HistoryStart::new(time, "History begins")
-                        .with_detail(format!("Tick history starts {stamp}"))
+                    ochart_engine::HistoryStart::new(time, "History begins").with_detail(format!(
+                        "{} history starts {stamp}",
+                        if pane.config.timeframe.is_seconds() {
+                            "Second"
+                        } else if pane.config.timeframe.is_range() {
+                            "Range"
+                        } else {
+                            "Tick"
+                        }
+                    ))
                 })
             } else {
                 None

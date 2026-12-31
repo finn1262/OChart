@@ -398,8 +398,9 @@ pub(super) fn hydrate_document(
                     .map(str::trim)
                     .filter(|name| !name.is_empty())
                 {
-                    // Datasets are frozen local bars with no trade feed: tick panes fall back.
-                    let timeframe = if parsed.is_tick() {
+                    // Datasets are frozen local bars with no trade feed: trade-derived panes
+                    // fall back to 1m.
+                    let timeframe = if crate::trade_bars::uses_trade_feed(parsed) {
                         Timeframe::M1
                     } else {
                         parsed
@@ -416,11 +417,12 @@ pub(super) fn hydrate_document(
                         .iter()
                         .find(|info| info.code.eq_ignore_ascii_case(&venue))
                         .is_some_and(|info| info.supports_trades);
-                    let timeframe = if parsed.is_tick() && !supports_trades {
-                        Timeframe::M1
-                    } else {
-                        parsed
-                    };
+                    let timeframe =
+                        if crate::trade_bars::uses_trade_feed(parsed) && !supports_trades {
+                            Timeframe::M1
+                        } else {
+                            parsed
+                        };
                     data.panes[index].config = PaneConfig {
                         symbol: series.symbol.trim().to_owned(),
                         venue,
@@ -684,6 +686,8 @@ pub(super) fn apply_loaded_prefs(data: &mut AppData, stored: &crate::prefs::Stor
             }
             tools
         });
+    data.settings.timeframe_favourites = stored.timeframe_favourites.clone();
+    data.settings.timeframe_menu_intervals = stored.timeframe_menu_intervals.clone();
     data.settings.drawing_toolbar_offset = stored.drawing_toolbar_offset;
     if let Some(chart) = &stored.chart {
         data.settings.chart = chart.clone().sanitized();

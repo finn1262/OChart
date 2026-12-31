@@ -393,6 +393,17 @@ impl TestApp {
         self.click_at(x, y);
     }
 
+    /// Opens the grouped timeframe menu and applies `timeframe` through the custom interval
+    /// textbox (P3-07), matching real keyboard entry.
+    pub fn choose_timeframe(&mut self, timeframe: ochart_core::Timeframe) {
+        if self.app.timeframe_menu_open() {
+            self.key(Key::Escape);
+        }
+        self.click_id(ids::top_timeframe());
+        self.set_text_input(ids::tf_search_input(), &timeframe.display_code());
+        self.key(Key::Enter);
+    }
+
     /// Opens a dropdown and selects the option with `index`.
     pub fn choose_dropdown(&mut self, dropdown: Id, index: usize) {
         self.click_id(dropdown);

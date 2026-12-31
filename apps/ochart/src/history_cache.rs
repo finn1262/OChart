@@ -158,7 +158,9 @@ fn parse_row(fields: &[&str], index: usize, timeframe: Timeframe) -> Result<Clos
     }
     let bar = ClosedBar::new(time, values[0], values[1], values[2], values[3], values[4])
         .map_err(|error| format!("bar {index}: {error}"))?;
-    if !timeframe.is_tick() && timeframe.bucket_start(bar.time()) != Some(bar.time()) {
+    if !crate::trade_bars::uses_trade_feed(timeframe)
+        && timeframe.bucket_start(bar.time()) != Some(bar.time())
+    {
         return Err(format!(
             "bar {index}: time is not aligned to {}",
             timeframe.code()

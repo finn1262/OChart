@@ -27,6 +27,8 @@ use crate::chart_settings::{
     parse_hex_color,
 };
 use crate::drawings_ui::{tool_from_storage_id, tool_storage_id};
+use ochart_core::Timeframe;
+
 use crate::state::{AppSettings, AppThemeKind, DEFAULT_FAVOURITE_TOOLS, DEFAULT_TOOLBAR_OFFSET};
 
 /// File name of the preferences sidecar inside the workspace directory.
@@ -60,6 +62,10 @@ pub struct StoredPrefs {
     pub chart: Option<ChartSettings>,
     /// Tools on the draggable floating favourites toolbar.
     pub drawing_favourites: Vec<ochart_engine::DrawingTool>,
+    /// Starred interval favourites shown in the compact timeframe dropdown.
+    pub timeframe_favourites: Vec<Timeframe>,
+    /// Intervals checked for display in the compact timeframe dropdown.
+    pub timeframe_menu_intervals: Vec<Timeframe>,
     /// Logical offset of the floating favourites toolbar inside the active chart area.
     pub drawing_toolbar_offset: (f32, f32),
 }
@@ -80,6 +86,8 @@ impl Default for StoredPrefs {
             export_include_drawings: defaults.export_include_drawings,
             chart: None,
             drawing_favourites: DEFAULT_FAVOURITE_TOOLS.to_vec(),
+            timeframe_favourites: Timeframe::DEFAULT_FAVORITES.to_vec(),
+            timeframe_menu_intervals: Timeframe::ALL_PRESETS.to_vec(),
             drawing_toolbar_offset: DEFAULT_TOOLBAR_OFFSET,
         }
     }
@@ -172,6 +180,12 @@ pub fn load_prefs(workspace_dir: &Path) -> StoredPrefs {
                     }
                 }
                 prefs.drawing_favourites = tools;
+            }
+            "timeframe_favourites" => {
+                prefs.timeframe_favourites = crate::timeframe_menu::parse_favourites(value);
+            }
+            "timeframe_menu_intervals" => {
+                prefs.timeframe_menu_intervals = crate::timeframe_menu::parse_favourites(value);
             }
             "drawing_toolbar_x" => {
                 if let Ok(x) = value.parse::<f32>()
@@ -353,8 +367,10 @@ pub fn format_prefs(settings: &AppSettings, show_watchlist: bool) -> String {
         .filter_map(|tool| tool_storage_id(*tool))
         .collect();
     out.push_str(&format!(
-        "drawing_favourites={}\ndrawing_toolbar_x={:.2}\ndrawing_toolbar_y={:.2}\n",
+        "drawing_favourites={}\ntimeframe_favourites={}\ntimeframe_menu_intervals={}\ndrawing_toolbar_x={:.2}\ndrawing_toolbar_y={:.2}\n",
         favourites.join(","),
+        crate::timeframe_menu::format_favourites(&settings.timeframe_favourites),
+        crate::timeframe_menu::format_favourites(&settings.timeframe_menu_intervals),
         settings.drawing_toolbar_offset.0,
         settings.drawing_toolbar_offset.1,
     ));

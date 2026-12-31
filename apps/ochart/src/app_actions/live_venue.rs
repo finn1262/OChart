@@ -178,7 +178,8 @@ impl App {
             pane.config.venue = target.clone();
             pane.config.symbol = symbol;
             pane.config.dataset = None;
-            if pane.config.timeframe.is_tick() && !target_supports_trades {
+            if crate::trade_bars::uses_trade_feed(pane.config.timeframe) && !target_supports_trades
+            {
                 pane.config.timeframe = Timeframe::M1;
             }
         }

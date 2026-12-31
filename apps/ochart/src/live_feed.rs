@@ -653,7 +653,7 @@ impl LiveFeedManager {
         if gate.claimed.swap(true, Ordering::SeqCst) {
             return;
         }
-        if series.timeframe().is_tick() {
+        if crate::trade_bars::uses_trade_feed(series.timeframe()) {
             // Tick panes run their overlap refetch on the socket worker at every (re)connect
             // so the TickGapStarted barrier is ordered before any trade frames; the manager
             // initial-open gate is only for candle bar-time gaps.
@@ -684,7 +684,7 @@ impl LiveFeedManager {
             retry_base_ms: self.options.backoff_base_ms,
             retry_max_ms: self.options.backoff_max_ms,
             limit,
-            tick: false,
+            trade_bars: false,
             gap_id: 0,
         });
     }
@@ -785,8 +785,8 @@ impl LiveFeedManager {
         let adapter = self
             .adapter_for(venue)
             .ok_or_else(|| format!("Venue {venue} adapter is not available."))?;
-        let tick = series.timeframe().is_tick();
-        let (limit, tick_history, tick_limit) = if tick {
+        let trade_bars = crate::trade_bars::uses_trade_feed(series.timeframe());
+        let (limit, tick_history, tick_limit) = if trade_bars {
             adapter
                 .validate_series(&series)
                 .map_err(|error| error.message().to_owned())?;
@@ -821,7 +821,7 @@ impl LiveFeedManager {
         let worker_series = series.clone();
         let history_adapter = Arc::clone(&adapter);
         let history_token = token.clone();
-        if tick && !tick_history {
+        if trade_bars && !tick_history {
             // Stream-only trade feed: there is no REST history to fetch, so seed an empty
             // tick snapshot immediately and let live trades build bars from zero.
             let _ = self.sender.send(LiveMessage::TickHistory {
@@ -840,7 +840,7 @@ impl LiveFeedManager {
                 .spawn(move || {
                     hook.on_work(WorkKind::LiveHistory);
                     let started = Instant::now();
-                    if tick {
+                    if trade_bars {
                         let result = history_adapter
                             .fetch_trade_history(
                                 &client,
@@ -881,7 +881,7 @@ impl LiveFeedManager {
         // Start the live socket immediately, in parallel with the REST history fetch. The
         // subscription is pure request configuration; a failure is reported as an explicit
         // per-pane error state once the history result is applied.
-        let subscription = if tick {
+        let subscription = if trade_bars {
             adapter.trade_subscription(&series)
         } else {
             adapter.live_subscription(&series)
@@ -904,7 +904,7 @@ impl LiveFeedManager {
                     hook: Arc::clone(&self.hook),
                     extra_threads: Arc::clone(&self.extra_threads),
                     queued_updates: Arc::clone(&self.queued_updates),
-                    tick,
+                    trade_bars,
                 };
                 match thread::Builder::new()
                     .name(format!("ochart-live-ws-{pane}"))
@@ -1260,8 +1260,8 @@ impl LiveFeedManager {
         let adapter = self
             .adapter_for(venue)
             .ok_or_else(|| format!("Venue {venue} adapter is not available."))?;
-        let tick = series.timeframe().is_tick();
-        let limit = if tick {
+        let trade_bars = crate::trade_bars::uses_trade_feed(series.timeframe());
+        let limit = if trade_bars {
             let support = adapter.descriptor().trade_history();
             if !support.paginates() {
                 return Err(format!(
@@ -1285,7 +1285,7 @@ impl LiveFeedManager {
             .spawn(move || {
                 hook.on_work(WorkKind::LiveHistory);
                 let started = Instant::now();
-                if tick {
+                if trade_bars {
                     let result = match before_time.checked_sub(1) {
                         Some(end_time) => adapter
                             .fetch_trade_history(
@@ -1451,8 +1451,8 @@ struct SocketWorker {
     hook: Arc<dyn WorkHook>,
     extra_threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
     queued_updates: Arc<AtomicU64>,
-    /// True when the socket reads raw trades (tick timeframes) instead of candle updates.
-    tick: bool,
+    /// True when the socket reads raw trades (second/tick/range timeframes) instead of candles.
+    trade_bars: bool,
 }
 
 struct GapRefetchWorker {
@@ -1468,8 +1468,8 @@ struct GapRefetchWorker {
     retry_base_ms: u64,
     retry_max_ms: u64,
     limit: usize,
-    /// True for tick panes: fetch raw trades and report `TickGap` instead of `GapHistory`.
-    tick: bool,
+    /// True for trade-derived panes: fetch raw trades and report `TickGap` instead of `GapHistory`.
+    trade_bars: bool,
     /// Gap refetch generation for tick panes (0 for candle gap refetches).
     gap_id: u64,
 }
@@ -1501,7 +1501,7 @@ fn live_socket_loop(worker: SocketWorker) {
         hook,
         extra_threads,
         queued_updates,
-        tick,
+        trade_bars,
     } = worker;
     let mut failures: u32 = 0;
     let mut ever_connected = false;
@@ -1547,7 +1547,7 @@ fn live_socket_loop(worker: SocketWorker) {
                 // streaming immediately: the REST refetch must never block State::Live or the
                 // read loop. Its GapHistory message is merged on the UI thread without
                 // rewriting existing closed bars.
-                if tick {
+                if trade_bars {
                     // Tick panes always announce and start the trade overlap refetch on the
                     // socket worker (first open and every reconnect) before State::Live or
                     // any trade frame, so the UI buffers live trades until the refetch lands
@@ -1584,7 +1584,7 @@ fn live_socket_loop(worker: SocketWorker) {
                                 retry_base_ms: options.backoff_base_ms,
                                 retry_max_ms: options.backoff_max_ms,
                                 limit,
-                                tick: true,
+                                trade_bars: true,
                                 gap_id,
                             });
                         }
@@ -1618,7 +1618,7 @@ fn live_socket_loop(worker: SocketWorker) {
                             retry_base_ms: options.backoff_base_ms,
                             retry_max_ms: options.backoff_max_ms,
                             limit,
-                            tick: false,
+                            trade_bars: false,
                             gap_id: 0,
                         });
                     }
@@ -1674,7 +1674,7 @@ fn live_socket_loop(worker: SocketWorker) {
                             if let Some((_, interval)) = keepalive {
                                 next_keepalive = Instant::now() + interval;
                             }
-                            if tick {
+                            if trade_bars {
                                 match adapter.parse_ws_trades(&series, &text) {
                                     Ok(trades) => {
                                         if !trades.is_empty() {
@@ -1831,7 +1831,7 @@ fn spawn_gap_refetch(worker: GapRefetchWorker) {
         retry_base_ms,
         retry_max_ms,
         limit,
-        tick,
+        trade_bars,
         gap_id,
     } = worker;
     let spawned = thread::Builder::new()
@@ -1844,7 +1844,7 @@ fn spawn_gap_refetch(worker: GapRefetchWorker) {
                     return;
                 }
                 let started = Instant::now();
-                if tick {
+                if trade_bars {
                     let result = adapter
                         .fetch_trade_history(&client, &series, limit, None, &token)
                         .map_err(|error| error.message().to_owned());

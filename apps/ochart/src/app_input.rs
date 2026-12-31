@@ -89,16 +89,19 @@ impl App {
         out: &UiOutput,
         dpi: f32,
         symbol_search_was_open: bool,
+        timeframe_menu_was_open: bool,
     ) {
         // Symbol search was open when this frame started (sampled before handle_actions, so
         // both toolkit-initiated closes - X/scrim/Esc on a dropdown or list via ModalClosed -
         // and closes from our own raw handler below keep the chart away from the closing
         // events).
+        self.handle_timeframe_menu_input(events, out, dpi, timeframe_menu_was_open);
         self.handle_symbol_search_input(events, out, dpi);
         let overlay_open = out.active_modal.is_some()
             || out.palette_open
             || out.popup_open
             || has_popup_semantics(out)
+            || timeframe_menu_was_open
             || symbol_search_was_open;
         let dpi_scale = dpi.max(0.5);
         let toolbar_layout = crate::drawing_toolbar::toolbar_layout(&self.data);

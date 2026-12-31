@@ -536,18 +536,18 @@ pub struct PaneRuntime {
     /// instead of cloning the full history on the UI thread; `None` forces a full snapshot
     /// (history load, refetch, older-history prepend, gap heal, replay or series change).
     pub study_worker_bars: Option<(SeriesKey, usize)>,
-    /// Incremental N-trade bar builder for tick timeframes (`None` for time timeframes and
-    /// before the tick history snapshot arrives).
-    pub tick_builder: Option<ochart_data::TickBarBuilder>,
-    /// Trades accumulated in the current forming tick bar (0 when none is open).
+    /// Incremental builder for trade-derived second, tick and range timeframes (`None` for
+    /// candle-derived timeframes and before the trade history snapshot arrives).
+    pub tick_builder: Option<crate::trade_bars::TradeBarBuilder>,
+    /// Trades accumulated in the current forming trade-defined bar (0 when none is open).
     pub tick_forming_trades: u32,
-    /// UTC epoch milliseconds where the loaded tick history begins (marker position).
+    /// UTC epoch milliseconds where the loaded trade history begins (marker position).
     pub tick_history_start_ms: Option<i64>,
-    /// Trades loaded in the initial tick-history snapshot (diagnostic/caption detail).
+    /// Trades loaded in the initial trade-history snapshot (diagnostic/caption detail).
     pub tick_history_trades: usize,
     /// True when the venue streams live trades only (no public REST trade history).
     pub tick_stream_only: bool,
-    /// Honest plain-language note about the tick history boundary, limits or gaps.
+    /// Honest plain-language note about the trade history boundary, limits or gaps.
     pub tick_history_note: Option<String>,
 }
 
@@ -608,7 +608,7 @@ impl PaneRuntime {
         }
     }
 
-    /// Clears tick-bar state when the pane source, timeframe or history is reset.
+    /// Clears trade-derived bar state when the pane source, timeframe or history is reset.
     pub fn clear_tick_state(&mut self) {
         self.tick_builder = None;
         self.tick_forming_trades = 0;
@@ -709,8 +709,6 @@ pub enum Dialog {
     AlertEditor,
     /// Replay start modal (start position choice).
     ReplayStart,
-    /// Custom tick bar size dialog (trades per bar, 1..=1,000,000).
-    TickCount,
 }
 
 impl Dialog {
@@ -732,7 +730,6 @@ impl Dialog {
             Self::WorkspaceImportConfirm => id("dlg.ws_import"),
             Self::AlertEditor => id("dlg.alert_editor"),
             Self::ReplayStart => id("dlg.replay_start"),
-            Self::TickCount => id("dlg.tick_count"),
         }
     }
 
@@ -754,7 +751,6 @@ impl Dialog {
             Self::WorkspaceImportConfirm => "Import workspace",
             Self::AlertEditor => "Alert rule",
             Self::ReplayStart => "Start replay",
-            Self::TickCount => "Custom tick bar size",
         }
     }
 }
@@ -1194,6 +1190,10 @@ pub struct AppSettings {
     pub chart: crate::chart_settings::ChartSettings,
     /// Tools shown in the draggable floating favourites toolbar (persisted in the sidecar).
     pub drawing_favourites: Vec<DrawingTool>,
+    /// Starred interval favourites shown in the compact timeframe dropdown.
+    pub timeframe_favourites: Vec<Timeframe>,
+    /// Intervals checked for display in the compact timeframe dropdown (Edit list view).
+    pub timeframe_menu_intervals: Vec<Timeframe>,
     /// Logical offset of the favourites toolbar from the active chart's top-left corner.
     pub drawing_toolbar_offset: (f32, f32),
 }
@@ -1214,6 +1214,8 @@ impl Default for AppSettings {
             export_include_drawings: true,
             chart: crate::chart_settings::ChartSettings::default(),
             drawing_favourites: DEFAULT_FAVOURITE_TOOLS.to_vec(),
+            timeframe_favourites: Timeframe::DEFAULT_FAVORITES.to_vec(),
+            timeframe_menu_intervals: Timeframe::ALL_PRESETS.to_vec(),
             drawing_toolbar_offset: DEFAULT_TOOLBAR_OFFSET,
         }
     }
@@ -1526,6 +1528,19 @@ pub enum SwarmCompareState {
     },
 }
 
+/// State of the grouped timeframe dropdown (compact menu, Edit list and custom entry).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TimeframeMenuState {
+    /// Whether the dropdown is open.
+    pub open: bool,
+    /// True when the Edit list view (checkboxes + star buttons) is shown.
+    pub edit_list: bool,
+    /// Draft text in the "Search or add: 5m, 2h, 1D" textbox.
+    pub search: String,
+    /// Inline validation or capability error for `search`.
+    pub error: Option<String>,
+}
+
 /// Fixed row height of a symbol search result row, in logical DIPs.
 pub const SYMBOL_SEARCH_ROW_HEIGHT: f32 = 44.0;
 
@@ -1679,10 +1694,8 @@ pub(crate) struct AppData {
     pub inactive_drawings: Vec<ochart_storage::Drawing>,
     /// Draft state of the Drawing properties dialog while open.
     pub drawing_properties: Option<DrawingPropertiesForm>,
-    /// Draft text of the Custom tick bar size dialog.
-    pub tick_count_draft: String,
-    /// Validation error shown inside the Custom tick bar size dialog.
-    pub tick_count_error: Option<String>,
+    /// Grouped timeframe dropdown / Edit list / custom-interval entry state.
+    pub timeframe_menu: TimeframeMenuState,
     pub export: ExportDialogState,
     // Persistence worker bookkeeping (UI thread only).
     pub persist_in_flight: bool,
@@ -1702,6 +1715,8 @@ pub(crate) struct AppData {
     pub replay_ui: crate::replay_ui::ReplayUiState,
     /// Venue metadata catalog (wave-1 adapters) for the picker and About dialog.
     pub venue_catalog: Vec<VenueInfo>,
+    /// Full venue descriptors keyed by venue code, used for honest interval capability notes.
+    pub venue_descriptors: BTreeMap<String, ochart_adapters::VenueDescriptor>,
     /// Per-venue symbol catalogs (background discovery, persistent cache, ranked search).
     pub symbol_catalog: crate::symbol_catalog::SymbolCatalogStore,
     /// Centred multi-source symbol search popup state.
@@ -1760,6 +1775,16 @@ impl AppData {
             panes.push(PaneRuntime::new(PaneConfig::demo(symbol, Timeframe::M1)));
         }
         let venue_catalog = crate::live_feed::venue_catalog();
+        let venue_descriptors = ochart_adapters::AdapterRegistry::wave1()
+            .adapters()
+            .iter()
+            .map(|adapter| {
+                (
+                    adapter.descriptor().venue_code().to_ascii_uppercase(),
+                    adapter.descriptor().clone(),
+                )
+            })
+            .collect();
         let symbol_catalog =
             crate::symbol_catalog::SymbolCatalogStore::from_venue_info(&venue_catalog);
         Self {
@@ -1812,8 +1837,7 @@ impl AppData {
             drawing_text_target: None,
             inactive_drawings: Vec::new(),
             drawing_properties: None,
-            tick_count_draft: String::new(),
-            tick_count_error: None,
+            timeframe_menu: TimeframeMenuState::default(),
             export: ExportDialogState::default(),
             persist_in_flight: false,
             persist_seq: 0,
@@ -1828,6 +1852,7 @@ impl AppData {
             next_notification_id: 1,
             replay_ui: crate::replay_ui::ReplayUiState::default(),
             venue_catalog,
+            venue_descriptors,
             symbol_catalog,
             symbol_search: SymbolSearchState::default(),
             feed_transitions: Vec::new(),

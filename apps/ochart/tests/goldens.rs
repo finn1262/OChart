@@ -23,7 +23,7 @@ use ochart_adapters::{
     KrakenAdapter, OkxAdapter, VenueAdapter,
 };
 use ochart_alerts::AlertLogKind;
-use ochart_core::ClosedBar;
+use ochart_core::{ClosedBar, Timeframe};
 use ochart_engine::DrawingTool;
 use ochart_platform::{ImageCodec, ImageData, InputEvent, Key, Modifiers, MouseButton};
 use ochart_platform_windows::WicCodec;
@@ -990,7 +990,7 @@ fn launch_tick_golden(root: &TestRoot) -> (TestApp, DynamicHttpServer, MockWsSer
     let mut t = launch_with_options(options);
     t.app.set_pane_venue("BINANCE");
     t.frame();
-    t.choose_dropdown(ids::top_timeframe(), 9);
+    t.choose_timeframe(Timeframe::Ticks(10));
     t.frame();
     t.wait_until(Duration::from_secs(8), |t| {
         t.app.pane_load_state(0) == Some(&PaneLoadState::Loaded)
@@ -1027,11 +1027,38 @@ fn golden_timeframe_menu_tick_entries() {
     t.click_id(ids::top_timeframe());
     t.frame();
     let text = t.semantics_text();
-    for label in ["1T", "10T", "100T", "1000T", "Custom..."] {
+    for label in [
+        "Search or add: 5m, 2h, 1D",
+        "Edit list",
+        "SECONDS",
+        "MINUTES",
+        "HOURS",
+        "DAYS",
+        "TICKS",
+        "RANGES",
+        "1T",
+        "10T",
+        "100T",
+        "1000T",
+        "1R",
+        "1000R",
+    ] {
         assert!(text.contains(label), "missing {label}: {text}");
     }
-    let option = t.ensure_node(ids::top_timeframe().child("option#8"));
-    assert!(option.state.contains(ochart_ui::StateFlags::DISABLED));
+    let rows = t.app.timeframe_menu_rows();
+    for timeframe in [
+        Timeframe::Seconds(1),
+        Timeframe::Ticks(10),
+        Timeframe::Ranges(10),
+    ] {
+        let index = rows
+            .iter()
+            .position(|row| row.timeframe == timeframe)
+            .expect("menu row");
+        assert!(!rows[index].enabled);
+        let node = t.ensure_node(ids::tf_row(index));
+        assert!(node.state.contains(ochart_ui::StateFlags::DISABLED));
+    }
     t.mouse_move(8.0, 880.0);
     t.frame();
     t.frame();
@@ -1040,26 +1067,22 @@ fn golden_timeframe_menu_tick_entries() {
 }
 
 #[test]
-fn golden_custom_tick_dialog() {
+fn golden_timeframe_menu_custom_entry() {
     let root = TestRoot::new();
     let (mut t, _server, _ws) = launch_tick_golden(&root);
     t.click_id(ids::top_timeframe());
     t.frame();
-    t.click_id(ids::top_timeframe().child("option#12"));
+    t.set_text_input(ids::tf_search_input(), "7T");
     t.frame();
-    assert_eq!(t.app.dialog(), Some(Dialog::TickCount));
-    assert_eq!(t.app.tick_count_dialog_draft(), "10");
-    t.set_text_input(ids::tick_count_input(), "7");
-    t.frame();
-    t.frame();
-    assert_eq!(t.app.tick_count_dialog_draft(), "7");
+    assert_eq!(t.app.timeframe_search_draft(), "7T");
+    assert!(t.app.timeframe_search_error().is_none());
     let text = t.semantics_text();
-    assert!(text.contains("Custom tick bar size"), "{text}");
+    assert!(text.contains("Search or add: 5m, 2h, 1D"), "{text}");
     t.mouse_move(8.0, 880.0);
     t.frame();
     t.frame();
     finish(&mut t);
-    assert_golden("custom_tick_dialog", &t.render());
+    assert_golden("timeframe_menu_custom_entry", &t.render());
 }
 
 #[test]
@@ -1094,7 +1117,7 @@ fn goldens_exist_and_are_decodable_png() {
         "layout_1024x640",
         "tick_pane_history_start_marker",
         "timeframe_menu_tick_entries",
-        "custom_tick_dialog",
+        "timeframe_menu_custom_entry",
     ] {
         let path = golden_path(name);
         if std::env::var("OCHART_BLESS_GOLDENS").as_deref() == Ok("1") {

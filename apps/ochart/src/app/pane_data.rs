@@ -19,6 +19,28 @@ const MAX_EARLY_LIVE_TRADES: usize = 8192;
 /// Bound on live tick trades buffered per pane while a tick gap refetch is pending.
 const MAX_TICK_GAP_TRADES: usize = 16_384;
 
+/// Human-readable kind label for a trade-derived timeframe, preserving existing tick wording.
+fn trade_bar_kind(timeframe: Timeframe) -> &'static str {
+    if timeframe.is_seconds() {
+        "Second"
+    } else if timeframe.is_range() {
+        "Range"
+    } else {
+        "Tick"
+    }
+}
+
+/// Size label used in history notes (`10-trade`, `10R`, `5s`), preserving tick wording.
+fn trade_bar_units_label(timeframe: Timeframe) -> String {
+    if let Some(count) = timeframe.tick_count() {
+        format!("{count}-trade")
+    } else if let Some(count) = timeframe.range_count() {
+        format!("{count}R")
+    } else {
+        format!("{}s", timeframe.nominal_seconds().unwrap_or(1))
+    }
+}
+
 fn quote_from_bars(bars: &[ClosedBar]) -> Option<Quote> {
     let last = bars.last()?;
     let previous = if bars.len() >= 2 {
@@ -297,7 +319,7 @@ impl App {
                 let matches = self.data.panes.get(pane).is_some_and(|pane_rt| {
                     pane_rt.request_id == job_id
                         && pane_rt.config.series_key().as_ref() == Some(&series)
-                        && series.timeframe().is_tick()
+                        && crate::trade_bars::uses_trade_feed(series.timeframe())
                 });
                 if !matches {
                     return;
@@ -490,7 +512,7 @@ impl App {
             if let Some(pane_rt) = self.data.panes.get_mut(pane) {
                 pane_rt.older_loading = false;
                 pane_rt.older_requested = 0;
-                if pane_rt.config.timeframe.is_tick() {
+                if crate::trade_bars::uses_trade_feed(pane_rt.config.timeframe) {
                     pane_rt.tick_builder = None;
                     pane_rt.tick_history_note =
                         Some(format!("Showing cached tick bars while offline: {error}"));
@@ -683,8 +705,9 @@ impl App {
         self.refresh_status_if_pane(pane_index);
     }
 
-    /// Applies the initial tick-history snapshot for `pane_index`: builds the N-trade bars
-    /// with [`ochart_data::TickBarBuilder`], registers the snapshot with the live feed, paints
+    /// Applies the initial trade-history snapshot for `pane_index`: builds second, tick or
+    /// range bars with [`crate::trade_bars::TradeBarBuilder`], registers the snapshot with the
+    /// live feed, paints
     /// the pane (empty snapshots are valid for stream-only venues), records the history-start
     /// marker/note and drains early trades buffered while the snapshot was in flight.
     fn apply_tick_history_to_pane(
@@ -698,11 +721,27 @@ impl App {
         if self.replay_locked_pane_index(pane_index) {
             return;
         }
-        let Some(ticks_per_bar) = series.timeframe().tick_count() else {
+        let timeframe = series.timeframe();
+        let bar_kind = trade_bar_kind(timeframe);
+        if timeframe.is_range() && trades.is_empty() {
+            // No minimum price increment can be inferred without observed distinct prices;
+            // wait for live trades instead of inventing a tick size or synthetic bars.
+            if let Some(pane_rt) = self.data.panes.get_mut(pane_index) {
+                pane_rt.clear_tick_state();
+                pane_rt.tick_history_note = Some(format!(
+                    "{bar_kind} bars need distinct trade prices to determine the minimum tick size; waiting for live {venue} trades."
+                ));
+                pane_rt.history_exhausted = !self
+                    .adapter_provider
+                    .adapter(venue)
+                    .is_some_and(|adapter| adapter.descriptor().trade_history().paginates());
+            }
+            self.drain_early_tick_trades(pane_index, conn_id);
+            self.drain_early_live_messages(pane_index, conn_id);
             return;
-        };
+        }
         let (builder, history) =
-            match ochart_data::TickBarBuilder::from_history(ticks_per_bar, &trades) {
+            match crate::trade_bars::TradeBarBuilder::from_trades(timeframe, None, &trades) {
                 Ok(value) => value,
                 Err(error) => {
                     self.fail_live_history(pane_index, venue, series, &error.to_string());
@@ -738,7 +777,7 @@ impl App {
         let mut note = if history.trades == 0 {
             if stream_only {
                 format!(
-                    "{venue} streams live trades only: no public trade history, so tick bars start from the first live trade."
+                    "{venue} streams live trades only: no public trade history, so {bar_kind} bars start from the first live trade."
                 )
             } else {
                 format!(
@@ -747,28 +786,29 @@ impl App {
             }
         } else if stream_only {
             format!(
-                "Live trades only: no public trade history. Tick history starts at the first observed trade ({} loaded).",
+                "Live trades only: no public trade history. {bar_kind} history starts at the first observed trade ({} loaded).",
                 history.trades
             )
         } else if history.closed.is_empty() && history.forming.is_some() {
             format!(
-                "Recent trade backfill: forming bar has {}/{} trades.",
-                history.forming_trades, ticks_per_bar
+                "Recent trade backfill: forming bar has {} traded fills ({}).",
+                history.forming_units,
+                timeframe.display_code()
             )
         } else {
             format!(
-                "Tick history starts with the oldest loaded trade ({} trades loaded).",
+                "{bar_kind} history starts with the oldest loaded trade ({} trades loaded).",
                 history.trades
             )
         };
         if let Some(cap) = recent_cap {
             note.push_str(&format!(
-                " Older tick bars are unavailable: {venue} returns only the newest {cap} trades with no end-time cursor."
+                " Older {bar_kind} bars are unavailable: {venue} returns only the newest {cap} trades with no end-time cursor."
             ));
         }
         if let Some(pane_rt) = self.data.panes.get_mut(pane_index) {
             pane_rt.tick_builder = Some(builder);
-            pane_rt.tick_forming_trades = history.forming_trades;
+            pane_rt.tick_forming_trades = history.forming_units;
             pane_rt.tick_history_trades = history.trades;
             pane_rt.tick_history_start_ms = start_ms;
             pane_rt.tick_stream_only = stream_only;
@@ -854,11 +894,12 @@ impl App {
                     *ready_conn == conn_id && *ready_gap == gap_id
                 });
         if !ready_matches
-            || !self
-                .data
-                .panes
-                .get(pane)
-                .is_some_and(|pane_rt| pane_rt.tick_builder.is_some())
+            || !self.data.panes.get(pane).is_some_and(|pane_rt| {
+                pane_rt
+                    .config
+                    .series_key()
+                    .is_some_and(|key| crate::trade_bars::uses_trade_feed(key.timeframe()))
+            })
         {
             return;
         }
@@ -871,7 +912,7 @@ impl App {
         self.apply_tick_trades_now(pane, combined, &[]);
     }
 
-    /// Applies one ordered batch of raw trades to a tick pane's [`ochart_data::TickBarBuilder`]
+    /// Applies one ordered batch of raw trades to a trade-derived pane's [`crate::trade_bars::TradeBarBuilder`]
     /// and feeds the resulting closed/forming bar updates through the normal live commit path.
     fn apply_tick_trades_now(
         &mut self,
@@ -888,22 +929,55 @@ impl App {
         else {
             return;
         };
-        let applied = (|| {
+        let applied = (|| -> Option<crate::trade_bars::TradeBarUpdate> {
             let pane_rt = self.data.panes.get_mut(pane)?;
+            if pane_rt.tick_builder.is_none()
+                && crate::trade_bars::uses_trade_feed(series.timeframe())
+            {
+                return match crate::trade_bars::TradeBarBuilder::from_trades(
+                    series.timeframe(),
+                    None,
+                    &trades,
+                ) {
+                    Ok((builder, history)) => {
+                        let update = crate::trade_bars::TradeBarUpdate {
+                            closed: history.closed,
+                            forming: history.forming,
+                            forming_units: history.forming_units,
+                            accepted: history.trades,
+                            duplicates: history.duplicates,
+                            late_dropped: history.late_dropped,
+                            first_trade_time: history.first_trade_time,
+                            last_trade_time: history.last_trade_time,
+                        };
+                        pane_rt.tick_builder = Some(builder);
+                        pane_rt.tick_forming_trades = update.forming_units;
+                        pane_rt.tick_history_trades = update.accepted;
+                        if pane_rt.tick_history_start_ms.is_none() {
+                            pane_rt.tick_history_start_ms = update.first_trade_time;
+                        }
+                        Some(update)
+                    }
+                    Err(error) => {
+                        pane_rt.feed_error = Some(format!("trade bar build failed: {error}"));
+                        None
+                    }
+                };
+            }
             let builder = pane_rt.tick_builder.as_mut()?;
             let update = match builder.apply_trades(&trades) {
                 Ok(update) => update,
                 Err(error) => {
-                    pane_rt.feed_error = Some(format!("tick bar build failed: {error}"));
+                    pane_rt.feed_error = Some(format!("trade bar build failed: {error}"));
                     return None;
                 }
             };
-            pane_rt.tick_forming_trades = update.forming_trades;
+            pane_rt.tick_forming_trades = update.forming_units;
             pane_rt.tick_history_trades =
                 pane_rt.tick_history_trades.saturating_add(update.accepted);
             if update.late_dropped > 0 {
                 pane_rt.feed_error = Some(format!(
-                    "ignored {} late trade(s) older than the open forming or last closed tick bar",
+                    "ignored {} late trade(s) older than the open forming or last closed trade bar",
                     update.late_dropped
                 ));
             } else if pane_rt
@@ -946,7 +1020,6 @@ impl App {
             pane_rt.tick_history_start_ms = Some(first);
         }
     }
-
     /// Handles an older tick-trades page fetched for scroll-left pagination. The page is
     /// aligned to complete N-trade bars ending at the current oldest bar and prepended through
     /// the live feed's merge (existing history is never rewritten).
@@ -971,6 +1044,10 @@ impl App {
             return;
         }
         let requested_trades = pane_rt.older_requested.max(1);
+        let min_tick = pane_rt
+            .tick_builder
+            .as_ref()
+            .and_then(|builder| builder.min_tick());
         if let Some(pane_rt) = self.data.panes.get_mut(pane) {
             pane_rt.older_loading = false;
             pane_rt.older_requested = 0;
@@ -988,20 +1065,30 @@ impl App {
                 return;
             }
         };
-        let Some(ticks_per_bar) = series.timeframe().tick_count() else {
-            return;
-        };
+        let timeframe = series.timeframe();
+        let units_label = trade_bar_units_label(timeframe);
         let has_more_trades = trades.len() >= requested_trades;
-        let aligned = match ochart_data::build_aligned_tick_bars(ticks_per_bar, &trades) {
-            Ok(bars) => bars,
-            Err(error) => {
-                self.note_older_history_failure(
-                    pane,
-                    &format!("older tick history build failed: {error}"),
-                );
-                return;
-            }
+        // Tick older pages align to complete N-trade bars ending at the current oldest bar
+        // (drop the leading `len % n` trades), matching `build_aligned_tick_bars`.
+        let page: &[Trade] = if let Some(count) = timeframe.tick_count() {
+            let skip = trades.len() % (count as usize).max(1);
+            &trades[skip..]
+        } else {
+            &trades[..]
         };
+        let aligned =
+            match crate::trade_bars::TradeBarBuilder::from_trades(timeframe, min_tick, page)
+                .map(|(_, history)| history.closed)
+            {
+                Ok(bars) => bars,
+                Err(error) => {
+                    self.note_older_history_failure(
+                        pane,
+                        &format!("older tick history build failed: {error}"),
+                    );
+                    return;
+                }
+            };
         let older_closed: Vec<ClosedBar> = aligned
             .into_iter()
             .filter(|bar| bar.time() < before_time)
@@ -1013,7 +1100,7 @@ impl App {
                 pane_rt.older_retry_after_ms = 0;
                 if !trades.is_empty() {
                     pane_rt.tick_history_note = Some(format!(
-                        "No older complete {ticks_per_bar}-trade bars are available from this venue."
+                        "No older complete {units_label} bars are available from this venue."
                     ));
                 }
             }
@@ -1066,7 +1153,8 @@ impl App {
         pane_rt.bars = heal.bars;
         pane_rt.tick_history_start_ms = pane_rt.bars.first().map(ClosedBar::time);
         pane_rt.tick_history_note = Some(format!(
-            "Tick history paged back with {ticks_per_bar}-trade bars ({} older bars loaded).",
+            "{} history paged back with {units_label} bars ({} older bars loaded).",
+            trade_bar_kind(pane_rt.config.timeframe),
             heal.added
         ));
         pane_rt.invalidate_study_bars();
@@ -1600,7 +1688,7 @@ impl App {
             let Some(adapter) = self.live_feed.adapter_for(&venue) else {
                 continue;
             };
-            let limit = if series.timeframe().is_tick() {
+            let limit = if crate::trade_bars::uses_trade_feed(series.timeframe()) {
                 let support = adapter.descriptor().trade_history();
                 if !support.paginates() {
                     let note = match support {
@@ -2223,7 +2311,7 @@ impl App {
         pane.history_exhausted = false;
         pane.older_retries = 0;
         pane.older_retry_after_ms = 0;
-        if series.timeframe().is_tick()
+        if crate::trade_bars::uses_trade_feed(series.timeframe())
             && (dataset.is_some()
                 || venue.eq_ignore_ascii_case(DEMO_VENUE)
                 || venue.eq_ignore_ascii_case(crate::state::DATASET_VENUE))
@@ -2247,7 +2335,7 @@ impl App {
         } else if venue.eq_ignore_ascii_case(DEMO_VENUE) {
             self.feed
                 .request_history(job_id, index, series, demo_bars_count, end_time_ms)
-        } else if series.timeframe().is_tick() {
+        } else if crate::trade_bars::uses_trade_feed(series.timeframe()) {
             let validation = self
                 .adapter_provider
                 .adapter(&venue)
@@ -2465,7 +2553,7 @@ impl App {
         if pane.config.venue == crate::state::DATASET_VENUE {
             pane.config.venue = String::from(DEMO_VENUE);
         }
-        if pane.config.timeframe.is_tick() && !target_supports_trades {
+        if crate::trade_bars::uses_trade_feed(pane.config.timeframe) && !target_supports_trades {
             pane.config.timeframe = Timeframe::M1;
         }
         self.reset_pane_runtime(index);
@@ -2510,20 +2598,27 @@ impl App {
                         .is_some_and(|adapter| adapter.validate_series(&key).is_ok())
                 });
             if !supported {
-                let message = if timeframe.is_tick() {
+                let message = if crate::trade_bars::uses_trade_feed(timeframe) {
                     let supports_trades = self
                         .adapter_provider
                         .adapter(&venue)
                         .is_some_and(|adapter| adapter.descriptor().supports_trades());
                     if supports_trades {
+                        let note = self
+                            .adapter_provider
+                            .adapter(&venue)
+                            .map(|adapter| adapter.descriptor().trade_history_note().to_owned())
+                            .unwrap_or_default();
                         format!(
-                            "{venue} {} cannot build {} tick bars; tick bar size must be 1..=1,000,000 trades.",
+                            "{venue} {} cannot build {} {} bars; {note}",
                             pane.config.symbol,
-                            timeframe.code()
+                            timeframe.display_code(),
+                            trade_bar_kind(timeframe).to_lowercase()
                         )
                     } else {
                         format!(
-                            "Tick bars need a live venue trade feed; {venue} does not publish one."
+                            "{} bars need a live venue trade feed; {venue} does not publish one.",
+                            trade_bar_kind(timeframe)
                         )
                     }
                 } else {
@@ -2541,12 +2636,16 @@ impl App {
                 );
                 return;
             }
-        } else if timeframe.is_tick() {
+        } else if crate::trade_bars::uses_trade_feed(timeframe) {
             let _ = self.push_toast(
                 ochart_ui::StatusKind::Warning,
-                "Tick bars need a live venue trade feed",
+                if timeframe.is_tick() {
+                    "Tick bars need a live venue trade feed"
+                } else {
+                    "Trade bars need a live venue trade feed"
+                },
                 format!(
-                    "{} is not a live venue source; tick timeframes need a venue with a trade feed.",
+                    "{} is not a live venue source; second, tick and range timeframes need a venue with a trade feed.",
                     pane.config.source_label()
                 ),
                 None,
@@ -2589,7 +2688,7 @@ impl App {
                 pane.config.venue = String::from(DEMO_VENUE);
                 pane.config.dataset = None;
                 pane.config.symbol = symbol.to_owned();
-                if pane.config.timeframe.is_tick() {
+                if crate::trade_bars::uses_trade_feed(pane.config.timeframe) {
                     pane.config.timeframe = Timeframe::M1;
                 }
             }

@@ -101,7 +101,8 @@ fn reject_expired_live(adapter: &str, series: &SeriesKey, now: Time) -> Result<(
     }
     Ok(())
 }
-/// Validates a tick series against an adapter's trade feed and resolves its canonical symbol.
+/// Validates a trade-derived series (second, tick or range) against an adapter's trade feed
+/// and resolves its canonical symbol.
 pub(crate) fn plan_trade_series<A: VenueAdapter + ?Sized>(
     adapter: &A,
     series: &SeriesKey,
@@ -117,15 +118,17 @@ pub(crate) fn plan_trade_series<A: VenueAdapter + ?Sized>(
     }
     reject_expired_live(descriptor.id(), series, crate::parse::now_ms())?;
     let canonical = resolve_canonical(adapter, series)?;
-    if !series.timeframe().is_tick() {
+    let timeframe = series.timeframe();
+    if !(timeframe.is_tick() || timeframe.is_range() || timeframe.is_seconds()) {
         return Err(AdapterError::new(format!(
             "{}: trade feeds are requested with tick timeframes (for example 10T), not {}",
             descriptor.id(),
-            series.timeframe().code()
+            timeframe.code()
         )));
     }
-    let tick_count = series.timeframe().tick_count().unwrap_or(0);
-    if !(ochart_core::MIN_TICKS_PER_BAR..=ochart_core::MAX_TICKS_PER_BAR).contains(&tick_count) {
+    if let Some(tick_count) = timeframe.tick_count()
+        && !(ochart_core::MIN_TICKS_PER_BAR..=ochart_core::MAX_TICKS_PER_BAR).contains(&tick_count)
+    {
         return Err(AdapterError::new(format!(
             "{}: tick bar size must be between {} and {} trades (got {tick_count})",
             descriptor.id(),
@@ -133,11 +136,29 @@ pub(crate) fn plan_trade_series<A: VenueAdapter + ?Sized>(
             ochart_core::MAX_TICKS_PER_BAR
         )));
     }
+    if let Some(range_count) = timeframe.range_count()
+        && !(ochart_core::MIN_RANGES_PER_BAR..=ochart_core::MAX_RANGES_PER_BAR)
+            .contains(&range_count)
+    {
+        return Err(AdapterError::new(format!(
+            "{}: range bar size must be between {} and {} minimum ticks (got {range_count})",
+            descriptor.id(),
+            ochart_core::MIN_RANGES_PER_BAR,
+            ochart_core::MAX_RANGES_PER_BAR
+        )));
+    }
     if !descriptor.supports_trades() {
         return Err(AdapterError::new(format!(
-            "{}: tick timeframe {} is unavailable because this venue has no public trade feed ({})",
+            "{}: {} timeframe {} is unavailable because this venue has no public trade feed ({})",
             descriptor.id(),
-            series.timeframe().code(),
+            if timeframe.is_seconds() {
+                "second"
+            } else if timeframe.is_range() {
+                "range"
+            } else {
+                "tick"
+            },
+            timeframe.code(),
             descriptor.trade_history_note()
         )));
     }
