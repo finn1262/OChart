@@ -608,3 +608,82 @@ fn zoom_levels_and_dpi_scaled_areas_render() {
         assert_eq!(image.height, height);
     }
 }
+
+#[test]
+fn golden_catalogue_drawing_families() {
+    let bars = golden_series();
+    let series =
+        SeriesData::new("DEMO:BTCUSD", SeriesKind::Candles, bars.clone()).with_volume(false);
+    let mut chart = Chart::new(AREA, series).with_theme(ChartTheme::dark());
+    chart.panes[0].time_scale = TimeScale::with_bar_width(6.0);
+    chart.refresh_scales();
+
+    chart
+        .create_drawing(
+            DrawingTool::ParallelChannel,
+            vec![
+                anchor(&bars, 4, 98.0),
+                anchor(&bars, 20, 104.0),
+                anchor(&bars, 12, 108.0),
+            ],
+        )
+        .expect("parallel channel");
+    chart
+        .create_drawing(
+            DrawingTool::Pitchfork,
+            vec![
+                anchor(&bars, 24, 106.0),
+                anchor(&bars, 34, 101.0),
+                anchor(&bars, 38, 110.0),
+            ],
+        )
+        .expect("pitchfork");
+    chart
+        .create_drawing(
+            DrawingTool::FibChannel,
+            vec![anchor(&bars, 40, 100.0), anchor(&bars, 52, 112.0)],
+        )
+        .expect("fib channel");
+    chart
+        .create_drawing(
+            DrawingTool::GannBox,
+            vec![
+                anchor(&bars, 55, 99.0),
+                anchor(&bars, 67, 111.0),
+                anchor(&bars, 61, 105.0),
+            ],
+        )
+        .expect("gann box");
+    chart
+        .create_drawing(
+            DrawingTool::XABCDPattern,
+            vec![
+                anchor(&bars, 10, 97.0),
+                anchor(&bars, 16, 106.0),
+                anchor(&bars, 22, 101.0),
+                anchor(&bars, 28, 109.0),
+                anchor(&bars, 34, 103.0),
+            ],
+        )
+        .expect("xabcd");
+    chart
+        .create_drawing(DrawingTool::AnchoredVwap, vec![anchor(&bars, 2, 98.0)])
+        .expect("anchored vwap");
+    chart
+        .create_drawing(
+            DrawingTool::Arrow,
+            vec![anchor(&bars, 46, 108.0), anchor(&bars, 50, 114.0)],
+        )
+        .expect("arrow");
+    let note = chart
+        .create_drawing(DrawingTool::Note, vec![anchor(&bars, 58, 113.0)])
+        .expect("note");
+    assert!(chart.set_drawing_text(note, "Catalogue note"));
+    chart
+        .create_drawing(DrawingTool::Icon, vec![anchor(&bars, 70, 105.0)])
+        .expect("icon");
+
+    chart.select_drawing(Some(note));
+    assert_eq!(chart.drawings.len(), 9);
+    golden("catalogue_drawing_families.png", &chart);
+}
