@@ -47,9 +47,9 @@ pub use bybit::BybitAdapter;
 pub use coinbase::CoinbaseAdapter;
 pub use deribit::DeribitAdapter;
 pub use descriptor::{
-    AssetClass, ExchangeType, IntervalMode, IntervalSupport, KEYLESS_LOCAL_USE_NOTICE,
-    RateLimitBasis, RateLimitSpec, TERMS_SNAPSHOT_DATE, TradeHistorySupport, VenueDescriptor,
-    VenueDescriptorBuilder,
+    AssetClass, ExchangeType, ExtendedIntervalSource, IntervalMode, IntervalSupport,
+    KEYLESS_LOCAL_USE_NOTICE, RateLimitBasis, RateLimitSpec, TERMS_SNAPSHOT_DATE,
+    TradeHistorySupport, VenueDescriptor, VenueDescriptorBuilder,
 };
 pub use discovery::{
     MAX_SERVER_TIME_BODY_BYTES, MAX_SYMBOL_PAGES, MAX_SYMBOLS, MAX_SYMBOLS_BODY_BYTES,

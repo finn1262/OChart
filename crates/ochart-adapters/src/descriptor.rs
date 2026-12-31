@@ -71,6 +71,38 @@ impl fmt::Display for ExchangeType {
         formatter.write_str(self.label())
     }
 }
+/// How a P3 extended timeframe is produced for one venue, honestly declaring its source.
+///
+/// This is a capability descriptor, not a promise of history depth: trade-derived intervals
+/// are bounded by the venue's [`TradeHistorySupport`] and native/derived candle intervals are
+/// bounded by the venue's history endpoint and [`VenueDescriptor::history_note`]. No interval
+/// is ever fabricated from synthetic or interpolated bars.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExtendedIntervalSource {
+    /// Aggregated deterministically from a mapped candle timeframe `base`.
+    Candle {
+        /// Finest mapped candle timeframe used as the aggregation source.
+        base: Timeframe,
+    },
+    /// Built from raw trades (ticks, ranges, or seconds when the venue publishes no second
+    /// candles); history coverage is limited by [`TradeHistorySupport`].
+    Trades,
+    /// Unavailable: neither a suitable candle base nor a raw trade feed exists.
+    Unsupported,
+}
+
+impl ExtendedIntervalSource {
+    /// Returns true when the venue can produce this interval from a real source.
+    pub const fn is_supported(self) -> bool {
+        !matches!(self, Self::Unsupported)
+    }
+
+    /// Returns true when the interval requires a raw trade feed.
+    pub const fn requires_trades(self) -> bool {
+        matches!(self, Self::Trades)
+    }
+}
+
 /// How an OChart timeframe is produced from a venue's history feed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IntervalMode {
@@ -184,6 +216,26 @@ impl TradeHistorySupport {
     /// Returns true when older trade history can be requested with an end-time cursor.
     pub const fn paginates(self) -> bool {
         matches!(self, Self::TimeRange { .. })
+    }
+
+    /// Returns true when the venue publishes a trade feed usable for tick bars.
+    pub const fn supports_tick_bars(self) -> bool {
+        self.is_supported()
+    }
+
+    /// Returns true when the venue publishes a trade feed usable for range bars.
+    ///
+    /// Range bars require raw trades and the symbol's minimum tick size; venues with
+    /// `StreamOnly` can build only live forming/history-from-connection bars, and `Recent`
+    /// venues cannot page older range history. See [`Self::paginates`].
+    pub const fn supports_range_bars(self) -> bool {
+        self.is_supported()
+    }
+
+    /// Returns true when a trade feed can be used to derive second candles when no native
+    /// second candle endpoint is mapped.
+    pub const fn supports_second_bars(self) -> bool {
+        self.is_supported()
     }
 
     /// Short stable code used in docs and diagnostics.
@@ -554,6 +606,104 @@ impl VenueDescriptor {
         self.intervals
             .iter()
             .find(|support| support.timeframe == timeframe)
+    }
+
+    /// Returns a deterministic derived candle mapping for an extended time timeframe.
+    ///
+    /// Any time timeframe outside the eight explicitly mapped legacy intervals is aggregated
+    /// from the venue's finest suitable mapped candle base and reported as
+    /// [`IntervalMode::Derived`]. Tick, range and trade-derived second timeframes have no
+    /// candle mapping and are described by [`Self::trade_history`] and
+    /// [`Self::extended_interval_source`] instead.
+    pub fn derived_interval(&self, timeframe: Timeframe) -> Option<IntervalSupport> {
+        let ExtendedIntervalSource::Candle { base } = self.extended_interval_source(timeframe)
+        else {
+            return None;
+        };
+        let base_interval = self
+            .intervals
+            .iter()
+            .find(|support| support.timeframe == base)?;
+        Some(IntervalSupport {
+            timeframe,
+            venue_interval: base_interval.venue_interval.clone(),
+            mode: IntervalMode::Derived { base },
+        })
+    }
+
+    /// Honest source capability for any OChart timeframe, including custom intervals.
+    pub fn extended_interval_source(&self, timeframe: Timeframe) -> ExtendedIntervalSource {
+        if self
+            .intervals
+            .iter()
+            .any(|support| support.timeframe == timeframe)
+        {
+            return ExtendedIntervalSource::Candle { base: timeframe };
+        }
+        if timeframe.is_tick() || timeframe.is_range() || timeframe.is_seconds() {
+            return if self.trade_history.is_supported() {
+                ExtendedIntervalSource::Trades
+            } else {
+                ExtendedIntervalSource::Unsupported
+            };
+        }
+        let Some(target_duration) = timeframe.duration_ms() else {
+            return ExtendedIntervalSource::Unsupported;
+        };
+        // Prefer the shortest mapped base whose nominal duration divides the target duration,
+        // falling back to the longest mapped base shorter than the target for calendar months
+        // (whose exact day counts vary but whose bucket bounds are calendar-aware).
+        let divisible = self
+            .intervals
+            .iter()
+            .filter(|support| {
+                support
+                    .timeframe
+                    .duration_ms()
+                    .is_some_and(|base_duration| {
+                        base_duration > 0
+                            && base_duration < target_duration
+                            && target_duration % base_duration == 0
+                    })
+            })
+            .min_by_key(|support| support.timeframe.duration_ms());
+        let base = divisible
+            .or_else(|| {
+                self.intervals
+                    .iter()
+                    .filter(|support| {
+                        support
+                            .timeframe
+                            .duration_ms()
+                            .is_some_and(|duration| duration > 0 && duration < target_duration)
+                    })
+                    .max_by_key(|support| support.timeframe.duration_ms())
+            })
+            .map(|support| support.timeframe);
+        match base {
+            Some(base) => ExtendedIntervalSource::Candle { base },
+            None => ExtendedIntervalSource::Unsupported,
+        }
+    }
+
+    /// Whether the venue publishes a trade feed for tick and range bars.
+    pub const fn supports_trade_bars(&self) -> bool {
+        self.trade_history.is_supported()
+    }
+
+    /// Whether the venue publishes a trade feed for tick bars (`<N>T`).
+    pub const fn supports_tick_bars(&self) -> bool {
+        self.trade_history.supports_tick_bars()
+    }
+
+    /// Whether the venue publishes a trade feed for range bars (`<N>R`).
+    pub const fn supports_range_bars(&self) -> bool {
+        self.trade_history.supports_range_bars()
+    }
+
+    /// Whether second intervals (`<N>s`) are available natively or from the venue's trade feed.
+    pub const fn supports_seconds(&self) -> bool {
+        self.trade_history.supports_second_bars()
     }
 
     /// Human-readable description of history depth, paging and hard caps.
