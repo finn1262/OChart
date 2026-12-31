@@ -71,6 +71,13 @@ Key schema decisions:
 - **Time**: stored timestamps are UTC epoch milliseconds. `preferences.timezone` is a view-only
   IANA name.
 
+- **Drawing parameters:** `Drawing.params: BTreeMap<String, String>` (schema v1, default empty)
+  stores optional forward-compatible geometry parameters (Fibonacci levels, Gann increment,
+  option strike, icon glyph, table rows/columns). Legacy records without `params` load with an
+  empty map; keys follow `is_valid_setting_key`, values follow `is_valid_free_text` within
+  `MAX_SETTING_STRING_LEN`, and maps are capped at `MAX_SETTINGS_PER_STUDY` entries. All
+  anchors remain UTC ms + price; pixels are never persisted.
+
 ### Validation rules and limits
 
 `WorkspaceDocument::validate()` collects up to `MAX_REPORTED_ISSUES` (64) issues with JSON-style

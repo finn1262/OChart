@@ -24,57 +24,23 @@ pub const DEFAULT_DRAWING_COLOR: [u8; 4] = [59, 130, 246, 255];
 pub const MAX_DRAWING_TEXT_BYTES: usize = 512;
 
 /// Stable storage tool id of an engine drawing tool (`None` for Select).
-pub const fn tool_storage_id(tool: DrawingTool) -> Option<&'static str> {
-    match tool {
-        DrawingTool::Select => None,
-        DrawingTool::Trendline => Some("trend_line"),
-        DrawingTool::Ray => Some("ray"),
-        DrawingTool::HorizontalLine => Some("horizontal_line"),
-        DrawingTool::VerticalLine => Some("vertical_line"),
-        DrawingTool::Rectangle => Some("rectangle"),
-        DrawingTool::Fibonacci => Some("fibonacci"),
-        DrawingTool::Text => Some("text"),
-        DrawingTool::Measure => Some("measure"),
-        DrawingTool::Circle => Some("circle"),
-        DrawingTool::Path => Some("path"),
-        DrawingTool::Brush => Some("brush"),
-        DrawingTool::LongPosition => Some("long_position"),
-        DrawingTool::ShortPosition => Some("short_position"),
+pub fn tool_storage_id(tool: DrawingTool) -> Option<&'static str> {
+    if tool.is_drawing() {
+        Some(tool.storage_id())
+    } else {
+        None
     }
 }
 
 /// Parses a stored tool id back into an engine drawing tool.
 pub fn tool_from_storage_id(id: &str) -> Option<DrawingTool> {
-    match id.trim() {
-        "trend_line" => Some(DrawingTool::Trendline),
-        "ray" => Some(DrawingTool::Ray),
-        "horizontal_line" => Some(DrawingTool::HorizontalLine),
-        "vertical_line" => Some(DrawingTool::VerticalLine),
-        "rectangle" => Some(DrawingTool::Rectangle),
-        "fibonacci" => Some(DrawingTool::Fibonacci),
-        "text" => Some(DrawingTool::Text),
-        "measure" => Some(DrawingTool::Measure),
-        "circle" => Some(DrawingTool::Circle),
-        "path" => Some(DrawingTool::Path),
-        "brush" => Some(DrawingTool::Brush),
-        "long_position" => Some(DrawingTool::LongPosition),
-        "short_position" => Some(DrawingTool::ShortPosition),
-        _ => None,
-    }
+    DrawingTool::from_storage_id(id).filter(|tool| tool.is_drawing())
 }
 
 /// True for tools that draw a filled closed region and therefore also persist the fill alpha in
 /// the storage `fill` colour slot.
 pub const fn tool_uses_fill(tool: DrawingTool) -> bool {
-    matches!(
-        tool,
-        DrawingTool::Rectangle
-            | DrawingTool::Circle
-            | DrawingTool::Fibonacci
-            | DrawingTool::Measure
-            | DrawingTool::LongPosition
-            | DrawingTool::ShortPosition
-    )
+    tool.uses_fill()
 }
 
 /// Maps an engine line style to the storage schema enum.
@@ -357,6 +323,7 @@ pub fn drawing_to_storage_binding(
         market_type: binding.market_type,
         expiry: binding.expiry,
         anchors,
+        params: drawing.params.clone(),
         style: StoredDrawingStyle {
             color,
             fill,
@@ -454,7 +421,9 @@ pub fn storage_to_drawing(stored: &StoredDrawing) -> Result<Drawing, String> {
         } else {
             stored.style.show_labels
         });
-    let mut drawing = Drawing::new(DrawingId::new(1), tool, anchors).with_style(style);
+    let mut drawing = Drawing::new(DrawingId::new(1), tool, anchors)
+        .with_style(style)
+        .with_params(stored.params.clone());
     if let Some(text) = &stored.text {
         drawing = drawing.with_text(sanitize_drawing_text(text));
     }

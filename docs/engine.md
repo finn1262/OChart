@@ -718,6 +718,46 @@ Shared drawing behaviour:
   layouts currently show the shared drawing set on pane 0 only; per-pane drawing sets are an
   app-level concern (separate `Chart` instances or future engine field).
 
+### 8.1 Full tool catalogue and shared base (issue #125)
+
+The P2-01..P2-19 catalogue extends `DrawingTool` with 102 variants while keeping the first
+fourteen `ALL` rail entries and all thirteen legacy `DRAWING_TOOLS` storage ids unchanged.
+
+- `ToolCategory` (19 categories in flyout order): `Cursors`, `Lines`, `Channels`, `Pitchforks`,
+  `Fibonacci`, `Gann`, `ChartPatterns`, `ElliottWaves`, `Cycles`, `Forecasting`, `VolumeBased`,
+  `Measurers`, `OptionsStrategies`, `Brushes`, `Arrows`, `Shapes`, `TextAndNotes`, `Content`,
+  `Icons`. `ToolCategory::ALL` and `ToolCategory::tools()` drive flyout construction.
+- `PlacementMode::{None, Eraser, OneClick, TwoClick, Sequential(usize), Path, Freehand}` and
+  `ToolSpec` (`tool`, `category`, `name`, `storage_id`, `placement`, `anchor_count`,
+  `max_anchors`, `shortcut`, `default_style: ToolStylePreset`) are the single shared base
+  returned by `DrawingTool::spec()`. Creation, hit-testing, handles, move, resize, style, lock,
+  hide, clone, delete and undo/redo in `Chart` read the spec; only geometry is tool-specific.
+- `DrawingTool::CATALOGUE` lists the 93 persisted drawing tools (excluding Select, cursor modes
+  and Eraser). `DrawingTool::ALL_TOOLS` lists all 102 variants with unique `storage_id()` and
+  `from_storage_id()` mappings (including the legacy `fib_retracement` alias).
+- `Drawing::params: DrawingParams` (`BTreeMap<String, String>`) carries forward-compatible
+  geometry parameters such as Fibonacci `levels`, Gann `increment`/`divisions`/`squares`,
+  `strike`/`premium` for options diagrams, `periods`/`cycles`, `rows`/`cols`/`turns` and icon
+  `size`/glyph. `param`, `param_f64` and `param_usize` parse with finite, positive defaults.
+- `ochart_engine::geometry` is the pure geometry generator: `generate_geometry(drawing, tf,
+  series, palette) -> Vec<GeometryPrimitive>` maps `(tool, anchors, style, params, transform)` to
+  `Line`, `Polyline`/polygon, `Rect` and `Text` primitives across five family modules
+  (`trend`, `fib_gann`, `patterns`, `measurement`, `shapes`). `GeometryPrimitive::emit` converts
+  them to `DisplayList` items and `hit_test_geometry` supplies shared body hit-testing for every
+  catalogue tool. Series-derived drawing overlays (`regression trend`, `bars pattern`, `ghost
+  feed`, `anchored VWAP`, volume profiles) generate deterministic visual geometry from their
+  data-space anchor ranges over loaded bars: anchored VWAP, anchored volume profile and ghost
+  feed accumulate or project forward from their start anchor, and Bars pattern copies a source
+  bar range to a destination time. They never use data beyond loaded bars and never feed
+  indicator or bar-close alert calculations; the no-lookahead invariant applies to indicator and
+  bar-`t` computations, which remain unchanged.
+- `MagnetMode::{Off, Weak, Strong}` applies to creation, whole-drawing moves, handle resizes,
+  pending previews and snap re-evaluation via `snap_pixel_with_mode` and
+  `drag_move_anchors_with_mode`; `Weak` snaps only within `WEAK_MAGNET_PIXELS` (8 px) of OHLC,
+  `Strong` always snaps to the nearest OHLC, and Ctrl temporarily engages `Strong`.
+- Anchors remain UTC ms + price (`DataAnchor`), so every catalogue drawing is timeframe- and
+  symbol-independent and round-trips through `ochart-storage` with `Drawing.params`.
+
 ## 9. Replay (`ochart-replay`)
 
 `ochart-replay` is independent of the engine and depends only on `ochart-core`.

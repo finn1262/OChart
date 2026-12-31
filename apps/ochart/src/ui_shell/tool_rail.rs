@@ -18,6 +18,27 @@ fn tool_code(tool: DrawingTool) -> &'static str {
         DrawingTool::Brush => "BRU",
         DrawingTool::LongPosition => "LONG",
         DrawingTool::ShortPosition => "SHRT",
+        _ => match tool.spec().category {
+            ochart_engine::ToolCategory::Lines => "LINE",
+            ochart_engine::ToolCategory::Channels => "CHAN",
+            ochart_engine::ToolCategory::Pitchforks => "PFRK",
+            ochart_engine::ToolCategory::Fibonacci => "FIB",
+            ochart_engine::ToolCategory::Gann => "GANN",
+            ochart_engine::ToolCategory::ChartPatterns => "PAT",
+            ochart_engine::ToolCategory::ElliottWaves => "ELL",
+            ochart_engine::ToolCategory::Cycles => "CYC",
+            ochart_engine::ToolCategory::Forecasting => "FORE",
+            ochart_engine::ToolCategory::VolumeBased => "VOL",
+            ochart_engine::ToolCategory::Measurers => "MEAS",
+            ochart_engine::ToolCategory::OptionsStrategies => "OPT",
+            ochart_engine::ToolCategory::Brushes => "BRU",
+            ochart_engine::ToolCategory::Arrows => "ARW",
+            ochart_engine::ToolCategory::Shapes => "SHAP",
+            ochart_engine::ToolCategory::TextAndNotes => "NOTE",
+            ochart_engine::ToolCategory::Content => "CONT",
+            ochart_engine::ToolCategory::Icons => "ICON",
+            ochart_engine::ToolCategory::Cursors => "CURS",
+        },
     }
 }
 
@@ -37,6 +58,23 @@ pub(super) fn tool_icon(tool: DrawingTool) -> BuiltinIcon {
         DrawingTool::Brush => BuiltinIcon::Brush,
         DrawingTool::LongPosition => BuiltinIcon::LongPosition,
         DrawingTool::ShortPosition => BuiltinIcon::ShortPosition,
+        _ => match tool.spec().category {
+            ochart_engine::ToolCategory::Fibonacci | ochart_engine::ToolCategory::Gann => {
+                BuiltinIcon::SortAsc
+            }
+            ochart_engine::ToolCategory::TextAndNotes | ochart_engine::ToolCategory::Content => {
+                BuiltinIcon::Info
+            }
+            ochart_engine::ToolCategory::Measurers => BuiltinIcon::Search,
+            ochart_engine::ToolCategory::Brushes => BuiltinIcon::Brush,
+            ochart_engine::ToolCategory::Shapes | ochart_engine::ToolCategory::Arrows => {
+                BuiltinIcon::Circle
+            }
+            ochart_engine::ToolCategory::Lines | ochart_engine::ToolCategory::Channels => {
+                BuiltinIcon::Edit
+            }
+            _ => BuiltinIcon::List,
+        },
     }
 }
 
