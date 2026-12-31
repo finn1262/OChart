@@ -24,5 +24,10 @@ pub use civil::{
 };
 pub use market::{ContractStyle, Expiry, ExpiryError, MarketType, VolumeUnit};
 pub use series::{SeriesKey, SeriesKeyError};
-pub use timeframe::{MAX_TICKS_PER_BAR, MIN_TICKS_PER_BAR, Timeframe, TimeframeParseError};
+pub use timeframe::{
+    MAX_DAYS_PER_BAR, MAX_HOURS_PER_BAR, MAX_MINUTES_PER_BAR, MAX_MONTHS_PER_BAR,
+    MAX_RANGES_PER_BAR, MAX_SECONDS_PER_BAR, MAX_TICKS_PER_BAR, MIN_DAYS_PER_BAR,
+    MIN_HOURS_PER_BAR, MIN_MINUTES_PER_BAR, MIN_MONTHS_PER_BAR, MIN_RANGES_PER_BAR,
+    MIN_SECONDS_PER_BAR, MIN_TICKS_PER_BAR, SessionCalendar, Timeframe, TimeframeParseError,
+};
 pub use trade::{Trade, TradeError, TradeSide};
