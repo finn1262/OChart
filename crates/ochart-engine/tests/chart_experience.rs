@@ -1366,3 +1366,54 @@ fn p1_keyboard_view_helpers_and_scale_modes() {
     assert_eq!(chart.toggle_auto_scale(0), Some(true));
     assert!(chart.panes[0].price_scale.auto);
 }
+
+#[test]
+fn p1_display_list_cache_invalidates_on_in_place_bar_and_study_color_changes() {
+    use ochart_engine::{PlotKind, StudyPlot};
+
+    let mut chart = parity_chart(120);
+    let plot = chart.plot_rect(0).expect("plot");
+    chart.pointer_move(
+        Point::new(plot.x + 200.0, plot.y + 150.0),
+        InputModifiers::NONE,
+    );
+    let baseline = chart.display_list_for_frame();
+    assert_eq!(baseline.items, chart.build_display_list().items);
+
+    // Same-length interior bar replacement with an unchanged last bar (gap-heal path):
+    // revision bump must invalidate the cached base and emit the changed candle/volume.
+    let mut bars = chart.panes[0].series.bars.clone();
+    let last_time = bars.last().expect("last").time();
+    let last_close = bars.last().expect("last").close();
+    bars[40] = ochart_core::ClosedBar::new(bars[40].time(), 50.0, 60.0, 40.0, 55.0, 999.0)
+        .expect("replacement bar");
+    assert_eq!(bars.last().expect("last").time(), last_time);
+    assert_eq!(bars.last().expect("last").close(), last_close);
+    chart.panes[0].series.replace_bars(bars);
+    chart.refresh_scales();
+    let replaced = chart.display_list_for_frame();
+    assert_ne!(
+        replaced.items, baseline.items,
+        "interior bar change was cached"
+    );
+    assert_eq!(replaced.items, chart.build_display_list().items);
+
+    // Study colour change (public field mutation) must also produce a fresh display list.
+    chart.panes[0].add_study(StudyPlot::overlay(
+        "sma",
+        "sma20",
+        "SMA 20",
+        PlotKind::Line,
+        Color::rgb(0x11, 0x22, 0x33),
+        vec![100.0; 120],
+    ));
+    let before_color = chart.display_list_for_frame();
+    assert_eq!(before_color.items, chart.build_display_list().items);
+    chart.panes[0].studies[0].color = Color::rgb(0xEE, 0xDD, 0xCC);
+    let after_color = chart.display_list_for_frame();
+    assert_ne!(
+        after_color.items, before_color.items,
+        "study colour change was cached"
+    );
+    assert_eq!(after_color.items, chart.build_display_list().items);
+}

@@ -258,8 +258,15 @@ each side; clamped to `0..=0.5` when fitting).
   (`factor > 1` zooms in), and switches to manual mode. Works in log space for log scales and is
   bijective for inverted scales.
 - `pan_pixels(delta_y, top, height) -> bool`: drags the content by `delta_y` px (positive = down)
-  and switches to manual; correct for log scales because it converts through `y_to_price`.
+  and switches to manual; correct for log scales because it converts through `y_to_price`, and for
+  inverted scales because the top/bottom samples swap roles.
 - `decimals_hint() -> u32`: `ochart_core::format::decimals_for_range(min, max)`.
+
+Auto-fit range: visible bars (`TimeScale::data_range`) use `low/high` of each sample (forming
+included); visible, finite `Overlay` study values extend the range. If no bar is visible (panned
+past the data) the last bar's range is used; with no data the scale is left at its placeholder
+range. Overlay values can therefore expand the scale; own-pane values never affect the main
+scale.
 ### 5.2 `TimeScale`
 
 Fields: `bar_width` (default 8 px, used clamped to `0.5..=80`), `right_offset` (default 6 slots,
@@ -366,9 +373,12 @@ with `TextAlign::Right/Center` inside fixed-width boxes and approximate widths a
 tag backgrounds and drawing hit-test boxes (`0.72 * font_px` per character). Text styles use
 family `"Segoe UI"` with `theme.axis_font_px` (11 px) or the drawing's font size.
 `Chart::display_list_for_frame(&mut self)` caches the non-crosshair base list behind a compact
-two-stream FNV fingerprint of chart/view/data state and appends only `build_crosshair_overlay()`
-plus `build_chrome_display_list()` on hover, so moving the crosshair never rebuilds candles or
-study plots; its output is byte-identical to `build_display_list()`.
+allocation-free FNV fingerprint of chart/view/data state (including `SeriesData::revision`,
+`StudyPlot::color` and exact `PartialEq` checks on theme, drawings, watermark, countdown,
+timezone and pending preview) and appends only `build_crosshair_overlay()` plus
+`build_chrome_display_list()` on hover, so moving the crosshair never rebuilds candles or study
+plots; its output is byte-identical to `build_display_list()`. `refresh_scales()` and
+`invalidate_display_cache()` invalidate the cache after in-place data/style replacements.
 
 Paint order:
 
