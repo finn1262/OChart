@@ -929,8 +929,11 @@ compatibility, and exposes honest capability for every extended interval:
 
 - `VenueDescriptor::derived_interval(timeframe)` returns a deterministic
   `IntervalSupport` with `IntervalMode::Derived { base }` pointing at the venue's finest
-  suitable mapped candle base for any other time timeframe (for example `2m` from `1m`,
-  `2h` from `1h`, `3M` from `1d`). `VenueAdapter::validate_series` and `history_cap_for`
+  native mapped candle base for any other time timeframe, choosing the coarsest native base
+  whose duration divides the target to maximize reachable history (for example `2m` from `1m`,
+  `45m` from `15m`, `2h` from `1h`, `3M`/`6M`/`12M` from `1d` where the venue serves daily
+  candles; venues without native daily candles derive months from their coarsest native base
+  and report a short cap honestly). `VenueAdapter::validate_series` and `history_cap_for`
   use this mapping; OHLCV is aggregated only from complete source buckets with no invented bars.
 - `VenueDescriptor::extended_interval_source(timeframe)` reports `ExtendedIntervalSource::Candle
   { base }`, `Trades` (tick, range or second interval from raw trades) or `Unsupported`.

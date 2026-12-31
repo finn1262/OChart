@@ -105,3 +105,37 @@ fn descriptors_declare_honest_second_tick_range_and_candle_capabilities() {
 fn unknown_venue_has_no_descriptor() {
     assert!(adapter_for_venue("UNKNOWN").is_none());
 }
+
+#[test]
+fn derived_base_is_coarsest_reliable_candle_source_not_always_1m() {
+    let binance = adapter_for_venue("binance").expect("binance");
+    let descriptor = binance.descriptor();
+    let expectations = [
+        (Timeframe::Minutes(2), Timeframe::M1),
+        (Timeframe::Minutes(45), Timeframe::M15),
+        (Timeframe::Hours(2), Timeframe::H1),
+        (Timeframe::Hours(3), Timeframe::H1),
+        (Timeframe::Months(1), Timeframe::D1),
+        (Timeframe::Months(3), Timeframe::D1),
+        (Timeframe::Months(6), Timeframe::D1),
+        (Timeframe::Months(12), Timeframe::D1),
+    ];
+    for (target, expected_base) in expectations {
+        let derived = descriptor
+            .derived_interval(target)
+            .expect("derived interval");
+        assert_eq!(
+            derived.base_timeframe(),
+            expected_base,
+            "{target} should derive from {expected_base}, not {}",
+            derived.base_timeframe()
+        );
+        let ratio = target.duration_ms().expect("target duration")
+            / expected_base.duration_ms().expect("base duration");
+        let cap = 10_000 / ratio;
+        assert!(
+            cap >= 27,
+            "{target} from {expected_base} has unusably short cap {cap} (ratio {ratio})"
+        );
+    }
+}

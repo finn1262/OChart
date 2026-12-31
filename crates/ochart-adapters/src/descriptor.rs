@@ -650,12 +650,16 @@ impl VenueDescriptor {
         let Some(target_duration) = timeframe.duration_ms() else {
             return ExtendedIntervalSource::Unsupported;
         };
-        // Prefer the shortest mapped base whose nominal duration divides the target duration,
-        // falling back to the longest mapped base shorter than the target for calendar months
-        // (whose exact day counts vary but whose bucket bounds are calendar-aware).
-        let divisible = self
+        // Choose the coarsest *native* mapped base whose nominal duration divides the target:
+        // that minimizes source bars per target bar and maximizes reachable history within the
+        // venue's base-bar cap (2h from 1h, 3M/6M/12M from 1d where the venue serves daily
+        // candles). Never fall back to 1m for months, which would need >100k contiguous bars.
+        let native = self
             .intervals
             .iter()
+            .filter(|support| support.mode.is_native());
+        let divisible = native
+            .clone()
             .filter(|support| {
                 support
                     .timeframe
@@ -666,16 +670,14 @@ impl VenueDescriptor {
                             && target_duration % base_duration == 0
                     })
             })
-            .min_by_key(|support| support.timeframe.duration_ms());
+            .max_by_key(|support| support.timeframe.duration_ms());
         let base = divisible
             .or_else(|| {
-                self.intervals
-                    .iter()
+                native
                     .filter(|support| {
-                        support
-                            .timeframe
-                            .duration_ms()
-                            .is_some_and(|duration| duration > 0 && duration < target_duration)
+                        support.timeframe.duration_ms().is_some_and(|duration| {
+                            duration > 0 && duration <= 86_400_000 && duration < target_duration
+                        })
                     })
                     .max_by_key(|support| support.timeframe.duration_ms())
             })
