@@ -9,7 +9,15 @@ This is the binding contract for the 2026-12-31 charting parity run. Every item 
 
 **Verification method:** run OChart next to TradingView in the real browser and exercise each item with real mouse/keyboard input; passing automated tests alone does not close an item. OChart is a native Windows Direct3D 11 application (owner directive D7, `AGENTS.md`), so "in a browser" means TradingView open in the browser beside the running native OChart window; OChart itself does not run in a browser. Record per-item evidence in `docs/testing.md` (tracked) and the workspace-local `.swarm/parity-run-qa.md` (untracked, outside the `app/` git root). Copy behaviour and layout conventions only — never TradingView code, icons, logo or branding, and never scrape its data.
 
-**Status column:** `[ ]` unverified, `[x]` verified on the running app beside TradingView.
+**Status column:** `[ ]` unverified, `[x]` verified on the running app beside TradingView. Implementation in code does **not** set `[x]`; the running-app QA pass is tracked in issue #130.
+
+### Implementation coverage as of `main` @ `d52582c` (2026-12-31)
+
+| Area | Implemented on `main` | Still open |
+|---|---|---|
+| **P1 chart interaction** | Issue #124 / PR #133 implements most of P1-01..P1-12 in code: 1:1 pointer-captured panning, free `+` crosshair tag and bar-stepped vertical crosshair, weak/strong magnet with Ctrl toggle, wheel zoom (cursor time / Ctrl price / Shift pan), time- and price-axis drag stretch, `- / + / Reset` axis controls, double-click axis reset and auto-scale, price-scale modes/context menu (Regular/Percent/Indexed/Logarithmic/Invert), the implemented keyboard chart navigation subset (`Left/Right`, `Ctrl+Arrows`, `Alt+Shift+Arrows`, `Home/End`, `Alt+R`, `Alt+L`, `Alt+I`, `Alt+P`), and the cached crosshair-only display-list path (10k bars p95 0.300 ms in [benchmarks.md](benchmarks.md) section 5.5). | Running-app QA beside TradingView (#130); P1-08 plot double-click maximize/minimize (not present in this tree); P1-11 remaining shortcuts (`Alt+G`, `Alt+D`, `Alt+Enter`/`Alt+Click`, `Ctrl+Double-click`, `Shift+F`, letter/number/Comma switching); P1-13 Measure/Zoom-in axis controls (partial). |
+| **P3-A / P3-B intervals** | Issue #126 / PR #132 delivers the core/data foundation for P3-01..P3-08 (full `Timeframe` catalogue: seconds, arbitrary minutes/hours/days, calendar months, ticks, ranges, custom `<N>` codes) plus core/data hooks for P3-09..P3-13 (`SessionCalendar` and DST-safe session alignment, `RangeBarBuilder` from raw trades, honest per-venue `derived_interval` / `extended_interval_source` capability declarations; no invented bars). | App interval dropdown, favourites, custom entry (#128); exchange OHLCV accuracy and realtime consistency verification (#129); running-app QA (#130). |
+| **P2 tools and lifecycle** | Pre-parity baseline: 13 drawing tools with restyle, lock/hide, per-symbol persistence and favourites toolbar (#68). | Full tool catalogue (#125), drawing UX/magnets/object tree/lifecycle (#127), running-app QA (#130). |
 
 ---
 
