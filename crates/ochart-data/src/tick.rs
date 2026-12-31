@@ -456,16 +456,27 @@ pub fn build_aligned_tick_bars(
 
 /// Sorts trades ascending by time and deterministic id tie-break and removes exact duplicates
 /// (matching venue id, or identical `(time, price, quantity, side)` fingerprint).
+///
+/// Finite input slices use unbounded exact sets: unlike the bounded streaming builders
+/// ([`TickBarBuilder`], `crate::range::RangeBarBuilder`), a duplicate encountered after more
+/// than [`TICK_DEDUPE_MEMORY`] trades in a history page must still be removed so aligned
+/// backfills and older-history paging never produce duplicate bars.
 pub fn sorted_unique_trades(trades: &[Trade]) -> Vec<Trade> {
     let mut ordered: Vec<Trade> = trades.to_vec();
     ordered.sort_by(compare_trades);
-    let mut dedupe = TradeDedupe::default();
+    let mut ids: HashSet<String> = HashSet::new();
+    let mut fingerprints: HashSet<TradeFingerprint> = HashSet::new();
     let mut out = Vec::with_capacity(ordered.len());
     for trade in ordered {
-        if dedupe.is_duplicate(&trade) {
+        let fingerprint = TradeFingerprint::of(&trade);
+        let duplicate_id = trade.id().is_some_and(|id| ids.contains(id));
+        if duplicate_id || fingerprints.contains(&fingerprint) {
             continue;
         }
-        dedupe.record(&trade);
+        if let Some(id) = trade.id() {
+            ids.insert(id.to_owned());
+        }
+        fingerprints.insert(fingerprint);
         out.push(trade);
     }
     out

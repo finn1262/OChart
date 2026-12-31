@@ -263,8 +263,8 @@ Cancellation is polled before every row and again at finish through `CancelFlag`
 - `Timeframe::code()` remains the canonical storage/cache key (legacy `1d`/`1w` stay lowercase);
   `Timeframe::display_code()` returns the uppercase UI labels (`1D`, `1W`, `1M`, `3M`, `6M`, `12M`).
 - `FromStr` accepts arbitrary validated `<N>s` (1..=86400), `<N>m` (1..=10000), `<N>h`
-  (1..=2400), `<N>D` (1..=36500), `<N>M` (1..=120), `<N>T` and `<N>R` (1..=1,000,000), plus
-  `1D`/`1W` label aliases. All values are checked; no leading zeros, signs, decimals or
+  (1..=2400), `<N>D` (1..=36500), `<N>W` (1..=5214), `<N>M` (1..=120), `<N>T` and `<N>R`
+  (1..=1,000,000), plus `1D`/`1W` label aliases. All values are checked; no leading zeros, signs, decimals or
   whitespace are accepted. `is_seconds()`, `is_range()`, `is_tick()`, `is_calendar()`,
   `range_count()`, `tick_count()` and `duration_ms()` expose the kind and nominal duration.
 - **Bucket boundaries:** `bucket_start`/`bucket_bounds` align fixed-duration timeframes to the
