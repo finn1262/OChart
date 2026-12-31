@@ -7,7 +7,7 @@ use std::sync::Arc;
 use ochart_alerts::{AlertDirection, AlertMode, AlertRule, AlertSeriesKey, MissedPolicy};
 use ochart_core::Timeframe;
 use ochart_data::{ColumnMap, ImportOptions};
-use ochart_engine::DrawingTool;
+use ochart_engine::{DrawingTool, MagnetMode};
 use ochart_sdk::InputValue;
 use ochart_storage::{ImportMode, WorkspaceDocument, import_into_document};
 use ochart_ui::{StatusKind, UiAction};
@@ -45,9 +45,9 @@ impl App {
             }
             return true;
         }
-        // Drawing tool commands: "tool.<storage id>".
+        // Drawing tool and cursor-mode commands: "tool.<storage id>".
         if let Some(tool_id) = command.strip_prefix("tool.") {
-            let tool = drawings_ui::tool_from_storage_id(tool_id).unwrap_or(DrawingTool::Select);
+            let tool = DrawingTool::from_storage_id(tool_id).unwrap_or(DrawingTool::Select);
             self.set_active_drawing_tool(tool);
             return true;
         }
@@ -156,6 +156,11 @@ impl App {
             CMD_DRAW_RAISE => self.step_selected_drawings(true),
             CMD_DRAW_LOWER => self.step_selected_drawings(false),
             CMD_TOOL_SELECT => self.set_active_drawing_tool(DrawingTool::Select),
+            CMD_DRAW_HIDE_ALL => self.toggle_hide_all_drawings(),
+            CMD_DRAW_KEEP => self.set_keep_drawing(!self.data.settings.keep_drawing),
+            CMD_OBJECT_TREE => self.set_object_tree_visible(!self.data.show_object_tree),
+            CMD_MAGNETS => self.open_flyout(ids::magnets_menu(), ids::rail_magnets()),
+            CMD_ZOOM_IN_RECT => self.arm_zoom_in_rect(),
             _ => return false,
         }
         let _ = now_ms;
@@ -236,6 +241,10 @@ impl App {
                 UiAction::TabSelected { id, index } if *id == ids::chart_settings_tabs() => {
                     self.set_chart_settings_tab(*index);
                 }
+                UiAction::TabSelected { id, index } if *id == ids::object_tree_tabs() => {
+                    self.data.object_tree_tab = *index;
+                    self.mark_dirty();
+                }
                 _ => {}
             }
         }
@@ -267,8 +276,111 @@ impl App {
         }
     }
 
+    /// Consumes clicks on the P2 drawing UX flyouts, utilities and object tree.
+    fn handle_drawing_ux_click(&mut self, widget: Id) -> bool {
+        for category in ochart_engine::ToolCategory::ALL {
+            if widget == ids::category_flyout(category) {
+                self.open_flyout(ids::category_flyout_menu(category), widget);
+                return true;
+            }
+            if widget == ids::category_tool(category) {
+                self.set_active_drawing_tool(category.tools()[0]);
+                return true;
+            }
+            for tool in category.tools() {
+                if widget == ids::category_flyout_tool(category, *tool) {
+                    self.set_active_drawing_tool(*tool);
+                    self.ui.close_popup();
+                    return true;
+                }
+            }
+        }
+        for mode in [MagnetMode::Off, MagnetMode::Weak, MagnetMode::Strong] {
+            if widget == ids::magnet_mode(mode) {
+                self.set_magnet_mode(mode);
+                self.ui.close_popup();
+                return true;
+            }
+        }
+        if widget == ids::rail_magnets() {
+            self.open_flyout(ids::magnets_menu(), widget);
+        } else if widget == ids::magnet_snap_indicators() {
+            self.data.settings.snap_to_indicators = !self.data.settings.snap_to_indicators;
+            self.mark_dirty();
+        } else if widget == ids::rail_magnet() {
+            self.set_magnet(!self.data.settings.magnet);
+        } else if widget == ids::rail_keep_drawing() {
+            self.set_keep_drawing(!self.data.settings.keep_drawing);
+        } else if widget == ids::rail_lock_flyout() {
+            self.open_flyout(ids::lock_menu(), widget);
+        } else if widget == ids::rail_hide_flyout() {
+            self.open_flyout(ids::hide_menu(), widget);
+        } else if widget == ids::rail_remove_flyout() {
+            self.open_flyout(ids::remove_menu(), widget);
+        } else if widget == ids::rail_hide() {
+            self.toggle_rail_hide(!crate::drawings_ui::rail_hide_active(&self.data));
+        } else if widget == ids::rail_lock() {
+            self.toggle_rail_lock(!crate::drawings_ui::rail_lock_active(&self.data));
+        } else if widget == ids::remove_locked_checkbox() {
+            self.data.settings.always_remove_locked = !self.data.settings.always_remove_locked;
+            self.mark_dirty();
+            return true; // keep the Remove objects flyout open
+        } else if [
+            ids::lock_drawings(),
+            ids::lock_indicators(),
+            ids::lock_all(),
+        ]
+        .contains(&widget)
+        {
+            self.apply_lock_flyout(widget);
+        } else if [
+            ids::hide_drawings_item(),
+            ids::hide_indicators(),
+            ids::hide_positions_and_orders(),
+            ids::hide_all(),
+            ids::sync_drawings(),
+        ]
+        .contains(&widget)
+        {
+            self.apply_hide_flyout(widget);
+        } else if [
+            ids::remove_drawings(),
+            ids::remove_indicators(),
+            ids::remove_both(),
+        ]
+        .contains(&widget)
+        {
+            self.apply_remove_flyout(widget);
+        } else if widget == ids::rail_object_tree() {
+            self.set_object_tree_visible(!self.data.show_object_tree);
+        } else if widget == ids::rail_zoom_in_rect() {
+            self.arm_zoom_in_rect();
+        } else if widget == ids::object_tree_group() {
+            self.create_drawing_group();
+        } else if widget == ids::object_tree_clone() {
+            self.duplicate_selected_drawings();
+            self.copy_selected_drawings();
+        } else if widget == ids::object_tree_move_to() {
+            self.move_selected_to_next_pane();
+        } else if widget == ids::object_tree_manage_layout() {
+            let count = self.data.panes[self.data.active_index()]
+                .chart
+                .drawings
+                .len();
+            self.push_toast(
+                StatusKind::Info,
+                "Layout drawings",
+                format!("{count} drawing(s) on this layout's active symbol."),
+                None,
+            );
+        } else {
+            return false;
+        }
+        true
+    }
+
     fn handle_click(&mut self, widget: Id, now_ms: i64) {
-        if self.handle_timeframe_menu_click(widget) {
+        if self.handle_timeframe_menu_click(widget) || self.handle_drawing_ux_click(widget) {
             return;
         }
         for index in 0..self.data.visible_panes() {
@@ -551,7 +663,8 @@ impl App {
             || self.try_indicator_menu_click(widget)
             || self.try_tool_rail_click(widget)
             || self.try_drawing_property_click(widget)
-            || self.try_drawing_toolbar_click(widget))
+            || self.try_drawing_toolbar_click(widget)
+            || self.try_object_tree_click(widget))
         {
             for index in 0..self.data.visible_panes() {
                 if widget == ids::pane_retry(index) {
@@ -595,6 +708,45 @@ impl App {
             if widget == ids::indicator_item(key) {
                 self.add_study_to_active(key);
                 return true;
+            }
+        }
+        false
+    }
+
+    /// Handles object tree row/button clicks.
+    fn try_object_tree_click(&mut self, widget: Id) -> bool {
+        for pane in 0..self.data.visible_panes() {
+            let ids_vec: Vec<DrawingId> = self.data.panes[pane]
+                .chart
+                .drawings
+                .iter()
+                .map(|drawing| drawing.id)
+                .collect();
+            for id in ids_vec {
+                if widget == ids::object_tree_select(pane, id) {
+                    self.select_object_tree_row(pane, id, self.modifiers.ctrl);
+                    return true;
+                }
+                if widget == ids::object_tree_row(pane, id) {
+                    self.select_object_tree_row(pane, id, self.modifiers.ctrl);
+                    return true;
+                }
+                if widget == ids::object_tree_visible(pane, id) {
+                    self.toggle_object_tree_visible(pane, id);
+                    return true;
+                }
+                if widget == ids::object_tree_lock(pane, id) {
+                    self.toggle_object_tree_lock(pane, id);
+                    return true;
+                }
+                if widget == ids::object_tree_delete(pane, id) {
+                    self.delete_object_tree_row(pane, id);
+                    return true;
+                }
+                if widget == ids::object_tree_clone_row(pane, id) {
+                    self.clone_object_tree_row(pane, id);
+                    return true;
+                }
             }
         }
         false
@@ -720,7 +872,9 @@ impl App {
                 return;
             }
         }
-        if widget == ids::settings_magnet() || widget == ids::rail_magnet() {
+        if widget == ids::rail_keep_drawing() {
+            self.set_keep_drawing(value);
+        } else if widget == ids::settings_magnet() || widget == ids::rail_magnet() {
             self.set_magnet(value);
         } else if widget == ids::settings_reduced_motion() {
             self.set_reduced_motion(value);

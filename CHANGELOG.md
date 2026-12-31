@@ -2,6 +2,17 @@
 
 All notable changes to OChart are documented in this file. The format follows Keep a Changelog and the project uses semantic versioning once releases begin.
 
+
+## [Unreleased]
+
+- **P2-B app drawing UX (issue #127, on top of #125's 102-tool catalogue):** 19 category `>`
+  flyouts with OChart-native vector icons and shortcut hints; Magnets (Off/Weak/Strong persisted),
+  Keep drawing, Lock/Hide/Remove objects flyouts with counts and locked-drawing protection (Hide indicators wires to study visibility; indicator locking, cross-layout sync and order hiding are disabled with v1 notes); right-side
+  Object tree / Data window panel with visibility, lock, clone, delete, groups, multi-select and
+  chart-selection sync; Shift+click temporary Measure, Shift constrain and axis-locked move,
+  Ctrl multi-select, Ctrl+drag clone (Ctrl at press) vs mid-drag OHLC snap, copy/paste, Delete/Backspace/middle-click delete, arrow nudge, Eraser and
+  Ctrl partial erase, Zoom-in rectangle (time + price scales), tool shortcuts (`Alt+T/H/J/V/C/F/N`, `Alt+Shift+R`,
+  `Ctrl+Alt+H`), per-symbol persistence, undo/redo and favourites for every catalogue tool.
 ## [0.1.0-beta.1] - 2026-12-30
 
 First public beta of OChart (`v0.1.0-beta.1`, published 2026-12-30 from the release commit `dbe83dc`; last code commit `ccd6318`), a local-first native Windows charting workstation built in Rust with its own Direct3D 11 renderer, chart engine, UI toolkit, text layout and data stack. This release gathers M0-M8, the 2026-12-26 upgrade run, the 2026-12-27 TradingView parity run and the 2026-12-30 TradingView-style symbol search run (PRs #89-#93, issues #83-#88).

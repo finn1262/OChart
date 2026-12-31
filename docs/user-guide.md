@@ -1373,3 +1373,47 @@ equivalent is described in [docs/accessibility.md](accessibility.md).
   of the full app, a manual 1-hour live soak and the release benchmark re-run
   ([docs/testing.md](testing.md)). Crash logs remain local-only under
   `%LOCALAPPDATA%\OChart\logs` and are never uploaded automatically.
+
+## 16. Drawing UX (2026-12-31 parity, issue #127)
+
+The left rail now combines quick tool buttons with **19 category buttons**, each with a `>` arrow
+flyout listing every tool in its category (93 persisted tools + 9 cursor modes = 102 tools, backed
+by `DrawingTool::ALL_TOOLS` and `ToolCategory::ALL`). Icons are OChart-native vector glyphs; bound
+shortcuts appear in flyouts and tooltips. The floating favourites toolbar can host any catalogue
+tool (`F4` toggles the armed tool), and its favourites persist in `app-prefs.conf`.
+
+- **Magnets flyout:** Off / Weak magnet / Strong magnet, persisted across restarts (`magnet_mode`
+  in `app-prefs.conf`, mirrored to the workspace `snap_to_ohlc` preference), plus a "Snap to
+  indicators" option. In v1 indicator-line snapping is not yet available; the flyout states this
+  explicitly. Holding `Ctrl` temporarily engages Strong magnet and restoring it returns to the
+  persistent mode.
+- **Keep drawing:** when armed, placing a drawing immediately readies another of the same tool;
+  when off, the cursor returns to Select. Persisted in `app-prefs.conf`.
+- **Lock flyout:** Lock/Unlock drawings with counts and Lock all. Lock indicators is disabled in v1
+  with an explanatory note.
+- **Hide flyout:** Hide/Show drawings with counts (`Ctrl+Alt+H`), Hide/Show indicators (wired to
+  study visibility, undoable), Hide positions and orders (positions only; orders are not available
+  in v1), and Hide all. Hidden drawings and studies stay persisted until shown again.
+  **v1 limitations:** Indicator locking, cross-layout drawing sync, order hiding and indicator-line
+  snapping are not available; their flyout items are explicitly disabled with explanatory notes.
+- **Remove objects flyout:** Remove drawings / indicators / both with live counts and an "Always
+  remove locked drawings" option (locked drawings are preserved by default). Every removal is
+  undoable (`Ctrl+Z`).
+- **Chart utilities:** Measure ruler, Zoom in (drag a rectangle over the plot), Magnets, Keep
+  drawing, Object tree toggle, Undo/Redo/Delete.
+- **Object tree panel (right side):** tabs **Object tree** / **Data window**; lists the active
+  symbol's drawings with `#n` name and type, visibility (eye), lock, clone and delete actions,
+  nested `Group N` groups, multi-select (`Ctrl`+click on rows), header actions **Create group**,
+  **Clone, Copy**, **Move to** (next pane) and **Manage layout**, and two-way sync with chart
+  selection.
+- **Interactions:** `Shift`+click temporary Measure readout; `Shift` constrain for angles,
+  Square/Circle and fixed Gann increments; `Shift`+drag axis-locked move; `Ctrl`+click
+  multi-select; `Ctrl` held at pointer-down and dragged past the click threshold clones the selected drawing(s) and drags the clones, while `Ctrl` pressed mid-drag snaps the original drawing(s) to OHLC; `Ctrl+C`/`Ctrl+V`/`Ctrl+D`;
+  `Delete`/`Backspace`/middle-wheel click delete; arrow-key nudge (1 bar / 1 min tick);
+  Eraser drag and `Ctrl`+Eraser partial erase of paths, brushes and polylines.
+- **Persistence:** all anchors remain UTC ms + price (timeframe-independent) and are stored per
+  symbol and layout; undo/redo uses the existing command stack; no new runtime dependencies.
+
+All drawing UX behaviour is exercised by `apps/ochart/tests/drawing_ux_flows.rs`. See
+[docs/shortcuts.md](shortcuts.md) for the full shortcut table. Running-app side-by-side QA beside
+TradingView remains tracked separately in issue #130.

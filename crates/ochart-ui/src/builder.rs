@@ -24,6 +24,18 @@ use crate::tree::{
     set_subtree_layer, translate_nodes,
 };
 
+/// Restores a scrolled subtree's inherited clip before intersecting it with the fixed scroll
+/// viewport (`viewport`). `offset` is the positive scroll distance applied to the subtree.
+fn restore_scroll_clips(nodes: &mut [Node], index: usize, viewport: LRect, offset: f32) {
+    if let Some(child_clip) = nodes[index].clip {
+        let restored = child_clip.translated(0.0, offset);
+        nodes[index].clip = restored.intersect(&viewport);
+    }
+    for child in nodes[index].children.clone() {
+        restore_scroll_clips(nodes, child, viewport, offset);
+    }
+}
+
 /// Width/height request of a widget inside its parent container.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum SizeReq {
@@ -537,6 +549,23 @@ impl<'a> UiFrame<'a> {
             node.rect.w = outer_w;
             node.rect.h = outer_h;
             node.hit = node.rect;
+            // Auto-height column/grid content can grow taller than a scrolling parent's
+            // viewport; expand the container's own clip to its full laid-out rect so its
+            // children remain reachable after the scroll offset translates them.
+            if matches!(frame.kind, CKind::Column | CKind::Grid)
+                && let Some(clip) = node.clip
+            {
+                let x = clip.x.min(node.rect.x);
+                let y = clip.y.min(node.rect.y);
+                let right = clip.right().max(node.rect.right());
+                let bottom = clip.bottom().max(node.rect.bottom());
+                node.clip = Some(LRect::new(
+                    x,
+                    y,
+                    (right - x).max(0.0),
+                    (bottom - y).max(0.0),
+                ));
+            }
         }
         if frame.attached {
             if let Some(parent) = self.stack.last_mut() {
@@ -1126,15 +1155,18 @@ impl<'a> UiFrame<'a> {
         build(self);
         self.scope.pop();
         let frame = self.stack.pop();
-        let Some(frame) = frame else {
+        let Some(_frame) = frame else {
             return;
         };
-        let content_h = if frame.has_child {
-            (frame.used_main - frame.gap).max(0.0)
-        } else {
-            0.0
-        };
-        let total_h = content_h + 2.0 * pad;
+        // Derive scrollable height from the deepest descendant bounds so nested column
+        // containers never hide their last rows behind an underestimated max scroll offset.
+        let mut stack = self.tree.nodes[idx].children.clone();
+        let mut bottom = rect.y;
+        while let Some(child) = stack.pop() {
+            bottom = bottom.max(self.tree.nodes[child].rect.bottom());
+            stack.extend(self.tree.nodes[child].children.iter().copied());
+        }
+        let total_h = (bottom - rect.y + 2.0 * pad).max(0.0);
         let max_scroll = (total_h - viewport_h).max(0.0);
         let node_state = self.state.node(id);
         if !node_state.scroll_initialized {
@@ -1143,10 +1175,13 @@ impl<'a> UiFrame<'a> {
         }
         node_state.scroll = node_state.scroll.clamp(0.0, max_scroll);
         let offset = node_state.scroll;
-        let children = self.tree.nodes[idx].children.clone();
         if offset > 0.0 {
-            for child in children {
+            for child in self.tree.nodes[idx].children.clone() {
                 translate_nodes(&mut self.tree.nodes, child, 0.0, -offset);
+                // `translate_nodes` moves inherited clips together with their nodes. Restore
+                // each child's pre-scroll clip and intersect it with the unshifted scroll
+                // viewport so scrolling reveals content instead of shrinking the viewport.
+                restore_scroll_clips(&mut self.tree.nodes, child, clip, offset);
             }
         }
         let node = &mut self.tree.nodes[idx];

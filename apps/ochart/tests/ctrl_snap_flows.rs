@@ -83,7 +83,14 @@ fn free_translation(
 fn assert_anchors_close(actual: &[DataAnchor], expected: &[DataAnchor], context: &str) {
     assert_eq!(actual.len(), expected.len(), "{context}: anchor count");
     for (index, (left, right)) in actual.iter().zip(expected.iter()).enumerate() {
-        assert_eq!(left.time, right.time, "{context}: anchor {index} time");
+        // Widening the left rail for category flyout arrows shifts plot x by 28 DIP, which can
+        // move a free-translation bar-time rounding by 1 ms relative to the integer delta path.
+        assert!(
+            (left.time - right.time).abs() <= 1,
+            "{context}: anchor {index} time {} vs {}",
+            left.time,
+            right.time
+        );
         let tolerance = 1e-8 * right.price.abs().max(1.0);
         assert!(
             (left.price - right.price).abs() <= tolerance,
@@ -267,20 +274,22 @@ fn ctrl_body_drag_snaps_grabbed_point_and_release_mid_drag_keeps_drag() {
     let expected_free = free_translation(&start, &tf, target.x - press.x, target.y - press.y);
     let undo_before = t.app.undo_depth();
 
-    t.modifiers_changed(ctrl());
     t.mouse_move_frame(press.x, press.y);
-    t.mouse_down_mods(press.x, press.y, ctrl());
+    t.mouse_down(press.x, press.y);
     t.frame();
-    // Movement inside the click threshold keeps the pending Ctrl+click (no drawing move yet).
+    // A sub-threshold free move is not committed as an undo step; dragging further and
+    // pressing Ctrl mid-drag engages snapping without cloning (P2-29).
     t.mouse_move(press.x + 1.0, press.y);
     t.frame();
     assert_eq!(
-        t.app.pane_chart(0).unwrap().drawing(id).unwrap().anchors,
-        start,
-        "sub-threshold move is still a click"
+        t.app.undo_depth(),
+        undo_before,
+        "sub-threshold move is not committed"
     );
-    // Moving beyond the threshold turns the press into a snapped body drag.
+    // Moving beyond the threshold starts a free drag; pressing Ctrl mid-drag snaps it.
     t.mouse_move(target.x, target.y);
+    t.frame();
+    t.modifiers_changed(ctrl());
     t.frame();
     let snapped_anchors = t
         .app
@@ -512,12 +521,14 @@ fn ctrl_multi_selection_drag_snaps_all_and_release_reverts_all() {
     let free_b = free_translation(&before_b, &tf, target.x - press.x, target.y - press.y);
     let undo_before = t.app.undo_depth();
 
-    // Ctrl+drag the primary drawing body: both drawings snap by the same data-space delta.
-    t.modifiers_changed(ctrl());
+    // Drag the primary drawing body and press Ctrl mid-drag: both drawings snap by the same
+    // data-space delta (Ctrl held at press clones per P2-29).
     t.mouse_move_frame(press.x, press.y);
-    t.mouse_down_mods(press.x, press.y, ctrl());
+    t.mouse_down(press.x, press.y);
     t.frame();
     t.mouse_move(target.x, target.y);
+    t.frame();
+    t.modifiers_changed(ctrl());
     t.frame();
     assert_eq!(
         t.app.pane_chart(0).unwrap().drawing(b_id).unwrap().anchors,

@@ -2,6 +2,7 @@
 //! duplicate/delete, lock/hide, z-order and text edits.
 
 use super::*;
+use ochart_engine::DataAnchor;
 
 impl App {
     pub(crate) fn set_active_drawing_tool(&mut self, tool: DrawingTool) {
@@ -16,9 +17,11 @@ impl App {
             if let Some(ochart_engine::ChartEvent::DrawingCreated(id)) =
                 self.data.panes[pane].chart.finish_pending()
             {
-                self.data.panes[pane]
-                    .chart
-                    .set_drawing_tool(DrawingTool::Select);
+                if !self.data.settings.keep_drawing {
+                    self.data.panes[pane]
+                        .chart
+                        .set_drawing_tool(DrawingTool::Select);
+                }
                 self.data.selected_drawings = vec![id];
                 self.drawing_drag = None;
                 self.interaction_pane = None;
@@ -773,5 +776,468 @@ impl App {
         if self.data.dialog == Some(Dialog::DrawingText) {
             self.data.dialog = None;
         }
+    }
+}
+
+// ----- P2-20..P2-32 drawing UX -----------------------------------------------------------
+
+impl App {
+    /// Opens a declared flyout context menu anchored below `button`.
+    pub(crate) fn open_flyout(&mut self, menu: Id, button: Id) {
+        let dpi = self.viewport_dpi();
+        let bounds = self
+            .last_uia_tree
+            .as_ref()
+            .and_then(|tree| tree.node(button.raw()))
+            .map(|node| node.bounds);
+        let (x, y) = match bounds {
+            Some(bounds) => (bounds.x / dpi, (bounds.y + bounds.height) / dpi),
+            None => (12.0, 40.0),
+        };
+        self.ui.clear_focus();
+        self.ui.open_context_menu(menu, x, y.max(0.0));
+    }
+
+    /// Arms the Zoom-in rectangular selection utility (P2-20).
+    pub(crate) fn arm_zoom_in_rect(&mut self) {
+        let pane = self.data.active_index();
+        self.data.panes[pane]
+            .chart
+            .set_drawing_tool(DrawingTool::Select);
+        self.data.temporary_measure = None;
+        self.data.zoom_rect_armed = true;
+        self.data.zoom_rect_press = None;
+        self.drawing_drag = None;
+        self.interaction_pane = None;
+        self.push_toast(
+            StatusKind::Info,
+            "Zoom in",
+            "Drag a rectangle over the plot to zoom to that time and price range.",
+            None,
+        );
+    }
+
+    /// Toggles visibility of all drawings on the active pane as one undoable edit (Ctrl+Alt+H).
+    pub(crate) fn toggle_hide_all_drawings(&mut self) {
+        let pane = self.data.active_index();
+        let chart = &self.data.panes[pane].chart;
+        let all_hidden = !chart.drawings.is_empty() && chart.drawings.iter().all(|d| !d.visible);
+        self.set_drawings_visible_on_pane(pane, all_hidden);
+    }
+
+    /// Shows or hides every drawing on `pane`, recording one undoable edit.
+    pub(crate) fn set_drawings_visible_on_pane(&mut self, pane: usize, visible: bool) {
+        let before = self.capture_edit();
+        let chart = &mut self.data.panes[pane].chart;
+        let mut changed = false;
+        for drawing in &chart.drawings {
+            if drawing.visible != visible {
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            return;
+        }
+        let ids: Vec<DrawingId> = chart.drawings.iter().map(|d| d.id).collect();
+        for id in ids {
+            let _ = chart.set_drawing_visible(id, visible);
+        }
+        if !visible {
+            self.data.selected_drawings.clear();
+        }
+        self.record_edit(
+            if visible {
+                "Show drawings"
+            } else {
+                "Hide drawings"
+            },
+            before,
+        );
+    }
+
+    /// Locks or unlocks every drawing on `pane` as one undoable edit.
+    pub(crate) fn set_drawings_locked_on_pane(&mut self, pane: usize, lock: bool) {
+        let before = self.capture_edit();
+        let chart = &mut self.data.panes[pane].chart;
+        let ids: Vec<DrawingId> = chart.drawings.iter().map(|d| d.id).collect();
+        let mut changed = false;
+        for id in ids {
+            changed |= chart.set_drawing_locked(id, lock);
+        }
+        if changed {
+            self.record_edit(
+                if lock {
+                    "Lock drawings"
+                } else {
+                    "Unlock drawings"
+                },
+                before,
+            );
+        }
+    }
+
+    /// Smallest positive price increment visible in `pane`'s recent bars (1 min tick).
+    fn pane_price_tick(&self, pane: usize) -> f64 {
+        let runtime = &self.data.panes[pane];
+        let start = runtime.bars.len().saturating_sub(120);
+        let mut min_step = f64::INFINITY;
+        let mut previous: Option<f64> = None;
+        for bar in &runtime.bars[start..] {
+            let close = bar.close();
+            if let Some(prev) = previous {
+                let diff = (close - prev).abs();
+                if diff > 0.0 && diff.is_finite() {
+                    min_step = min_step.min(diff);
+                }
+            }
+            previous = Some(close);
+        }
+        if min_step.is_finite() && min_step > 0.0 {
+            return min_step;
+        }
+        10f64.powi(-(runtime.price_decimals() as i32))
+    }
+
+    /// Nudges the selected drawings by `dx_bars` bars and `dy_ticks` price ticks (P2-30).
+    pub(crate) fn nudge_selected_drawings(&mut self, dx_bars: i64, dy_ticks: i64) {
+        if dx_bars == 0 && dy_ticks == 0 {
+            return;
+        }
+        let pane = self.data.active_index();
+        let ids = self.selected_ids();
+        if ids.is_empty() {
+            return;
+        }
+        let before = self.capture_edit();
+        let time_delta =
+            dx_bars.saturating_mul(drawings_ui::pane_bar_step_ms(&self.data.panes[pane]));
+        let price_delta = dy_ticks as f64 * self.pane_price_tick(pane);
+        let chart = &mut self.data.panes[pane].chart;
+        let mut changed = false;
+        for id in ids {
+            let Some(drawing) = chart.drawing(id) else {
+                continue;
+            };
+            if drawing.locked {
+                continue;
+            }
+            let anchors: Vec<DataAnchor> = drawing
+                .anchors
+                .iter()
+                .map(|anchor| {
+                    DataAnchor::new(
+                        anchor.time.saturating_add(time_delta),
+                        drawings_ui::stable_price(anchor.price + price_delta),
+                    )
+                })
+                .collect();
+            changed |= chart.set_drawing_anchors(id, anchors);
+        }
+        if changed {
+            self.record_edit("Nudge drawing", before);
+        }
+    }
+
+    /// Creates a named group from the currently selected drawings (P2-26).
+    pub(crate) fn create_drawing_group(&mut self) {
+        let pane = self.data.active_index();
+        let ids = if self.data.object_tree_selected.len() >= 2 {
+            self.data.object_tree_selected.clone()
+        } else {
+            self.selected_ids()
+        };
+        if ids.len() < 2 {
+            self.push_toast(
+                StatusKind::Info,
+                "Create group",
+                "Select at least two drawings in the object tree first.",
+                None,
+            );
+            return;
+        }
+        let existing = self.data.panes[pane]
+            .chart
+            .drawings
+            .iter()
+            .filter_map(|drawing| drawing.param("group"))
+            .filter_map(|name| {
+                name.strip_prefix("Group ")
+                    .and_then(|n| n.parse::<usize>().ok())
+            })
+            .max()
+            .unwrap_or(0);
+        let group = format!("Group {}", existing + 1);
+        let before = self.capture_edit();
+        let mut changed = false;
+        for id in ids {
+            if let Some(drawing) = self.data.panes[pane].chart.drawing(id) {
+                let mut params = drawing.params.clone();
+                params.insert("group".to_owned(), group.clone());
+                changed |= self.data.panes[pane].chart.set_drawing_params(id, params);
+            }
+        }
+        if changed {
+            self.record_edit("Create drawing group", before);
+            self.push_toast(StatusKind::Success, "Group created", group, None);
+        }
+    }
+
+    /// Moves the object-tree selected drawings to the next visible pane (undoable).
+    pub(crate) fn move_selected_to_next_pane(&mut self) {
+        let from = self.data.active_index();
+        let visible = self.data.visible_panes();
+        if visible < 2 {
+            self.push_toast(
+                StatusKind::Info,
+                "Move to",
+                "Show at least two panes before moving drawings.",
+                None,
+            );
+            return;
+        }
+        let to = (from + 1) % visible;
+        let ids = if self.data.object_tree_selected.is_empty() {
+            self.selected_ids()
+        } else {
+            self.data.object_tree_selected.clone()
+        };
+        if ids.is_empty() {
+            return;
+        }
+        let before = self.capture_edit();
+        let mut moved = Vec::new();
+        for id in ids {
+            if let Some(drawing) = self.data.panes[from].chart.drawing(id).cloned()
+                && self.data.panes[from].chart.delete_drawing(id).is_some()
+                && self.data.panes[to].chart.add_drawing(drawing).is_some()
+            {
+                moved.push(id);
+            }
+        }
+        if !moved.is_empty() {
+            self.data.selected_drawings.clear();
+            self.data.object_tree_selected.clear();
+            self.record_edit("Move drawings to pane", before);
+        }
+    }
+
+    /// Selects one object-tree row, optionally adding to the tree multi-selection.
+    pub(crate) fn select_object_tree_row(&mut self, pane: usize, id: DrawingId, additive: bool) {
+        if pane != self.data.active_index() || self.data.panes[pane].chart.drawing(id).is_none() {
+            return;
+        }
+        if additive {
+            if self.data.object_tree_selected.contains(&id) {
+                self.data
+                    .object_tree_selected
+                    .retain(|candidate| *candidate != id);
+            } else {
+                self.data.object_tree_selected.push(id);
+            }
+        } else {
+            self.data.object_tree_selected = vec![id];
+        }
+        self.data.selected_drawings = self.data.object_tree_selected.clone();
+        let _ = self.data.panes[pane]
+            .chart
+            .select_drawing(self.data.object_tree_selected.last().copied());
+        self.drawing_drag = None;
+        self.pending_ctrl_click = None;
+    }
+
+    /// Toggles a single drawing's visibility from the object tree (undoable).
+    pub(crate) fn toggle_object_tree_visible(&mut self, pane: usize, id: DrawingId) {
+        let Some(drawing) = self.data.panes.get(pane).and_then(|p| p.chart.drawing(id)) else {
+            return;
+        };
+        let next = !drawing.visible;
+        let before = self.capture_edit();
+        if self.data.panes[pane].chart.set_drawing_visible(id, next) {
+            if !next {
+                self.data
+                    .object_tree_selected
+                    .retain(|candidate| *candidate != id);
+                self.data
+                    .selected_drawings
+                    .retain(|candidate| *candidate != id);
+            }
+            self.record_edit("Toggle drawing visibility", before);
+        }
+    }
+
+    /// Toggles a single drawing's lock from the object tree (undoable).
+    pub(crate) fn toggle_object_tree_lock(&mut self, pane: usize, id: DrawingId) {
+        let Some(drawing) = self.data.panes.get(pane).and_then(|p| p.chart.drawing(id)) else {
+            return;
+        };
+        let next = !drawing.locked;
+        let before = self.capture_edit();
+        if self.data.panes[pane].chart.set_drawing_locked(id, next) {
+            self.record_edit("Toggle drawing lock", before);
+        }
+    }
+
+    /// Deletes one drawing from the object tree (undoable).
+    pub(crate) fn delete_object_tree_row(&mut self, pane: usize, id: DrawingId) {
+        if self
+            .data
+            .panes
+            .get(pane)
+            .and_then(|p| p.chart.drawing(id))
+            .is_none()
+        {
+            return;
+        }
+        let before = self.capture_edit();
+        if self.data.panes[pane].chart.delete_drawing(id).is_some() {
+            self.data
+                .object_tree_selected
+                .retain(|candidate| *candidate != id);
+            self.data
+                .selected_drawings
+                .retain(|candidate| *candidate != id);
+            self.record_edit("Delete drawing", before);
+        }
+    }
+
+    /// Clones one drawing from the object tree (undoable).
+    pub(crate) fn clone_object_tree_row(&mut self, pane: usize, id: DrawingId) {
+        if self
+            .data
+            .panes
+            .get(pane)
+            .and_then(|p| p.chart.drawing(id))
+            .is_none()
+        {
+            return;
+        }
+        let before = self.capture_edit();
+        if let Some(new_id) = self.data.panes[pane].chart.duplicate_drawing(id) {
+            self.data.object_tree_selected = vec![new_id];
+            self.data.selected_drawings = vec![new_id];
+            self.record_edit("Clone drawing", before);
+        }
+    }
+
+    /// Applies one Lock flyout action. Indicator locking is unavailable in v1 and its menu item
+    /// is disabled; only drawings are lockable.
+    pub(crate) fn apply_lock_flyout(&mut self, action: Id) {
+        let pane = self.data.active_index();
+        if action == ids::lock_drawings() || action == ids::lock_all() {
+            let all_locked = self.data.panes[pane]
+                .chart
+                .drawings
+                .iter()
+                .all(|d| d.locked);
+            self.set_drawings_locked_on_pane(pane, !all_locked);
+        }
+        self.ui.close_popup();
+    }
+
+    /// Applies one Hide flyout action. Indicator visibility is wired to `StudyInstance::visible`
+    /// (undoable); cross-layout sync and order hiding are unavailable in v1 and disabled in the UI.
+    pub(crate) fn apply_hide_flyout(&mut self, action: Id) {
+        let pane = self.data.active_index();
+        if action == ids::hide_drawings_item() {
+            self.toggle_hide_all_drawings();
+        } else if action == ids::hide_indicators() {
+            let hide = !self.data.hide_indicators;
+            self.set_indicators_visible_on_pane(pane, !hide);
+            self.data.hide_indicators = hide;
+            self.mark_dirty();
+        } else if action == ids::hide_positions_and_orders() {
+            self.data.hide_positions_and_orders = !self.data.hide_positions_and_orders;
+            let hide = self.data.hide_positions_and_orders;
+            let before = self.capture_edit();
+            let chart = &mut self.data.panes[pane].chart;
+            let ids: Vec<DrawingId> = chart
+                .drawings
+                .iter()
+                .filter(|d| d.tool.is_position())
+                .map(|d| d.id)
+                .collect();
+            let mut changed = false;
+            for id in ids {
+                changed |= chart.set_drawing_visible(id, !hide);
+            }
+            if changed {
+                self.record_edit("Toggle positions visibility", before);
+            }
+        } else if action == ids::hide_all() {
+            let drawings_hidden = self.data.panes[pane]
+                .chart
+                .drawings
+                .iter()
+                .all(|d| !d.visible);
+            self.set_drawings_visible_on_pane(pane, !drawings_hidden);
+            let hide = !self.data.hide_indicators;
+            self.set_indicators_visible_on_pane(pane, !hide);
+            self.data.hide_indicators = hide;
+            self.mark_dirty();
+        }
+        self.ui.close_popup();
+    }
+
+    /// Shows or hides every study on `pane` as one undoable edit.
+    pub(crate) fn set_indicators_visible_on_pane(&mut self, pane: usize, visible: bool) {
+        let before = self.capture_edit();
+        let mut changed = false;
+        for study in &mut self.data.panes[pane].studies {
+            if study.visible != visible {
+                study.visible = visible;
+                changed = true;
+            }
+        }
+        if changed {
+            self.record_edit(
+                if visible {
+                    "Show indicators"
+                } else {
+                    "Hide indicators"
+                },
+                before,
+            );
+            self.mark_dirty();
+        }
+    }
+    /// Applies one Remove objects flyout action, respecting "Always remove locked drawings".
+    pub(crate) fn apply_remove_flyout(&mut self, action: Id) {
+        let pane = self.data.active_index();
+        let remove_locked = self.data.settings.always_remove_locked;
+        if action == ids::remove_drawings() || action == ids::remove_both() {
+            let before = self.capture_edit();
+            let chart = &mut self.data.panes[pane].chart;
+            let count = chart.drawings.len();
+            let ids: Vec<DrawingId> = chart
+                .drawings
+                .iter()
+                .filter(|d| remove_locked || !d.locked)
+                .map(|d| d.id)
+                .collect();
+            let mut removed = 0usize;
+            for id in ids {
+                if chart.delete_drawing(id).is_some() {
+                    removed += 1;
+                }
+            }
+            if removed > 0 {
+                self.data.selected_drawings.clear();
+                self.data.object_tree_selected.clear();
+                self.record_edit("Remove drawings", before);
+                self.push_toast(
+                    StatusKind::Info,
+                    "Objects removed",
+                    format!("{removed} of {count} drawing(s) removed."),
+                    Some((ids::toast_action_undo(), String::from("Undo"))),
+                );
+            }
+        }
+        if action == ids::remove_indicators() || action == ids::remove_both() {
+            while !self.data.panes[pane].studies.is_empty() {
+                self.remove_study(pane, 0);
+            }
+        }
+        self.ui.close_popup();
     }
 }

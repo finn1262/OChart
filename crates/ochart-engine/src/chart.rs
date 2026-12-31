@@ -15,12 +15,13 @@ use ochart_render::{Color, DisplayList, Point, Rect};
 
 use crate::PlacementMode;
 use crate::drawing::{
-    ANGLE_SNAP_STEP_DEGREES, BRUSH_MAX_ANCHORS, BRUSH_SAMPLE_DISTANCE, DEFAULT_HIT_TOLERANCE,
-    DataAnchor, Drawing, DrawingHit, DrawingId, DrawingStyle, DrawingTool, HANDLE_HIT_TOLERANCE,
-    MagnetMode, PATH_MAX_ANCHORS, PlotTransform, constrain_angle, drag_move_anchors_with_mode,
+    BRUSH_MAX_ANCHORS, BRUSH_SAMPLE_DISTANCE, DEFAULT_HIT_TOLERANCE, DataAnchor, Drawing,
+    DrawingHit, DrawingId, DrawingStyle, DrawingTool, HANDLE_HIT_TOLERANCE, MagnetMode,
+    PATH_MAX_ANCHORS, PlotTransform, constrain_tool_target, drag_move_anchors_with_mode,
     hit_handle, hit_test, resize_drawing_handle, resize_drawing_handle_to_anchor,
     snap_pixel_with_mode, translate_drawing,
 };
+use crate::drawing_catalogue::DrawingParams;
 use crate::layout::{ChartLayout, MIN_PANE_HEIGHT, compute_layout, effective_price_scale};
 use crate::model::{BarData, PaneId, PaneModel, PlotKind, PlotPlacement, SeriesData};
 use crate::scale::{PriceScale, PriceScaleMode, TimeScale, series_bar_step_ms};
@@ -2211,6 +2212,16 @@ impl Chart {
         true
     }
 
+    /// Replaces the string parameters of a drawing (used for OChart-native object groups).
+    /// Returns `false` when the drawing is missing.
+    pub fn set_drawing_params(&mut self, id: DrawingId, params: DrawingParams) -> bool {
+        let Some(drawing) = self.drawings.iter_mut().find(|drawing| drawing.id == id) else {
+            return false;
+        };
+        drawing.params = params;
+        true
+    }
+
     /// Moves a drawing to the front of the z-order. Returns `false` when missing.
     pub fn bring_to_front(&mut self, id: DrawingId) -> bool {
         let Some(index) = self.drawing_index(id) else {
@@ -2316,10 +2327,10 @@ fn preview_anchor(
     mode: MagnetMode,
 ) -> DataAnchor {
     let mut anchor = snap_pixel_with_mode(series, tf, pixel, mode).anchor;
-    if shift && matches!(tool, DrawingTool::Trendline | DrawingTool::Ray) {
+    if shift {
         let origin = tf.anchor_to_point(&start);
         let target = tf.anchor_to_point(&anchor);
-        anchor = tf.point_to_anchor(constrain_angle(origin, target, ANGLE_SNAP_STEP_DEGREES));
+        anchor = tf.point_to_anchor(constrain_tool_target(tool, origin, target));
     }
     anchor
 }

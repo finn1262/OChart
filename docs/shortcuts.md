@@ -320,3 +320,38 @@ saved drawing or study records are skipped with a visible recovery notice and De
 ## Not yet implemented
 
 An in-app shortcuts screen remains a follow-up; see [docs/accessibility.md](accessibility.md).
+
+## Drawing UX shortcuts (2026-12-31 parity, issue #127)
+
+The left rail exposes 19 category buttons with `>` flyouts covering all 102 tools from
+`DrawingTool::ALL_TOOLS` (93 persisted tools + 9 cursor modes). Flyouts show the bound shortcut in
+the menu item's accessibility description and on the right of the row.
+
+| Key / gesture | Action |
+|---|---|
+| `Alt+T` | Arm Trendline. |
+| `Alt+H` | Arm Horizontal line. |
+| `Alt+J` | Arm Horizontal ray. |
+| `Alt+V` | Arm Vertical line. |
+| `Alt+C` | Arm Crossline. |
+| `Alt+F` | Arm Fib retracement. |
+| `Alt+N` | Arm Text. |
+| `Alt+Shift+R` | Arm Rectangle. |
+| `Ctrl+Alt+H` | Hide/show all drawings on the active pane. |
+| `Shift` + two clicks (Select mode, empty plot) | Temporary Measure readout (price change, %, bars, duration); a normal click clears it. No persisted ruler drawing. |
+| `Shift` during creation / handle resize | Constrain trendline/channel to 45°/horizontal, Rectangle/Ellipse/Circle to a square/circle, and Gann tools to fixed increments. |
+| `Shift` + drag a drawing body | Lock movement to the dominant horizontal or vertical axis. |
+| `Ctrl` + click | Toggle drawing(s) in the multi-selection. |
+| `Ctrl` + drag (multi-selection) | Clone the selected drawings in place and drag the clones (undoable). Single-drawing Ctrl+drag remains a snapped OHLC move. |
+| `Ctrl+C` / `Ctrl+V` / `Ctrl+D` | Copy / paste / duplicate selected drawings. |
+| `Delete` / `Backspace` / middle-wheel click | Delete selected drawing(s) or the drawing under the middle-wheel click. |
+| `ArrowLeft` / `ArrowRight` / `ArrowUp` / `ArrowDown` (with a drawing selected) | Nudge the selection by 1 bar horizontally or 1 min price tick vertically (undoable). When no drawing is selected, arrows navigate the chart. |
+| `F4` | Add or remove the armed tool from the floating favourites toolbar. |
+| `Ctrl` (held) | Temporarily engage Strong magnet snapping on top of the persistent Off/Weak/Strong mode. |
+| Eraser cursor drag / `Ctrl` + Eraser drag | Erase drawings under the stroke / partially erase or cut variable-anchor paths, brushes and polylines. |
+| `Esc` | Cancel pending creation, clear the temporary measure and zoom-rectangle selection, and return to Select. |
+
+`tool.<storage id>` commands exist for all 102 tools (including cursor modes and Eraser) and appear
+in the command palette (`Ctrl+K`). New commands without default shortcuts: `app.object_tree`
+(Object tree / Data window panel), `app.magnets` (Magnets flyout), `app.zoom_in_rect` (Zoom in by
+dragging a rectangle), `drawing.keep` (Keep drawing), `drawing.hide_all` (`Ctrl+Alt+H`).

@@ -68,6 +68,14 @@ pub struct StoredPrefs {
     pub timeframe_menu_intervals: Vec<Timeframe>,
     /// Logical offset of the floating favourites toolbar inside the active chart area.
     pub drawing_toolbar_offset: (f32, f32),
+    /// Magnet sensitivity (`off`, `weak`, `strong`).
+    pub magnet_mode: ochart_engine::MagnetMode,
+    /// Keep drawing after placement.
+    pub keep_drawing: bool,
+    /// Snap to indicators option shown in the Magnets flyout.
+    pub snap_to_indicators: bool,
+    /// "Always remove locked drawings" option in the Remove objects flyout.
+    pub always_remove_locked: bool,
 }
 
 impl Default for StoredPrefs {
@@ -89,6 +97,10 @@ impl Default for StoredPrefs {
             timeframe_favourites: Timeframe::DEFAULT_FAVORITES.to_vec(),
             timeframe_menu_intervals: Timeframe::ALL_PRESETS.to_vec(),
             drawing_toolbar_offset: DEFAULT_TOOLBAR_OFFSET,
+            magnet_mode: defaults.magnet_mode,
+            keep_drawing: defaults.keep_drawing,
+            snap_to_indicators: defaults.snap_to_indicators,
+            always_remove_locked: defaults.always_remove_locked,
         }
     }
 }
@@ -167,6 +179,28 @@ pub fn load_prefs(workspace_dir: &Path) -> StoredPrefs {
             "export_include_drawings" => {
                 if let Some(flag) = parse_bool(value) {
                     prefs.export_include_drawings = flag;
+                }
+            }
+            "magnet_mode" => {
+                prefs.magnet_mode = match value {
+                    "weak" => ochart_engine::MagnetMode::Weak,
+                    "strong" => ochart_engine::MagnetMode::Strong,
+                    _ => ochart_engine::MagnetMode::Off,
+                };
+            }
+            "keep_drawing" => {
+                if let Some(flag) = parse_bool(value) {
+                    prefs.keep_drawing = flag;
+                }
+            }
+            "snap_to_indicators" => {
+                if let Some(flag) = parse_bool(value) {
+                    prefs.snap_to_indicators = flag;
+                }
+            }
+            "always_remove_locked" => {
+                if let Some(flag) = parse_bool(value) {
+                    prefs.always_remove_locked = flag;
                 }
             }
             "drawing_favourites" => {
@@ -367,12 +401,20 @@ pub fn format_prefs(settings: &AppSettings, show_watchlist: bool) -> String {
         .filter_map(|tool| tool_storage_id(*tool))
         .collect();
     out.push_str(&format!(
-        "drawing_favourites={}\ntimeframe_favourites={}\ntimeframe_menu_intervals={}\ndrawing_toolbar_x={:.2}\ndrawing_toolbar_y={:.2}\n",
+        "drawing_favourites={}\ntimeframe_favourites={}\ntimeframe_menu_intervals={}\ndrawing_toolbar_x={:.2}\ndrawing_toolbar_y={:.2}\nmagnet_mode={}\nkeep_drawing={}\nsnap_to_indicators={}\nalways_remove_locked={}\n",
         favourites.join(","),
         crate::timeframe_menu::format_favourites(&settings.timeframe_favourites),
         crate::timeframe_menu::format_favourites(&settings.timeframe_menu_intervals),
         settings.drawing_toolbar_offset.0,
         settings.drawing_toolbar_offset.1,
+        match settings.magnet_mode {
+            ochart_engine::MagnetMode::Off => "off",
+            ochart_engine::MagnetMode::Weak => "weak",
+            ochart_engine::MagnetMode::Strong => "strong",
+        },
+        u8::from(settings.keep_drawing),
+        u8::from(settings.snap_to_indicators),
+        u8::from(settings.always_remove_locked),
     ));
     out
 }
