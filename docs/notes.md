@@ -11,7 +11,9 @@
 - Interval menu observed directly: grouped SECONDS/MINUTES/HOURS/DAYS/TICKS/RANGES exactly as in P3-01..P3-06, plus textbox "Search or add: 5m, 2h, 1D" and "Edit list" with checkboxes and star buttons for favourites. Custom intervals (e.g. 7m) are paywalled on the live site, so custom-entry behaviour is specified from the help/docs rather than live interaction.
 - Object tree (right panel): tabs "Object tree" / "Data window", buttons "Create a group of drawings", "Clone, Copy", "Move to", "Manage layout drawings".
 
-## OChart audit (2026-12-31, HEAD `6598ead`; updated for `d52582c` below)
+## OChart audit (historical snapshot at HEAD `6598ead`, 2026-12-31; superseded by the post-audit implementation section below)
+
+> Present-tense gap descriptions in this section describe the `6598ead` audit only; see **Post-audit implementation (`d52582c`)** at the end of this file for what shipped afterwards.
 - Git repo root is `app/`; workspace root docs are local-only and never tracked.
 - Stack: 22-package Rust workspace (18 crates + apps/ochart + xtask + 2 SDK examples), edition 2024, `#![forbid(unsafe_code)]` except approved backend crates, D3D11/DirectWrite/Win32 only in backend crates. No new runtime dependencies outside D8 allowlist.
 - Interaction: `ochart-engine/src/chart.rs`, `scale.rs`, `layout.rs`, `render.rs`; app routing `apps/ochart/src/app_input.rs`, `app/mod.rs`, `app/chart_build.rs`, `gfx_loop.rs`.
