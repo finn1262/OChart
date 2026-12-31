@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use ochart_core::{BarUpdate, Expiry, MarketType, SeriesKey, Time, Timeframe, Trade};
+use ochart_core::{
+    BarUpdate, Expiry, MarketType, SeriesKey, SessionCalendar, Time, Timeframe, Trade,
+};
 use ochart_net::{CancelToken, HttpClient, HttpRequest, HttpResponse};
 use ochart_sdk::AdapterError;
 
@@ -343,6 +345,15 @@ pub trait VenueAdapter: Send + Sync {
             return plan_trade_capability(self, series).map(|_| ());
         }
         plan_series(self, series).map(|_| ())
+    }
+
+    /// Exchange session calendar used to align derived candle boundaries.
+    ///
+    /// Defaults to the descriptor's calendar; all wave-1 crypto venues are 24/7 and keep
+    /// stored timestamps as UTC epoch ms while aligning daily/weekly/monthly boundaries to
+    /// the venue's observed session open and week-start weekday.
+    fn session_calendar(&self) -> SessionCalendar {
+        self.descriptor().session_calendar()
     }
 
     /// Hard cap on closed bars fetch_history accepts for a timeframe.
@@ -1103,7 +1114,7 @@ mod tests {
         expect_mode("okx", Timeframe::D1, true, Timeframe::D1, "1Dutc");
         expect_mode("okx", Timeframe::W1, false, Timeframe::D1, "1Dutc");
         expect_mode("okx", Timeframe::H4, true, Timeframe::H4, "4H");
-        expect_mode("coinbase", Timeframe::H4, false, Timeframe::H1, "ONE_HOUR");
+        expect_mode("coinbase", Timeframe::H4, true, Timeframe::H4, "FOUR_HOUR");
         expect_mode("coinbase", Timeframe::W1, false, Timeframe::D1, "ONE_DAY");
         expect_mode("coinbase", Timeframe::D1, true, Timeframe::D1, "ONE_DAY");
         expect_mode("kraken", Timeframe::W1, true, Timeframe::W1, "10080");

@@ -186,6 +186,7 @@ pub(crate) fn fetch_history(
         return Ok(Vec::new());
     }
     let as_of = end_time.unwrap_or_else(now_ms);
+    let session = adapter.session_calendar();
     let mut closed: BTreeMap<Time, ClosedBar> = BTreeMap::new();
     let mut forming: Option<FormingBar> = None;
     let mut cursor = as_of;
@@ -228,13 +229,13 @@ pub(crate) fn fetch_history(
                         continue;
                     }
                     earliest = Some(earliest.map_or(bar.time(), |current| current.min(bar.time())));
-                    let bucket_end = bar
-                        .time()
-                        .checked_add(duration)
+                    let (bucket_start, bucket_end) = timeframe
+                        .bucket_bounds_with_session(bar.time(), &session)
+                        .filter(|(start, end)| end - start == duration)
                         .ok_or_else(|| AdapterError::new(format!("{id}: bar time overflows")))?;
-                    if timeframe.bucket_start(bar.time()) != Some(bar.time()) {
+                    if bucket_start != bar.time() {
                         return Err(AdapterError::new(format!(
-                            "{id}: venue returned a {} bar at {} that is not aligned to OChart UTC buckets",
+                            "{id}: venue returned a {} bar at {} that is not aligned to the exchange session calendar",
                             timeframe.code(),
                             bar.time()
                         )));
@@ -272,12 +273,14 @@ pub(crate) fn fetch_history(
                         continue;
                     }
                     earliest = Some(earliest.map_or(bar.time(), |current| current.min(bar.time())));
-                    let bucket_end = bar
-                        .time()
-                        .checked_add(duration)
-                        .ok_or_else(|| AdapterError::new(format!("{id}: bar time overflows")))?;
+                    let Some((bucket_start, bucket_end)) = timeframe
+                        .bucket_bounds_with_session(bar.time(), &session)
+                        .filter(|(start, end)| end - start == duration)
+                    else {
+                        return Err(AdapterError::new(format!("{id}: bar time overflows")));
+                    };
                     if as_of < bucket_end {
-                        if timeframe.bucket_start(bar.time()) != Some(bar.time()) {
+                        if bucket_start != bar.time() {
                             return Err(AdapterError::new(format!(
                                 "{id}: venue returned an unaligned forming {} bar at {}",
                                 timeframe.code(),
@@ -323,9 +326,9 @@ pub(crate) fn fetch_history(
         .map(|bar| BarUpdate::Closed(series.clone(), bar))
         .collect();
     if let Some(bar) = forming {
-        let bucket_end = bar
-            .time()
-            .checked_add(duration)
+        let bucket_end = timeframe
+            .bucket_bounds_with_session(bar.time(), &session)
+            .map(|(_, end)| end)
             .ok_or_else(|| AdapterError::new(format!("{id}: forming bar time overflows")))?;
         if bar.time() <= as_of
             && as_of < bucket_end

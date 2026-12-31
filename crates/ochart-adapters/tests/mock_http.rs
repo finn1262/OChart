@@ -549,7 +549,7 @@ fn deribit_daily_history_is_derived_from_hourly_candles_through_mock_http() {
     let mut volume = Vec::new();
     for index in 0..=73i64 {
         let price = 100.0 + index as f64;
-        ticks.push(start + index * HOUR);
+        ticks.push(start + 8 * HOUR + index * HOUR);
         open.push(price);
         high.push(price + 2.0);
         low.push(price - 1.0);
@@ -573,7 +573,7 @@ fn deribit_daily_history_is_derived_from_hourly_candles_through_mock_http() {
     let adapter = DeribitAdapter::with_endpoints(&server.url("http", ""), "ws://127.0.0.1:1")
         .expect("adapter");
     let series = SeriesKey::new("DERIBIT", "BTC-PERPETUAL", Timeframe::D1).expect("series");
-    let as_of = T0 + DAY + 2 * HOUR;
+    let as_of = T0 + DAY + 10 * HOUR;
     let updates = adapter
         .fetch_history(
             &HttpClient::new(),
@@ -586,32 +586,33 @@ fn deribit_daily_history_is_derived_from_hourly_candles_through_mock_http() {
     let closed = closed_bars(&updates);
     assert_eq!(closed.len(), 2);
     assert_eq!(updates.len(), 2, "derived REST history has no forming bar");
-    assert_eq!(closed[0].0, T0 - DAY);
+    assert_eq!(closed[0].0, T0 - DAY + 8 * HOUR);
     assert_approx(closed[0].1, 124.0);
     assert_approx(closed[0].2, 149.0);
     assert_approx(closed[0].3, 123.0);
     assert_approx(closed[0].4, 148.0);
     assert_approx(closed[0].5, 24.0);
-    assert_eq!(closed[1].0, T0);
+    assert_eq!(closed[1].0, T0 + 8 * HOUR);
     assert_approx(closed[1].1, 148.0);
     assert_approx(closed[1].4, 172.0);
-    assert_eq!(closed[1].0, T0);
-    assert_eq!(Timeframe::D1.bucket_start(closed[1].0), Some(closed[1].0));
+    assert_eq!(
+        Timeframe::D1.bucket_bounds_with_session(closed[1].0, &adapter.session_calendar()),
+        Some((T0 + 8 * HOUR, T0 + 8 * HOUR + DAY))
+    );
     let recorded = requests.lock().expect("requests");
     assert_eq!(recorded.len(), 1);
     let query = recorded[0].query();
     assert!(query.contains("resolution=60"), "{query}");
-    assert!(query.contains("start_timestamp=1767060000000"), "{query}");
+    assert!(query.contains("start_timestamp=1767088800000"), "{query}");
     assert!(query.contains(&format!("end_timestamp={as_of}")), "{query}");
 }
 
 #[test]
-fn coinbase_h4_history_is_derived_from_hourly_candles_through_mock_http() {
-    let start = T0 - 4 * HOUR;
+fn coinbase_native_h4_history_uses_four_hour_candles_through_mock_http() {
     let mut candles = Vec::new();
-    for index in 0..=10i64 {
-        let time_secs = (start + index * HOUR) / 1_000;
-        let price = 100.0 + index as f64;
+    for index in 0..4i64 {
+        let time_secs = (T0 - 4 * HOUR + index * 4 * HOUR) / 1_000;
+        let price = 100.0 + index as f64 * 4.0;
         candles.push(serde_json::json!({
             "start": time_secs.to_string(),
             "low": format!("{}", price - 1.0),
@@ -637,27 +638,86 @@ fn coinbase_h4_history_is_derived_from_hourly_candles_through_mock_http() {
             Some(as_of),
             &CancelToken::new(),
         )
-        .expect("fetch h4");
+        .expect("fetch native h4");
     let closed = closed_bars(&updates);
     assert_eq!(closed.len(), 2);
-    assert_eq!(updates.len(), 2, "complete 4h buckets only, no forming bar");
+    assert_eq!(closed.len(), 2);
+    assert_eq!(
+        updates.len(),
+        3,
+        "two closed 4h buckets plus the as-of forming bucket"
+    );
+    assert!(
+        matches!(updates.last(), Some(BarUpdate::Forming(_, bar)) if bar.time() == T0 + 4 * HOUR)
+    );
     assert_eq!(closed[0].0, T0 - 4 * HOUR);
     assert_approx(closed[0].1, 100.0);
-    assert_approx(closed[0].2, 105.0);
+    assert_approx(closed[0].2, 102.0);
     assert_approx(closed[0].3, 99.0);
-    assert_approx(closed[0].4, 104.0);
-    assert_approx(closed[0].5, 4.0);
+    assert_approx(closed[0].4, 101.0);
+    assert_approx(closed[0].5, 1.0);
     assert_eq!(closed[1].0, T0);
     assert_eq!(Timeframe::H4.bucket_start(closed[1].0), Some(closed[1].0));
     assert_approx(closed[1].1, 104.0);
-    assert_approx(closed[1].4, 108.0);
+    assert_approx(closed[1].4, 105.0);
+    let recorded = requests.lock().expect("requests");
+    assert_eq!(recorded.len(), 1);
+    let query = recorded[0].query();
+    assert!(query.contains("granularity=FOUR_HOUR"), "{query}");
+    assert!(query.contains("limit=3"), "{query}");
+    assert!(query.contains("end=1767249000"), "{query}");
+}
+
+#[test]
+fn coinbase_custom_h2_history_is_derived_from_hourly_candles_through_mock_http() {
+    let start = T0 - 4 * HOUR;
+    let mut candles = Vec::new();
+    for index in 0..=10i64 {
+        let time_secs = (start + index * HOUR) / 1_000;
+        let price = 100.0 + index as f64;
+        candles.push(serde_json::json!({
+            "start": time_secs.to_string(),
+            "low": format!("{}", price - 1.0),
+            "high": format!("{}", price + 2.0),
+            "open": format!("{price}"),
+            "close": format!("{}", price + 1.0),
+            "volume": "1.0"
+        }));
+    }
+    candles.reverse();
+    let body = serde_json::to_vec(&serde_json::json!({"candles": candles})).expect("json");
+    let (server, requests) = start_http_server(vec![("200 OK".to_owned(), body)]);
+    let adapter = CoinbaseAdapter::with_endpoints(&server.url("http", ""), "ws://127.0.0.1:1")
+        .expect("adapter");
+    let series = SeriesKey::new("COINBASE", "BTC-USD", Timeframe::Hours(2)).expect("series");
+    let as_of = T0 + 6 * HOUR + 30 * MINUTE;
+    let updates = adapter
+        .fetch_history(
+            &HttpClient::new(),
+            &series,
+            2,
+            Some(as_of),
+            &CancelToken::new(),
+        )
+        .expect("fetch derived h2");
+    let closed = closed_bars(&updates);
+    assert_eq!(closed.len(), 2);
+    assert_eq!(updates.len(), 2, "complete 2h buckets only, no forming bar");
+    // The derived request asks for 7 base hourly candles ending at as_of (T0+1h..T0+6h),
+    // so the two complete 2h buckets open at T0+2h and T0+4h.
+    assert_eq!(closed[0].0, T0 + 2 * HOUR);
+    assert_approx(closed[0].1, 106.0);
+    assert_approx(closed[0].5, 2.0);
+    assert_eq!(closed[1].0, T0 + 4 * HOUR);
+    assert_approx(closed[1].1, 108.0);
+    assert_approx(closed[1].5, 2.0);
     let recorded = requests.lock().expect("requests");
     assert_eq!(recorded.len(), 1);
     let query = recorded[0].query();
     assert!(query.contains("granularity=ONE_HOUR"), "{query}");
-    assert!(query.contains("limit=13"), "{query}");
+    assert!(query.contains("limit=7"), "{query}");
     assert!(query.contains("end=1767249000"), "{query}");
-    assert!(query.contains("start=1767205800"), "{query}");
+    assert!(query.contains("start=1767227400"), "{query}");
 }
 
 #[test]

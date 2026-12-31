@@ -32,8 +32,8 @@ use crate::history::{
 use crate::live::{LiveAggregator, dispatch_live};
 use crate::parse::{
     BarStatus, RawBar, as_array, as_object, field, now_ms, parse_json_limited, parse_json_text,
-    parse_json_value, raw_bar_from_fields, trade_from_values, updates_from_base_for, value_bool,
-    value_f64, value_i64, value_str,
+    parse_json_value, raw_bar_from_fields, trade_from_values, updates_from_base_for_with_session,
+    value_bool, value_f64, value_i64, value_str,
 };
 use crate::subscription::LiveSubscription;
 use crate::symbol::{
@@ -384,6 +384,7 @@ impl BinanceAdapter {
     ) -> Result<Self, AdapterError> {
         let descriptor = build_descriptor()?;
         let throttle = HistoryThrottle::new(ID, descriptor.primary_rate_limit()?)?;
+        let session = descriptor.session_calendar();
         Ok(Self {
             descriptor,
             endpoints: [
@@ -392,7 +393,7 @@ impl BinanceAdapter {
                 BinanceMarketEndpoints::new(coin_m_rest, coin_m_ws)?,
             ],
             throttle,
-            live: LiveAggregator::new(ID),
+            live: LiveAggregator::with_session(ID, session),
         })
     }
 
@@ -992,10 +993,19 @@ impl VenueAdapter for BinanceAdapter {
     }
 
     fn max_history_bars(&self, timeframe: Timeframe) -> usize {
-        let Some(support) = self.descriptor.interval(timeframe) else {
+        let Some(base) = self
+            .descriptor
+            .interval(timeframe)
+            .map(|support| support.base_timeframe())
+            .or_else(|| {
+                self.descriptor
+                    .derived_interval(timeframe)
+                    .map(|support| support.base_timeframe())
+            })
+        else {
             return 0;
         };
-        history_cap_for(BASE_BAR_BUDGET, support.base_timeframe(), timeframe)
+        history_cap_for(BASE_BAR_BUDGET, base, timeframe)
     }
 
     fn history_request(
@@ -1037,13 +1047,14 @@ impl VenueAdapter for BinanceAdapter {
     ) -> Result<Vec<BarUpdate>, AdapterError> {
         let (market, plan) = self.route_for_series(series)?;
         let bars = Self::parse_klines(body, market)?;
-        updates_from_base_for(
+        updates_from_base_for_with_session(
             series,
             Some(&plan.canonical),
             plan.base_timeframe,
             plan.target_timeframe,
             bars,
             ID,
+            self.session_calendar(),
         )
     }
 
@@ -1295,6 +1306,7 @@ mod tests {
     use ochart_core::Timeframe;
 
     const T0: i64 = 1_767_225_600_000;
+    const W0: i64 = T0 - 3 * 86_400_000; // Monday 2025-12-29 00:00 UTC (Binance weekly session)
     const MINUTE: i64 = 60_000;
     const DAY: i64 = 86_400_000;
 
@@ -1338,7 +1350,7 @@ mod tests {
     fn daily_history(days: usize) -> Vec<u8> {
         let mut rows = Vec::new();
         for day in 0..days {
-            let time = T0 + day as i64 * DAY;
+            let time = W0 + day as i64 * DAY;
             let open = 100.0 + day as f64;
             rows.push(kline_row(
                 time,
@@ -1353,7 +1365,7 @@ mod tests {
     }
 
     fn daily_ws_event(day: i64, closed: bool) -> String {
-        let time = T0 + day * DAY;
+        let time = W0 + day * DAY;
         let open = 100.0 + day as f64;
         serde_json::json!({
             "e": "kline",
@@ -1518,8 +1530,12 @@ mod tests {
         match &updates[0] {
             BarUpdate::Closed(series, bar) => {
                 assert_eq!(series.timeframe(), Timeframe::W1);
-                assert_eq!(bar.time(), T0);
-                assert_eq!(Timeframe::W1.bucket_start(bar.time()), Some(bar.time()));
+                assert_eq!(bar.time(), W0);
+                assert_eq!(
+                    Timeframe::W1
+                        .bucket_bounds_with_session(bar.time(), &adapter.session_calendar()),
+                    Some((W0, W0 + 7 * DAY))
+                );
                 assert_eq!(bar.open(), 100.0);
                 assert_eq!(bar.high(), 108.0);
                 assert_eq!(bar.low(), 99.0);
@@ -1530,7 +1546,7 @@ mod tests {
         }
         match &updates[1] {
             BarUpdate::Closed(_, bar) => {
-                assert_eq!(bar.time(), T0 + 7 * DAY);
+                assert_eq!(bar.time(), W0 + 7 * DAY);
                 assert_eq!(bar.open(), 107.0);
                 assert_eq!(bar.close(), 113.5);
             }
@@ -1558,7 +1574,7 @@ mod tests {
             })
             .collect();
         assert_eq!(closed.len(), 1);
-        assert_eq!(closed[0].time(), T0);
+        assert_eq!(closed[0].time(), W0);
         assert_eq!(closed[0].close(), 106.5);
         assert_eq!(closed[0].volume(), 7.0);
 
@@ -1568,7 +1584,7 @@ mod tests {
         assert_eq!(forming.len(), 1);
         match &forming[0] {
             BarUpdate::Forming(_, bar) => {
-                assert_eq!(bar.time(), T0 + 7 * DAY);
+                assert_eq!(bar.time(), W0 + 7 * DAY);
                 assert_eq!(bar.open(), 107.0);
                 assert_eq!(bar.volume(), 1.0);
             }

@@ -42,8 +42,8 @@ use crate::history::{
 use crate::live::{LiveAggregator, dispatch_live};
 use crate::parse::{
     BarStatus, RawBar, as_array, as_object, field, now_ms, parse_json_limited, parse_json_text,
-    parse_json_value, raw_bar_from_fields, trade_from_values, updates_from_base_for, value_bool,
-    value_f64, value_i64, value_str,
+    parse_json_value, raw_bar_from_fields, trade_from_values, updates_from_base_for_with_session,
+    value_bool, value_f64, value_i64, value_str,
 };
 use crate::subscription::LiveSubscription;
 use crate::symbol::{
@@ -368,13 +368,14 @@ impl BybitAdapter {
                 unique.push(category);
             }
         }
+        let session = descriptor.session_calendar();
         Ok(Self {
             descriptor,
             rest_base,
             ws_base,
             categories: unique,
             throttle,
-            live: LiveAggregator::new(ID),
+            live: LiveAggregator::with_session(ID, session),
         })
     }
 
@@ -842,10 +843,19 @@ impl VenueAdapter for BybitAdapter {
     }
 
     fn max_history_bars(&self, timeframe: Timeframe) -> usize {
-        let Some(support) = self.descriptor.interval(timeframe) else {
+        let Some(base) = self
+            .descriptor
+            .interval(timeframe)
+            .map(|support| support.base_timeframe())
+            .or_else(|| {
+                self.descriptor
+                    .derived_interval(timeframe)
+                    .map(|support| support.base_timeframe())
+            })
+        else {
             return 0;
         };
-        history_cap_for(BASE_BAR_BUDGET, support.base_timeframe(), timeframe)
+        history_cap_for(BASE_BAR_BUDGET, base, timeframe)
     }
 
     fn history_request(
@@ -905,13 +915,14 @@ impl VenueAdapter for BybitAdapter {
         for row in list {
             bars.push(Self::parse_history_row(row, category)?);
         }
-        updates_from_base_for(
+        updates_from_base_for_with_session(
             series,
             Some(&plan.canonical),
             plan.base_timeframe,
             plan.target_timeframe,
             bars,
             ID,
+            self.session_calendar(),
         )
     }
 
@@ -1205,6 +1216,7 @@ mod tests {
     use crate::parse::MAX_HISTORY_BODY_BYTES;
 
     const T0: i64 = 1_767_225_600_000;
+    const W0: i64 = T0 - 3 * 86_400_000; // Monday 2025-12-29 00:00 UTC (Bybit weekly session)
     const MINUTE: i64 = 60_000;
     const DAY: i64 = 86_400_000;
 
@@ -1231,7 +1243,7 @@ mod tests {
     fn daily_history(days: usize) -> Vec<u8> {
         let mut list = Vec::new();
         for day in (0..days).rev() {
-            let time = T0 + day as i64 * DAY;
+            let time = W0 + day as i64 * DAY;
             let open = 100.0 + day as f64;
             list.push(serde_json::json!([
                 time.to_string(),
@@ -1335,14 +1347,14 @@ mod tests {
         assert_eq!(updates.len(), 2);
         match &updates[0] {
             BarUpdate::Closed(_, bar) => {
-                assert_eq!(bar.time(), T0);
+                assert_eq!(bar.time(), W0);
                 assert_eq!(bar.open(), 100.0);
                 assert_eq!(bar.close(), 106.5);
                 assert_eq!(bar.volume(), 7.0);
             }
             other => panic!("expected closed, got {other:?}"),
         }
-        assert!(matches!(&updates[1], BarUpdate::Closed(_, bar) if bar.time() == T0 + 7 * DAY));
+        assert!(matches!(&updates[1], BarUpdate::Closed(_, bar) if bar.time() == W0 + 7 * DAY));
     }
 
     #[test]

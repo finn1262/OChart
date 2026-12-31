@@ -40,8 +40,8 @@ use crate::live::{Rollover, RolloverOutcome, outcome_to_updates};
 use crate::parse::{
     BarStatus, MAX_HISTORY_BODY_BYTES, RawBar, as_array, as_object, field, normalize_volume,
     parse_json_limited, parse_json_text, parse_json_value, parse_rfc3339_ms, raw_bar_from_fields,
-    seconds_to_ms, trade_from_values, updates_from_base_for, value_bool, value_f64, value_i64,
-    value_str,
+    seconds_to_ms, trade_from_values, updates_from_base_for_with_session, value_bool, value_f64,
+    value_i64, value_str,
 };
 use crate::subscription::LiveSubscription;
 use crate::symbol::{
@@ -97,13 +97,7 @@ fn build_descriptor() -> Result<VenueDescriptor, AdapterError> {
         .interval(Timeframe::M15, "FIFTEEN_MINUTE", IntervalMode::Native)
         .interval(Timeframe::M30, "THIRTY_MINUTE", IntervalMode::Native)
         .interval(Timeframe::H1, "ONE_HOUR", IntervalMode::Native)
-        .interval(
-            Timeframe::H4,
-            "ONE_HOUR",
-            IntervalMode::Derived {
-                base: Timeframe::H1,
-            },
-        )
+        .interval(Timeframe::H4, "FOUR_HOUR", IntervalMode::Native)
         .interval(Timeframe::D1, "ONE_DAY", IntervalMode::Native)
         .interval(
             Timeframe::W1,
@@ -113,7 +107,7 @@ fn build_descriptor() -> Result<VenueDescriptor, AdapterError> {
             },
         )
         .history_note(
-            "Advanced Trade GET /api/v3/brokerage/market/products/{id}/candles: up to 350 candles per request (newest first) with granularity ONE_MINUTE..ONE_DAY. The same endpoint serves spot pairs and CFM US crypto derivatives (Perp and dated futures); derivative candle volume is reported in contracts and is multiplied by contract_size centrally. H4 is aggregated from native H1 candles and W1 from native D1 candles (epoch-aligned OChart weekly buckets); 10,000 base bars allow at most 2,500 H4 bars or 1,428 W1 bars per fetch. Coinbase Exchange candles are not used.",
+            "Advanced Trade GET /api/v3/brokerage/market/products/{id}/candles: up to 350 candles per request (newest first) with granularity ONE_MINUTE..ONE_DAY. The same endpoint serves spot pairs and CFM US crypto derivatives (Perp and dated futures); derivative candle volume is reported in contracts and is multiplied by contract_size centrally. H4 uses native FOUR_HOUR candles and W1 is aggregated from native D1 candles using OChart's Monday 00:00 UTC weekly session calendar; 10,000 base bars allow at most 1,428 W1 bars per fetch. Coinbase Exchange candles are not used.",
         )
         .trade_feed(
             TradeHistorySupport::Recent { max_trades: 100 },
@@ -1141,10 +1135,19 @@ impl VenueAdapter for CoinbaseAdapter {
     }
 
     fn max_history_bars(&self, timeframe: Timeframe) -> usize {
-        let Some(support) = self.descriptor.interval(timeframe) else {
+        let Some(base) = self
+            .descriptor
+            .interval(timeframe)
+            .map(|support| support.base_timeframe())
+            .or_else(|| {
+                self.descriptor
+                    .derived_interval(timeframe)
+                    .map(|support| support.base_timeframe())
+            })
+        else {
             return 0;
         };
-        history_cap_for(BASE_BAR_BUDGET, support.base_timeframe(), timeframe)
+        history_cap_for(BASE_BAR_BUDGET, base, timeframe)
     }
 
     fn history_request(
@@ -1208,13 +1211,14 @@ impl VenueAdapter for CoinbaseAdapter {
             let candle = as_object(candle, ID, "candle")?;
             bars.push(Self::parse_candle(candle)?);
         }
-        updates_from_base_for(
+        updates_from_base_for_with_session(
             series,
             Some(&plan.canonical),
             plan.base_timeframe,
             plan.target_timeframe,
             bars,
             ID,
+            self.session_calendar(),
         )
     }
 
@@ -1737,9 +1741,10 @@ mod tests {
 
     #[test]
     fn weekly_history_aggregates_daily_candles() {
+        let w0 = T0 - 3 * DAY;
         let mut candles = Vec::new();
         for day in (0..15).rev() {
-            let time = (T0 / 1000) + day as i64 * 86_400;
+            let time = (w0 / 1000) + day as i64 * 86_400;
             let open = 100.0 + day as f64;
             candles.push(serde_json::json!({
                 "start": time.to_string(),
@@ -1754,19 +1759,19 @@ mod tests {
         let updates = adapter()
             .parse_history(&key(Timeframe::W1), &body)
             .expect("weekly");
-        // 14 closed complete days produce two closed weeks; the 15th incomplete day is not
-        // emitted because Advanced Trade candles carry no closed flag.
+        // 14 closed complete days produce two closed Monday-start weeks; the 15th incomplete
+        // day is not emitted because Advanced Trade candles carry no closed flag.
         assert_eq!(updates.len(), 2);
         match &updates[0] {
             BarUpdate::Closed(_, bar) => {
-                assert_eq!(bar.time(), T0);
+                assert_eq!(bar.time(), w0);
                 assert_eq!(bar.open(), 100.0);
                 assert_eq!(bar.close(), 106.5);
                 assert_eq!(bar.volume(), 7.0);
             }
             other => panic!("expected closed, got {other:?}"),
         }
-        assert!(matches!(&updates[1], BarUpdate::Closed(_, bar) if bar.time() == T0 + 7 * DAY));
+        assert!(matches!(&updates[1], BarUpdate::Closed(_, bar) if bar.time() == w0 + 7 * DAY));
     }
 
     #[test]
@@ -1930,8 +1935,8 @@ mod tests {
         let h4 = custom
             .history_request(&key(Timeframe::H4), 2, None)
             .expect("h4");
-        assert!(h4.url().to_string().contains("granularity=ONE_HOUR"));
-        assert!(h4.url().to_string().contains("limit=13"));
+        assert!(h4.url().to_string().contains("granularity=FOUR_HOUR"));
+        assert!(h4.url().to_string().contains("limit=3"));
         assert!(!h4.url().to_string().contains("start="));
         assert!(
             custom
@@ -1943,7 +1948,7 @@ mod tests {
                 .history_request(&key(Timeframe::M1), 0, None)
                 .is_err()
         );
-        assert_eq!(custom.max_history_bars(Timeframe::H4), 2_500);
+        assert_eq!(custom.max_history_bars(Timeframe::H4), 10_000);
         assert_eq!(custom.max_history_bars(Timeframe::W1), 1_428);
 
         let subscription = custom.live_subscription(&key(Timeframe::M1)).expect("ws");

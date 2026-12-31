@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
-use ochart_core::{BarUpdate, ClosedBar, FormingBar, SeriesKey, Time, Timeframe};
+use ochart_core::{BarUpdate, ClosedBar, FormingBar, SeriesKey, SessionCalendar, Time, Timeframe};
 use ochart_sdk::AdapterError;
 
 use crate::parse::{BarStatus, RawBar, adapter_error, aggregate_batch};
@@ -215,13 +215,15 @@ impl AggregateState {
 /// observed, so gaps never produce a partial closed bar.
 pub(crate) struct LiveAggregator {
     adapter: &'static str,
+    session: SessionCalendar,
     states: Mutex<HashMap<SeriesKey, AggregateState>>,
 }
 
 impl LiveAggregator {
-    pub fn new(adapter: &'static str) -> Self {
+    pub fn with_session(adapter: &'static str, session: SessionCalendar) -> Self {
         Self {
             adapter,
+            session,
             states: Mutex::new(HashMap::new()),
         }
     }
@@ -275,8 +277,10 @@ impl LiveAggregator {
                     return Ok(Vec::new());
                 }
                 if let Some(latest) = latest_time
-                    && let (Some(latest_bucket), Some(bucket)) =
-                        (target_tf.bucket_start(latest), target_tf.bucket_start(time))
+                    && let (Some(latest_bucket), Some(bucket)) = (
+                        target_tf.bucket_start_with_session(latest, &self.session),
+                        target_tf.bucket_start_with_session(time, &self.session),
+                    )
                     && bucket < latest_bucket
                 {
                     return Ok(Vec::new());
@@ -288,14 +292,14 @@ impl LiveAggregator {
         let Some(latest) = latest_time else {
             return Ok(Vec::new());
         };
-        let Some(target_bucket) = target_tf.bucket_start(latest) else {
+        let Some(target_bucket) = target_tf.bucket_start_with_session(latest, &self.session) else {
             return Ok(Vec::new());
         };
-        // Use the true previous bucket start (calendar months vary in length) so base bars
-        // from a 31-day month are not evicted before their monthly target bar closes.
-        let previous_bucket = target_bucket
-            .checked_sub(1)
-            .and_then(|just_before| target_tf.bucket_start(just_before));
+        // Use the true previous bucket start (calendar months and session weeks vary in
+        // length) so base bars are not evicted before their target bar closes.
+        let previous_bucket = target_bucket.checked_sub(1).and_then(|just_before| {
+            target_tf.bucket_start_with_session(just_before, &self.session)
+        });
         if let Some(previous_bucket) = previous_bucket {
             state.closed_base.retain(|time, _| *time >= previous_bucket);
             if state
@@ -313,6 +317,7 @@ impl LiveAggregator {
             &closed_base,
             state.forming_base.as_ref(),
             self.adapter,
+            self.session,
         )?;
         let mut out = Vec::new();
         for bar in closed_targets {
@@ -362,6 +367,7 @@ fn rollover_chain(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ochart_core::Weekday;
 
     fn series(tf: Timeframe) -> SeriesKey {
         SeriesKey::new("DEMO", "TEST", tf).expect("series")
@@ -472,7 +478,7 @@ mod tests {
 
     #[test]
     fn aggregator_closes_only_complete_target_buckets() {
-        let aggregator = LiveAggregator::new("test");
+        let aggregator = LiveAggregator::with_session("test", SessionCalendar::utc());
         let target = series(Timeframe::M5);
         let minute = 60_000;
         let mut updates = Vec::new();
@@ -543,7 +549,9 @@ mod tests {
 
     #[test]
     fn aggregator_rollover_emits_closed_week_and_forming_week() {
-        let aggregator = LiveAggregator::new("test");
+        let epoch_thursday =
+            SessionCalendar::new("UTC", 0, Weekday::Thursday).expect("epoch Thursday session");
+        let aggregator = LiveAggregator::with_session("test", epoch_thursday);
         let weekly = series(Timeframe::W1);
         let hour = 3_600_000;
         let mut rollover = Rollover::new();
@@ -589,7 +597,7 @@ mod tests {
 
     #[test]
     fn aggregator_gap_never_closes_partial_bucket() {
-        let aggregator = LiveAggregator::new("test");
+        let aggregator = LiveAggregator::with_session("test", SessionCalendar::utc());
         let daily = series(Timeframe::D1);
         let hour = 3_600_000;
         let start = 1_767_225_600_000_i64;
@@ -622,7 +630,7 @@ mod tests {
     }
     #[test]
     fn aggregator_closes_31_day_calendar_month_before_february_starts() {
-        let aggregator = LiveAggregator::new("test");
+        let aggregator = LiveAggregator::with_session("test", SessionCalendar::utc());
         let monthly = series(Timeframe::Months(1));
         let day = 86_400_000;
         let jan1 = 1_767_225_600_000_i64;

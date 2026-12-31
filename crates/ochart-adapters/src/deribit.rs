@@ -8,8 +8,8 @@
 //! 60-minute candles; H4 is derived from H1 too.
 
 use ochart_core::{
-    BarUpdate, ContractStyle, Expiry, MarketType, SeriesKey, Time, Timeframe, Trade, TradeSide,
-    VolumeUnit,
+    BarUpdate, ContractStyle, Expiry, MarketType, SeriesKey, SessionCalendar, Time, Timeframe,
+    Trade, TradeSide, VolumeUnit, Weekday,
 };
 use ochart_net::{CancelToken, HttpClient, HttpRequest, HttpResponse, Url};
 use ochart_sdk::AdapterError;
@@ -32,8 +32,8 @@ use crate::history::{
 use crate::live::{LiveAggregator, RolloverStore, feed_rollover_outcome};
 use crate::parse::{
     BarStatus, RawBar, as_array, as_object, field, now_ms, parse_json_limited, parse_json_text,
-    parse_json_value, raw_bar_from_fields, trade_from_values, updates_from_base_for, value_f64,
-    value_i64, value_str,
+    parse_json_value, raw_bar_from_fields, trade_from_values, updates_from_base_for_with_session,
+    value_f64, value_i64, value_str,
 };
 use crate::subscription::LiveSubscription;
 use crate::symbol::{
@@ -143,6 +143,10 @@ fn build_descriptor() -> Result<VenueDescriptor, AdapterError> {
                 base: Timeframe::H1,
             },
         )
+        .session_calendar(
+            SessionCalendar::new("UTC", 8 * 60, Weekday::Monday)
+                .expect("Deribit 08:00 UTC session"),
+        )
         .history_note(
             "GET /api/v2/public/get_tradingview_chart_data returns up to about 5,000 candles per request and requires explicit start_timestamp and end_timestamp; OChart pages backwards in windows of at most 5,000 60-minute candles with a 20,000 base-bar budget per fetch. Deribit native 1D candles open at 08:00 UTC and are not UTC-day aligned, so H4, D1 and W1 are aggregated from native 60-minute candles (max 5,000 H4, 833 D1 or 119 W1 bars per fetch). Expired dated futures are rejected on live subscriptions.",
         )
@@ -197,13 +201,14 @@ impl DeribitAdapter {
         let rest_base = validate_rest_base(rest_base, ID)?;
         let ws_base = validate_ws_base(ws_base, ID)?;
         let throttle = HistoryThrottle::new(ID, descriptor.primary_rate_limit()?)?;
+        let session = descriptor.session_calendar();
         Ok(Self {
             descriptor,
             rest_base,
             ws_base,
             throttle,
             rollover: RolloverStore::new(),
-            live: LiveAggregator::new(ID),
+            live: LiveAggregator::with_session(ID, session),
         })
     }
 
@@ -654,10 +659,19 @@ impl VenueAdapter for DeribitAdapter {
     }
 
     fn max_history_bars(&self, timeframe: Timeframe) -> usize {
-        let Some(support) = self.descriptor.interval(timeframe) else {
+        let Some(base) = self
+            .descriptor
+            .interval(timeframe)
+            .map(|support| support.base_timeframe())
+            .or_else(|| {
+                self.descriptor
+                    .derived_interval(timeframe)
+                    .map(|support| support.base_timeframe())
+            })
+        else {
             return 0;
         };
-        history_cap_for(BASE_BAR_BUDGET, support.base_timeframe(), timeframe)
+        history_cap_for(BASE_BAR_BUDGET, base, timeframe)
     }
 
     fn history_request(
@@ -713,13 +727,14 @@ impl VenueAdapter for DeribitAdapter {
         Self::check_rpc_error(object)?;
         let result = field(object, "result", ID, "chart data")?;
         let bars = Self::parse_chart_result(result)?;
-        updates_from_base_for(
+        updates_from_base_for_with_session(
             series,
             Some(&plan.canonical),
             plan.base_timeframe,
             plan.target_timeframe,
             bars,
             ID,
+            self.session_calendar(),
         )
     }
 
@@ -1046,6 +1061,8 @@ mod tests {
     const MINUTE: i64 = 60_000;
     const HOUR: i64 = 3_600_000;
     const DAY: i64 = 86_400_000;
+    const SESSION_OPEN: i64 = 8 * 3_600_000; // Deribit native 1D opens 08:00 UTC
+    const W0: i64 = 1_767_225_600_000 - 3 * DAY; // Monday 2025-12-29 00:00 UTC
 
     fn adapter() -> DeribitAdapter {
         DeribitAdapter::new().expect("deribit adapter")
@@ -1213,7 +1230,7 @@ mod tests {
     fn daily_and_weekly_history_are_derived_from_hourly_candles() {
         let adapter = adapter();
         let hourly: Vec<(i64, f64)> = (0..48)
-            .map(|hour| (T0 + hour * HOUR, 100.0 + hour as f64))
+            .map(|hour| (T0 + SESSION_OPEN + hour * HOUR, 100.0 + hour as f64))
             .collect();
         let daily = adapter
             .parse_history(&key(Timeframe::D1), &chart_body(&hourly))
@@ -1222,7 +1239,7 @@ mod tests {
         match &daily[0] {
             BarUpdate::Closed(series, bar) => {
                 assert_eq!(series.timeframe(), Timeframe::D1);
-                assert_eq!(bar.time(), T0);
+                assert_eq!(bar.time(), T0 + SESSION_OPEN);
                 assert_eq!(bar.open(), 100.0);
                 assert_eq!(bar.close(), 123.5);
                 assert_eq!(bar.volume(), 24.0);
@@ -1231,7 +1248,9 @@ mod tests {
             }
             other => panic!("expected closed day, got {other:?}"),
         }
-        assert!(matches!(&daily[1], BarUpdate::Closed(_, bar) if bar.time() == T0 + DAY));
+        assert!(
+            matches!(&daily[1], BarUpdate::Closed(_, bar) if bar.time() == T0 + SESSION_OPEN + DAY)
+        );
         assert!(adapter.max_history_bars(Timeframe::D1) == 833);
         assert!(adapter.max_history_bars(Timeframe::W1) == 119);
         assert!(adapter.max_history_bars(Timeframe::H4) == 5_000);
@@ -1241,14 +1260,16 @@ mod tests {
             .expect("weekly");
         assert!(weekly.is_empty(), "48 hours do not complete a week");
         let two_weeks: Vec<(i64, f64)> = (0..336)
-            .map(|hour| (T0 + hour * HOUR, 100.0 + (hour % 24) as f64))
+            .map(|hour| (W0 + SESSION_OPEN + hour * HOUR, 100.0 + (hour % 24) as f64))
             .collect();
         let weekly = adapter
             .parse_history(&key(Timeframe::W1), &chart_body(&two_weeks))
             .expect("weekly");
         assert_eq!(weekly.len(), 2);
-        assert!(matches!(&weekly[0], BarUpdate::Closed(_, bar) if bar.time() == T0));
-        assert!(matches!(&weekly[1], BarUpdate::Closed(_, bar) if bar.time() == T0 + 7 * DAY));
+        assert!(matches!(&weekly[0], BarUpdate::Closed(_, bar) if bar.time() == W0 + SESSION_OPEN));
+        assert!(
+            matches!(&weekly[1], BarUpdate::Closed(_, bar) if bar.time() == W0 + 7 * DAY + SESSION_OPEN)
+        );
     }
 
     #[test]
@@ -1256,7 +1277,7 @@ mod tests {
         let adapter = adapter();
         let series = key(Timeframe::D1);
         let mut last_updates = Vec::new();
-        for hour in 0..25 {
+        for hour in 8..=32 {
             let tick = T0 + hour * HOUR;
             last_updates = adapter
                 .handle_ws_message(
@@ -1273,9 +1294,9 @@ mod tests {
             })
             .collect();
         assert_eq!(closed.len(), 1);
-        assert_eq!(closed[0].time(), T0);
-        assert_eq!(closed[0].open(), 100.0);
-        assert_eq!(closed[0].close(), 123.5);
+        assert_eq!(closed[0].time(), T0 + SESSION_OPEN);
+        assert_eq!(closed[0].open(), 108.0);
+        assert_eq!(closed[0].close(), 131.5);
         assert_eq!(closed[0].volume(), 48.0);
         let forming: Vec<_> = last_updates
             .iter()
@@ -1285,8 +1306,8 @@ mod tests {
             })
             .collect();
         let forming = forming.last().expect("forming day");
-        assert_eq!(forming.time(), T0 + DAY);
-        assert_eq!(forming.open(), 124.0);
+        assert_eq!(forming.time(), T0 + DAY + SESSION_OPEN);
+        assert_eq!(forming.open(), 132.0);
     }
 
     #[test]
