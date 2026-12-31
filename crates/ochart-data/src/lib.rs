@@ -26,12 +26,15 @@ pub mod gap;
 pub mod import;
 mod normalize;
 pub mod ochb;
+pub mod range;
 pub mod series;
 pub mod tick;
 
 pub use aggregate::{
-    AggregationError, aggregate_closed, aggregate_with_forming, can_aggregate,
-    try_aggregate_closed, try_aggregate_with_forming,
+    AggregationError, aggregate_closed, aggregate_closed_with_session, aggregate_with_forming,
+    aggregate_with_forming_and_session, can_aggregate, try_aggregate_closed,
+    try_aggregate_closed_with_session, try_aggregate_with_forming,
+    try_aggregate_with_forming_and_session,
 };
 pub use cancel::{CancelFlag, CancelToken};
 pub use demo::{DEMO_MAX_BARS, demo_bars, demo_forming};
@@ -46,6 +49,10 @@ pub use normalize::{NormalizationReport, NormalizedHistory, normalize_closed_bar
 pub use ochb::{
     MAX_FILE_BYTES, MAX_ROWS_PER_SEGMENT, MAX_SEGMENTS, MAX_TOTAL_ROWS, OCHB_FORMAT_VERSION,
     OchbError, OchbWriter, read_ochb, write_ochb,
+};
+pub use range::{
+    RangeBarBuilder, RangeBuildError, RangeHistory, RangeUpdate, build_aligned_range_bars,
+    build_range_history,
 };
 pub use series::{
     AppliedUpdate, ApplyOutcome, DEFAULT_MAX_BARS_PER_SERIES, HistoryOutcome, RejectReason,
