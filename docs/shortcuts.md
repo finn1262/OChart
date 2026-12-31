@@ -342,7 +342,7 @@ the menu item's accessibility description and on the right of the row.
 | `Shift` during creation / handle resize | Constrain trendline/channel to 45°/horizontal, Rectangle/Ellipse/Circle to a square/circle, and Gann tools to fixed increments. |
 | `Shift` + drag a drawing body | Lock movement to the dominant horizontal or vertical axis. |
 | `Ctrl` + click | Toggle drawing(s) in the multi-selection. |
-| `Ctrl` + drag (multi-selection) | Clone the selected drawings in place and drag the clones (undoable). Single-drawing Ctrl+drag remains a snapped OHLC move. |
+| `Ctrl` held at pointer-down + drag past click threshold | Clone the selected drawing(s) (single or multi-selection) in place and drag the clones (undoable). Pressing `Ctrl` mid-drag instead snaps the original drawing(s) to OHLC without cloning. `Ctrl`+click without dragging still toggles multi-selection. |
 | `Ctrl+C` / `Ctrl+V` / `Ctrl+D` | Copy / paste / duplicate selected drawings. |
 | `Delete` / `Backspace` / middle-wheel click | Delete selected drawing(s) or the drawing under the middle-wheel click. |
 | `ArrowLeft` / `ArrowRight` / `ArrowUp` / `ArrowDown` (with a drawing selected) | Nudge the selection by 1 bar horizontally or 1 min price tick vertically (undoable). When no drawing is selected, arrows navigate the chart. |

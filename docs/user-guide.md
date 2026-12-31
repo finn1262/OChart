@@ -606,16 +606,18 @@ draggable floating favourites strip described in section 3.
   ellipse interior/edge and the two opposite-corner handles resize it.
 - **Select:** click a drawing (or its handle) with Select; its anchor handles (8×8 squares) are
   drawn. `Ctrl`+click toggles drawings in a multi-selection when the press releases without
-  moving past the 3 px click threshold; drag past it to move the drawing with snapping instead.
-  `Ctrl`+drag on a handle of the selected drawing always resizes it (no toggle).
+  moving past the 3 px click threshold; pressing `Ctrl` at pointer-down and dragging past it
+  clones the selected drawing(s) and drags the clones instead. `Ctrl`+drag on a handle of the
+  selected drawing always resizes it (no toggle or clone).
 - **Move / resize:** drag a drawing body to move it (with several drawings selected, all
   unlocked selected drawings move by the same data-space displacement); drag an anchor handle to
-  resize. Hold `Ctrl` while dragging a body to land the grabbed point on the nearest OHLC of the
-  candle under the pointer (every selected drawing follows by the same data-space delta, keeping
-  its shape), or while dragging a handle to snap that anchor to the nearest OHLC/bar time.
-  Releasing `Ctrl` mid-drag returns to the free translation from the drag-start pixel immediately,
-  without committing or losing the drag, and pressing `Ctrl` mid-drag snaps the active point.
-  Losing window focus counts as releasing `Ctrl`. Each drag is one undo step.
+  resize. Press `Ctrl` *mid-drag* (after starting the drag without `Ctrl`) to snap the grabbed
+  point to the nearest OHLC of the candle under the pointer (every selected drawing follows by
+  the same data-space delta, keeping its shape), or while dragging a handle to snap that anchor
+  to the nearest OHLC/bar time. Releasing `Ctrl` mid-drag returns to the free translation from
+  the drag-start pixel immediately, without committing or losing the drag. Starting a body drag
+  with `Ctrl` already held clones the selected drawing(s) and drags the clones (P2-29). Losing
+  window focus counts as releasing `Ctrl`. Each drag or clone is one undo step.
 - **Clipboard / duplicate / delete:** `Ctrl+C`, `Ctrl+X`, `Ctrl+V` (paste into the active pane,
   shifted one bar later), `Ctrl+D` duplicate (one bar later, unlocked), `Delete` or `Backspace`
   (when the chart has focus and no text/numeric field is focused), or the toolbar Delete button. Also
