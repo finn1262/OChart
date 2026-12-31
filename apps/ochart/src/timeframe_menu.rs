@@ -94,16 +94,14 @@ pub fn parse_custom_interval(input: &str) -> Result<Timeframe, String> {
             )),
         };
     }
-    let digits = trimmed.len().saturating_sub(1);
-    let suffix = &trimmed[digits..];
-    let parsed_count = trimmed
-        .get(..digits)
-        .filter(|digits| {
-            !digits.is_empty()
-                && !(digits.len() > 1 && digits.starts_with('0'))
-                && digits.bytes().all(|byte| byte.is_ascii_digit())
-        })
-        .and_then(|digits| digits.parse::<u32>().ok());
+    let Some((digits, suffix)) = trimmed.split_at_checked(trimmed.len().saturating_sub(1)) else {
+        return Err(bounds_help);
+    };
+    let parsed_count = (!digits.is_empty()
+        && !(digits.len() > 1 && digits.starts_with('0'))
+        && digits.bytes().all(|byte| byte.is_ascii_digit()))
+    .then(|| digits.parse::<u32>().ok())
+    .flatten();
     if matches!(suffix, "s" | "m" | "h" | "D" | "W" | "M" | "T" | "R") {
         if parsed_count == Some(0) {
             return Err(format!("Interval count must be at least 1. {bounds_help}"));

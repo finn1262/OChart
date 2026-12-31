@@ -445,7 +445,8 @@ to the next candle's duration.
     is hidden for those panes; second candles keep their normal countdown. The time axis still
     shows UTC times for each bar open; crosshair, drawings and alerts evaluate closed bars like
     any other closed bars (alerts treat consecutive tick/range bars as adjacent). Cached history
-    reloads instantly on revisits like time-frame bars.- **Venues:** the **Venue** dropdown selects `DEMO` (default, no network) or any of the seven
+    reloads instantly on revisits like time-frame bars.
+- **Venues:** the **Venue** dropdown selects `DEMO` (default, no network) or any of the seven
   wave-1 keyless venues: **BINANCE**, **BYBIT**, **OKX**, **COINBASE**, **KRAKEN**,
   **HYPERLIQUID**, **DERIBIT**. Switching venue keeps the current symbol when it is in the
   destination venue's discovered/cached catalog (or its canonical defaults); otherwise it picks

@@ -940,3 +940,54 @@ fn range_interval_builds_from_raw_trades_with_inferred_min_tick() {
         t.app.pane_tick_history_note(0)
     );
 }
+
+#[test]
+fn older_second_history_pages_close_final_bucket_before_before_time() {
+    let server = DynamicHttpServer::start(|path| {
+        if path.starts_with("/api/v3/aggTrades") {
+            if let Some(end_time) = path
+                .split("endTime=")
+                .nth(1)
+                .and_then(|rest| rest.split('&').next())
+                .and_then(|value| value.parse::<i64>().ok())
+            {
+                let rows: Vec<String> = (1u64..=15)
+                    .filter(|id| binance_trade_time(*id) <= end_time)
+                    .map(binance_agg_row)
+                    .collect();
+                return (200, Vec::new(), format!("[{}]", rows.join(",")));
+            }
+            return (200, Vec::new(), binance_trades_json(16..=40));
+        }
+        if path.starts_with("/api/v3/klines") {
+            return (200, Vec::new(), String::from("[]"));
+        }
+        if path.starts_with("/api/v3/exchangeInfo") {
+            return (200, Vec::new(), String::from(r#"{"symbols":[]}"#));
+        }
+        (404, Vec::new(), String::new())
+    });
+    let ws = MockWsServer::start(vec![vec![WsStep::Sleep(3000)]]);
+    let root = TestRoot::new();
+    let mut t = launch(&root, tick_provider(&server, &ws));
+    t.app.set_pane_venue("BINANCE");
+    t.frame();
+    t.choose_timeframe(Timeframe::Seconds(1));
+    wait_for(&mut t, Duration::from_secs(20), "1s initial history", |t| {
+        t.app.pane_timeframe(0) == Some(Timeframe::Seconds(1))
+            && t.app.pane_load_state(0) == Some(&PaneLoadState::Loaded)
+            && t.app.pane_tick_history_start_ms(0) == Some(binance_trade_time(16))
+    });
+    // The older page returns trades 1..=15 with endTime = trade(16) - 1; the bucket opened at
+    // trade 15 is complete before trade 16 and must be closed rather than left forming.
+    wait_for(&mut t, Duration::from_secs(20), "older 1s page", |t| {
+        t.app.pane_tick_history_start_ms(0) == Some(binance_trade_time(1))
+    });
+    let times = bar_times(&t);
+    assert_eq!(times.first().copied(), Some(binance_trade_time(1)));
+    assert!(
+        times.contains(&binance_trade_time(15)),
+        "final complete second bucket before before_time must not be dropped: {times:?}"
+    );
+    assert!(times.windows(2).all(|pair| pair[1] == pair[0] + 1_000));
+}

@@ -128,6 +128,9 @@ fn custom_interval_entry_accepts_valid_units_and_rejects_invalid() {
             .expect_err("zero")
             .contains("at least 1")
     );
+    // Non-ASCII input must never panic on byte slicing.
+    assert!(parse_custom_interval("5é").is_err());
+    assert!(parse_custom_interval("5µm").is_err());
 }
 
 #[test]

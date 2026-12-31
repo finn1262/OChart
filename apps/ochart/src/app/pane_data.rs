@@ -806,6 +806,11 @@ impl App {
                 " Older {bar_kind} bars are unavailable: {venue} returns only the newest {cap} trades with no end-time cursor."
             ));
         }
+        if timeframe.is_range() {
+            note.push_str(
+                " Minimum tick size inferred from the smallest positive difference between distinct observed trade prices.",
+            );
+        }
         if let Some(pane_rt) = self.data.panes.get_mut(pane_index) {
             pane_rt.tick_builder = Some(builder);
             pane_rt.tick_forming_trades = history.forming_units;
@@ -1076,19 +1081,43 @@ impl App {
         } else {
             &trades[..]
         };
-        let aligned =
-            match crate::trade_bars::TradeBarBuilder::from_trades(timeframe, min_tick, page)
-                .map(|(_, history)| history.closed)
+        let build_result = || -> Result<Vec<ClosedBar>, String> {
+            let (_, history) =
+                crate::trade_bars::TradeBarBuilder::from_trades(timeframe, min_tick, page)
+                    .map_err(|error| error.to_string())?;
+            let mut bars = history.closed;
+            // A second builder leaves its last UTC bucket in `forming`; an older page bounded by
+            // `endTime = before_time - 1` can contain a complete bucket ending at `before_time`.
+            // Finalize it so no bar is dropped at the page boundary.
+            if let (Some(duration), Some(forming)) = (timeframe.duration_ms(), history.forming)
+                && forming
+                    .time()
+                    .checked_add(duration)
+                    .is_some_and(|end| end <= before_time)
             {
-                Ok(bars) => bars,
-                Err(error) => {
-                    self.note_older_history_failure(
-                        pane,
-                        &format!("older tick history build failed: {error}"),
-                    );
-                    return;
-                }
-            };
+                let closed = ClosedBar::new(
+                    forming.time(),
+                    forming.open(),
+                    forming.high(),
+                    forming.low(),
+                    forming.close(),
+                    forming.volume(),
+                )
+                .map_err(|error| format!("older second history build failed: {error}"))?;
+                bars.push(closed);
+            }
+            Ok(bars)
+        };
+        let aligned = match build_result() {
+            Ok(bars) => bars,
+            Err(error) => {
+                self.note_older_history_failure(
+                    pane,
+                    &format!("older tick history build failed: {error}"),
+                );
+                return;
+            }
+        };
         let older_closed: Vec<ClosedBar> = aligned
             .into_iter()
             .filter(|bar| bar.time() < before_time)
