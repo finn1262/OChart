@@ -13,11 +13,12 @@ use ochart_core::civil::TimeZone;
 use ochart_core::{ClosedBar, FormingBar};
 use ochart_render::{Color, DisplayList, Point, Rect};
 
+use crate::PlacementMode;
 use crate::drawing::{
     ANGLE_SNAP_STEP_DEGREES, BRUSH_MAX_ANCHORS, BRUSH_SAMPLE_DISTANCE, DEFAULT_HIT_TOLERANCE,
     DataAnchor, Drawing, DrawingHit, DrawingId, DrawingStyle, DrawingTool, HANDLE_HIT_TOLERANCE,
-    MagnetMode, PATH_MAX_ANCHORS, PlotTransform, constrain_angle, drag_move_anchors, hit_handle,
-    hit_test, resize_drawing_handle, resize_drawing_handle_to_anchor, snap_pixel,
+    MagnetMode, PATH_MAX_ANCHORS, PlotTransform, constrain_angle, drag_move_anchors_with_mode,
+    hit_handle, hit_test, resize_drawing_handle, resize_drawing_handle_to_anchor,
     snap_pixel_with_mode, translate_drawing,
 };
 use crate::layout::{ChartLayout, MIN_PANE_HEIGHT, compute_layout, effective_price_scale};
@@ -1128,12 +1129,6 @@ impl Chart {
         }
     }
 
-    /// Effective snapping for a pointer event: persistent magnet or the held snap modifier
-    /// (either the latched [`Chart::set_snap_modifier`] state or the event's Ctrl flag).
-    fn effective_snap(&self, modifiers: InputModifiers) -> bool {
-        self.effective_snap_mode(modifiers).is_enabled()
-    }
-
     /// Updates crosshair state for a raw hover pixel using the shared [`snap_pixel`] path.
     fn hover_update(&mut self, pixel: Point, modifiers: InputModifiers) {
         if !pixel.is_finite() || self.panes.is_empty() {
@@ -1275,13 +1270,14 @@ impl Chart {
             let Some(tf) = self.transform(0) else {
                 return event;
             };
-            let snap = self.effective_snap(modifiers);
-            let anchor = snap_pixel(&self.panes[0].series, &tf, pixel, snap).anchor;
+            let mode = self.effective_snap_mode(modifiers);
+            let anchor = snap_pixel_with_mode(&self.panes[0].series, &tf, pixel, mode).anchor;
             if !anchor.is_finite() {
                 return event;
             }
             let tool = self.drawing_tool;
-            if tool.requires_two_clicks() {
+            let placement = tool.spec().placement;
+            if matches!(placement, PlacementMode::TwoClick) {
                 let pending_start = self
                     .pending
                     .as_ref()
@@ -1295,7 +1291,7 @@ impl Chart {
                         start,
                         pixel,
                         modifiers.shift,
-                        snap,
+                        mode,
                     );
                     self.pending = None;
                     if let Some(id) = self.create_drawing(tool, vec![start, end_anchor]) {
@@ -1311,11 +1307,34 @@ impl Chart {
                     shift: modifiers.shift,
                     points: Vec::new(),
                 });
-            } else if tool == DrawingTool::Path {
-                if let Some(pending) = self
-                    .pending
-                    .as_mut()
-                    .filter(|pending| pending.tool == DrawingTool::Path)
+            } else if let PlacementMode::Sequential(count) = placement {
+                let finished = if let Some(pending) =
+                    self.pending.as_mut().filter(|pending| pending.tool == tool)
+                {
+                    pending.points.push(anchor);
+                    pending.current = anchor;
+                    pending.raw = pixel;
+                    pending.shift = modifiers.shift;
+                    pending.points.len() >= count
+                } else {
+                    self.pending = Some(PendingCreate {
+                        tool,
+                        start: anchor,
+                        current: anchor,
+                        raw: pixel,
+                        shift: modifiers.shift,
+                        points: vec![anchor],
+                    });
+                    false
+                };
+                if finished
+                    && let Some(points) = self.pending.take().map(|pending| pending.points)
+                    && let Some(id) = self.create_drawing(tool, points)
+                {
+                    return Some(ChartEvent::DrawingCreated(id));
+                }
+            } else if matches!(placement, PlacementMode::Path) {
+                if let Some(pending) = self.pending.as_mut().filter(|pending| pending.tool == tool)
                 {
                     let first = pending.points.first().copied();
                     let last = pending.points.last().copied();
@@ -1332,7 +1351,7 @@ impl Chart {
                     if near_endpoint || pending.points.len() >= PATH_MAX_ANCHORS {
                         let points = pending.points.clone();
                         self.pending = None;
-                        if let Some(id) = self.create_drawing(DrawingTool::Path, points) {
+                        if let Some(id) = self.create_drawing(tool, points) {
                             return Some(ChartEvent::DrawingCreated(id));
                         }
                         return event;
@@ -1351,7 +1370,7 @@ impl Chart {
                         points: vec![anchor],
                     });
                 }
-            } else if tool == DrawingTool::Brush {
+            } else if matches!(placement, PlacementMode::Freehand) {
                 self.pending = Some(PendingCreate {
                     tool,
                     start: anchor,
@@ -1360,7 +1379,7 @@ impl Chart {
                     shift: modifiers.shift,
                     points: vec![anchor],
                 });
-            } else {
+            } else if matches!(placement, PlacementMode::OneClick) {
                 self.pending = None;
                 if let Some(id) = self.create_drawing(tool, vec![anchor]) {
                     return Some(ChartEvent::DrawingCreated(id));
@@ -1481,20 +1500,20 @@ impl Chart {
                     start_anchors,
                     mut moved,
                 } => {
-                    let snap = self.effective_snap(modifiers);
+                    let mode = self.effective_snap_mode(modifiers);
                     let mut changed = false;
                     if let Some(tf) = self.transform(0)
                         && let Some(drawing) = self.drawings.iter_mut().find(|d| d.id == id)
                         && !drawing.locked
                     {
-                        let next = drag_move_anchors(
+                        let next = drag_move_anchors_with_mode(
                             &start_anchors,
                             &tf,
                             &self.panes[0].series,
                             press,
                             pixel,
                             grab,
-                            snap,
+                            mode,
                         );
                         if next != drawing.anchors {
                             drawing.anchors = next;
@@ -1567,11 +1586,12 @@ impl Chart {
                     shift: _,
                     mut moved,
                 } => {
-                    let snap = self.effective_snap(modifiers);
+                    let mode = self.effective_snap_mode(modifiers);
                     let mut changed = false;
                     if let Some(tf) = self.transform(0) {
-                        let snapped = snap
-                            .then(|| snap_pixel(&self.panes[0].series, &tf, pixel, true).anchor);
+                        let snap_result =
+                            snap_pixel_with_mode(&self.panes[0].series, &tf, pixel, mode);
+                        let snapped = snap_result.snapped_to_ohlc.then_some(snap_result.anchor);
                         if let Some(drawing) = self.drawings.iter_mut().find(|d| d.id == id)
                             && !drawing.locked
                         {
@@ -1608,11 +1628,13 @@ impl Chart {
                     }
                 }
             }
-        } else if let Some((tool, start, snap)) = self
-            .pending
-            .as_ref()
-            .map(|pending| (pending.tool, pending.start, self.effective_snap(modifiers)))
-        {
+        } else if let Some((tool, start, mode)) = self.pending.as_ref().map(|pending| {
+            (
+                pending.tool,
+                pending.start,
+                self.effective_snap_mode(modifiers),
+            )
+        }) {
             let tf = self.transform(0)?;
             let current = preview_anchor(
                 &self.panes[0].series,
@@ -1621,10 +1643,10 @@ impl Chart {
                 start,
                 pixel,
                 modifiers.shift,
-                snap,
+                mode,
             );
             let mut appended: Option<DataAnchor> = None;
-            if tool == DrawingTool::Brush
+            if matches!(tool.spec().placement, PlacementMode::Freehand)
                 && let Some(pending) = self.pending.as_ref()
                 && pending.points.len() < BRUSH_MAX_ANCHORS
                 && !pending.points.is_empty()
@@ -1677,18 +1699,19 @@ impl Chart {
             && let Some(pending) = self
                 .pending
                 .as_ref()
-                .filter(|pending| pending.tool == DrawingTool::Brush)
+                .filter(|pending| matches!(pending.tool.spec().placement, PlacementMode::Freehand))
         {
+            let pending_tool = pending.tool;
             let mut points = pending.points.clone();
             if pixel.is_finite()
                 && points.len() < BRUSH_MAX_ANCHORS
                 && let Some(tf) = self.transform(0)
             {
-                let endpoint = snap_pixel(
+                let endpoint = snap_pixel_with_mode(
                     &self.panes[0].series,
                     &tf,
                     pixel,
-                    self.effective_snap(modifiers),
+                    self.effective_snap_mode(modifiers),
                 )
                 .anchor;
                 let far_enough = points.last().is_none_or(|last| {
@@ -1702,7 +1725,7 @@ impl Chart {
             }
             self.pending = None;
             if points.len() >= 2
-                && let Some(id) = self.create_drawing(DrawingTool::Brush, points)
+                && let Some(id) = self.create_drawing(pending_tool, points)
             {
                 created = Some(ChartEvent::DrawingCreated(id));
             }
@@ -1720,8 +1743,10 @@ impl Chart {
     /// leaves incomplete previews and other tools untouched.
     pub fn finish_pending(&mut self) -> Option<ChartEvent> {
         let can_finish = self.pending.as_ref().is_some_and(|pending| {
-            matches!(pending.tool, DrawingTool::Path | DrawingTool::Brush)
-                && pending.points.len() >= 2
+            matches!(
+                pending.tool.spec().placement,
+                PlacementMode::Path | PlacementMode::Freehand
+            ) && pending.points.len() >= 2
         });
         if !can_finish {
             return None;
@@ -1815,7 +1840,7 @@ impl Chart {
     /// Re-evaluates the active point from its last raw pointer pixel with the current effective
     /// snap state. Used when the snap modifier or magnet flag changes between pointer events.
     fn reevaluate_snap(&mut self) {
-        let snap = self.effective_snap_mode(InputModifiers::NONE).is_enabled();
+        let mode = self.effective_snap_mode(InputModifiers::NONE);
         if let Some(drag) = self.drag.take() {
             match drag {
                 DragState::MoveDrawing {
@@ -1827,14 +1852,14 @@ impl Chart {
                     mut moved,
                 } => {
                     if let Some(tf) = self.transform(0) {
-                        let next = drag_move_anchors(
+                        let next = drag_move_anchors_with_mode(
                             &start_anchors,
                             &tf,
                             &self.panes[0].series,
                             press,
                             last,
                             grab,
-                            snap,
+                            mode,
                         );
                         if let Some(drawing) = self.drawings.iter_mut().find(|d| d.id == id)
                             && !drawing.locked
@@ -1861,8 +1886,9 @@ impl Chart {
                     mut moved,
                 } => {
                     if let Some(tf) = self.transform(0) {
-                        let snapped =
-                            snap.then(|| snap_pixel(&self.panes[0].series, &tf, last, true).anchor);
+                        let snap_result =
+                            snap_pixel_with_mode(&self.panes[0].series, &tf, last, mode);
+                        let snapped = snap_result.snapped_to_ohlc.then_some(snap_result.anchor);
                         let changed = if let Some(drawing) =
                             self.drawings.iter_mut().find(|d| d.id == id)
                             && !drawing.locked
@@ -1899,7 +1925,7 @@ impl Chart {
         {
             if let Some(tf) = self.transform(0) {
                 let current =
-                    preview_anchor(&self.panes[0].series, &tf, tool, start, raw, shift, snap);
+                    preview_anchor(&self.panes[0].series, &tf, tool, start, raw, shift, mode);
                 if let Some(pending) = self.pending.as_mut() {
                     pending.current = current;
                 }
@@ -2040,7 +2066,8 @@ impl Chart {
             return None;
         }
         let id = self.allocate_drawing_id();
-        self.drawings.push(Drawing::new(id, tool, anchors));
+        self.drawings
+            .push(Drawing::new(id, tool, anchors).with_style(tool.default_style()));
         self.selection = Some(id);
         Some(id)
     }
@@ -2283,9 +2310,9 @@ fn preview_anchor(
     start: DataAnchor,
     pixel: Point,
     shift: bool,
-    snap_enabled: bool,
+    mode: MagnetMode,
 ) -> DataAnchor {
-    let mut anchor = snap_pixel(series, tf, pixel, snap_enabled).anchor;
+    let mut anchor = snap_pixel_with_mode(series, tf, pixel, mode).anchor;
     if shift && matches!(tool, DrawingTool::Trendline | DrawingTool::Ray) {
         let origin = tf.anchor_to_point(&start);
         let target = tf.anchor_to_point(&anchor);
@@ -2297,6 +2324,7 @@ fn preview_anchor(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::drawing::snap_pixel;
     use crate::drawing::{fibonacci_prices, handle_positions};
     use crate::model::{PlotKind, SeriesKind, StudyPlot};
     use crate::scale::{PriceScale, TimeScale};

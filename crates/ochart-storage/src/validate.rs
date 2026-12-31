@@ -625,6 +625,36 @@ fn validate_drawings(
                 ),
             );
         }
+        validate_drawing_params(&drawing.params, &field(&base, "params"), issues);
+    }
+}
+
+fn validate_drawing_params(
+    params: &std::collections::BTreeMap<String, String>,
+    base: &str,
+    issues: &mut Issues,
+) {
+    if params.len() > MAX_SETTINGS_PER_STUDY {
+        issues.push(
+            base,
+            format!(
+                "must contain at most {MAX_SETTINGS_PER_STUDY} parameters, found {}",
+                params.len()
+            ),
+        );
+    }
+    for (key, value) in params {
+        if !is_valid_setting_key(key) {
+            issues.push(field(base, key), "invalid parameter key");
+        }
+        if !is_valid_free_text(value, MAX_SETTING_STRING_LEN) {
+            issues.push(
+                field(base, key),
+                format!(
+                    "must be at most {MAX_SETTING_STRING_LEN} bytes and contain no control characters"
+                ),
+            );
+        }
     }
 }
 

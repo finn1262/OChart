@@ -438,6 +438,9 @@ pub struct Drawing {
     pub visible: bool,
     /// Whether the drawing is locked against edits.
     pub locked: bool,
+    /// Optional forward-compatible geometry parameters (Fibonacci levels, Gann increment,
+    /// option strike, icon glyph, ...). Legacy records without this field default to empty.
+    pub params: BTreeMap<String, String>,
     /// UTC epoch milliseconds when the drawing was created.
     pub created_at_ms: i64,
 }
@@ -458,6 +461,7 @@ impl Default for Drawing {
             text: None,
             visible: true,
             locked: false,
+            params: BTreeMap::new(),
             created_at_ms: 0,
         }
     }
