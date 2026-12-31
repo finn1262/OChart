@@ -381,13 +381,20 @@ fn pane_header(
                     pane.config.venue,
                     pane.config.timeframe.code()
                 ));
-                if let Some(ticks) = pane.config.timeframe.tick_count() {
+                if crate::trade_bars::uses_trade_feed(pane.config.timeframe) {
                     let forming = if pane.forming.is_some() {
                         pane.tick_forming_trades
                     } else {
                         0
                     };
-                    let mut caption = format!("Tick {forming}/{ticks}");
+                    let tf = pane.config.timeframe;
+                    let mut caption = if let Some(ticks) = tf.tick_count() {
+                        format!("Tick {forming}/{ticks}")
+                    } else if let Some(ranges) = tf.range_count() {
+                        format!("Range {forming} trades / {ranges}R")
+                    } else {
+                        format!("{}s from trades", tf.nominal_seconds().unwrap_or(1))
+                    };
                     if let Some(start) = pane.tick_history_start_ms {
                         caption.push_str(&format!(
                             " · {}",
@@ -396,7 +403,7 @@ fn pane_header(
                     }
                     let tip = pane.tick_history_note.clone().unwrap_or_else(|| {
                         String::from(
-                            "Tick bars build from venue trades; there is no fixed-time candle countdown.",
+                            "Bars build from venue trades; no synthetic or interpolated bars are added.",
                         )
                     });
                     ui.tooltip(&tip, |ui| {

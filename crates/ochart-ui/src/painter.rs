@@ -63,6 +63,8 @@ pub enum BuiltinIcon {
     Trash,
     /// Pencil / edit.
     Edit,
+    /// Star (favourite interval or drawing tool).
+    Star,
     /// Folder.
     Folder,
     /// Generic list / watchlist glyph.
@@ -536,6 +538,24 @@ pub fn paint_icon(
             );
             line(painter, (9.4, 4.2), (11.8, 6.6));
         }
+        BuiltinIcon::Star => {
+            poly(
+                painter,
+                &[
+                    (8.0, 2.2),
+                    (9.9, 6.2),
+                    (14.2, 6.8),
+                    (11.0, 9.8),
+                    (11.8, 14.0),
+                    (8.0, 11.8),
+                    (4.2, 14.0),
+                    (5.0, 9.8),
+                    (1.8, 6.8),
+                    (6.1, 6.2),
+                ],
+                true,
+            );
+        }
         BuiltinIcon::Folder => {
             poly(
                 painter,
@@ -716,6 +736,7 @@ mod tests {
             BuiltinIcon::SortDesc,
             BuiltinIcon::Trash,
             BuiltinIcon::Edit,
+            BuiltinIcon::Star,
             BuiltinIcon::Folder,
             BuiltinIcon::List,
             BuiltinIcon::Chart,

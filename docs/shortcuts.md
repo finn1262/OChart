@@ -49,6 +49,7 @@ Every row below is a `CommandSpec` registered by the app and appears in the pale
 | `Ctrl+=` | `app.zoom_in` | Zoom the active pane's time scale in. |
 | `Ctrl+-` | `app.zoom_out` | Zoom the active pane's time scale out. |
 | `Ctrl+0` | `app.reset_view` | Reset the active pane's default bar width and auto price scale. |
+| `1`-`9`, `0`, `,` (chart focused, no modifiers) | — | Open the grouped timeframe entry box (seeded with the typed digit; `,` opens an empty search). Type a validated interval such as `7m`, `2h`, `1D`, `10T` or `10R` and press **Enter** to apply; invalid or unsupported input shows an inline error. |
 
 Other global commands without default shortcuts (reachable from the palette and buttons):
 

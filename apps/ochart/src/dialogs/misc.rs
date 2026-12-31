@@ -198,32 +198,6 @@ pub(super) fn drawing_properties_dialog(ui: &mut UiFrame<'_>, data: &AppData) {
     );
 }
 
-pub(super) fn tick_count_dialog(ui: &mut UiFrame<'_>, data: &AppData) {
-    let theme = ui.theme().clone();
-    ui.modal_with(
-        ids::dlg_tick_count(),
-        ModalOptions::new("Custom tick bar size").width(480.0),
-        |ui| {
-            ui.text_input_with(
-                ids::tick_count_input(),
-                TextInputOptions::new("Trades per bar (1-1,000,000)")
-                    .label("Trades per bar")
-                    .fill(),
-            );
-            ui.caption("Each tick bar closes exactly on the Nth trade: open = first trade price, close = Nth trade price. Tick bars need a live venue trade feed and have no fixed-time candle countdown.");
-            if let Some(error) = data.tick_count_error.as_deref() {
-                ui.styled_text(error, TypeToken::Caption, theme.status.danger);
-            }
-            ui.space(0.0, 4.0);
-            ui.row_centered(id("tick_count.footer"), 8.0, |ui| {
-                ui.button(ids::tick_count_cancel(), "Cancel");
-                ui.spacer();
-                ui.primary_button(ids::tick_count_apply(), "Apply");
-            });
-        },
-    );
-}
-
 pub(super) fn recovery_dialog(ui: &mut UiFrame<'_>, data: &AppData) {
     let theme = ui.theme().clone();
     ui.modal_with(

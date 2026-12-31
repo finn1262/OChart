@@ -5,7 +5,6 @@
 //! on the right when shown.
 
 use ochart_alerts::AlertEngine;
-use ochart_core::Timeframe;
 use ochart_core::civil::TimeZone;
 use ochart_core::format::{format_price, format_time_short};
 use ochart_engine::DrawingTool;
@@ -21,12 +20,13 @@ use crate::replay_ui::ReplayController;
 use crate::state::{
     APP_NAME, AppData, BUILTIN_STUDIES, DEMO_VENUE, FeedState, LayoutMode, NOTICE_BANNER_HEIGHT,
     PANE_HEADER_HEIGHT, PaneFeedState, PaneLoadState, PaneRuntime, STATUS_STRIP_HEIGHT,
-    TOP_BAR_HEIGHT, VenueInfo,
+    TOP_BAR_HEIGHT,
 };
 
 mod chart_column;
 mod overlays;
 mod status_strip;
+mod timeframe_menu;
 mod tool_rail;
 mod top_bar;
 pub(crate) mod venue_logo;
@@ -36,6 +36,7 @@ use crate::drawing_toolbar::toolbar_layout as favourites_toolbar_layout;
 use chart_column::chart_column;
 use overlays::{drawing_context_menu, price_scale_context_menu, toasts};
 use status_strip::status_strip;
+use timeframe_menu::timeframe_menu;
 use tool_rail::rail;
 use top_bar::top_bar;
 use watchlist::watchlist_panel;
@@ -43,58 +44,9 @@ use watchlist::watchlist_panel;
 /// Height of the replay control bar shown below the top bar while replay is active.
 pub(crate) const REPLAY_BAR_HEIGHT: f32 = 36.0;
 
-/// Number of time timeframes at the start of the top-bar timeframe dropdown.
-pub(crate) const TF_TIME_COUNT: usize = 8;
-/// Index of the "Custom..." entry in the top-bar timeframe dropdown.
-pub(crate) const TF_CUSTOM_INDEX: usize = TF_TIME_COUNT + 4;
-
-/// Labels of the top-bar timeframe dropdown: the eight time timeframes, the four tick presets
-/// (1T, 10T, 100T, 1000T) and the Custom... entry.
-pub(crate) fn timeframe_dropdown_labels() -> Vec<String> {
-    let mut labels: Vec<String> = Timeframe::ALL.iter().map(|tf| tf.code()).collect();
-    labels.extend(Timeframe::TICK_PRESETS.iter().map(|tf| tf.code()));
-    labels.push(String::from("Custom..."));
-    labels
-}
-
-/// Dropdown index shown for a pane timeframe (custom non-preset tick sizes map to Custom...).
-pub(crate) fn timeframe_dropdown_selection(timeframe: Timeframe) -> usize {
-    if let Some(index) = Timeframe::ALL.iter().position(|tf| *tf == timeframe) {
-        return index;
-    }
-    if let Some(index) = Timeframe::TICK_PRESETS
-        .iter()
-        .position(|tf| *tf == timeframe)
-    {
-        return TF_TIME_COUNT + index;
-    }
-    TF_CUSTOM_INDEX
-}
-
-/// Timeframe selected by dropdown index `index`, or None for the Custom... entry/out of range.
-pub(crate) fn timeframe_for_dropdown_index(index: usize) -> Option<Timeframe> {
-    if index < TF_TIME_COUNT {
-        Timeframe::ALL.get(index).copied()
-    } else {
-        Timeframe::TICK_PRESETS.get(index - TF_TIME_COUNT).copied()
-    }
-}
-
-/// Indices of the tick (and Custom...) dropdown entries, which are disabled when the active
-/// pane source has no venue trade feed (DEMO, DATASET or an adapter without trades).
-pub(crate) fn timeframe_dropdown_disabled(
-    active: &crate::state::PaneConfig,
-    catalog: &[VenueInfo],
-) -> Vec<usize> {
-    let supports_trades = !active.is_dataset()
-        && !active.venue.eq_ignore_ascii_case(DEMO_VENUE)
-        && crate::live_feed::venue_for(catalog, &active.venue)
-            .is_some_and(|info| info.supports_trades);
-    if supports_trades {
-        Vec::new()
-    } else {
-        (TF_TIME_COUNT..=TF_CUSTOM_INDEX).collect()
-    }
+/// Logical `(x, y, w, h)` rect of the floating timeframe menu.
+pub(crate) fn timeframe_menu_rect(data: &AppData) -> (f32, f32, f32, f32) {
+    timeframe_menu::menu_rect(data)
 }
 
 /// Marker fill color identifying the chart body placeholder of pane `index`.
@@ -143,6 +95,9 @@ pub(crate) fn build(
         // are suppressed while a modal dialog or the centred symbol search popup is open.
         if data.dialog.is_none() && !data.symbol_search.open {
             drawing_toolbar(ui, data);
+            if data.timeframe_menu.open {
+                timeframe_menu(ui, data);
+            }
             toasts(ui, data);
         }
         crate::dialogs::build(ui, data, alerts, replay);

@@ -34,6 +34,10 @@ pub mod studies;
 pub mod symbol_catalog;
 pub mod symbol_search;
 pub mod testkit;
+#[cfg(test)]
+mod tests_timeframes_ui;
+pub mod timeframe_menu;
+pub mod trade_bars;
 mod ui_shell;
 pub mod uia_app;
 

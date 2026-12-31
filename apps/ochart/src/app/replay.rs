@@ -177,7 +177,7 @@ impl App {
         let slice: Vec<ClosedBar> = pane.bars[..new_count].to_vec();
         let series = SeriesData::new(display_key, SeriesKind::Candles, slice)
             .with_volume(true)
-            .with_irregular_time(pane.config.timeframe.is_tick());
+            .with_irregular_time(pane.config.timeframe.is_trade_defined());
         let Some(pane) = self.data.panes.get_mut(pane_index) else {
             return;
         };
@@ -384,7 +384,7 @@ impl App {
                 pane.config.display_key(),
                 pane.bars.clone(),
                 pane.forming,
-                pane.config.timeframe.is_tick(),
+                pane.config.timeframe.is_trade_defined(),
             )
         };
         let series = SeriesData::new(display_key, SeriesKind::Candles, bars)

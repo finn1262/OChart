@@ -2033,7 +2033,7 @@ fn countdown_demo_all_timeframes_and_toggles() {
     }
     for (index, (tf, label)) in expected.into_iter().enumerate() {
         assert_eq!(Timeframe::ALL[index], tf);
-        t.choose_dropdown(ids::top_timeframe(), index);
+        t.choose_timeframe(tf);
         t.wait_until(Duration::from_secs(15), |app| {
             app.app.pane_timeframe(0) == Some(tf)
                 && app.app.pane_load_state(0) == Some(&PaneLoadState::Loaded)

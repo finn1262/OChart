@@ -353,16 +353,29 @@ fn tick_pane_backfills_builds_bars_reconnect_gap_older_paging_and_cached_reload(
     let root = TestRoot::new();
     let mut t = launch(&root, tick_provider(&server, &ws));
 
-    // Demo panes have no trade feed: tick dropdown entries are disabled and visibly so.
+    // Demo panes have no trade feed: second, tick and range entries are disabled with notes.
     t.click_id(ids::top_timeframe());
     t.frame();
-    for index in 8..=12 {
-        let node = t.ensure_node(ids::top_timeframe().child(&format!("option#{}", index)));
+    let rows = t.app.timeframe_menu_rows();
+    for timeframe in [
+        Timeframe::Seconds(5),
+        Timeframe::Ticks(1),
+        Timeframe::Ticks(10),
+        Timeframe::Ranges(10),
+    ] {
+        let index = rows
+            .iter()
+            .position(|row| row.timeframe == timeframe)
+            .expect("menu row");
+        assert!(!rows[index].enabled);
+        assert!(!rows[index].note.is_empty());
+        let node = t.ensure_node(ids::tf_row(index));
         assert!(
             node.state.contains(StateFlags::DISABLED),
-            "demo option {index} should be disabled"
+            "demo {timeframe:?} row should be disabled"
         );
     }
+    assert!(t.semantics_text().contains("Search or add: 5m, 2h, 1D"));
     t.key(Key::Escape);
     t.frame();
     // Direct demo tick request is refused with a toast and leaves the timeframe unchanged.
@@ -380,7 +393,7 @@ fn tick_pane_backfills_builds_bars_reconnect_gap_older_paging_and_cached_reload(
     // Switch the active pane to BINANCE and select the 10T preset from the dropdown.
     t.choose_venue(1);
     t.frame();
-    t.choose_dropdown(ids::top_timeframe(), 9);
+    t.choose_timeframe(Timeframe::Ticks(10));
     t.frame();
     assert_eq!(t.app.pane_timeframe(0), Some(Timeframe::Ticks(10)));
 
@@ -615,7 +628,7 @@ fn tick_pane_backfills_builds_bars_reconnect_gap_older_paging_and_cached_reload(
 }
 
 #[test]
-fn custom_tick_dialog_validates_and_applies_and_venue_switch_falls_back() {
+fn custom_interval_entry_validates_and_applies_and_venue_switch_falls_back() {
     let server = DynamicHttpServer::start(|path| {
         if path.starts_with("/api/v3/aggTrades") {
             return (200, Vec::new(), binance_trades_json(16..=40));
@@ -630,7 +643,7 @@ fn custom_tick_dialog_validates_and_applies_and_venue_switch_falls_back() {
     let mut t = launch(&root, tick_provider(&server, &ws));
     t.choose_venue(1);
     t.frame();
-    t.choose_dropdown(ids::top_timeframe(), 9);
+    t.choose_timeframe(Timeframe::Ticks(10));
     t.frame();
     wait_for(&mut t, Duration::from_secs(20), "10T live snapshot", |t| {
         t.app.pane_tick_history_start_ms(0) == Some(binance_trade_time(16))
@@ -638,44 +651,34 @@ fn custom_tick_dialog_validates_and_applies_and_venue_switch_falls_back() {
             && t.app.pane_feed_state(0) == Some(&PaneFeedState::Live)
     });
 
-    // Tick entries (1T=8, 10T=9, 100T=10, 1000T=11, Custom...=12) enabled for the live pane.
+    // Grouped menu shows the tick presets and custom entry with capability notes on a live pane.
     t.click_id(ids::top_timeframe());
     t.frame();
-    let option9 = t.ensure_node(ids::top_timeframe().child("option#9"));
-    assert!(!option9.state.contains(StateFlags::DISABLED));
-    let custom = t.ensure_node(ids::top_timeframe().child("option#12"));
-    assert!(!custom.state.contains(StateFlags::DISABLED));
-    // Choose Custom... to open the custom tick bar size dialog.
-    t.click_id(ids::top_timeframe().child("option#12"));
-    t.frame();
-    let text = t.semantics_text();
-    assert!(text.contains("Custom tick bar size"), "{text}");
-    assert_eq!(t.app.tick_count_dialog_draft(), "10");
-    assert!(t.node(ids::tick_count_input()).is_some());
+    let rows = t.app.timeframe_menu_rows();
+    for timeframe in Timeframe::TICK_PRESETS {
+        let index = rows
+            .iter()
+            .position(|row| row.timeframe == timeframe)
+            .expect("tick row");
+        assert!(rows[index].enabled);
+        let node = t.ensure_node(ids::tf_row(index));
+        assert!(!node.state.contains(StateFlags::DISABLED));
+    }
+    assert!(t.node(ids::tf_search_input()).is_some());
 
-    // Invalid size keeps the dialog open with an explicit error.
-    t.set_text_input(ids::tick_count_input(), "0");
+    // Invalid custom interval shows an inline error and leaves the timeframe unchanged.
+    t.set_text_input(ids::tf_search_input(), "0T");
     t.frame();
-    t.click_id(ids::tick_count_apply());
-    t.frame();
-    assert!(t.node(ids::dlg_tick_count()).is_some());
     assert_eq!(t.app.pane_timeframe(0), Some(Timeframe::Ticks(10)));
-    assert!(
-        t.app
-            .tick_count_dialog_error()
-            .is_some_and(|error| error.contains("1 to 1,000,000")),
-        "{:?}",
-        t.app.tick_count_dialog_error()
-    );
-    assert!(t.semantics_text().contains("1 to 1,000,000"));
+    assert!(t.app.timeframe_search_error().is_some());
+    assert!(t.semantics_text().contains("at least 1"));
 
-    // Valid custom count 7T builds 7-trade bars from the 25-trade backfill: 3 closed bars and a
-    // 4-trade forming bar (trades 22..=25 -> trade 22 starts the forming bar).
-    t.set_text_input(ids::tick_count_input(), "7");
+    // Valid custom count 7T builds 7-trade bars.
+    t.set_text_input(ids::tf_search_input(), "7T");
     t.frame();
-    t.click_id(ids::tick_count_apply());
+    t.key(Key::Enter);
     t.frame();
-    assert!(t.node(ids::dlg_tick_count()).is_none());
+    assert!(!t.app.timeframe_menu_open());
     assert_eq!(t.app.pane_timeframe(0), Some(Timeframe::Ticks(7)));
     wait_for(&mut t, Duration::from_secs(20), "custom 7T snapshot", |t| {
         t.app.pane_load_state(0) == Some(&PaneLoadState::Loaded)
@@ -748,7 +751,7 @@ fn stream_only_venue_builds_live_tick_bars_and_reports_unrecoverable_gaps() {
     // HYPERLIQUID(6), DERIBIT(7).
     t.choose_venue(6);
     t.frame();
-    t.choose_dropdown(ids::top_timeframe(), 9);
+    t.choose_timeframe(Timeframe::Ticks(10));
     t.frame();
     assert_eq!(t.app.pane_venue(0), Some("HYPERLIQUID"));
     assert_eq!(t.app.pane_timeframe(0), Some(Timeframe::Ticks(10)));
@@ -803,4 +806,188 @@ fn stream_only_venue_builds_live_tick_bars_and_reports_unrecoverable_gaps() {
         "informative history note must not be overwritten: {:?}",
         t.app.pane_tick_history_note(0)
     );
+}
+
+#[test]
+fn second_interval_builds_from_raw_trades_with_history_start_marker() {
+    let server = DynamicHttpServer::start(|path| {
+        if path.starts_with("/api/v3/aggTrades") {
+            return (200, Vec::new(), binance_trades_json(16..=40));
+        }
+        if path.starts_with("/api/v3/klines") {
+            return (200, Vec::new(), String::from("[]"));
+        }
+        if path.starts_with("/api/v3/exchangeInfo") {
+            return (200, Vec::new(), String::from(r#"{"symbols":[]}"#));
+        }
+        (404, Vec::new(), String::new())
+    });
+    let ws = MockWsServer::start(vec![vec![
+        WsStep::Text(binance_trade(41, binance_trade_time(41), false)),
+        WsStep::Text(binance_trade(42, binance_trade_time(42), false)),
+        WsStep::Sleep(3000),
+    ]]);
+    let root = TestRoot::new();
+    let mut t = launch(&root, tick_provider(&server, &ws));
+    t.app.set_pane_venue("BINANCE");
+    t.frame();
+    t.choose_timeframe(Timeframe::Seconds(1));
+    wait_for(
+        &mut t,
+        Duration::from_secs(20),
+        "1s history from trades",
+        |t| {
+            t.app.pane_timeframe(0) == Some(Timeframe::Seconds(1))
+                && t.app.pane_load_state(0) == Some(&PaneLoadState::Loaded)
+                && t.app.pane_bar_count(0) > 0
+                && t.app.pane_tick_history_start_ms(0) == Some(binance_trade_time(16))
+                && t.app.pane_feed_state(0) == Some(&PaneFeedState::Live)
+        },
+    );
+    let times = bar_times(&t);
+    assert!(times.windows(2).all(|pair| pair[1] > pair[0]));
+    assert!(
+        times.iter().all(|time| time % 1_000 == 0),
+        "second bars must align to UTC epoch second buckets: {times:?}"
+    );
+    assert!(
+        times.len() <= 27,
+        "no invented empty second bars: {}",
+        times.len()
+    );
+    let marker = t.app.pane_history_start(0).expect("history-start marker");
+    assert_eq!(marker.time, binance_trade_time(16));
+    assert!(
+        marker
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("Second history starts")),
+        "{marker:?}"
+    );
+    assert!(
+        t.app
+            .pane_tick_history_note(0)
+            .is_some_and(|note| note.contains("Second history starts")),
+        "{:?}",
+        t.app.pane_tick_history_note(0)
+    );
+}
+
+#[test]
+fn range_interval_builds_from_raw_trades_with_inferred_min_tick() {
+    let server = DynamicHttpServer::start(|path| {
+        if path.starts_with("/api/v3/aggTrades") {
+            return (200, Vec::new(), binance_trades_json(16..=40));
+        }
+        if path.starts_with("/api/v3/klines") {
+            return (200, Vec::new(), String::from("[]"));
+        }
+        if path.starts_with("/api/v3/exchangeInfo") {
+            return (200, Vec::new(), String::from(r#"{"symbols":[]}"#));
+        }
+        (404, Vec::new(), String::new())
+    });
+    let ws = MockWsServer::start(vec![vec![
+        WsStep::Text(binance_trade(41, binance_trade_time(41), false)),
+        WsStep::Text(binance_trade(42, binance_trade_time(42), false)),
+        WsStep::Sleep(3000),
+    ]]);
+    let root = TestRoot::new();
+    let mut t = launch(&root, tick_provider(&server, &ws));
+    t.app.set_pane_venue("BINANCE");
+    t.frame();
+    t.choose_timeframe(Timeframe::Ranges(10));
+    wait_for(
+        &mut t,
+        Duration::from_secs(20),
+        "10R history from trades",
+        |t| {
+            t.app.pane_timeframe(0) == Some(Timeframe::Ranges(10))
+                && t.app.pane_load_state(0) == Some(&PaneLoadState::Loaded)
+                && t.app.pane_bar_count(0) > 0
+                && t.app.pane_tick_history_start_ms(0) == Some(binance_trade_time(16))
+                && t.app.pane_feed_state(0) == Some(&PaneFeedState::Live)
+        },
+    );
+    let bars = t.app.pane_chart(0).expect("chart").panes[0]
+        .series
+        .bars
+        .clone();
+    for bar in &bars {
+        // 10 minimum ticks * 0.5 observed price step = 5.0 distance from bar open.
+        assert!(
+            (bar.high() - bar.open() >= 5.0 - 1e-9) || (bar.open() - bar.low() >= 5.0 - 1e-9),
+            "range bar {bar:?} must reach 10 minimum ticks from open"
+        );
+        assert!(
+            (bar.close() - bar.open()).abs() >= 5.0 - 1e-9,
+            "range bar {bar:?} must close on the threshold trade"
+        );
+    }
+    let marker = t.app.pane_history_start(0).expect("history-start marker");
+    assert!(
+        marker
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("Range history starts")),
+        "{marker:?}"
+    );
+    assert!(
+        t.app
+            .pane_tick_history_note(0)
+            .is_some_and(|note| note.contains("Range history starts")),
+        "{:?}",
+        t.app.pane_tick_history_note(0)
+    );
+}
+
+#[test]
+fn older_second_history_pages_close_final_bucket_before_before_time() {
+    let server = DynamicHttpServer::start(|path| {
+        if path.starts_with("/api/v3/aggTrades") {
+            if let Some(end_time) = path
+                .split("endTime=")
+                .nth(1)
+                .and_then(|rest| rest.split('&').next())
+                .and_then(|value| value.parse::<i64>().ok())
+            {
+                let rows: Vec<String> = (1u64..=15)
+                    .filter(|id| binance_trade_time(*id) <= end_time)
+                    .map(binance_agg_row)
+                    .collect();
+                return (200, Vec::new(), format!("[{}]", rows.join(",")));
+            }
+            return (200, Vec::new(), binance_trades_json(16..=40));
+        }
+        if path.starts_with("/api/v3/klines") {
+            return (200, Vec::new(), String::from("[]"));
+        }
+        if path.starts_with("/api/v3/exchangeInfo") {
+            return (200, Vec::new(), String::from(r#"{"symbols":[]}"#));
+        }
+        (404, Vec::new(), String::new())
+    });
+    let ws = MockWsServer::start(vec![vec![WsStep::Sleep(3000)]]);
+    let root = TestRoot::new();
+    let mut t = launch(&root, tick_provider(&server, &ws));
+    t.app.set_pane_venue("BINANCE");
+    t.frame();
+    t.choose_timeframe(Timeframe::Seconds(1));
+    wait_for(&mut t, Duration::from_secs(20), "1s initial history", |t| {
+        t.app.pane_timeframe(0) == Some(Timeframe::Seconds(1))
+            && t.app.pane_load_state(0) == Some(&PaneLoadState::Loaded)
+            && t.app.pane_tick_history_start_ms(0) == Some(binance_trade_time(16))
+    });
+    // The older page returns trades 1..=15 with endTime = trade(16) - 1; the bucket opened at
+    // trade 15 is complete before trade 16 and must be closed rather than left forming.
+    wait_for(&mut t, Duration::from_secs(20), "older 1s page", |t| {
+        t.app.pane_tick_history_start_ms(0) == Some(binance_trade_time(1))
+    });
+    let times = bar_times(&t);
+    assert_eq!(times.first().copied(), Some(binance_trade_time(1)));
+    assert!(
+        times.contains(&binance_trade_time(15)),
+        "final complete second bucket before before_time must not be dropped: {times:?}"
+    );
+    assert!(times.windows(2).all(|pair| pair[1] == pair[0] + 1_000));
 }

@@ -33,6 +33,11 @@ Changes after `v0.1.0-beta.1` will be listed here. The owner approved publishing
 
 - Added `docs/parity.md` as the binding P1-P3 observable pass-criteria contract (with `[LIVE]`/`[HELP]` evidence tags from the 2026-12-31 TradingView browser study) and `docs/notes.md` with the reusable live-study and OChart audit findings. GitHub Actions `check` green (run 52939771115).
 
+### TradingView-style grouped timeframe menu, favourites and custom intervals (issue #128)
+
+- **Grouped interval dropdown and Edit list (`apps/ochart`, `ochart-ui`):** SECONDS, MINUTES, HOURS, DAYS, TICKS and RANGES sections with every TradingView preset, the "Search or add: 5m, 2h, 1D" textbox, inline validation for arbitrary `<N>s/m/h/D/W/M/T/R` intervals, starred favourites (defaults `1m, 5m, 15m, 1h, 4h, 1D, 1W, 1M`) and Edit list checkboxes/stars persisted in `app-prefs.conf`; number-key / Comma typing opens the interval entry box. Unavailable intervals are dimmed with honest capability notes.
+- **Trade-derived seconds and ranges:** second candles, tick bars and range bars build strictly from raw venue trades (`RangeBarBuilder` for ranges; minimum tick inferred from observed distinct trade prices), with honest history-start markers and capability notes; no invented or interpolated bars.
+
 ### Perpetual and dated futures markets across all seven sources (issues #96, #97, #100-#106)
 
 - **Full instrument identity (`ochart-core`, `ochart-adapters`):** `MarketType`, `Expiry`,

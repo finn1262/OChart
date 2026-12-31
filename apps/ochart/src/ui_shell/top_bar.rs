@@ -2,11 +2,6 @@
 
 use super::*;
 
-/// True when the active pane's timeframe is a tick interval (wider selector label needed).
-fn timeframe_is_tick(data: &AppData) -> bool {
-    data.panes[data.active_index()].config.timeframe.is_tick()
-}
-
 pub(super) fn top_bar(
     ui: &mut UiFrame<'_>,
     data: &AppData,
@@ -16,15 +11,6 @@ pub(super) fn top_bar(
     let theme = ui.theme().clone();
     // Compact control widths on narrow windows keep the toolbar (including the chart settings
     // entry) inside 1024 logical pixels; 1440-wide windows keep the full widths.
-    let dpi = data.viewport.dpi_scale.max(0.5);
-    let compact = data.viewport.width_px as f32 / dpi < 1180.0;
-    let timeframe_w = if timeframe_is_tick(data) {
-        if compact { 72.0 } else { 88.0 }
-    } else if compact {
-        56.0
-    } else {
-        62.0
-    };
     let active = &data.panes[data.active_index()].config;
     // While the active pane is replaying its source pickers are disabled; the replayed pane's
     // series must stay intact until replay exits (App methods refuse those resets as well).
@@ -67,28 +53,16 @@ pub(super) fn top_bar(
                 ui.button(ids::top_ticker(), &ticker_label);
             });
         });
-        let tf_labels = timeframe_dropdown_labels();
-        let tf_selected = timeframe_dropdown_selection(active.timeframe);
-        let tf_disabled = timeframe_dropdown_disabled(active, &data.venue_catalog);
-        let tf_tip = if tf_disabled.is_empty() {
-            String::from(
-                "Timeframe of the active pane (tick bars 1T/10T/100T/1000T/Custom build bars from venue trades)",
-            )
-        } else {
-            String::from(
-                "Timeframe of the active pane; tick bars need a live venue trade feed",
-            )
-        };
+        let tf_tip = format!(
+            "Timeframe of the active pane ({}) — open grouped interval menu, Edit list favourites or type a custom interval (number keys / ,)",
+            active.timeframe.display_code()
+        );
         ui.with_enabled(!source_locked, |ui| {
             ui.tooltip(&tf_tip, |ui| {
-                ui.dropdown_with(
+                ui.button_with_icon(
                     ids::top_timeframe(),
-                    &tf_labels,
-                    tf_selected,
-                    DropdownOptions::new()
-                        .width(timeframe_w)
-                        .label("Timeframe")
-                        .disabled(tf_disabled),
+                    BuiltinIcon::ChevronDown,
+                    &active.timeframe.display_code(),
                 );
             });
         });

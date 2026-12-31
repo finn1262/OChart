@@ -14,6 +14,7 @@ mod replay;
 mod shell;
 mod studies;
 mod symbol_search;
+mod timeframe_menu;
 mod watchlist;
 
 pub use alerts::*;
@@ -26,6 +27,7 @@ pub use replay::*;
 pub use shell::*;
 pub use studies::*;
 pub use symbol_search::*;
+pub use timeframe_menu::*;
 pub use watchlist::*;
 
 /// Returns the id with suffix name derived from base.

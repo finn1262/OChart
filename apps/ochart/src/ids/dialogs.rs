@@ -191,23 +191,3 @@ pub fn settings_export_scale() -> Id {
 pub fn settings_export_drawings() -> Id {
     ochart_ui::id("settings.export_drawings")
 }
-
-/// Custom tick bar size dialog modal id.
-pub fn dlg_tick_count() -> Id {
-    ochart_ui::id("dlg.tick_count")
-}
-
-/// Custom tick bar size numeric input.
-pub fn tick_count_input() -> Id {
-    ochart_ui::id("tick_count.input")
-}
-
-/// Custom tick bar size apply button.
-pub fn tick_count_apply() -> Id {
-    ochart_ui::id("tick_count.apply")
-}
-
-/// Custom tick bar size cancel button.
-pub fn tick_count_cancel() -> Id {
-    ochart_ui::id("tick_count.cancel")
-}
