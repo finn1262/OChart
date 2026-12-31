@@ -11,17 +11,18 @@
 
 use ochart_core::civil::TimeZone;
 use ochart_core::{ClosedBar, FormingBar};
-use ochart_render::{Color, Point, Rect};
+use ochart_render::{Color, DisplayList, Point, Rect};
 
 use crate::drawing::{
     ANGLE_SNAP_STEP_DEGREES, BRUSH_MAX_ANCHORS, BRUSH_SAMPLE_DISTANCE, DEFAULT_HIT_TOLERANCE,
     DataAnchor, Drawing, DrawingHit, DrawingId, DrawingStyle, DrawingTool, HANDLE_HIT_TOLERANCE,
-    PATH_MAX_ANCHORS, PlotTransform, constrain_angle, drag_move_anchors, hit_handle, hit_test,
-    resize_drawing_handle, resize_drawing_handle_to_anchor, snap_pixel, translate_drawing,
+    MagnetMode, PATH_MAX_ANCHORS, PlotTransform, constrain_angle, drag_move_anchors, hit_handle,
+    hit_test, resize_drawing_handle, resize_drawing_handle_to_anchor, snap_pixel,
+    snap_pixel_with_mode, translate_drawing,
 };
 use crate::layout::{ChartLayout, MIN_PANE_HEIGHT, compute_layout, effective_price_scale};
 use crate::model::{BarData, PaneId, PaneModel, PlotKind, PlotPlacement, SeriesData};
-use crate::scale::series_bar_step_ms;
+use crate::scale::{PriceScale, PriceScaleMode, TimeScale, series_bar_step_ms};
 use crate::theme::{ChartTheme, ThemeKind};
 use crate::watermark::Watermark;
 
@@ -140,7 +141,7 @@ pub struct LegendInfo {
     pub plots: Vec<LegendPlot>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PendingCreate {
     pub(crate) tool: DrawingTool,
     pub(crate) start: DataAnchor,
@@ -199,8 +200,188 @@ enum DragState {
         shift: bool,
         moved: bool,
     },
+    /// Stretch/compress the shared time scale by dragging the bottom time axis.
+    TimeScale {
+        /// Fixed x anchor (the press position), so dragging back to it restores the original
+        /// bar width with no accumulated rounding drift.
+        anchor_x: f32,
+        /// Bar width at press time.
+        start_bar_width: f32,
+    },
+    /// Stretch/compress one pane's price scale by dragging its right price axis.
+    PriceScale {
+        pane_index: usize,
+        /// Fixed y anchor (the press position).
+        anchor_y: f32,
+        /// Effective scale at press time (frozen auto-scale).
+        start_scale: PriceScale,
+    },
 }
 
+/// Small controls shown on the time axis while stretching/compressing it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeAxisControl {
+    /// Narrow the bars (zoom out).
+    ZoomOut,
+    /// Widen the bars (zoom in).
+    ZoomIn,
+    /// Fit the time scale to all bars.
+    Reset,
+}
+
+/// Compact fingerprint of numeric chart state that affects the non-crosshair display list.
+///
+/// Used by [`Chart::display_list_for_frame`] to avoid rebuilding candles when only the
+/// crosshair moves. Two independent FNV-1a streams make collisions negligible while keeping
+/// the check allocation-free and independent of the visible bar count. Theme, drawings,
+/// watermark, countdown, timezone and pending preview are compared exactly in
+/// [`BaseDisplayCache`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BaseDisplayKey(u64, u64);
+
+impl BaseDisplayKey {
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325, 0x8422_2325_cbf2_9ce4)
+    }
+
+    fn string(&mut self, text: &str) {
+        self.bytes(text.as_bytes());
+        self.u64(0xff);
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0 = (self.0 ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3);
+            self.1 = (self.1 ^ u64::from(*byte).rotate_left(17)).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+
+    fn u64(&mut self, value: u64) {
+        self.0 = (self.0 ^ value).wrapping_mul(0x100_0000_01b3);
+        self.1 = (self.1 ^ value.rotate_left(31)).wrapping_mul(0x100_0000_01b3);
+    }
+
+    fn f64(&mut self, value: f64) {
+        self.u64(value.to_bits());
+    }
+
+    fn f32(&mut self, value: f32) {
+        self.u64(u64::from(value.to_bits()));
+    }
+
+    fn of(chart: &Chart) -> Self {
+        let mut key = Self::new();
+        key.f32(chart.area.x);
+        key.f32(chart.area.y);
+        key.f32(chart.area.w);
+        key.f32(chart.area.h);
+        key.u64(chart.active_pane as u64);
+        key.u64(u64::from(chart.time_axis_controls));
+        for pane in &chart.panes {
+            key.string(&pane.title);
+            key.f32(pane.height_weight);
+            key.f32(pane.time_scale.bar_width);
+            key.f32(pane.time_scale.right_offset);
+            key.u64(u64::from(pane.price_scale.auto));
+            key.f64(pane.price_scale.min);
+            key.f64(pane.price_scale.max);
+            key.u64(u64::from(pane.price_scale.log));
+            key.u64(u64::from(pane.price_scale.invert));
+            key.u64(pane.price_scale.mode as u64);
+            key.f64(f64::from(pane.price_scale.padding));
+            let series = &pane.series;
+            key.string(&series.key);
+            key.u64(series.kind as u64);
+            key.u64(u64::from(series.visible));
+            key.u64(u64::from(series.show_volume));
+            key.u64(u64::from(series.irregular_time));
+            if let Some(color) = series.color {
+                key.u64(
+                    u64::from(color.r) << 24
+                        | u64::from(color.g) << 16
+                        | u64::from(color.b) << 8
+                        | u64::from(color.a),
+                );
+            }
+            key.u64(series.bars.len() as u64);
+            if let Some(forming) = &series.forming {
+                key.f64(forming.time() as f64);
+                key.f64(forming.open());
+                key.f64(forming.high());
+                key.f64(forming.low());
+                key.f64(forming.close());
+                key.f64(forming.volume());
+            }
+            if let Some(last) = series.last_sample() {
+                key.f64(last.time as f64);
+                key.f64(last.open);
+                key.f64(last.high);
+                key.f64(last.low);
+                key.f64(last.close);
+                key.f64(last.volume);
+                key.u64(u64::from(last.forming));
+            }
+            key.u64(pane.studies.len() as u64);
+            for study in &pane.studies {
+                key.string(&study.study_id);
+                key.string(&study.plot_id);
+                key.string(&study.label);
+                key.u64(study.placement as u64);
+                key.u64(study.kind as u64);
+                key.u64(u64::from(study.visible));
+                key.u64(study.values.len() as u64);
+                for value in &study.values {
+                    key.u64(value.to_bits());
+                }
+            }
+        }
+        key
+    }
+}
+
+/// Cached non-crosshair display list for [`Chart::display_list_for_frame`].
+#[derive(Debug, Clone)]
+struct BaseDisplayCache {
+    key: BaseDisplayKey,
+    list: DisplayList,
+    theme: ChartTheme,
+    timezone: String,
+    watermark: Option<Watermark>,
+    history_start: Option<HistoryStart>,
+    countdown: Option<i64>,
+    drawings: Vec<Drawing>,
+    pending: Option<PendingCreate>,
+    selection: Option<DrawingId>,
+}
+
+impl BaseDisplayCache {
+    fn matches(&self, chart: &Chart, key: BaseDisplayKey) -> bool {
+        self.key == key
+            && self.theme == chart.theme
+            && self.timezone == chart.timezone
+            && self.watermark == chart.watermark
+            && self.history_start == chart.history_start
+            && self.countdown == chart.countdown
+            && self.drawings == chart.drawings
+            && self.pending == chart.pending
+            && self.selection == chart.selection
+    }
+
+    fn capture(chart: &Chart, key: BaseDisplayKey, list: DisplayList) -> Self {
+        Self {
+            key,
+            list,
+            theme: chart.theme.clone(),
+            timezone: chart.timezone.clone(),
+            watermark: chart.watermark.clone(),
+            history_start: chart.history_start.clone(),
+            countdown: chart.countdown,
+            drawings: chart.drawings.clone(),
+            pending: chart.pending.clone(),
+            selection: chart.selection,
+        }
+    }
+}
 /// Marker drawn in the primary pane where loaded history begins (for example the first
 /// trade of a tick chart or the oldest fetched bar of a live series).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -229,7 +410,6 @@ impl HistoryStart {
         self
     }
 }
-
 /// Interactive chart state.
 ///
 /// The public fields mirror the model the app reads and edits directly (`panes`, `area`,
@@ -253,7 +433,13 @@ pub struct Chart {
     /// Active drawing tool ([`DrawingTool::Select`] pans and selects).
     pub drawing_tool: DrawingTool,
     /// When true, drawing anchors and the crosshair price snap to bar OHLC values.
+    /// Kept in sync with [`Chart::magnet_mode`] for bool callers.
     pub magnet: bool,
+    /// Persistent magnet sensitivity (`Off`, `Weak` or `Strong`), synced with `magnet`.
+    pub magnet_mode: MagnetMode,
+    /// True while the bottom time-axis `- / + / reset` controls are visible (during/after a
+    /// time-axis stretch/compress drag).
+    pub time_axis_controls: bool,
     /// When true (the platform snap modifier - Ctrl, or Cmd on macOS - is held), drawing points
     /// and the crosshair price snap to the nearest OHLC of the bar under the cursor while the
     /// modifier is held. Change it through [`Chart::set_snap_modifier`] so the active point is
@@ -279,6 +465,7 @@ pub struct Chart {
     pub(crate) pending: Option<PendingCreate>,
     drag: Option<DragState>,
     next_drawing_id: u64,
+    base_display_cache: Option<BaseDisplayCache>,
 }
 
 impl Chart {
@@ -320,6 +507,8 @@ impl Chart {
             selection: None,
             drawing_tool: DrawingTool::Select,
             magnet: false,
+            magnet_mode: MagnetMode::Off,
+            time_axis_controls: false,
             snap_modifier: false,
             timezone: String::from("UTC"),
             sync_time: true,
@@ -330,6 +519,7 @@ impl Chart {
             pending: None,
             drag: None,
             next_drawing_id: 1,
+            base_display_cache: None,
         }
     }
 
@@ -463,6 +653,29 @@ impl Chart {
         compute_layout(self)
     }
 
+    /// Builds a frame display list, reusing the cached non-crosshair items when only the
+    /// crosshair moved. Returns the same items as [`Chart::build_display_list`], without
+    /// rebuilding candles, grid or study plots on crosshair hover.
+    pub fn display_list_for_frame(&mut self) -> DisplayList {
+        let key = BaseDisplayKey::of(self);
+        let cached = self
+            .base_display_cache
+            .as_ref()
+            .filter(|cache| cache.matches(self, key))
+            .map(|cache| cache.list.clone());
+        let mut list = match cached {
+            Some(list) => list,
+            None => {
+                let base = self.build_base_display_list();
+                self.base_display_cache = Some(BaseDisplayCache::capture(self, key, base.clone()));
+                base
+            }
+        };
+        list.items.extend(self.build_crosshair_overlay().items);
+        list.items.extend(self.build_chrome_display_list().items);
+        list
+    }
+
     /// Pane whose full bounds contain `pixel`.
     pub fn pane_at(&self, pixel: Point) -> Option<usize> {
         compute_layout(self).pane_at(pixel)
@@ -558,6 +771,7 @@ impl Chart {
                 pane.time_scale = scale;
             }
         }
+        self.refresh_scales();
     }
 
     /// Resets time scales to fit all bars and re-enables automatic price scales.
@@ -565,8 +779,143 @@ impl Chart {
         self.fit_time_all();
         for pane in &mut self.panes {
             pane.price_scale.auto = true;
+            pane.price_scale.set_invert(false);
+            pane.price_scale.set_mode(PriceScaleMode::Regular);
         }
+        self.time_axis_controls = false;
         self.refresh_scales();
+    }
+
+    /// Jumps to the oldest bar by placing it at the left edge of the plot.
+    pub fn jump_to_first(&mut self) -> bool {
+        let layout = compute_layout(self);
+        let active = self.active_pane.min(self.panes.len().saturating_sub(1));
+        let mut changed = false;
+        for (index, pane) in self.panes.iter_mut().enumerate() {
+            if !self.sync_time && index != active {
+                continue;
+            }
+            if let Some(plot) = layout.plots.get(index) {
+                let total = pane.series.total_slots();
+                let visible = pane.time_scale.visible_bars(plot.main_plot.w);
+                let first = if total as f32 >= visible {
+                    visible - total as f32
+                } else {
+                    -(total.saturating_sub(1) as f32)
+                };
+                changed |= pane
+                    .time_scale
+                    .set_right_offset(first, plot.main_plot.w, total);
+            }
+        }
+        changed
+    }
+
+    /// Jumps to the newest bar, restoring the default right margin.
+    pub fn jump_to_last(&mut self) -> bool {
+        let layout = compute_layout(self);
+        let active = self.active_pane.min(self.panes.len().saturating_sub(1));
+        let mut changed = false;
+        for (index, pane) in self.panes.iter_mut().enumerate() {
+            if !self.sync_time && index != active {
+                continue;
+            }
+            if let Some(plot) = layout.plots.get(index) {
+                changed |= pane.time_scale.set_right_offset(
+                    TimeScale::DEFAULT_RIGHT_OFFSET,
+                    plot.main_plot.w,
+                    pane.series.total_slots(),
+                );
+            }
+        }
+        changed
+    }
+
+    /// Toggles automatic price fitting on `pane_index`.
+    ///
+    /// Freezing captures the currently effective scale (including visible overlay studies) so
+    /// there is no visual jump; re-enabling fits the visible bars on the next layout.
+    /// Returns the new auto-scale state (`None` when the pane does not exist).
+    pub fn toggle_auto_scale(&mut self, pane_index: usize) -> Option<bool> {
+        let layout = compute_layout(self);
+        let plot = layout.plots.get(pane_index)?.main_plot;
+        let pane = self.panes.get_mut(pane_index)?;
+        if pane.price_scale.auto {
+            pane.price_scale = effective_price_scale(pane, plot);
+            pane.price_scale.auto = false;
+            Some(false)
+        } else {
+            pane.price_scale.enable_auto();
+            self.refresh_scales();
+            Some(true)
+        }
+    }
+
+    /// Toggles logarithmic price mapping on `pane_index`, returning the new state.
+    pub fn toggle_log_scale(&mut self, pane_index: usize) -> Option<bool> {
+        let pane = self.panes.get_mut(pane_index)?;
+        let next = pane.price_scale.mode != PriceScaleMode::Logarithmic;
+        pane.price_scale.set_mode(if next {
+            PriceScaleMode::Logarithmic
+        } else {
+            PriceScaleMode::Regular
+        });
+        self.refresh_scales();
+        Some(next)
+    }
+
+    /// Toggles the inverted price mapping on `pane_index`, returning the new state.
+    pub fn toggle_invert_scale(&mut self, pane_index: usize) -> Option<bool> {
+        let pane = self.panes.get_mut(pane_index)?;
+        let next = !pane.price_scale.invert;
+        pane.price_scale.set_invert(next);
+        Some(next)
+    }
+
+    /// Sets the display mode of `pane_index`'s price scale.
+    pub fn set_price_scale_mode(&mut self, pane_index: usize, mode: PriceScaleMode) -> bool {
+        let Some(pane) = self.panes.get_mut(pane_index) else {
+            return false;
+        };
+        pane.price_scale.set_mode(mode);
+        self.refresh_scales();
+        true
+    }
+
+    /// Rectangles and actions of the bottom time-axis `- / + / reset` controls.
+    ///
+    /// Empty when [`Chart::time_axis_controls`] is false or the time axis is hidden.
+    pub fn time_axis_control_rects(&self) -> Vec<(Rect, TimeAxisControl)> {
+        if !self.time_axis_controls {
+            return Vec::new();
+        }
+        let axis = self.layout().time_axis;
+        if !axis.is_finite_non_empty() || axis.w < 90.0 {
+            return Vec::new();
+        }
+        let size = (axis.h - 4.0).max(10.0).min(axis.w / 5.0);
+        let gap = 4.0;
+        let mut right = axis.right() - 4.0;
+        let mut rects = Vec::with_capacity(3);
+        for (control, label_width) in [
+            (TimeAxisControl::Reset, size * 1.6),
+            (TimeAxisControl::ZoomIn, size),
+            (TimeAxisControl::ZoomOut, size),
+        ] {
+            let x = right - label_width;
+            rects.push((Rect::new(x, axis.y + 2.0, label_width, size), control));
+            right = x - gap;
+        }
+        rects.reverse();
+        rects
+    }
+
+    /// Time-axis control under `pixel`, if the controls are visible.
+    pub fn time_axis_control_at(&self, pixel: Point) -> Option<TimeAxisControl> {
+        self.time_axis_control_rects()
+            .into_iter()
+            .find(|(rect, _)| rect.contains(pixel.x, pixel.y))
+            .map(|(_, control)| control)
     }
 
     /// Pans the time axis by a pixel delta (positive = drag content right / older bars).
@@ -708,6 +1057,12 @@ impl Chart {
             }
             return None;
         }
+        if modifiers.shift {
+            // Shift + wheel pans horizontally (positive delta = older bars).
+            return self
+                .pan_by_pixels(notches * 24.0)
+                .then_some(ChartEvent::ViewChanged);
+        }
         let anchor_x = pixel.x.clamp(plot.x, plot.right());
         if self.zoom_time_at(anchor_x, factor, &layout, pane_index) {
             Some(ChartEvent::ViewChanged)
@@ -745,10 +1100,20 @@ impl Chart {
         self.panes[splitter + 1].height_weight = (weight_sum - new_upper_weight).max(0.001);
     }
 
+    /// Effective magnet mode for a pointer event: persistent mode, or `Strong` while the snap
+    /// modifier (Ctrl) is held. Releasing Ctrl immediately restores the persistent mode.
+    fn effective_snap_mode(&self, modifiers: InputModifiers) -> MagnetMode {
+        if modifiers.ctrl || self.snap_modifier {
+            MagnetMode::Strong
+        } else {
+            self.magnet_mode
+        }
+    }
+
     /// Effective snapping for a pointer event: persistent magnet or the held snap modifier
     /// (either the latched [`Chart::set_snap_modifier`] state or the event's Ctrl flag).
     fn effective_snap(&self, modifiers: InputModifiers) -> bool {
-        self.magnet || self.snap_modifier || modifiers.ctrl
+        self.effective_snap_mode(modifiers).is_enabled()
     }
 
     /// Updates crosshair state for a raw hover pixel using the shared [`snap_pixel`] path.
@@ -771,7 +1136,12 @@ impl Chart {
         let tf = PlotTransform::new(plot, pane.time_scale, scale, &pane.series);
         // Price snapping uses the shared helper with the raw cursor pixel: it only snaps when an
         // existing bar slot lies under the cursor (empty extrapolated slots stay free).
-        let snap = snap_pixel(&pane.series, &tf, pixel, self.effective_snap(modifiers));
+        let snap = snap_pixel_with_mode(
+            &pane.series,
+            &tf,
+            pixel,
+            self.effective_snap_mode(modifiers),
+        );
         let mut price = snap.anchor.price;
         let snapped = snap.snapped_to_ohlc;
         if !price.is_finite() {
@@ -827,6 +1197,10 @@ impl Chart {
             return None;
         }
         let layout = compute_layout(self);
+        if self.time_axis_control_at(pixel).is_some() {
+            self.time_axis_controls = false;
+            return None;
+        }
         if let Some(splitter) = layout.splitter_at(pixel, 3.0) {
             self.drag = Some(DragState::Splitter {
                 splitter,
@@ -834,6 +1208,38 @@ impl Chart {
             });
             return None;
         }
+        // Dragging the bottom time axis stretches/compresses the time scale (never pans).
+        if layout.time_axis.contains(pixel.x, pixel.y) {
+            let active = self.active_pane.min(self.panes.len() - 1);
+            let start_bar_width = self.panes[active].time_scale.safe_bar_width();
+            self.drag = Some(DragState::TimeScale {
+                anchor_x: pixel.x,
+                start_bar_width,
+            });
+            self.time_axis_controls = true;
+            return None;
+        }
+        // Dragging a pane's price axis stretches/compresses that pane's price scale and freezes
+        // its auto-scale; other panes remain independent.
+        if let Some(price_pane) = layout.plots.iter().position(|plot| {
+            plot.price_axis.contains(pixel.x, pixel.y) && !plot.main_plot.is_empty()
+        }) {
+            let mut event: Option<ChartEvent> = None;
+            if price_pane != self.active_pane {
+                self.active_pane = price_pane;
+                event = Some(ChartEvent::ActivePaneChanged(price_pane));
+            }
+            let plot = layout.plots[price_pane].main_plot;
+            let start_scale = effective_price_scale(&self.panes[price_pane], plot);
+            self.drag = Some(DragState::PriceScale {
+                pane_index: price_pane,
+                anchor_y: pixel.y,
+                start_scale,
+            });
+            self.time_axis_controls = false;
+            return event;
+        }
+        self.time_axis_controls = false;
         let pane_index = layout.pane_at(pixel)?;
         let mut event: Option<ChartEvent> = None;
         if pane_index != self.active_pane {
@@ -1092,6 +1498,50 @@ impl Chart {
                         None
                     }
                 }
+                DragState::TimeScale {
+                    anchor_x,
+                    start_bar_width,
+                } => {
+                    self.drag = Some(DragState::TimeScale {
+                        anchor_x,
+                        start_bar_width,
+                    });
+                    let dx = pixel.x - anchor_x;
+                    let desired = (start_bar_width * (dx / 100.0).exp())
+                        .clamp(TimeScale::MIN_BAR_WIDTH, TimeScale::MAX_BAR_WIDTH);
+                    let active = self.active_pane.min(self.panes.len() - 1);
+                    let current = self.panes[active].time_scale.safe_bar_width();
+                    if (desired - current).abs() <= 1e-6 {
+                        return None;
+                    }
+                    let layout = compute_layout(self);
+                    self.zoom_time_at(anchor_x, desired / current, &layout, active)
+                        .then_some(ChartEvent::ViewChanged)
+                }
+                DragState::PriceScale {
+                    pane_index,
+                    anchor_y,
+                    start_scale,
+                } => {
+                    self.drag = Some(DragState::PriceScale {
+                        pane_index,
+                        anchor_y,
+                        start_scale: start_scale.clone(),
+                    });
+                    let dy = pixel.y - anchor_y;
+                    let mut scale = start_scale;
+                    let layout = compute_layout(self);
+                    let plot = layout.plots.get(pane_index).map(|p| p.main_plot)?;
+                    // Drag up stretches the price scale (narrows the visible price range);
+                    // dragging back to the press y restores the exact starting scale.
+                    if scale.zoom_at(anchor_y, (-dy / 100.0).exp(), plot.y, plot.h)
+                        && let Some(pane) = self.panes.get_mut(pane_index)
+                    {
+                        pane.price_scale = scale;
+                        return Some(ChartEvent::ViewChanged);
+                    }
+                    None
+                }
                 DragState::ResizeDrawing {
                     id,
                     handle,
@@ -1284,6 +1734,7 @@ impl Chart {
         self.pending = None;
         self.drag = None;
         self.crosshair = None;
+        self.time_axis_controls = false;
     }
 
     /// Sets the active drawing tool, cancelling any pending preview and drag.
@@ -1298,11 +1749,28 @@ impl Chart {
     /// Changing the flag re-evaluates the active point (pending preview, active drawing drag or
     /// hover crosshair) from the last raw pointer pixel so snapping turns on or off immediately.
     pub fn set_magnet(&mut self, magnet: bool) {
-        if self.magnet == magnet {
+        self.set_magnet_mode(if magnet {
+            MagnetMode::Strong
+        } else {
+            MagnetMode::Off
+        });
+    }
+
+    /// Sets the persistent magnet sensitivity, keeping the `magnet` bool in sync and
+    /// re-evaluating the active point immediately.
+    pub fn set_magnet_mode(&mut self, mode: MagnetMode) {
+        let enabled = mode.is_enabled();
+        if self.magnet == enabled && self.magnet_mode == mode {
             return;
         }
-        self.magnet = magnet;
+        self.magnet = enabled;
+        self.magnet_mode = mode;
         self.reevaluate_snap();
+    }
+
+    /// Persistent magnet sensitivity.
+    pub fn magnet_mode(&self) -> MagnetMode {
+        self.magnet_mode
     }
 
     /// Sets whether the platform snap modifier (Ctrl, or Cmd on macOS) is currently held.
@@ -1329,7 +1797,7 @@ impl Chart {
     /// Re-evaluates the active point from its last raw pointer pixel with the current effective
     /// snap state. Used when the snap modifier or magnet flag changes between pointer events.
     fn reevaluate_snap(&mut self) {
-        let snap = self.magnet || self.snap_modifier;
+        let snap = self.effective_snap_mode(InputModifiers::NONE).is_enabled();
         if let Some(drag) = self.drag.take() {
             match drag {
                 DragState::MoveDrawing {
@@ -3539,7 +4007,7 @@ mod tests {
         assert!(
             texts
                 .iter()
-                .any(|text| *text == format_price(info.price, decimals)),
+                .any(|text| *text == format!("+{}", format_price(info.price, decimals))),
             "{texts:?}"
         );
 
@@ -3586,7 +4054,7 @@ mod tests {
         assert!(
             texts
                 .iter()
-                .any(|text| *text == format_price(free_price, decimals)),
+                .any(|text| *text == format!("+{}", format_price(free_price, decimals))),
             "{texts:?}"
         );
 
@@ -3620,7 +4088,7 @@ mod tests {
         assert!(
             display_texts(&chart)
                 .iter()
-                .any(|text| *text == format_price(raw_low_price, decimals))
+                .any(|text| *text == format!("+{}", format_price(raw_low_price, decimals)))
         );
 
         chart.set_snap_modifier(true);
@@ -3641,7 +4109,7 @@ mod tests {
         assert!(
             !texts
                 .iter()
-                .any(|text| *text == format_price(raw_low_price, decimals)),
+                .any(|text| *text == format!("+{}", format_price(raw_low_price, decimals))),
             "{texts:?}"
         );
 
@@ -3653,7 +4121,7 @@ mod tests {
         assert!(
             texts
                 .iter()
-                .any(|text| *text == format_price(raw_low_price, decimals)),
+                .any(|text| *text == format!("+{}", format_price(raw_low_price, decimals))),
             "{texts:?}"
         );
         assert!(

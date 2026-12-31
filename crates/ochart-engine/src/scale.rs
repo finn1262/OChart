@@ -1,9 +1,26 @@
 //! Price and time scales: data-space to pixel-space transforms, zoom and pan math.
 
-use ochart_core::format::decimals_for_range;
+use ochart_core::format::{decimals_for_range, format_price};
 
 use crate::model::SeriesData;
 
+/// Display mode of a price axis.
+///
+/// [`PriceScaleMode::Logarithmic`] changes the mapping as well as the labels; `Percent` and
+/// `IndexedTo100` change axis labels relative to a reference price while keeping the underlying
+/// price mapping and drawing anchors untouched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PriceScaleMode {
+    /// Regular price labels and linear (or log when `log` is set) mapping.
+    #[default]
+    Regular,
+    /// Percentage labels relative to a reference price.
+    Percent,
+    /// Labels indexed to 100 relative to a reference price.
+    IndexedTo100,
+    /// Logarithmic price mapping and decade labels.
+    Logarithmic,
+}
 /// Vertical price scale of a pane (linear or logarithmic), with auto-fit or manual bounds.
 ///
 /// `min` and `max` hold the price range mapped to the bottom and top of the plot area. When
@@ -20,7 +37,12 @@ pub struct PriceScale {
     /// Top price of the mapped range.
     pub max: f64,
     /// Logarithmic price axis when true (non-positive prices clamp to the plot bottom).
+    /// Kept in sync with [`PriceScale::mode`] for compatibility.
     pub log: bool,
+    /// Inverted price axis: low prices at the top, high prices at the bottom.
+    pub invert: bool,
+    /// Display mode of the price axis (label formatting and logarithmic mapping).
+    pub mode: PriceScaleMode,
     /// Fraction of the visible data range added above and below when auto-fitting (0..=0.5).
     pub padding: f32,
 }
@@ -42,6 +64,8 @@ impl PriceScale {
             min: 0.0,
             max: 1.0,
             log: false,
+            invert: false,
+            mode: PriceScaleMode::Regular,
             padding: Self::DEFAULT_PADDING,
         }
     }
@@ -55,6 +79,8 @@ impl PriceScale {
                 min,
                 max,
                 log: false,
+                invert: false,
+                mode: PriceScaleMode::Regular,
                 padding: Self::DEFAULT_PADDING,
             })
         } else {
@@ -151,8 +177,60 @@ impl PriceScale {
     /// logarithmic mapping is only applied while both effective bounds are positive.
     pub fn set_log(&mut self, log: bool) {
         self.log = log;
+        self.mode = if log {
+            PriceScaleMode::Logarithmic
+        } else {
+            PriceScaleMode::Regular
+        };
     }
 
+    /// Enables or disables the inverted (low-at-top) price mapping.
+    pub fn set_invert(&mut self, invert: bool) {
+        self.invert = invert;
+    }
+
+    /// Returns the scale with the inverted price mapping (builder style).
+    pub const fn with_invert(mut self, invert: bool) -> Self {
+        self.invert = invert;
+        self
+    }
+
+    /// Sets the price-axis display mode, keeping `log` in sync for the logarithmic mapping.
+    pub fn set_mode(&mut self, mode: PriceScaleMode) {
+        self.mode = mode;
+        self.log = mode == PriceScaleMode::Logarithmic;
+    }
+
+    /// Returns the scale with a display mode (builder style).
+    pub fn with_mode(mut self, mode: PriceScaleMode) -> Self {
+        self.set_mode(mode);
+        self
+    }
+
+    /// Formats a price or tick value for this axis mode.
+    ///
+    /// `reference` (typically the pane's last close) anchors `Percent` and `IndexedTo100` labels;
+    /// without a finite positive reference the mode falls back to regular price labels.
+    pub fn display_label(&self, price: f64, decimals: u32, reference: Option<f64>) -> String {
+        let regular = || format_price(price, decimals);
+        if !price.is_finite() {
+            return regular();
+        }
+        match self.mode {
+            PriceScaleMode::Regular | PriceScaleMode::Logarithmic => regular(),
+            PriceScaleMode::Percent | PriceScaleMode::IndexedTo100 => {
+                let Some(reference) = reference.filter(|value| value.is_finite() && *value > 0.0)
+                else {
+                    return regular();
+                };
+                if self.mode == PriceScaleMode::Percent {
+                    format!("{:+.2}%", (price / reference - 1.0) * 100.0)
+                } else {
+                    format!("{:.2}", price / reference * 100.0)
+                }
+            }
+        }
+    }
     /// Effective finite bounds with `max > min`.
     ///
     /// Each bound is clamped to `-1e300..=1e300` so widening arithmetic cannot overflow to
@@ -227,7 +305,7 @@ impl PriceScale {
         if !price.is_finite() {
             return midpoint;
         }
-        let fraction = if self.effective_log() {
+        let mut fraction = if self.effective_log() {
             if price <= 0.0 {
                 0.0
             } else {
@@ -236,6 +314,9 @@ impl PriceScale {
         } else {
             (price - lo) / (hi - lo)
         };
+        if self.invert {
+            fraction = 1.0 - fraction;
+        }
         let y = safe_top + height * (1.0 - fraction as f32);
         if y.is_finite() { y } else { midpoint }
     }
@@ -254,7 +335,11 @@ impl PriceScale {
         if !y.is_finite() || !top.is_finite() || !height.is_finite() || height <= 0.0 {
             return if midpoint.is_finite() { midpoint } else { lo };
         }
-        let fraction = 1.0 - (y - top) / height;
+        let fraction = if self.invert {
+            (y - top) / height
+        } else {
+            1.0 - (y - top) / height
+        };
         let price = if log {
             (lo.ln() + (hi.ln() - lo.ln()) * f64::from(fraction)).exp()
         } else {
@@ -651,6 +736,7 @@ mod tests {
             max: 200.0,
             log: false,
             padding: 0.08,
+            ..PriceScale::default()
         };
         let top = 10.0;
         let height = 200.0;
@@ -677,6 +763,7 @@ mod tests {
             max: 100.0,
             log: true,
             padding: 0.0,
+            ..PriceScale::default()
         };
         let top = 0.0;
         let height = 100.0;
@@ -761,6 +848,7 @@ mod tests {
             max: f64::NAN,
             log: false,
             padding: 0.08,
+            ..PriceScale::default()
         };
         let (lo, hi) = broken.sanitized();
         assert!(lo.is_finite() && hi.is_finite() && hi > lo);
@@ -771,6 +859,7 @@ mod tests {
             max: 5.0,
             log: false,
             padding: 0.08,
+            ..PriceScale::default()
         };
         let (lo, hi) = inverted.sanitized();
         assert!(hi > lo);
@@ -780,6 +869,7 @@ mod tests {
             max: 0.0,
             log: true,
             padding: 0.08,
+            ..PriceScale::default()
         };
         assert!(log_zero.price_to_y(1.0, 0.0, 50.0).is_finite());
         assert!(log_zero.y_to_price(10.0, 0.0, 50.0).is_finite());
@@ -799,6 +889,7 @@ mod tests {
                 max,
                 log,
                 padding: 0.08,
+                ..PriceScale::default()
             };
             let (lo, hi) = extreme.sanitized();
             assert!(lo.is_finite() && hi.is_finite() && hi > lo, "{lo} {hi}");
@@ -817,6 +908,7 @@ mod tests {
             max: 200.0,
             log: false,
             padding: 0.08,
+            ..PriceScale::default()
         };
         let (top, height) = (0.0, 100.0);
         let anchor_price = scale.y_to_price(25.0, top, height);
@@ -834,6 +926,7 @@ mod tests {
             max: 200.0,
             log: false,
             padding: 0.08,
+            ..PriceScale::default()
         };
         assert!(wide.zoom_at(50.0, 0.5, top, height));
         assert!((wide.max - wide.min - 200.0).abs() < 1e-6);
@@ -844,6 +937,7 @@ mod tests {
             max: 1000.0,
             log: true,
             padding: 0.0,
+            ..PriceScale::default()
         };
         let anchor = log.y_to_price(30.0, top, height);
         assert!(log.zoom_at(30.0, 2.5, top, height));
@@ -858,6 +952,7 @@ mod tests {
             max: 200.0,
             log: false,
             padding: 0.08,
+            ..PriceScale::default()
         };
         assert!(scale.pan_pixels(10.0, 0.0, 100.0));
         // Dragging content down by 10 px shifts the visible window up by 10 price units.
@@ -993,5 +1088,35 @@ mod tests {
         forming.forming =
             Some(FormingBar::new(960_000, 10.0, 11.0, 9.0, 10.5, 1.0).expect("forming"));
         assert_eq!(series_bar_step_ms(&forming), 60_000);
+    }
+    #[test]
+    fn inverted_scale_flips_y_mapping_and_zoom_round_trips() {
+        let mut scale = PriceScale::manual(100.0, 200.0)
+            .expect("manual")
+            .with_invert(true);
+        assert!(scale.invert);
+        assert!((scale.price_to_y(200.0, 0.0, 100.0) - 100.0).abs() < 1e-4);
+        assert!((scale.price_to_y(100.0, 0.0, 100.0) - 0.0).abs() < 1e-4);
+        let anchor = scale.y_to_price(30.0, 0.0, 100.0);
+        assert!((anchor - 130.0).abs() < 1e-4);
+        assert!(scale.zoom_at(30.0, 1.5, 0.0, 100.0));
+        assert!(!scale.auto);
+        assert!((scale.y_to_price(30.0, 0.0, 100.0) - anchor).abs() / anchor < 1e-6);
+    }
+
+    #[test]
+    fn scale_modes_change_axis_labels() {
+        let mut scale = PriceScale::manual(90.0, 110.0).expect("manual");
+        assert_eq!(scale.display_label(100.0, 2, Some(100.0)), "100.00");
+        scale.set_mode(PriceScaleMode::Percent);
+        assert_eq!(scale.display_label(110.0, 2, Some(100.0)), "+10.00%");
+        assert_eq!(scale.display_label(90.0, 2, Some(100.0)), "-10.00%");
+        scale.set_mode(PriceScaleMode::IndexedTo100);
+        assert_eq!(scale.display_label(110.0, 2, Some(100.0)), "110.00");
+        assert!(!scale.log);
+        scale.set_log(true);
+        assert_eq!(scale.mode, PriceScaleMode::Logarithmic);
+        assert!(scale.log);
+        assert_eq!(scale.display_label(110.0, 2, Some(100.0)), "110.00");
     }
 }

@@ -58,24 +58,25 @@ pub mod watermark;
 
 pub use chart::{
     Chart, ChartEvent, CrosshairInfo, HistoryStart, InputModifiers, LegendInfo, LegendPlot,
+    TimeAxisControl,
 };
 pub use countdown::format_countdown;
 pub use drawing::{
     ANGLE_SNAP_STEP_DEGREES, BRUSH_MAX_ANCHORS, BRUSH_SAMPLE_DISTANCE, DEFAULT_HIT_TOLERANCE,
     DataAnchor, Drawing, DrawingHit, DrawingId, DrawingStyle, DrawingTool, ELLIPSE_SEGMENTS,
-    FIBONACCI_LEVELS, HANDLE_HIT_TOLERANCE, HANDLE_RADIUS, LineStyle, MeasureStats,
-    PATH_MAX_ANCHORS, PlotTransform, PositionLevels, SnapResult, constrain_angle,
-    drag_move_anchors, ellipse_contains, ellipse_points, fibonacci_level_label,
+    FIBONACCI_LEVELS, HANDLE_HIT_TOLERANCE, HANDLE_RADIUS, LineStyle, MagnetMode, MeasureStats,
+    PATH_MAX_ANCHORS, PlotTransform, PositionLevels, SnapResult, WEAK_MAGNET_PIXELS,
+    constrain_angle, drag_move_anchors, ellipse_contains, ellipse_points, fibonacci_level_label,
     fibonacci_level_price, fibonacci_levels, fibonacci_price, fibonacci_prices,
     handle_anchor_indices, handle_positions, hit_handle, hit_test, measure_stats, position_levels,
     ray_endpoint, resize_drawing_handle, resize_drawing_handle_to_anchor, snap_anchor, snap_pixel,
-    text_bounds, translate_drawing,
+    snap_pixel_with_mode, text_bounds, translate_drawing,
 };
 pub use layout::{ChartLayout, MIN_PANE_HEIGHT, PaneLayout, StudyPaneLayout, compute_layout};
 pub use model::{
     BarData, PaneId, PaneModel, PlotKind, PlotPlacement, SeriesData, SeriesKind, StudyPlot,
 };
-pub use scale::{PriceScale, TimeScale};
+pub use scale::{PriceScale, PriceScaleMode, TimeScale};
 pub use theme::{CandlePartVisibility, ChartTheme, ThemeKind};
 pub use ticks::{PriceTick, TimeGranularity, TimeTick, nice_step, price_ticks, time_ticks};
 pub use watermark::{WATERMARK_MAX_CHARS, Watermark, sanitize_watermark_text};

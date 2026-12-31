@@ -1106,6 +1106,32 @@ pub struct SnapResult {
     pub snapped_to_ohlc: bool,
 }
 
+/// Magnet sensitivity for OHLC snapping.
+///
+/// `Off` keeps the cursor free; `Weak` snaps only when the cursor is close to an OHLC level;
+/// `Strong` always snaps to the nearest OHLC of the bar under the cursor. Ctrl temporarily
+/// engages `Strong` regardless of the persistent mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum MagnetMode {
+    /// Free movement, no OHLC snapping.
+    #[default]
+    Off,
+    /// Snap only within [`WEAK_MAGNET_PIXELS`] of an OHLC price.
+    Weak,
+    /// Always snap to the nearest OHLC price of the hovered bar.
+    Strong,
+}
+
+impl MagnetMode {
+    /// True when persistent snapping is enabled.
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+/// Maximum vertical pixel distance to an OHLC level for [`MagnetMode::Weak`].
+pub const WEAK_MAGNET_PIXELS: f32 = 8.0;
+
 /// The single snapping path shared by drawing creation, handle resizing, whole-drawing body
 /// drags and the crosshair.
 ///
@@ -1114,12 +1140,35 @@ pub struct SnapResult {
 /// and whichever of open, high, low or close is nearest to the pixel's price, and
 /// `snapped_to_ohlc` is true. Otherwise the anchor is the direct pixel-to-data conversion and
 /// `snapped_to_ohlc` is false. `bar_index` is the nearest bar slot under the cursor
-/// regardless of `enabled`.
+/// regardless of `enabled`. Strong sensitivity is used; see [`snap_pixel_with_mode`] for weak
+/// magnet behaviour.
 pub fn snap_pixel(
     series: &SeriesData,
     tf: &PlotTransform,
     pixel: Point,
     enabled: bool,
+) -> SnapResult {
+    snap_pixel_with_mode(
+        series,
+        tf,
+        pixel,
+        if enabled {
+            MagnetMode::Strong
+        } else {
+            MagnetMode::Off
+        },
+    )
+}
+
+/// Snapping with explicit magnet sensitivity.
+///
+/// [`MagnetMode::Strong`] matches [`snap_pixel`]; [`MagnetMode::Weak`] snaps only when the
+/// nearest OHLC level is within [`WEAK_MAGNET_PIXELS`] of the cursor y.
+pub fn snap_pixel_with_mode(
+    series: &SeriesData,
+    tf: &PlotTransform,
+    pixel: Point,
+    mode: MagnetMode,
 ) -> SnapResult {
     let mut result = SnapResult {
         anchor: tf.point_to_anchor(pixel),
@@ -1138,13 +1187,17 @@ pub fn snap_pixel(
         return result;
     };
     result.bar_index = Some(index);
-    if enabled {
-        let raw_price = tf.y_to_price(pixel.y);
-        let price = if raw_price.is_finite() {
-            bar.nearest_ohlc(raw_price)
-        } else {
-            bar.close
-        };
+    if mode == MagnetMode::Off {
+        return result;
+    }
+    let raw_price = tf.y_to_price(pixel.y);
+    if !raw_price.is_finite() {
+        return result;
+    }
+    let price = bar.nearest_ohlc(raw_price);
+    let within_weak =
+        mode == MagnetMode::Weak && (tf.price_to_y(price) - pixel.y).abs() <= WEAK_MAGNET_PIXELS;
+    if mode == MagnetMode::Strong || within_weak {
         result.anchor = DataAnchor::new(bar.time, price);
         result.snapped_to_ohlc = true;
     }
