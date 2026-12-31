@@ -993,7 +993,7 @@ mod tests {
         assert_issue(&document, "watchlists[0].entries[0].symbol");
 
         let mut document = sample_document();
-        document.watchlists[0].entries[1].timeframe = "2m".into();
+        document.watchlists[0].entries[1].timeframe = "2x".into();
         assert_issue(&document, "watchlists[0].entries[1].timeframe");
 
         let mut document = sample_document();
@@ -1013,7 +1013,7 @@ mod tests {
         assert_issue(&document, "layouts[0].panes[0].series.timeframe");
 
         let mut document = sample_document();
-        document.preferences.default_timeframe = "3m".into();
+        document.preferences.default_timeframe = "3x".into();
         assert_issue(&document, "preferences.default_timeframe");
 
         let mut document = sample_document();
@@ -1199,7 +1199,7 @@ mod tests {
         let mut document = sample_document();
         document.datasets[0].symbol = Some("bad symbol".into());
         document.datasets[0].venue = Some("bad venue".into());
-        document.datasets[0].timeframe = "9m".into();
+        document.datasets[0].timeframe = "9x".into();
         document.datasets[0].source = Some("line\nbreak".into());
         let error = document.validate().expect_err("dataset issues");
         for path in [

@@ -734,7 +734,7 @@ fn state_load_sanitizes_stale_references_and_rejects_corruption() {
         Err(AlertError::InvalidJson(_))
     ));
     let mut bad = engine.to_value().expect("value");
-    bad["rules"][0]["series"]["timeframe"] = serde_json::json!("2h");
+    bad["rules"][0]["series"]["timeframe"] = serde_json::json!("2x");
     assert!(matches!(
         AlertEngine::from_value(bad),
         Err(AlertError::InvalidState(_))
@@ -828,7 +828,8 @@ fn rule_validation_and_series_conversion() {
     );
     assert!(AlertSeriesKey::new("", "BTCUSD", "1m").is_err());
     assert!(AlertSeriesKey::new("DEMO", "BAD SYMBOL", "1m").is_err());
-    assert!(AlertSeriesKey::new("DEMO", "BTCUSD", "2h").is_err());
+    assert!(AlertSeriesKey::new("DEMO", "BTCUSD", "2x").is_err());
+    assert!(AlertSeriesKey::new("DEMO", "BTCUSD", "2h").is_ok());
     assert!(
         AlertSeriesKey::new("DEMO", "BTCUSD", "1w")
             .expect("1w")

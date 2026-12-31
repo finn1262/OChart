@@ -673,17 +673,7 @@ pub fn pane_bar_step_ms(pane: &PaneRuntime) -> i64 {
 
 /// Milliseconds per bar of a timeframe.
 pub fn timeframe_ms(timeframe: Timeframe) -> i64 {
-    match timeframe {
-        Timeframe::M1 => 60_000,
-        Timeframe::M5 => 5 * 60_000,
-        Timeframe::M15 => 15 * 60_000,
-        Timeframe::M30 => 30 * 60_000,
-        Timeframe::H1 => 60 * 60_000,
-        Timeframe::H4 => 4 * 60 * 60_000,
-        Timeframe::D1 => 24 * 60 * 60_000,
-        Timeframe::W1 => 7 * 24 * 60 * 60_000,
-        Timeframe::Ticks(_) => 0,
-    }
+    timeframe.duration_ms().unwrap_or(0)
 }
 
 /// True when a drawing id is present in a selection list.
