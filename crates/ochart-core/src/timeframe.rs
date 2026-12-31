@@ -23,6 +23,10 @@ pub const MAX_HOURS_PER_BAR: u32 = 2_400;
 pub const MIN_DAYS_PER_BAR: u32 = 1;
 /// Largest supported custom day interval (100 years).
 pub const MAX_DAYS_PER_BAR: u32 = 36_500;
+/// Smallest supported custom week interval (1W).
+pub const MIN_WEEKS_PER_BAR: u32 = 1;
+/// Largest supported custom week interval (5214W = 36498D).
+pub const MAX_WEEKS_PER_BAR: u32 = 5_214;
 /// Smallest supported calendar-month interval (1M).
 pub const MIN_MONTHS_PER_BAR: u32 = 1;
 /// Largest supported calendar-month interval (10 years).
@@ -149,6 +153,8 @@ pub enum Timeframe {
     W1,
     /// Arbitrary day interval (`2D`, `3D`, ...); `1D` canonicalizes to [`Timeframe::D1`].
     Days(u32),
+    /// Arbitrary week interval (`2W`, `3W`, ...); `1W` canonicalizes to [`Timeframe::W1`].
+    Weeks(u32),
     /// Calendar-month interval (`1M`, `3M`, `6M`, `12M`, custom `<N>M`).
     Months(u32),
     /// Tick bars: one bar per `n` trades (`MIN_TICKS_PER_BAR..=MAX_TICKS_PER_BAR`).
@@ -313,6 +319,19 @@ impl Timeframe {
         }
     }
 
+    /// Creates a validated week timeframe (`1..=5214` weeks per bar).
+    pub const fn weeks(count: u32) -> Option<Self> {
+        if count >= MIN_WEEKS_PER_BAR && count <= MAX_WEEKS_PER_BAR {
+            Some(if count == 1 {
+                Self::W1
+            } else {
+                Self::Weeks(count)
+            })
+        } else {
+            None
+        }
+    }
+
     /// Creates a validated calendar-month timeframe (`1..=120` months per bar).
     pub const fn months(count: u32) -> Option<Self> {
         if count >= MIN_MONTHS_PER_BAR && count <= MAX_MONTHS_PER_BAR {
@@ -401,6 +420,7 @@ impl Timeframe {
             Self::D1 | Self::Days(1) => Some(86_400),
             Self::W1 => Some(7 * 86_400),
             Self::Days(count) => Some(count as i64 * 86_400),
+            Self::Weeks(count) => Some(count as i64 * 7 * 86_400),
             Self::Months(count) => Some(count as i64 * 2_592_000),
             Self::Ticks(_) | Self::Ranges(_) => None,
         }
@@ -425,6 +445,7 @@ impl Timeframe {
             Self::D1 => String::from("1d"),
             Self::W1 => String::from("1w"),
             Self::Days(count) => format!("{count}D"),
+            Self::Weeks(count) => format!("{count}W"),
             Self::Months(count) => format!("{count}M"),
             Self::Ticks(count) => format!("{count}T"),
             Self::Ranges(count) => format!("{count}R"),
@@ -498,6 +519,12 @@ impl Timeframe {
     }
 
     /// Start and exclusive end of the exchange session-aligned bucket containing `time`.
+    ///
+    /// Returns `None` for tick/range timeframes or when arithmetic would overflow `i64`.
+    /// Session alignment applies the calendar's local session open minute, week start weekday
+    /// and (for month multiples) Gregorian calendar month boundaries. Sub-day buckets step in
+    /// UTC elapsed time from the session open so DST gaps and overlaps never create missing,
+    /// zero-width or future-dated buckets.
     pub fn bucket_bounds_with_session(
         self,
         time: i64,
@@ -509,11 +536,8 @@ impl Timeframe {
         let local_ms = time.checked_add(offset_ms)?;
         let local = zone.local_parts(time);
         let open_ms = session.open_ms_local();
-        let day_start_ms =
+        let local_day_ms =
             days_from_civil(local.year, local.month, local.day).checked_mul(DAY_MS)?;
-        let day_start_local = day_start_ms.checked_add(open_ms)?;
-        let local_ms_of_day = local_ms.checked_sub(day_start_ms)?;
-        let before_day_open = local_ms_of_day < open_ms;
 
         match self {
             Self::Months(count) => {
@@ -523,75 +547,65 @@ impl Timeframe {
                     .checked_mul(12)?
                     .checked_add(i64::from(local.month) - 1)?;
                 let mut bucket_month = month_index.div_euclid(count_i64) * count_i64;
-                // Only the first day of a bucket shifts back before the session opens;
-                // later dates in the month are already inside the current month's session.
-                if local.day == 1 && before_day_open {
+                let mut bounds = calendar_session_bounds(zone, bucket_month, count_i64, open_ms)?;
+                if time < bounds.0 {
                     bucket_month = bucket_month.checked_sub(count_i64)?;
+                    bounds = calendar_session_bounds(zone, bucket_month, count_i64, open_ms)?;
                 }
-                let start_local = calendar_month_start_ms(bucket_month)?.checked_add(open_ms)?;
-                let end_local = calendar_month_start_ms(bucket_month.checked_add(count_i64)?)?
-                    .checked_add(open_ms)?;
-                Some((
-                    local_boundary_to_utc(zone, start_local)?,
-                    local_boundary_to_utc(zone, end_local)?,
-                ))
+                Some(bounds)
             }
-            Self::W1 | Self::Days(7) => {
-                // Align to the session's week start weekday, shifting back a full week when
-                // the local wall-clock time is still before the session open.
+            Self::W1 | Self::Days(7) | Self::Weeks(_) => {
+                let weeks = match self {
+                    Self::Weeks(count) => i64::from(count),
+                    _ => 1,
+                };
+                let step_days = 7 * weeks;
                 let local_days = local_ms.div_euclid(DAY_MS);
                 let weekday_index = i64::from(local.weekday as u8);
                 let days_since_week_start = (weekday_index - session.weekday_index()).rem_euclid(7);
                 let mut start_days = local_days.checked_sub(days_since_week_start)?;
-                if days_since_week_start == 0 && before_day_open {
-                    start_days = start_days.checked_sub(7)?;
-                }
-                let count_i64 = self.days_count().unwrap_or(7);
                 // Anchor multi-week buckets to the first session week-start day at/after the
                 // Unix epoch (day 4 = Monday 1970-01-05 for Monday weeks).
                 let anchor = (session.weekday_index() - 3).rem_euclid(7);
                 start_days =
-                    align_days(start_days.checked_sub(anchor)?, count_i64)?.checked_add(anchor)?;
-                let start_local = start_days.checked_mul(DAY_MS)?.checked_add(open_ms)?;
-                let end_local = start_days
-                    .checked_add(7 * count_i64)?
-                    .checked_mul(DAY_MS)?
-                    .checked_add(open_ms)?;
-                Some((
-                    local_boundary_to_utc(zone, start_local)?,
-                    local_boundary_to_utc(zone, end_local)?,
-                ))
+                    align_days(start_days.checked_sub(anchor)?, weeks)?.checked_add(anchor)?;
+                let mut bounds = day_session_bounds(zone, start_days, step_days, open_ms)?;
+                if time < bounds.0 {
+                    start_days = start_days.checked_sub(step_days)?;
+                    bounds = day_session_bounds(zone, start_days, step_days, open_ms)?;
+                }
+                Some(bounds)
             }
             Self::D1 | Self::Days(_) => {
+                let days = self.days_count().unwrap_or(1);
                 let local_days = local_ms.div_euclid(DAY_MS);
-                let mut start_days = if before_day_open {
-                    local_days.checked_sub(1)?
-                } else {
-                    local_days
-                };
-                if let Self::Days(count) = self {
-                    start_days = align_days(start_days, i64::from(count))?;
+                let mut start_days = align_days(local_days, days)?;
+                let mut bounds = day_session_bounds(zone, start_days, days, open_ms)?;
+                if time < bounds.0 {
+                    start_days = start_days.checked_sub(days)?;
+                    bounds = day_session_bounds(zone, start_days, days, open_ms)?;
                 }
-                let start_local = start_days.checked_mul(DAY_MS)?.checked_add(open_ms)?;
-                let end_local = start_days
-                    .checked_add(self.days_count().unwrap_or(1))?
-                    .checked_mul(DAY_MS)?
-                    .checked_add(open_ms)?;
-                Some((
-                    local_boundary_to_utc(zone, start_local)?,
-                    local_boundary_to_utc(zone, end_local)?,
-                ))
+                Some(bounds)
             }
             _ => {
-                // Sub-day durations divide a local day; align to the session open minute.
-                let elapsed = local_ms.checked_sub(day_start_local)?;
-                let step = duration;
-                let bucket_local = day_start_local.checked_add(elapsed.div_euclid(step) * step)?;
-                let end_local = bucket_local.checked_add(step)?;
-                Some((
-                    local_boundary_to_utc(zone, bucket_local)?,
-                    local_boundary_to_utc(zone, end_local)?,
-                ))
+                // Step in UTC elapsed time from the active session open. During a DST spring
+                // forward or fall back, local wall-clock hours are skipped or repeated, but
+                // UTC elapsed buckets stay contiguous, positive-width and never in the future.
+                let mut open_utc = local_boundary_to_utc(zone, local_day_ms.checked_add(open_ms)?)?;
+                if time < open_utc {
+                    open_utc = local_boundary_to_utc(
+                        zone,
+                        local_day_ms.checked_sub(DAY_MS)?.checked_add(open_ms)?,
+                    )?;
+                }
+                if time < open_utc {
+                    let start = time.checked_sub(time.rem_euclid(duration))?;
+                    return Some((start, start.checked_add(duration)?));
+                }
+                let elapsed = time.checked_sub(open_utc)?;
+                let start = open_utc.checked_add(elapsed.div_euclid(duration) * duration)?;
+                let end = start.checked_add(duration)?;
+                Some((start, end))
             }
         }
     }
@@ -603,6 +617,38 @@ impl Timeframe {
             _ => None,
         }
     }
+}
+
+fn calendar_session_bounds(
+    zone: &TimeZone,
+    bucket_month: i64,
+    count: i64,
+    open_ms: i64,
+) -> Option<(i64, i64)> {
+    let start_local = calendar_month_start_ms(bucket_month)?.checked_add(open_ms)?;
+    let end_local =
+        calendar_month_start_ms(bucket_month.checked_add(count)?)?.checked_add(open_ms)?;
+    Some((
+        local_boundary_to_utc(zone, start_local)?,
+        local_boundary_to_utc(zone, end_local)?,
+    ))
+}
+
+fn day_session_bounds(
+    zone: &TimeZone,
+    start_days: i64,
+    span_days: i64,
+    open_ms: i64,
+) -> Option<(i64, i64)> {
+    let start_local = start_days.checked_mul(DAY_MS)?.checked_add(open_ms)?;
+    let end_local = start_days
+        .checked_add(span_days)?
+        .checked_mul(DAY_MS)?
+        .checked_add(open_ms)?;
+    Some((
+        local_boundary_to_utc(zone, start_local)?,
+        local_boundary_to_utc(zone, end_local)?,
+    ))
 }
 
 const fn canonical_minutes(count: u32) -> Timeframe {
@@ -642,18 +688,23 @@ fn align_days(day: i64, count: i64) -> Option<i64> {
     Some(day.div_euclid(count) * count)
 }
 
-/// Converts a local wall-clock boundary to UTC by iterating the bundled zone's offset.
+/// Earliest UTC instant (at minute precision) whose local wall-clock is at or after `local_ms`.
+///
+/// A linear minute scan over a +/-3 hour window around the offset-adjusted estimate lands on
+/// the transition instant for DST spring-forward gaps and the first occurrence for fall-back
+/// overlaps, never oscillating or returning a future-dated boundary.
 fn local_boundary_to_utc(zone: &TimeZone, local_ms: i64) -> Option<i64> {
-    let mut utc = local_ms;
-    for _ in 0..3 {
-        let offset_ms = i64::from(zone.offset_at(utc)).checked_mul(SECOND_MS)?;
-        let next = local_ms.checked_sub(offset_ms)?;
-        if next == utc {
-            return Some(utc);
+    let estimate =
+        local_ms.checked_sub(i64::from(zone.offset_at(local_ms)).checked_mul(SECOND_MS)?)?;
+    let mut candidate = estimate.checked_sub(3 * HOUR_MS)?;
+    for _ in 0..(6 * 60) {
+        let wall_offset = i64::from(zone.offset_at(candidate)).checked_mul(SECOND_MS)?;
+        if candidate.checked_add(wall_offset)? >= local_ms {
+            return Some(candidate);
         }
-        utc = next;
+        candidate = candidate.checked_add(MINUTE_MS)?;
     }
-    Some(utc)
+    Some(estimate)
 }
 
 impl fmt::Display for Timeframe {
@@ -695,6 +746,7 @@ impl FromStr for Timeframe {
                 "m" => Self::minutes(count),
                 "h" => Self::hours(count),
                 "D" => Self::days(count),
+                "W" => Self::weeks(count),
                 "M" => Self::months(count),
                 "T" => Self::ticks(count),
                 "R" => Self::ranges(count),
@@ -727,7 +779,7 @@ impl fmt::Display for TimeframeParseError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "unsupported timeframe '{}'; expected <N>s (1..=86400), <N>m (1..=10000), <N>h (1..=2400), <N>D (1..=36500), <N>M (1..=120), <N>T or <N>R (1..=1000000)",
+            "unsupported timeframe '{}'; expected <N>s (1..=86400), <N>m (1..=10000), <N>h (1..=2400), <N>D (1..=36500), <N>W (1..=5214), <N>M (1..=120), <N>T or <N>R (1..=1000000)",
             self.input
         )
     }

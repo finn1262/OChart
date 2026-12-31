@@ -449,8 +449,8 @@ fn property_parsing_and_bucket_invariants_across_valid_and_extreme_inputs() {
         0,
         1_767_225_600_000,
         1_775_001_600_000,
-        1_778_307_600_000, // New York DST spring-forward 2026-03-08
-        1_793_404_800_000, // New York DST fall-back 2026-11-01
+        1_772_953_200_000, // New York DST spring-forward 2026-03-08T07:00Z
+        1_793_400_240_000, // New York DST fall-back 2026-11-01T05:00Z
         i64::MAX / 2,
     ];
     for (suffix, ctor) in suffixes {

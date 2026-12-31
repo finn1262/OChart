@@ -28,6 +28,7 @@ pub use timeframe::{
     MAX_DAYS_PER_BAR, MAX_HOURS_PER_BAR, MAX_MINUTES_PER_BAR, MAX_MONTHS_PER_BAR,
     MAX_RANGES_PER_BAR, MAX_SECONDS_PER_BAR, MAX_TICKS_PER_BAR, MIN_DAYS_PER_BAR,
     MIN_HOURS_PER_BAR, MIN_MINUTES_PER_BAR, MIN_MONTHS_PER_BAR, MIN_RANGES_PER_BAR,
-    MIN_SECONDS_PER_BAR, MIN_TICKS_PER_BAR, SessionCalendar, Timeframe, TimeframeParseError,
+    MIN_SECONDS_PER_BAR, MIN_TICKS_PER_BAR, MIN_WEEKS_PER_BAR, SessionCalendar, Timeframe,
+    TimeframeParseError,
 };
 pub use trade::{Trade, TradeError, TradeSide};
