@@ -209,7 +209,7 @@ fn crosshair_slot_snap_axis_tags_and_readout_over_existing_and_empty_slots() {
     assert!(
         texts
             .iter()
-            .any(|text| *text == format_price(info.price, decimals)),
+            .any(|text| *text == format!("+{}", format_price(info.price, decimals))),
         "price label missing: {texts:?}"
     );
     let expected_mid_line = half_pixel(mid_x);
@@ -283,7 +283,7 @@ fn crosshair_slot_snap_axis_tags_and_readout_over_existing_and_empty_slots() {
     assert!(
         texts
             .iter()
-            .any(|text| *text == format_price(free_price, decimals)),
+            .any(|text| *text == format!("+{}", format_price(free_price, decimals))),
         "free price label missing: {texts:?}"
     );
     let expected_empty_line = half_pixel(empty_x);
@@ -445,14 +445,14 @@ fn crosshair_ctrl_snap_price_tag_and_immediate_release_without_mouse_move() {
         .expect("free crosshair");
     assert!(!info.snapped_to_ohlc);
     assert!((info.price - free_price).abs() < 1e-6);
-    let free_label = format_price(free_price, decimals);
+    let free_label = format!("+{}", format_price(free_price, decimals));
     let snapped_label = format_price(snapped_price, decimals);
     let texts = display_texts(&t);
     assert!(
         texts.contains(&free_label),
         "free price tag {free_label}: {texts:?}"
     );
-    assert!(!texts.contains(&snapped_label));
+    assert!(!texts.contains(&format_price(snapped_price, decimals)));
 
     // Ctrl held (modifier event only, no pointer move): price snaps to the OHLC and the price
     // tag shows the snapped price.
@@ -471,7 +471,7 @@ fn crosshair_ctrl_snap_price_tag_and_immediate_release_without_mouse_move() {
         texts.contains(&snapped_label),
         "snapped price tag {snapped_label}: {texts:?}"
     );
-    assert!(!texts.contains(&free_label));
+    assert!(!texts.contains(&format_price(free_price, decimals)));
 
     // Releasing Ctrl reverts the price and axis tag immediately at the same pixel.
     t.modifiers_changed(Modifiers::NONE);
@@ -626,11 +626,11 @@ fn mouse_leave_outside_move_and_focus_loss_clear_crosshair_and_restore_latest_re
         .resolved_timezone()
         .format(info.time.unwrap(), "%Y-%m-%d %H:%M");
     assert!(texts.contains(&expected_time_label), "{texts:?}");
-    // Price tag is the free cursor price for an empty slot.
+    // Price tag is the free cursor price for an empty slot (with the free  prefix).
     let free_price = tf.y_to_price(plot.y + plot.h * 0.45);
     assert!(
         texts
             .iter()
-            .any(|text| *text == format_price(free_price, decimals))
+            .any(|text| *text == format!("+{}", format_price(free_price, decimals)))
     );
 }

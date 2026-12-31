@@ -105,13 +105,22 @@ impl App {
         // A chart context-menu item click, click-away close or Escape close was handled by the
         // toolkit popup layer this frame; the same pointer/key events must not reach the chart.
         let context_menu_consumed = out.actions.iter().any(|action| match action {
-            UiAction::MenuClosed(owner) => *owner == ids::chart_context_menu(),
+            UiAction::MenuClosed(owner) => {
+                *owner == ids::chart_context_menu() || *owner == ids::price_scale_context_menu()
+            }
             UiAction::Clicked(widget) => {
                 *widget == ids::ctx_delete_drawing()
                     || *widget == ids::ctx_remove_all_drawings()
                     || *widget == ids::ctx_drawing_properties()
                     || *widget == ids::ctx_toggle_lock_drawing()
                     || *widget == ids::ctx_hide_drawing()
+                    || *widget == ids::ctx_price_auto()
+                    || *widget == ids::ctx_price_invert()
+                    || *widget == ids::ctx_price_regular()
+                    || *widget == ids::ctx_price_percent()
+                    || *widget == ids::ctx_price_indexed()
+                    || *widget == ids::ctx_price_log()
+                    || *widget == ids::ctx_price_labels_lines()
             }
             _ => false,
         });
@@ -152,6 +161,12 @@ impl App {
                             }
                             _ => {}
                         }
+                    }
+                    if !overlay_open
+                        && !focus_uses_key(out, *key)
+                        && self.handle_chart_navigation_key(*key, *modifiers)
+                    {
+                        continue;
                     }
                     if *key == Key::Enter
                         && !overlay_open
@@ -235,7 +250,9 @@ impl App {
                     {
                         continue;
                     }
-                    self.handle_chart_right_click(*x, *y, dpi);
+                    if !self.handle_price_axis_right_click(*x, *y) {
+                        self.handle_chart_right_click(*x, *y, dpi);
+                    }
                 }
                 InputEvent::MouseDown {
                     button: MouseButton::Left,
@@ -265,9 +282,27 @@ impl App {
                         }
                     }
                     self.drawing_toolbar_drag = None;
+                    // Bottom time-axis `- / + / reset` controls (visible after a time-axis drag).
+                    let point = Point::new(*x, *y);
+                    if let Some(control) = self
+                        .data
+                        .panes
+                        .get(self.data.active_index())
+                        .and_then(|pane| pane.chart.time_axis_control_at(point))
+                    {
+                        self.apply_time_axis_control(control);
+                        self.interaction_pane = None;
+                        continue;
+                    }
                     let Some(index) = self.pane_at_point(*x, *y, dpi, true) else {
+                        self.last_chart_click = None;
                         continue;
                     };
+                    let is_double_click = self.record_chart_click(*x, *y, index, dpi);
+                    if is_double_click && self.handle_axis_double_click(*x, *y, index) {
+                        self.interaction_pane = None;
+                        continue;
+                    }
                     if self.data.active_pane != index {
                         self.data.active_pane = index;
                         self.data.selected_drawings.clear();
@@ -282,7 +317,6 @@ impl App {
                         // Click in the pane header: activation only.
                         continue;
                     }
-                    let point = Point::new(*x, *y);
                     let mods = engine_modifiers(*modifiers);
                     let selected_snapshot = self.data.selected_drawings.clone();
                     // Ctrl+click on a drawing toggles multi-selection, but only when the press
@@ -368,6 +402,14 @@ impl App {
                 InputEvent::MouseMove { x, y } => {
                     if overlay_open || context_menu_consumed {
                         continue;
+                    }
+                    // A press that moves past the click threshold is a drag, never the first
+                    // half of a double-click (axis drags start on the time/price axes).
+                    if let Some((_, px, py, _)) = self.last_chart_click {
+                        let threshold = 6.0 * dpi.max(0.5);
+                        if (*x - px).powi(2) + (*y - py).powi(2) > threshold * threshold {
+                            self.last_chart_click = None;
+                        }
                     }
                     if let Some(drag) = self.drawing_toolbar_drag {
                         let (lx, ly) = (*x / dpi_scale, *y / dpi_scale);
@@ -604,8 +646,190 @@ impl App {
             .open_context_menu(ids::chart_context_menu(), x / scale, y / scale);
     }
 
+    /// Keyboard chart navigation (P1-11), respecting replay shortcuts, focused widgets and
+    /// selected drawings (arrow keys are reserved for drawing nudge in P2-30).
+    ///
+    /// Returns `true` when the key was consumed.
+    fn handle_chart_navigation_key(&mut self, key: Key, modifiers: Modifiers) -> bool {
+        if self.replay.is_active() {
+            return false;
+        }
+        let index = self.data.active_index();
+        let Some(chart) = self.data.panes.get_mut(index).map(|pane| &mut pane.chart) else {
+            return false;
+        };
+        let selection_blocks_arrows = !self.data.selected_drawings.is_empty();
+        match key {
+            Key::Left | Key::Right => {
+                if selection_blocks_arrows {
+                    return false;
+                }
+                let forward = key == Key::Right;
+                // Alt+Shift+Right jumps to the last bar; Alt+Shift+Left to the first.
+                if modifiers.alt && modifiers.shift {
+                    if forward {
+                        chart.jump_to_last();
+                    } else {
+                        chart.jump_to_first();
+                    }
+                } else {
+                    let delta = if modifiers.ctrl {
+                        if forward { 10.0 } else { -10.0 }
+                    } else if forward {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    chart.pan_by_bars(delta);
+                }
+                true
+            }
+            Key::Home | Key::End => {
+                // P2-30 reserves arrow keys for drawing nudge, not Home/End.
+                if key == Key::Home {
+                    chart.jump_to_first();
+                } else {
+                    chart.jump_to_last();
+                }
+                true
+            }
+            Key::Up | Key::Down if modifiers.ctrl && !modifiers.alt && !modifiers.shift => {
+                if key == Key::Up {
+                    chart.zoom_in();
+                } else {
+                    chart.zoom_out();
+                }
+                true
+            }
+            Key::Char('a') if modifiers.is_empty() => {
+                chart.toggle_auto_scale(0);
+                true
+            }
+            Key::Char('r') if modifiers.alt && !modifiers.ctrl && !modifiers.shift => {
+                self.execute_command(crate::commands::CMD_RESET_VIEW, self.data.now_ms);
+                true
+            }
+            Key::Char('l') if modifiers.alt && !modifiers.ctrl && !modifiers.shift => {
+                chart.toggle_log_scale(0);
+                true
+            }
+            Key::Char('i') if modifiers.alt && !modifiers.ctrl && !modifiers.shift => {
+                chart.toggle_invert_scale(0);
+                true
+            }
+            Key::Char('p') if modifiers.alt && !modifiers.ctrl && !modifiers.shift => {
+                chart.set_price_scale_mode(0, ochart_engine::PriceScaleMode::Percent);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Records a left-button chart click and returns `true` when it forms a double-click on the
+    /// same pane within 400 ms and 6 logical pixels.
+    fn record_chart_click(&mut self, x: f32, y: f32, pane: usize, dpi: f32) -> bool {
+        let now = self.data.now_ms;
+        let threshold = 6.0 * dpi.max(0.5);
+        let double = self
+            .last_chart_click
+            .is_some_and(|(time, px, py, last_pane)| {
+                last_pane == pane
+                    && now.saturating_sub(time) <= 400
+                    && ((x - px).powi(2) + (y - py).powi(2)) <= threshold * threshold
+            });
+        self.last_chart_click = if double {
+            None
+        } else {
+            Some((now, x, y, pane))
+        };
+        double
+    }
+
+    /// Double-click on the time axis fits the time scale; double-click on a pane's price axis
+    /// re-enables auto-scale. Plot double-click is left to drawing tools.
+    fn handle_axis_double_click(&mut self, x: f32, y: f32, pane: usize) -> bool {
+        let point = Point::new(x, y);
+        let Some(chart) = self.data.panes.get_mut(pane).map(|p| &mut p.chart) else {
+            return false;
+        };
+        let layout = chart.layout();
+        if layout.time_axis.contains(x, y) && chart.time_axis_control_at(point).is_none() {
+            chart.fit_time_all();
+            chart.time_axis_controls = false;
+            return true;
+        }
+        if let Some(price_pane) = layout
+            .plots
+            .iter()
+            .position(|plot| plot.price_axis.contains(x, y) && !plot.main_plot.is_empty())
+        {
+            let Some(chart) = self.data.panes.get_mut(price_pane).map(|p| &mut p.chart) else {
+                return false;
+            };
+            chart.panes[0].price_scale.enable_auto();
+            chart.refresh_scales();
+            chart.time_axis_controls = false;
+            return true;
+        }
+        false
+    }
+
+    /// Applies one of the time-axis `- / + / reset` controls.
+    fn apply_time_axis_control(&mut self, control: ochart_engine::TimeAxisControl) {
+        let active = self.data.active_index();
+        let Some(chart) = self.data.panes.get_mut(active).map(|pane| &mut pane.chart) else {
+            return;
+        };
+        match control {
+            ochart_engine::TimeAxisControl::ZoomOut => {
+                chart.zoom_out();
+            }
+            ochart_engine::TimeAxisControl::ZoomIn => {
+                chart.zoom_in();
+            }
+            ochart_engine::TimeAxisControl::Reset => {
+                chart.fit_time_all();
+            }
+        }
+        chart.time_axis_controls = false;
+        self.last_chart_click = None;
+    }
+
+    /// Right-click on a pane's price axis: open the price-scale context menu for that pane.
+    fn handle_price_axis_right_click(&mut self, x: f32, y: f32) -> bool {
+        let price_pane = self
+            .data
+            .panes
+            .iter()
+            .enumerate()
+            .find_map(|(index, pane)| {
+                pane.chart
+                    .layout()
+                    .plots
+                    .first()
+                    .filter(|plot| plot.price_axis.contains(x, y) && !plot.main_plot.is_empty())
+                    .map(|_| index)
+            });
+        let Some(pane) = price_pane else {
+            return false;
+        };
+        self.dismiss_chart_context_menu();
+        self.interaction_pane = None;
+        self.drawing_drag = None;
+        self.pending_ctrl_click = None;
+        if self.data.active_index() != pane {
+            self.set_active_pane(pane);
+        }
+        self.data.price_scale_menu = Some(crate::state::PriceScaleContextMenu { pane });
+        self.ui.clear_focus();
+        let scale = self.viewport_dpi();
+        self.ui
+            .open_context_menu(ids::price_scale_context_menu(), x / scale, y / scale);
+        true
+    }
+
     fn dismiss_chart_context_menu(&mut self) {
-        if self.data.context_menu.take().is_some() {
+        if self.data.context_menu.take().is_some() || self.data.price_scale_menu.take().is_some() {
             self.ui.close_popup();
         }
     }

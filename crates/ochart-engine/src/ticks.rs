@@ -510,6 +510,7 @@ mod tests {
             max: 200.0,
             log: false,
             padding: 0.08,
+            ..PriceScale::default()
         };
         let ticks = price_ticks(&scale, 0.0, 200.0, 6);
         let prices: Vec<f64> = ticks.iter().map(|tick| tick.price).collect();
@@ -658,6 +659,7 @@ mod tests {
             max: f64::NAN,
             log: true,
             padding: 0.08,
+            ..PriceScale::default()
         };
         let ticks = price_ticks(&broken, 0.0, 100.0, 5);
         assert!(ticks.iter().all(|tick| tick.y.is_finite()));

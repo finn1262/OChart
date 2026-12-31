@@ -985,3 +985,198 @@ fn layout_panes_and_settings_restore_from_workspace() {
     let bars = t2.app.pane_chart(0).unwrap().panes[0].series.bars.clone();
     assert!(bars.windows(2).all(|pair| pair[0].time() < pair[1].time()));
 }
+
+// ---- TradingView chart interaction parity (issue #124) -------------------------------------
+
+fn chart_pane_rect(t: &TestApp) -> ochart_render::Rect {
+    t.app.pane_chart_rect(0).expect("chart rect")
+}
+
+#[test]
+fn p1_keyboard_navigation_and_scale_shortcuts() {
+    use ochart_platform::{Key, Modifiers};
+
+    let root = TestRoot::new();
+    let mut t = TestApp::launch(&root, 300);
+    let initial = t.app.pane_chart(0).unwrap().panes[0]
+        .time_scale
+        .right_offset;
+    t.key(Key::Right);
+    assert!(
+        (t.app.pane_chart(0).unwrap().panes[0]
+            .time_scale
+            .right_offset
+            - initial
+            - 1.0)
+            .abs()
+            < 1e-3
+    );
+    t.key(Key::Left);
+    assert!(
+        (t.app.pane_chart(0).unwrap().panes[0]
+            .time_scale
+            .right_offset
+            - initial)
+            .abs()
+            < 1e-3
+    );
+
+    t.key_mods(Key::Right, Modifiers::NONE.with_ctrl());
+    assert!(
+        (t.app.pane_chart(0).unwrap().panes[0]
+            .time_scale
+            .right_offset
+            - initial
+            - 10.0)
+            .abs()
+            < 1e-3
+    );
+    let wide = t.app.pane_chart(0).unwrap().panes[0].time_scale.bar_width;
+    t.key_mods(Key::Up, Modifiers::NONE.with_ctrl());
+    assert!(t.app.pane_chart(0).unwrap().panes[0].time_scale.bar_width > wide);
+    t.key_mods(Key::Down, Modifiers::NONE.with_ctrl());
+    assert!((t.app.pane_chart(0).unwrap().panes[0].time_scale.bar_width - wide).abs() < 1e-3);
+
+    t.key_mods(Key::Right, Modifiers::NONE.with_alt().with_shift());
+    assert_eq!(
+        t.app.pane_chart(0).unwrap().panes[0]
+            .time_scale
+            .right_offset,
+        ochart_engine::TimeScale::DEFAULT_RIGHT_OFFSET
+    );
+    t.key_mods(Key::Left, Modifiers::NONE.with_alt().with_shift());
+    assert!(
+        t.app.pane_chart(0).unwrap().panes[0]
+            .time_scale
+            .right_offset
+            < initial
+    );
+
+    t.key(Key::Char('a'));
+    assert!(!t.app.pane_chart(0).unwrap().panes[0].price_scale.auto);
+    t.key(Key::Char('a'));
+    assert!(t.app.pane_chart(0).unwrap().panes[0].price_scale.auto);
+    t.key_mods(Key::Char('l'), Modifiers::NONE.with_alt());
+    assert!(t.app.pane_chart(0).unwrap().panes[0].price_scale.log);
+    t.key_mods(Key::Char('i'), Modifiers::NONE.with_alt());
+    assert!(t.app.pane_chart(0).unwrap().panes[0].price_scale.invert);
+    t.key_mods(Key::Char('r'), Modifiers::NONE.with_alt());
+    assert!(!t.app.pane_chart(0).unwrap().panes[0].price_scale.invert);
+    assert!(!t.app.pane_chart(0).unwrap().panes[0].price_scale.log);
+    assert!(t.app.pane_chart(0).unwrap().panes[0].price_scale.auto);
+}
+
+#[test]
+fn p1_axis_drag_double_click_and_price_scale_menu() {
+    use ochart_platform::{Modifiers, MouseButton};
+
+    let root = TestRoot::new();
+    let mut t = TestApp::launch(&root, 300);
+    let rect = chart_pane_rect(&t);
+    let layout = t.app.pane_chart(0).unwrap().layout();
+    let time_axis = layout.time_axis;
+    let price_axis = layout.plots[0].price_axis;
+
+    // Time-axis drag stretches the time scale and reveals the -/+/Reset controls.
+    let width_before = t.app.pane_chart(0).unwrap().panes[0].time_scale.bar_width;
+    let press_x = time_axis.x + time_axis.w * 0.4;
+    let press_y = time_axis.y + time_axis.h * 0.5;
+    t.events.push(InputEvent::MouseDown {
+        button: MouseButton::Left,
+        x: press_x,
+        y: press_y,
+        modifiers: Modifiers::NONE,
+    });
+    t.frame();
+    assert!(t.app.pane_chart(0).unwrap().time_axis_controls);
+    assert_eq!(
+        t.app.pane_chart(0).unwrap().time_axis_control_rects().len(),
+        3
+    );
+    t.mouse_move_frame(press_x + 50.0, press_y);
+    assert!(t.app.pane_chart(0).unwrap().panes[0].time_scale.bar_width > width_before);
+    t.events.push(InputEvent::MouseUp {
+        button: MouseButton::Left,
+        x: press_x + 50.0,
+        y: press_y,
+        modifiers: Modifiers::NONE,
+    });
+    t.frame();
+    // Double-click the time axis fits all bars (bounded bar width).
+    t.advance_ms(100);
+    t.click_at(press_x, press_y);
+    t.advance_ms(100);
+    t.click_at(press_x, press_y);
+    assert!(!t.app.pane_chart(0).unwrap().time_axis_controls);
+    assert!(t.app.pane_chart(0).unwrap().panes[0].time_scale.bar_width <= width_before);
+
+    // Price-axis drag freezes auto-scale without affecting bar width.
+    let price_press = ochart_render::Point::new(
+        price_axis.x + price_axis.w * 0.5,
+        price_axis.y + price_axis.h * 0.5,
+    );
+    let price_range_before = {
+        let scale = &t.app.pane_chart(0).unwrap().panes[0].price_scale;
+        scale.max - scale.min
+    };
+    t.events.push(InputEvent::MouseDown {
+        button: MouseButton::Left,
+        x: price_press.x,
+        y: price_press.y,
+        modifiers: Modifiers::NONE,
+    });
+    t.frame();
+    t.mouse_move_frame(price_press.x, price_press.y - 40.0);
+    t.events.push(InputEvent::MouseUp {
+        button: MouseButton::Left,
+        x: price_press.x,
+        y: price_press.y - 40.0,
+        modifiers: Modifiers::NONE,
+    });
+    t.frame();
+    assert!(!t.app.pane_chart(0).unwrap().panes[0].price_scale.auto);
+    assert!(
+        t.app.pane_chart(0).unwrap().panes[0].price_scale.max
+            - t.app.pane_chart(0).unwrap().panes[0].price_scale.min
+            < price_range_before
+    );
+
+    // Double-click the price axis re-enables auto-fit.
+    t.advance_ms(100);
+    t.click_at(price_press.x, price_press.y);
+    t.advance_ms(100);
+    t.click_at(price_press.x, price_press.y);
+    assert!(t.app.pane_chart(0).unwrap().panes[0].price_scale.auto);
+
+    // Right-click the price axis opens its context menu; Logarithmic switches the mode.
+    let current_price_axis = t.app.pane_chart(0).unwrap().layout().plots[0].price_axis;
+    let menu_press = ochart_render::Point::new(
+        current_price_axis.x + current_price_axis.w * 0.5,
+        current_price_axis.y + current_price_axis.h * 0.5,
+    );
+    t.events.push(InputEvent::MouseDown {
+        button: MouseButton::Right,
+        x: menu_press.x,
+        y: menu_press.y,
+        modifiers: Modifiers::NONE,
+    });
+    t.frame();
+    t.events.push(InputEvent::MouseUp {
+        button: MouseButton::Right,
+        x: menu_press.x,
+        y: menu_press.y,
+        modifiers: Modifiers::NONE,
+    });
+    t.frame();
+    assert!(
+        t.node(ids::price_scale_context_menu().child("popup"))
+            .is_some()
+    );
+    t.click_id(ids::ctx_price_log());
+    assert!(t.app.pane_chart(0).unwrap().panes[0].price_scale.log);
+    assert!(
+        t.node(ids::price_scale_context_menu().child("popup"))
+            .is_none()
+    );
+    let _ = rect;
+}

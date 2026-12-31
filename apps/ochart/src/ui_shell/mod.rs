@@ -34,7 +34,7 @@ mod watchlist;
 
 use crate::drawing_toolbar::toolbar_layout as favourites_toolbar_layout;
 use chart_column::chart_column;
-use overlays::{drawing_context_menu, toasts};
+use overlays::{drawing_context_menu, price_scale_context_menu, toasts};
 use status_strip::status_strip;
 use tool_rail::rail;
 use top_bar::top_bar;
@@ -147,6 +147,7 @@ pub(crate) fn build(
         }
         crate::dialogs::build(ui, data, alerts, replay);
         drawing_context_menu(ui, data);
+        price_scale_context_menu(ui, data);
     });
 }
 

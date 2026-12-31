@@ -164,6 +164,14 @@ impl App {
     // ----- UI actions ----------------------------------------------------------------------
 
     pub(crate) fn handle_actions(&mut self, actions: &[UiAction], now_ms: i64) {
+        // A menu item click and its `MenuClosed` can arrive in the same frame: defer clearing
+        // the price-scale menu target until after clicks have been handled.
+        let price_menu_closed = actions.iter().any(|action| {
+            matches!(
+                action,
+                UiAction::MenuClosed(owner) if *owner == ids::price_scale_context_menu()
+            )
+        });
         for action in actions {
             if self.data.symbol_search.open && self.handle_symbol_search_action(action, now_ms) {
                 continue;
@@ -214,6 +222,7 @@ impl App {
                 UiAction::MenuClosed(owner) if *owner == ids::chart_context_menu() => {
                     self.data.context_menu = None;
                 }
+                UiAction::MenuClosed(owner) if *owner == ids::price_scale_context_menu() => {}
                 UiAction::ToastDismissed(toast_id) => {
                     self.data.toasts.retain(|toast| toast.id != *toast_id);
                 }
@@ -229,7 +238,20 @@ impl App {
                 _ => {}
             }
         }
+        if price_menu_closed {
+            self.data.price_scale_menu = None;
+        }
         self.data.pending_jobs = self.feed.pending_jobs();
+    }
+
+    /// Applies a price-axis menu action to `pane` and closes the menu.
+    fn apply_price_scale_menu_action(&mut self, pane: usize, action: impl FnOnce(&mut Chart)) {
+        self.data.price_scale_menu = None;
+        if let Some(pane) = self.data.panes.get_mut(pane) {
+            action(&mut pane.chart);
+            self.mark_dirty();
+        }
+        self.ui.close_popup();
     }
 
     fn handle_toast_action(&mut self, toast: Id, action: Id, _now_ms: i64) {
@@ -476,6 +498,48 @@ impl App {
             self.toggle_lock_context_menu_drawing();
         } else if widget == ids::ctx_hide_drawing() {
             self.hide_context_menu_drawing();
+        } else if let Some(pane) = self.data.price_scale_menu.map(|menu| menu.pane)
+            && widget == ids::ctx_price_auto()
+        {
+            self.apply_price_scale_menu_action(pane, |chart| {
+                chart.panes[0].price_scale.enable_auto();
+                chart.refresh_scales();
+            });
+        } else if let Some(pane) = self.data.price_scale_menu.map(|menu| menu.pane)
+            && widget == ids::ctx_price_invert()
+        {
+            self.apply_price_scale_menu_action(pane, |chart| {
+                chart.toggle_invert_scale(0);
+            });
+        } else if let Some(pane) = self.data.price_scale_menu.map(|menu| menu.pane)
+            && widget == ids::ctx_price_regular()
+        {
+            self.apply_price_scale_menu_action(pane, |chart| {
+                chart.set_price_scale_mode(0, ochart_engine::PriceScaleMode::Regular);
+            });
+        } else if let Some(pane) = self.data.price_scale_menu.map(|menu| menu.pane)
+            && widget == ids::ctx_price_percent()
+        {
+            self.apply_price_scale_menu_action(pane, |chart| {
+                chart.set_price_scale_mode(0, ochart_engine::PriceScaleMode::Percent);
+            });
+        } else if let Some(pane) = self.data.price_scale_menu.map(|menu| menu.pane)
+            && widget == ids::ctx_price_indexed()
+        {
+            self.apply_price_scale_menu_action(pane, |chart| {
+                chart.set_price_scale_mode(0, ochart_engine::PriceScaleMode::IndexedTo100);
+            });
+        } else if let Some(pane) = self.data.price_scale_menu.map(|menu| menu.pane)
+            && widget == ids::ctx_price_log()
+        {
+            self.apply_price_scale_menu_action(pane, |chart| {
+                chart.toggle_log_scale(0);
+            });
+        } else if widget == ids::ctx_price_labels_lines() {
+            self.data.price_scale_menu = None;
+            self.ui.close_popup();
+            self.open_dialog(Dialog::ChartSettings);
+            self.set_chart_settings_tab(2); // Scales and lines
         } else if widget == ids::drawing_prop_apply() {
             self.apply_drawing_properties();
         } else if widget == ids::drawing_prop_cancel() {

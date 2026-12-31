@@ -4,6 +4,7 @@
 use super::*;
 
 use crate::chart_settings::{ChartSettings, clean_watermark_text};
+use ochart_engine::MagnetMode;
 use ochart_engine::Watermark;
 
 /// Alpha applied to the theme's muted text colour for the default watermark.
@@ -87,7 +88,11 @@ pub(super) fn build_chart(
     chart.set_theme(resolved_chart_theme(settings, dpi, true));
     chart.watermark = chart_watermark(&settings.chart, &base_theme);
     let _ = chart.set_timezone(&settings.timezone);
-    chart.magnet = settings.magnet;
+    chart.set_magnet_mode(if settings.magnet {
+        MagnetMode::Strong
+    } else {
+        MagnetMode::Off
+    });
     for pane in &mut chart.panes {
         let mut scale = TimeScale::with_bar_width(DEFAULT_BAR_WIDTH_DIP * dpi.clamp(0.5, 4.0));
         scale.right_offset = 5.0;
@@ -117,7 +122,6 @@ impl App {
         let mut lists: Vec<Option<ochart_render::DisplayList>> = vec![None; MAX_PANES];
         let active_index = self.data.active_index();
         let timezone = self.data.effective_timezone().to_owned();
-        let magnet = self.data.settings.magnet;
         let snap_held = self.modifiers.ctrl;
         let visible = self.data.visible_panes();
         // While the Chart settings dialog is open its live preview drives every pane; OK copies
@@ -162,7 +166,6 @@ impl App {
             };
             pane.chart.set_theme(theme.clone());
             let _ = pane.chart.set_timezone(&timezone);
-            pane.chart.magnet = magnet;
             // Keep the modifier snap state in sync even when a chart was rebuilt while Ctrl is
             // held (the press path already calls set_snap_modifier; this is a no-op then).
             let _ = pane.chart.set_snap_modifier(snap_held);
@@ -177,7 +180,7 @@ impl App {
             } else {
                 None
             };
-            let mut list = pane.chart.build_display_list();
+            let mut list = pane.chart.display_list_for_frame();
             let decimals = pane.price_decimals();
             crate::studies::append_legend_to_list(&mut list, pane, catalog, decimals, &theme);
             crate::alerts_ui::append_alert_lines(

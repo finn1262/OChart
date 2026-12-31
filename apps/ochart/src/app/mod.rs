@@ -157,6 +157,8 @@ pub struct App {
     pub(crate) drawing_drag: Option<DrawingDrag>,
     pub(crate) pending_ctrl_click: Option<CtrlClickPending>,
     pub(crate) drawing_toolbar_drag: Option<DrawingToolbarDrag>,
+    /// Last left-button chart click `(app now_ms, x, y, pane)` for double-click axis detection.
+    pub(crate) last_chart_click: Option<(i64, f32, f32, usize)>,
     pub(crate) study_tokens: [Option<CancelToken>; MAX_PANES],
     pub(crate) alerts: AlertManager,
     pub(crate) replay: ReplayController,
@@ -316,6 +318,7 @@ impl App {
             drawing_drag: None,
             pending_ctrl_click: None,
             drawing_toolbar_drag: None,
+            last_chart_click: None,
             study_tokens: std::array::from_fn(|_| None),
             alerts,
             replay: ReplayController::new(),
@@ -1188,15 +1191,44 @@ impl App {
         true
     }
 
-    /// Enables or disables magnet OHLC snapping.
+    /// Enables or disables magnet OHLC snapping (strong sensitivity when enabled).
     pub fn set_magnet(&mut self, on: bool) {
-        if self.data.settings.magnet != on {
-            self.data.settings.magnet = on;
-            for pane in &mut self.data.panes {
-                pane.chart.magnet = on;
-            }
-            self.mark_dirty();
+        self.set_magnet_mode(if on {
+            ochart_engine::MagnetMode::Strong
+        } else {
+            ochart_engine::MagnetMode::Off
+        });
+    }
+
+    /// Sets the magnet sensitivity for crosshair and drawing snapping.
+    ///
+    /// Kept in sync with the persisted `magnet` bool so the toolbar toggle and settings dialog
+    /// continue to work while finer magnet modes are available to the engine and later tools.
+    pub fn set_magnet_mode(&mut self, mode: ochart_engine::MagnetMode) {
+        let on = mode.is_enabled();
+        if self.data.settings.magnet == on
+            && self
+                .data
+                .panes
+                .iter()
+                .all(|pane| pane.chart.magnet_mode() == mode)
+        {
+            return;
         }
+        self.data.settings.magnet = on;
+        for pane in &mut self.data.panes {
+            pane.chart.set_magnet_mode(mode);
+        }
+        self.mark_dirty();
+    }
+
+    /// Current magnet sensitivity on the active pane.
+    pub fn magnet_mode(&self) -> ochart_engine::MagnetMode {
+        self.data
+            .panes
+            .get(self.data.active_index())
+            .map(|pane| pane.chart.magnet_mode())
+            .unwrap_or_default()
     }
 
     /// Sets the reduced-motion preference.

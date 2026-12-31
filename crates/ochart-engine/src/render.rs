@@ -21,7 +21,7 @@ use crate::layout::{
 use crate::model::{
     BarData, PaneModel, PlotKind, PlotPlacement, SeriesData, SeriesKind, StudyPlot,
 };
-use crate::scale::PriceScale;
+use crate::scale::{PriceScale, PriceScaleMode};
 use crate::theme::ChartTheme;
 use crate::ticks::{TimeTick, max_price_ticks, price_ticks, time_ticks};
 use crate::watermark::Watermark;
@@ -42,9 +42,35 @@ impl Chart {
     pub fn build_display_list(&self) -> DisplayList {
         build_display_list(self)
     }
+
+    /// Builds the non-crosshair display list (cached by [`Chart::display_list_for_frame`]).
+    pub fn build_base_display_list(&self) -> DisplayList {
+        build_base_display_list(self)
+    }
+
+    /// Builds only the crosshair lines and axis tags for the current hover state.
+    ///
+    /// Composing [`Chart::build_base_display_list`], this overlay and
+    /// [`Chart::build_chrome_display_list`] produces the same chart as
+    /// [`Chart::build_display_list`] without rebuilding candles or study plots while hovering.
+    pub fn build_crosshair_overlay(&self) -> DisplayList {
+        build_crosshair_overlay(self)
+    }
+
+    /// Builds the pane splitters and active pane outline drawn above the crosshair.
+    pub fn build_chrome_display_list(&self) -> DisplayList {
+        build_chrome_display_list(self)
+    }
 }
 
 pub(crate) fn build_display_list(chart: &Chart) -> DisplayList {
+    let mut list = build_base_display_list(chart);
+    list.items.extend(build_crosshair_overlay(chart).items);
+    list.items.extend(build_chrome_display_list(chart).items);
+    list
+}
+
+fn build_base_display_list(chart: &Chart) -> DisplayList {
     let mut list = DisplayList::new();
     let theme = &chart.theme;
     let layout = compute_layout(chart);
@@ -114,7 +140,14 @@ pub(crate) fn build_display_list(chart: &Chart) -> DisplayList {
         .find(|ticks| !ticks.is_empty())
         .cloned()
         .unwrap_or_default();
-    render_time_axis(&mut list, &layout, &axis_ticks, theme, &axis_style);
+    render_time_axis(
+        &mut list,
+        &layout,
+        &axis_ticks,
+        chart.time_axis_control_rects(),
+        theme,
+        &axis_style,
+    );
 
     // Drawings and the tool preview belong to the primary pane's main plot. The pending preview
     // is painted on top of existing drawings and handles.
@@ -130,30 +163,14 @@ pub(crate) fn build_display_list(chart: &Chart) -> DisplayList {
         }
     }
 
-    if theme.show_crosshair
-        && let Some(crosshair) = &chart.crosshair
-        && let (Some(pane), Some(pane_layout)) = (
-            chart.panes.get(crosshair.pane),
-            layout.plots.get(crosshair.pane),
-        )
-    {
-        let scale = pane_scales
-            .get(crosshair.pane)
-            .cloned()
-            .unwrap_or_else(|| effective_price_scale(pane, pane_layout.main_plot));
-        render_crosshair(
-            &mut list,
-            crosshair,
-            pane,
-            pane_layout,
-            &scale,
-            &layout,
-            tz,
-            theme,
-            &axis_style,
-        );
-    }
+    let _ = tz;
+    list
+}
 
+fn build_chrome_display_list(chart: &Chart) -> DisplayList {
+    let mut list = DisplayList::new();
+    let theme = &chart.theme;
+    let layout = compute_layout(chart);
     for splitter in &layout.splitters {
         render_splitter(&mut list, splitter, theme);
     }
@@ -523,6 +540,7 @@ fn render_pane(
         list.pop_clip();
 
         let decimals = decimals_for_range(scale.sanitized().0, scale.sanitized().1);
+        let reference_price = pane.series.last_price();
         let tag_position = if theme.show_price_line {
             last_bar.map(|bar| (bar, scale.price_to_y(bar.close, plot.y, plot.h)))
         } else {
@@ -549,12 +567,19 @@ fn render_pane(
             {
                 continue;
             }
+            let label = if scale.mode == PriceScaleMode::Regular
+                || scale.mode == PriceScaleMode::Logarithmic
+            {
+                tick.label.clone()
+            } else {
+                scale.display_label(tick.price, decimals, reference_price)
+            };
             push_label(
                 list,
                 pane_layout.price_axis,
                 tick.y - 8.0,
                 16.0,
-                &tick.label,
+                &label,
                 axis_style,
                 theme.axis_text_color(),
                 TextAlign::Right,
@@ -562,7 +587,13 @@ fn render_pane(
         }
         if let (Some((bar, _)), Some(tag_rect)) = (tag_position, tag_rect) {
             list.rounded_rect(tag_rect, 2.0, Some(last_price_color(bar, theme)), None);
-            let label = format_price(bar.close, decimals);
+            let label = if scale.mode == PriceScaleMode::Regular
+                || scale.mode == PriceScaleMode::Logarithmic
+            {
+                format_price(bar.close, decimals)
+            } else {
+                scale.display_label(bar.close, decimals, reference_price)
+            };
             push_label(
                 list,
                 tag_rect,
@@ -807,6 +838,7 @@ fn render_time_axis(
     list: &mut DisplayList,
     layout: &ChartLayout,
     ticks: &[TimeTick],
+    controls: Vec<(Rect, crate::chart::TimeAxisControl)>,
     theme: &ChartTheme,
     axis_style: &TextStyle,
 ) {
@@ -857,6 +889,32 @@ fn render_time_axis(
             TextAlign::Center,
             false,
             true,
+        );
+    }
+    for (rect, control) in controls {
+        if !rect.is_finite_non_empty() {
+            continue;
+        }
+        let label = match control {
+            crate::chart::TimeAxisControl::ZoomOut => "-",
+            crate::chart::TimeAxisControl::ZoomIn => "+",
+            crate::chart::TimeAxisControl::Reset => "Reset",
+        };
+        list.rounded_rect(
+            rect,
+            2.0,
+            Some(theme.axis_background.with_alpha(255)),
+            Some(Border::new(1.0, theme.border)),
+        );
+        push_label(
+            list,
+            rect,
+            rect.y + 1.0,
+            (rect.h - 2.0).max(0.0),
+            label,
+            axis_style,
+            theme.axis_text_color(),
+            TextAlign::Center,
         );
     }
 }
@@ -2156,12 +2214,24 @@ fn render_crosshair(
     let price_tag = axis_tag_rect(pane_layout.price_axis, plot, y);
     if price_tag.is_finite_non_empty() {
         list.rounded_rect(price_tag, 2.0, Some(theme.crosshair_label_bg), None);
+        // A free (interpolated) price carries the `+` prefix; OHLC-snapped prices do not.
+        let label =
+            if scale.mode == PriceScaleMode::Regular || scale.mode == PriceScaleMode::Logarithmic {
+                format_price(crosshair.price, decimals)
+            } else {
+                scale.display_label(crosshair.price, decimals, pane.series.last_price())
+            };
+        let label = if crosshair.snapped {
+            label
+        } else {
+            format!("+{label}")
+        };
         push_label(
             list,
             price_tag,
             price_tag.y + 1.0,
             (price_tag.h - 2.0).max(0.0),
-            &format_price(crosshair.price, decimals),
+            &label,
             axis_style,
             theme.crosshair_label_text,
             TextAlign::Right,
@@ -2201,6 +2271,39 @@ fn render_crosshair(
             }
         }
     }
+}
+
+fn build_crosshair_overlay(chart: &Chart) -> DisplayList {
+    let mut list = DisplayList::new();
+    if !chart.theme.show_crosshair {
+        return list;
+    }
+    let Some(crosshair) = &chart.crosshair else {
+        return list;
+    };
+    let layout = compute_layout(chart);
+    if layout.area.is_empty() {
+        return list;
+    }
+    let (Some(pane), Some(pane_layout)) = (
+        chart.panes.get(crosshair.pane),
+        layout.plots.get(crosshair.pane),
+    ) else {
+        return list;
+    };
+    let scale = effective_price_scale(pane, pane_layout.main_plot);
+    render_crosshair(
+        &mut list,
+        crosshair,
+        pane,
+        pane_layout,
+        &scale,
+        &layout,
+        chart.resolved_timezone(),
+        &chart.theme,
+        &chart.theme.axis_style(),
+    );
+    list
 }
 
 fn render_splitter(list: &mut DisplayList, splitter: &Rect, theme: &ChartTheme) {
