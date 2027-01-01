@@ -21,7 +21,27 @@ export interface KlineReconcileResult {
 
 const DEFAULT_MAX_TRADES_PER_BUCKET = 4096;
 const DEFAULT_MAX_SEEN_IDS = 8192;
+/** Bounds untrusted provider numerics so aggregation cannot overflow to Infinity. */
+const MAX_TRUSTED_TIME_MS = 8_640_000_000_000_000;
+const MAX_TRUSTED_VALUE = 1e15;
 
+function assertBoundedTrade(trade: FormingTrade): void {
+  validateTrade(trade, 0);
+  if (!Number.isSafeInteger(trade.time) || trade.time > MAX_TRUSTED_TIME_MS
+    || trade.price > MAX_TRUSTED_VALUE || trade.size > MAX_TRUSTED_VALUE) {
+    throw new DataValidationError('Trade fields out of supported range');
+  }
+}
+
+function assertBoundedBar(bar: Bar): void {
+  validateBar(bar, 0);
+  if (!Number.isSafeInteger(bar.time) || bar.time > MAX_TRUSTED_TIME_MS
+    || bar.open > MAX_TRUSTED_VALUE || bar.high > MAX_TRUSTED_VALUE
+    || bar.low > MAX_TRUSTED_VALUE || bar.close > MAX_TRUSTED_VALUE
+    || bar.volume > MAX_TRUSTED_VALUE) {
+    throw new DataValidationError('Bar fields out of supported range');
+  }
+}
 function asClosedBar(bar: Bar): Bar {
   return {
     time: bar.time,
@@ -104,6 +124,7 @@ export class FormingBarBuilder {
   private bucket: BucketState | null = null;
   private lastEmitted: Bar | null = null;
   private lastClosedTime = -1;
+  private provisionalCloseTime = -1;
 
   constructor(
     timeframe: Timeframe | string,
@@ -124,7 +145,7 @@ export class FormingBarBuilder {
     return this.bucket === null ? null : this.snapshot(this.bucket);
   }
 
-  get lastClosedBarTime(): number { return this.lastClosedTime; }
+  get lastClosedBarTime(): number { return Math.max(this.lastClosedTime, this.provisionalCloseTime); }
   get lastEmittedBar(): Bar | null { return this.lastEmitted; }
 
   /** True when trade frames have updated the forming bar for `time`. */
@@ -134,7 +155,7 @@ export class FormingBarBuilder {
 
   /** Consumes one trade and returns zero or more monotonic bar emissions. */
   pushTrade(trade: FormingTrade): Bar[] {
-    validateTrade(trade, 0);
+    assertBoundedTrade(trade);
     const id = trade.id;
     if (id !== undefined) {
       if (this.seenIds.has(id)) return [];
@@ -146,7 +167,7 @@ export class FormingBarBuilder {
     } catch (error) {
       throw new DataValidationError(`Invalid trade timestamp: ${String(error)}`);
     }
-    if (this.lastClosedTime >= open) return [];
+    if (this.lastClosedTime >= open || this.provisionalCloseTime >= open) return [];
     if (this.lastEmitted !== null && open < this.lastEmitted.time) return [];
 
     const out: Bar[] = [];
@@ -158,9 +179,9 @@ export class FormingBarBuilder {
     } else if (this.bucket.open > open) {
       return [];
     } else {
-      const previous = this.snapshot(this.bucket);
-      this.lastClosedTime = this.bucket.open;
-      out.push(asClosedBar(previous));
+      // Trade rollover does not seal the previous bucket as closed: consumers
+      // finalise the forming snapshot, while the native kline remains authoritative.
+      this.provisionalCloseTime = this.bucket.open;
       this.bucket = createBucket(trade, open, this.maxTrades);
     }
     const forming = this.snapshot(this.bucket);
@@ -172,18 +193,23 @@ export class FormingBarBuilder {
   }
 
   /**
-   * Applies an authoritative closed kline for one bucket. Never overwrites a
-   * bucket that was already emitted as closed, and never emits a bar older than
-   * the last emission.
+   * Applies an authoritative closed kline for one bucket. Never overwrites an
+   * authoritative close, but may replace a provisional trade-rollover close for
+   * the same bucket (even if later forming bars have already advanced).
    */
   reconcileClosed(bar: Bar): Bar[] {
-    validateBar(bar, 0);
+    assertBoundedBar(bar);
     const closed = asClosedBar(bar);
     if (this.lastClosedTime >= closed.time) return [];
-    if (this.lastEmitted !== null && closed.time < this.lastEmitted.time) return [];
+    const replacement = this.provisionalCloseTime === closed.time;
+    if (!replacement && this.lastEmitted !== null && closed.time < this.lastEmitted.time) return [];
     if (this.bucket !== null && closed.time === this.bucket.open) this.bucket = null;
+    if (replacement) this.provisionalCloseTime = -1;
     this.lastClosedTime = closed.time;
     if (sameBar(this.lastEmitted, closed)) return [];
+    if (replacement && this.lastEmitted !== null && this.lastEmitted.time > closed.time) {
+      return [closed];
+    }
     this.lastEmitted = closed;
     return [closed];
   }
@@ -251,7 +277,7 @@ export class FormingBarBuilder {
       volume += trade.size;
     }
     const bar: Bar = { time: bucket.open, open, high, low, close, volume, forming: true };
-    validateBar(bar, 0);
+    assertBoundedBar(bar);
     return bar;
   }
 }
@@ -270,6 +296,7 @@ export class KlineReconciler {
   private readonly byTarget = new Map<number, Map<number, Bar>>();
   private readonly explicitlyClosed = new Set<number>();
   private lastNativeOpen = -1;
+  private sealedThrough = -1;
 
   constructor(target: Timeframe | string, native: KlineSourceInterval) {
     this.target = typeof target === 'string' ? parseTimeframe(target) : target;
@@ -284,9 +311,13 @@ export class KlineReconciler {
     this.nativeMs = nativeMs;
   }
 
+  get explicitCloseCount(): number { return this.explicitlyClosed.size; }
+
   push(bar: Bar): KlineReconcileResult {
-    validateBar(bar, 0);
-    if (bar.forming === false) this.explicitlyClosed.add(bar.time);
+    assertBoundedBar(bar);
+    if (bar.forming === false && bar.time > this.sealedThrough) {
+      this.explicitlyClosed.add(bar.time);
+    }
     if (bar.time <= this.lastNativeOpen) {
       return { closed: this.reconcileClosedBuckets(), forming: this.currentForming() };
     }
@@ -316,7 +347,16 @@ export class KlineReconciler {
         if (aggregated !== null) closed.push(aggregated);
         for (const nativeOpen of bucket.keys()) this.explicitlyClosed.delete(nativeOpen);
         this.byTarget.delete(open);
+        this.sealedThrough = Math.max(this.sealedThrough, open);
       }
+    }
+    for (const nativeOpen of this.explicitlyClosed) {
+      if (nativeOpen <= this.sealedThrough) this.explicitlyClosed.delete(nativeOpen);
+    }
+    while (this.explicitlyClosed.size > 256) {
+      const oldest = this.explicitlyClosed.values().next().value;
+      if (oldest === undefined) break;
+      this.explicitlyClosed.delete(oldest);
     }
     while (this.byTarget.size > 64) {
       let oldest = Number.POSITIVE_INFINITY;
@@ -351,7 +391,10 @@ export class KlineReconciler {
         now: Number.POSITIVE_INFINITY,
       });
       const aggregated = result.closed[0] ?? result.forming;
-      return aggregated === null ? null : asClosedBar(aggregated);
+      if (aggregated === null) return null;
+      const closed = asClosedBar(aggregated);
+      assertBoundedBar(closed);
+      return closed;
     } catch (error) {
       if (error instanceof DataValidationError) return null;
       throw error;

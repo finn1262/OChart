@@ -119,7 +119,7 @@ export function parseSubscriptionEvent(json: JsonValue): SubscriptionEvent | nul
   const errorMsg = str(field(obj, 'error'));
   if (errorMsg !== null) return { kind: 'error', detail: `Hyperliquid: ${errorMsg}` };
   if (str(field(obj, 'channel')) === 'error') return { kind: 'error', detail: 'Hyperliquid subscription error' };
-  if (str(field(obj, 'channel')) === 'subscriptionResponse') return { kind: 'ack' };
+  if (str(field(obj, 'channel')) === 'subscriptionResponse' || str(field(obj, 'channel')) === 'pong') return { kind: 'ack' };
   return null;
 }
 
@@ -158,7 +158,8 @@ export const hyperliquidSpec: VenueSpec = {
     tradeMessage: parseWsTrades,
   },
   subscriptionEvent: parseSubscriptionEvent,
+  keepaliveMs: 30_000,
+  keepalive: () => JSON.stringify({ method: 'ping' }),
   // Hyperliquid has no public REST trade history endpoint; live `trades` WS drives forming bars.
-  // No client ping is published; message freshness is tracked from frame arrival.
   defaultSymbols: HYPERLIQUID_DEFAULTS,
 };

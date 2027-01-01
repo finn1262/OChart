@@ -59,16 +59,16 @@ describe('FormingBarBuilder', () => {
     expect(out).toEqual([bar(T0, 99, 101, 99, 101, 1.75, true)]);
   });
 
-  it('closes the previous bucket on rollover and emits a forming bar for the new bucket', () => {
+  it('rolls to a new forming bucket on trade rollover and lets the kline finalise the closed bar', () => {
     const builder = new FormingBarBuilder('1m');
     builder.pushTrade(trade(T0 + 1000, 100, 1, '1'));
     builder.pushTrade(trade(T0 + 2000, 101, 0.5, '2'));
     const rollover = builder.pushTrade(trade(T1 + 1000, 102, 2, '3'));
-    expect(rollover).toEqual([
-      bar(T0, 100, 101, 100, 101, 1.5),
-      bar(T1, 102, 102, 102, 102, 2, true),
-    ]);
+    expect(rollover).toEqual([bar(T1, 102, 102, 102, 102, 2, true)]);
     expect(builder.lastClosedBarTime).toBe(T0);
+    expect(builder.reconcileClosed(bar(T0, 100, 101, 99.5, 100.5, 12.5)))
+      .toEqual([bar(T0, 100, 101, 99.5, 100.5, 12.5)]);
+    expect(builder.reconcileClosed(bar(T0, 999, 999, 999, 999, 999))).toEqual([]);
   });
 
   it('reconciles authoritative closed klines without overwriting closed history', () => {
@@ -128,7 +128,6 @@ describe('FormingBarBuilder', () => {
     const open = Date.UTC(2027, 0, 1);
     expect(builder.pushTrade(trade(open + 1000, 100, 1, '1'))?.[0]?.time).toBe(open);
     expect(builder.pushTrade(trade(Date.UTC(2027, 1, 1), 101, 1, '2'))).toEqual([
-      bar(open, 100, 100, 100, 100, 1),
       bar(Date.UTC(2027, 1, 1), 101, 101, 101, 101, 1, true),
     ]);
   });
@@ -174,5 +173,48 @@ describe('KlineReconciler', () => {
   it('rejects a native interval coarser than the target', () => {
     expect(() => new KlineReconciler('1m', { code: '5m', timeframe: parseTimeframe('5m') }))
       .toThrow(DataValidationError);
+  });
+});
+
+describe('review regressions: provisional close override, hostile numerics and bounded ACK set', () => {
+  it('allows authoritative kline close to replace a provisional trade-rollover close', () => {
+    const builder = new FormingBarBuilder('1m');
+    expect(builder.pushTrade(trade(T0 + 1000, 100.5, 0.25, '1'))).toEqual([
+      bar(T0, 100.5, 100.5, 100.5, 100.5, 0.25, true),
+    ]);
+    expect(builder.pushTrade(trade(T1 + 1000, 102, 2, '2'))).toEqual([
+      bar(T1, 102, 102, 102, 102, 2, true),
+    ]);
+    expect(builder.lastClosedBarTime).toBe(T0);
+
+    // Authoritative kline close for T0 arrives after forming T1 already advanced.
+    expect(builder.reconcileClosed(bar(T0, 100, 101, 99.5, 100.5, 12.5))).toEqual([
+      bar(T0, 100, 101, 99.5, 100.5, 12.5),
+    ]);
+    expect(builder.lastClosedBarTime).toBe(T0);
+    // Duplicate authoritative confirmation is suppressed.
+    expect(builder.reconcileClosed(bar(T0, 999, 999, 999, 999, 999))).toEqual([]);
+    // Stale trades and forming advances for T0 are suppressed.
+    expect(builder.pushTrade(trade(T0 + 2000, 50, 5, '3'))).toEqual([]);
+    expect(builder.pushTrade(trade(T1 + 2000, 103, 1, '4'))).toEqual([
+      bar(T1, 102, 103, 102, 103, 3, true),
+    ]);
+  });
+
+  it('rejects out-of-range hostile numeric trades and bars', () => {
+    const builder = new FormingBarBuilder('1m');
+    expect(() => builder.pushTrade({ time: T0, price: 100, size: 1e308 })).toThrow(DataValidationError);
+    expect(() => builder.pushTrade({ time: 1e20, price: 100, size: 1 })).toThrow(DataValidationError);
+    expect(() => builder.reconcileClosed(bar(T0, 100, 101, 99, 100, 1e308))).toThrow(DataValidationError);
+    expect(builder.forming).toBeNull();
+  });
+
+  it('bounds explicitlyClosed flags against late and duplicate close notifications', () => {
+    const reconciler = new KlineReconciler('1m', { code: '1m', timeframe: parseTimeframe('1m') });
+    reconciler.push(bar(T0, 100, 101, 99.5, 100.5, 12.5, false));
+    expect(reconciler.explicitCloseCount).toBe(0);
+    // Late/duplicate flags for already sealed buckets are ignored or pruned.
+    for (let i = 0; i < 500; i++) reconciler.push(bar(T0 - i * 60_000, 1, 2, 1, 2, 1, false));
+    expect(reconciler.explicitCloseCount).toBeLessThanOrEqual(256);
   });
 });

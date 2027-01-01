@@ -208,8 +208,6 @@ export interface VenueSpec {
   /** Client keepalive payload sent periodically where the venue requires one. */
   readonly keepalive?: () => string;
   readonly keepaliveMs?: number;
-  /** Replies with a text `pong` when the venue sends a text `ping` frame. */
-  readonly pongOnPing?: boolean;
 }
 
 function throwIfAborted(signal?: AbortSignal): void {
@@ -229,6 +227,53 @@ function sameBar(a: Bar | null, b: Bar | null): boolean {
 
 function shortDetail(message: string): string {
   return message.replace(/\s+/g, ' ').trim().slice(0, 300);
+}
+
+/** Dedupes repeated OPEN/LIVE and STALE notifications from parallel feed sockets. */
+function guardStatus(onStatus: FeedStatusListener): FeedStatusListener {
+  let last: string | null = null;
+  return (state, detail) => {
+    if (state === last && (state === 'LIVE' || state === 'STALE')) return;
+    last = state;
+    onStatus(state, detail);
+  };
+}
+
+/**
+ * Tracks venue message-arrival freshness for feeds whose protocol relies on
+ * server heartbeats instead of a client ping (Coinbase, Hyperliquid).
+ */
+export class FeedFreshness {
+  private lastMessageAt: number;
+  private stale = false;
+
+  constructor(
+    private readonly name: string,
+    private readonly clock: () => number = Date.now,
+    private readonly staleMs = 60_000,
+  ) {
+    this.lastMessageAt = clock();
+  }
+
+  get checkIntervalMs(): number { return 10_000; }
+  get staleDetail(): string { return `${this.name} no recent messages`; }
+
+  /** Records a valid venue frame; returns true when recovering from STALE. */
+  noteMessage(): boolean {
+    this.lastMessageAt = this.clock();
+    const recovered = this.stale;
+    this.stale = false;
+    return recovered;
+  }
+
+  isStale(): boolean {
+    if (this.stale) return true;
+    if (this.clock() - this.lastMessageAt >= this.staleMs) {
+      this.stale = true;
+      return true;
+    }
+    return false;
+  }
 }
 
 /**
@@ -290,13 +335,15 @@ export class BridgeVenueAdapter implements DataAdapter {
   }
 
   subscribeTrades(symbol: string, onTrade: (trade: Trade) => void, onStatus: FeedStatusListener): Unsubscribe {
+    const status = guardStatus(onStatus);
+    const freshness = new FeedFreshness(this.name);
     return this.openFeed(symbol, 'trades', null, (data) => {
       let parsed: JsonValue;
       try { parsed = parseJson(data); } catch { return; }
       let trades: readonly Trade[];
       try { trades = this.spec.parsers.tradeMessage(parsed); } catch { return; }
       for (const trade of trades) onTrade(trade);
-    }, onStatus);
+    }, status, freshness);
   }
 
   /**
@@ -316,27 +363,40 @@ export class BridgeVenueAdapter implements DataAdapter {
 
     const builder = new FormingBarBuilder(timeframe);
     const klines = new KlineReconciler(timeframe, native);
+    const status = guardStatus(onStatus);
+    const freshness = new FeedFreshness(this.name);
     let closed = false;
     let lastEmitted: Bar | null = null;
     let lastClosedTime = -1;
-    let liveSent = false;
+    let provisionalCloseTime = -1;
 
-    const emit = (bar: Bar): void => {
-      if (closed) return;
-      if (lastEmitted !== null && bar.time < lastEmitted.time) return;
-      if (lastClosedTime >= bar.time) return;
-      if (!bar.forming) lastClosedTime = bar.time;
+    const emit = (bar: Bar, authoritative: boolean): void => {
+      if (closed || lastClosedTime >= bar.time) return;
+      // A trade-rollover bucket is provisionally finalised by the consumer; the
+      // authoritative kline close may replace/override it without duplicating history.
+      const replacement = authoritative && bar.time === provisionalCloseTime;
+      if (!replacement) {
+        if (lastEmitted !== null && bar.time < lastEmitted.time) return;
+        if (provisionalCloseTime >= bar.time) return;
+      }
+      if (replacement) {
+        provisionalCloseTime = -1;
+        lastClosedTime = bar.time;
+        if (sameBar(lastEmitted, bar)) return;
+        if (lastEmitted === null || lastEmitted.time <= bar.time) lastEmitted = bar;
+        onBar(bar);
+        return;
+      }
+      if (bar.forming && lastEmitted !== null && bar.time > lastEmitted.time) {
+        provisionalCloseTime = lastEmitted.time;
+      }
+      if (!bar.forming && authoritative) {
+        lastClosedTime = bar.time;
+        provisionalCloseTime = -1;
+      }
       if (sameBar(lastEmitted, bar)) return;
       lastEmitted = bar;
       onBar(bar);
-    };
-    const status: FeedStatusListener = (state, detail) => {
-      if (closed) return;
-      if (state === 'LIVE') {
-        if (liveSent) return;
-        liveSent = true;
-      }
-      onStatus(state, detail);
     };
 
     const klineUnsub = this.openFeed(symbol, 'bars', native, (data) => {
@@ -348,15 +408,15 @@ export class BridgeVenueAdapter implements DataAdapter {
       for (const bar of bars) {
         const result = klines.push(bar);
         for (const closedBar of result.closed) {
-          for (const authoritative of builder.reconcileClosed(closedBar)) emit(authoritative);
+          for (const authoritative of builder.reconcileClosed(closedBar)) emit(authoritative, true);
         }
         if (result.forming !== null) forming = result.forming;
       }
       if (forming !== null && !builder.hasTradeActivity(forming.time)
         && builder.lastClosedBarTime < forming.time) {
-        emit(forming);
+        emit(forming, false);
       }
-    }, status);
+    }, status, freshness);
 
     const tradeUnsub = this.openFeed(symbol, 'trades', null, (data) => {
       let parsed: JsonValue;
@@ -364,9 +424,9 @@ export class BridgeVenueAdapter implements DataAdapter {
       let trades: readonly Trade[];
       try { trades = this.spec.parsers.tradeMessage(parsed); } catch { return; }
       for (const trade of trades) {
-        for (const bar of builder.pushTrade(trade as FormingTrade)) emit(bar);
+        for (const bar of builder.pushTrade(trade as FormingTrade)) emit(bar, false);
       }
-    }, status);
+    }, status, freshness);
 
     return () => {
       closed = true;
@@ -399,6 +459,8 @@ export class BridgeVenueAdapter implements DataAdapter {
     onStatus: FeedStatusListener,
   ): Unsubscribe {
     const klines = new KlineReconciler(timeframe, native);
+    const status = guardStatus(onStatus);
+    const freshness = new FeedFreshness(this.name);
     let lastEmitted: Bar | null = null;
     let lastClosedTime = -1;
     const emit = (bar: Bar): void => {
@@ -420,7 +482,7 @@ export class BridgeVenueAdapter implements DataAdapter {
         if (result.forming !== null) forming = result.forming;
       }
       if (forming !== null) emit(forming);
-    }, onStatus);
+    }, status, freshness);
   }
 
   private openFeed(
@@ -429,23 +491,23 @@ export class BridgeVenueAdapter implements DataAdapter {
     native: NativeInterval | null,
     onData: (data: string) => void,
     onStatus: FeedStatusListener,
+    freshness?: FeedFreshness,
   ): Unsubscribe {
     const socket = new BridgeSocket(this.bridge);
     const url = this.spec.socketUrl(symbol, channel, native);
     let closed = false;
     let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
+    let freshnessTimer: ReturnType<typeof setInterval> | null = null;
     const emitStatus = (status: string): void => {
       if (closed) return;
-      if (status === 'OPEN') onStatus('LIVE');
-      else if (status === 'CLOSED') onStatus('RECONNECTING');
+      if (status === 'OPEN') {
+        freshness?.noteMessage();
+        onStatus('LIVE');
+      } else if (status === 'CLOSED') onStatus('RECONNECTING');
       else if (status === 'ERROR') onStatus('ERROR');
     };
     const onMessage = (data: string): void => {
       if (closed) return;
-      if (this.spec.pongOnPing === true && data === 'ping') {
-        void socket.send('pong').catch(() => onStatus('ERROR', `${this.name} pong failed`));
-        return;
-      }
       let parsed: JsonValue | null;
       try { parsed = parseJson(data); } catch { parsed = null; }
       if (parsed !== null) {
@@ -455,7 +517,14 @@ export class BridgeVenueAdapter implements DataAdapter {
           return;
         }
       }
-      onData(data);
+      try {
+        onData(data);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        onStatus('ERROR', shortDetail(`${this.name} invalid message: ${detail}`));
+        return;
+      }
+      if (freshness !== undefined && freshness.noteMessage()) onStatus('LIVE');
     };
     void socket.open(url, onMessage, emitStatus).then(() => {
       if (closed) return;
@@ -471,6 +540,11 @@ export class BridgeVenueAdapter implements DataAdapter {
           void socket.send(payload).catch(() => onStatus('ERROR', `${this.name} keepalive failed`));
         }, interval);
       }
+      if (freshness !== undefined) {
+        freshnessTimer = setInterval(() => {
+          if (!closed && freshness.isStale()) onStatus('STALE', freshness.staleDetail);
+        }, freshness.checkIntervalMs);
+      }
     }).catch(() => {
       if (!closed) onStatus('ERROR', `${this.name} socket failed to open`);
     });
@@ -479,6 +553,10 @@ export class BridgeVenueAdapter implements DataAdapter {
       if (keepaliveTimer !== null) {
         clearInterval(keepaliveTimer);
         keepaliveTimer = null;
+      }
+      if (freshnessTimer !== null) {
+        clearInterval(freshnessTimer);
+        freshnessTimer = null;
       }
       socket.close();
     };

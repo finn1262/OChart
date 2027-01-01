@@ -2,7 +2,7 @@ import type { Bar, SymbolInfo, Timeframe, Trade } from '../../shared/types.js';
 import type { HistoryRequest } from '../../shared/contracts.js';
 import { parseTimeframe, timeframeMs } from '../timeframes.js';
 import {
-  asArray, asObject, field, num, str, toBar, toTrade, toVenueTrade, unmarkedBar,
+  asArray, asObject, bool, field, num, str, toBar, toTrade, toVenueTrade, unmarkedBar,
   type JsonValue, type NativeInterval, type SubscriptionEvent, type VenueSpec,
 } from './support.js';
 
@@ -157,20 +157,18 @@ export function parseV2Trade(json: JsonValue): readonly Trade[] {
 export function parseSubscriptionEvent(json: JsonValue): SubscriptionEvent | null {
   const obj = asObject(json);
   if (obj === null) return null;
-  const errors = asArray(field(obj, 'error'));
-  if (errors !== null && errors.length > 0) {
-    const first = errors[0];
-    return { kind: 'error', detail: `Kraken: ${typeof first === 'string' ? first : 'subscription error'}` };
-  }
+  const ok = bool(field(obj, 'success'));
   const method = str(field(obj, 'method'));
-  const status = str(field(obj, 'status'));
-  if (method === 'subscribe' || method === 'unsubscribe') {
-    if (status === 'error') {
-      return { kind: 'error', detail: `Kraken: ${str(field(obj, 'error')) ?? 'subscription error'}` };
-    }
-    if (status === 'subscribed' || status === 'unsubscribed') return { kind: 'ack' };
+  const errorText = str(field(obj, 'error'));
+  const errors = asArray(field(obj, 'error'));
+  if (ok === false || errorText !== null || (errors !== null && errors.length > 0)) {
+    let detail = errorText ?? 'subscription error';
+    if (errorText === null && errors !== null && typeof errors[0] === 'string') detail = errors[0];
+    return { kind: 'error', detail: `Kraken: ${detail}` };
   }
-  if (method === 'pong') return { kind: 'ack' };
+  if (ok === true && (method === 'subscribe' || method === 'unsubscribe' || method === 'pong')) {
+    return { kind: 'ack' };
+  }
   return null;
 }
 
