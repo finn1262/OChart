@@ -1,6 +1,7 @@
 # OChart Electron + TypeScript Rebuild Plan
 
 > Status: Phase 0 approved plan (2027-01-01). Supersedes the Rust/D3D11/D7 native-only decisions in the legacy local docs for this rebuild. Repository: https://github.com/finn1262/OChart.git. Legacy Rust state preserved at tag `legacy-rust` and branch `backup/legacy-rust`.
+> 2027-01-02 audit of the current Electron + TS build: [phase0-audit.md](phase0-audit.md).
 
 ## 1. Audit of the legacy Rust app
 
