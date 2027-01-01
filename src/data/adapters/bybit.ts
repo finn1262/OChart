@@ -2,8 +2,8 @@ import type { Bar, SymbolInfo, Timeframe, Trade } from '../../shared/types.js';
 import type { HistoryRequest } from '../../shared/contracts.js';
 import { parseTimeframe, timeframeMs } from '../timeframes.js';
 import {
-  asArray, asObject, bool, chooseNativeInterval, field, normalizeBars, normalizeTrades, num, str, toBar, toTrade,
-  type JsonValue, type NativeInterval, type VenueSpec,
+  asArray, asObject, bool, chooseNativeInterval, field, normalizeBars, normalizeTrades, num, str, toBar, toTrade, toVenueTrade,
+  type JsonValue, type NativeInterval, type SubscriptionEvent, type VenueSpec,
 } from './support.js';
 
 const REST = 'https://api.bybit.com';
@@ -143,9 +143,24 @@ export function parseTradeTopic(json: JsonValue): readonly Trade[] {
     const price = num(field(item, 'p'));
     const size = num(field(item, 'v'));
     if (time === null || price === null || size === null) continue;
-    trades.push(toTrade(time, price, size));
+    trades.push(toVenueTrade(time, price, size, str(field(item, 'i'))));
   }
   return trades;
+}
+
+/** Detects Bybit WS subscription ACK and error frames. */
+export function parseSubscriptionEvent(json: JsonValue): SubscriptionEvent | null {
+  const obj = asObject(json);
+  if (obj === null) return null;
+  const ok = bool(field(obj, 'success'));
+  if (ok === false || str(field(obj, 'op')) === 'error') {
+    const message = str(field(obj, 'ret_msg')) ?? str(field(obj, 'msg')) ?? 'Bybit subscription error';
+    return { kind: 'error', detail: `Bybit: ${message}` };
+  }
+  if (ok === true && (str(field(obj, 'op')) === 'subscribe' || str(field(obj, 'op')) === 'pong')) {
+    return { kind: 'ack' };
+  }
+  return null;
 }
 
 export function bybitNativeInterval(timeframe: Timeframe): NativeInterval | null {
@@ -186,5 +201,8 @@ export const bybitSpec: VenueSpec = {
     candleMessage: parseKlineTopic,
     tradeMessage: parseTradeTopic,
   },
+  subscriptionEvent: parseSubscriptionEvent,
+  keepaliveMs: 20_000,
+  keepalive: () => JSON.stringify({ op: 'ping' }),
   defaultSymbols: BYBIT_DEFAULTS,
 };

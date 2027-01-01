@@ -2,8 +2,8 @@ import type { Bar, SymbolInfo, Timeframe, Trade } from '../../shared/types.js';
 import type { HistoryRequest } from '../../shared/contracts.js';
 import { parseTimeframe, timeframeMs } from '../timeframes.js';
 import {
-  asArray, asObject, chooseNativeInterval, field, num, str, toBar, toTrade,
-  type JsonValue, type NativeInterval, type VenueSpec,
+  asArray, asObject, chooseNativeInterval, field, num, str, toBar, toVenueTrade, unmarkedBar,
+  type JsonValue, type NativeInterval, type SubscriptionEvent, type VenueSpec,
 } from './support.js';
 
 const REST = 'https://api.hyperliquid.xyz';
@@ -106,9 +106,21 @@ export function parseWsTrades(json: JsonValue): readonly Trade[] {
     const price = num(field(item, 'px'));
     const size = num(field(item, 'sz'));
     if (time === null || price === null || size === null) continue;
-    trades.push(toTrade(time, price, size));
+    const tid = num(field(item, 'tid'));
+    trades.push(toVenueTrade(time, price, size, tid === null ? str(field(item, 'tid')) : String(tid)));
   }
   return trades;
+}
+
+/** Detects Hyperliquid WS subscription ACK and error frames. */
+export function parseSubscriptionEvent(json: JsonValue): SubscriptionEvent | null {
+  const obj = asObject(json);
+  if (obj === null) return null;
+  const errorMsg = str(field(obj, 'error'));
+  if (errorMsg !== null) return { kind: 'error', detail: `Hyperliquid: ${errorMsg}` };
+  if (str(field(obj, 'channel')) === 'error') return { kind: 'error', detail: 'Hyperliquid subscription error' };
+  if (str(field(obj, 'channel')) === 'subscriptionResponse' || str(field(obj, 'channel')) === 'pong') return { kind: 'ack' };
+  return null;
 }
 
 export function hyperliquidNativeInterval(timeframe: Timeframe): NativeInterval | null {
@@ -123,7 +135,7 @@ export const hyperliquidSpec: VenueSpec = {
   name: 'Hyperliquid',
   restBase: REST,
   wsBase: WS,
-  capabilities: { history: true, trades: false, bars: true, symbolDiscovery: true, maxHistoryBars: 5000 },
+  capabilities: { history: true, trades: true, bars: true, symbolDiscovery: true, maxHistoryBars: 5000 },
   nativeInterval: hyperliquidNativeInterval,
   historyRequest: (symbol, native, request: HistoryRequest) => {
     const req: Record<string, unknown> = { coin: symbol, interval: native.code };
@@ -142,8 +154,13 @@ export const hyperliquidSpec: VenueSpec = {
     history: parseCandleSnapshot,
     trades: () => [],
     symbols: parseInfoSymbols,
-    candleMessage: parseWsCandle,
+    candleMessage: (json) => parseWsCandle(json).map(unmarkedBar),
     tradeMessage: parseWsTrades,
   },
+  subscriptionEvent: parseSubscriptionEvent,
+  keepaliveMs: 30_000,
+  keepalive: () => JSON.stringify({ method: 'ping' }),
+  freshnessMs: 60_000,
+  // Hyperliquid has no public REST trade history endpoint; live `trades` WS drives forming bars.
   defaultSymbols: HYPERLIQUID_DEFAULTS,
 };

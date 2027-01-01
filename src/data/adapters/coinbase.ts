@@ -2,8 +2,8 @@ import type { Bar, SymbolInfo, Timeframe, Trade } from '../../shared/types.js';
 import type { HistoryRequest } from '../../shared/contracts.js';
 import { parseTimeframe, timeframeMs } from '../timeframes.js';
 import {
-  asArray, asObject, chooseNativeInterval, field, num, str, toBar, toTrade,
-  type JsonValue, type NativeInterval, type VenueSpec,
+  asArray, asObject, chooseNativeInterval, field, num, str, toBar, toTrade, toVenueTrade, unmarkedBar,
+  type JsonValue, type NativeInterval, type SubscriptionEvent, type VenueSpec,
 } from './support.js';
 
 const REST = 'https://api.coinbase.com';
@@ -84,9 +84,27 @@ export function parseMarketTrades(json: JsonValue): readonly Trade[] {
     const price = num(field(obj, 'price'));
     const size = num(field(obj, 'size'));
     if (time === null || price === null || size === null) continue;
-    trades.push(toTrade(time, price, size));
+    trades.push(toVenueTrade(time, price, size, str(field(obj, 'trade_id'))));
   }
   return trades;
+}
+
+/** Detects Coinbase WS subscription ACK and error frames. */
+export function parseSubscriptionEvent(json: JsonValue): SubscriptionEvent | null {
+  const obj = asObject(json);
+  if (obj === null) return null;
+  const channel = str(field(obj, 'channel'));
+  if (channel === 'subscriptions') return { kind: 'ack' };
+  if (channel === 'error') {
+    const events = asArray(field(obj, 'events')) ?? [];
+    let message = 'Coinbase subscription error';
+    for (const event of events) {
+      const detail = str(field(asObject(event) ?? {}, 'error_message'));
+      if (detail !== null) { message = detail; break; }
+    }
+    return { kind: 'error', detail: `Coinbase: ${message}` };
+  }
+  return null;
 }
 
 /** Parses Coinbase Advanced Trade `/products` discovery. */
@@ -183,11 +201,14 @@ export const coinbaseSpec: VenueSpec = {
     history: parseCandles,
     trades: parseMarketTrades,
     symbols: parseProducts,
-    candleMessage: parseCandlesChannel,
+    candleMessage: (json) => parseCandlesChannel(json).map(unmarkedBar),
     tradeMessage: (json) => {
       const trades = parseMarketTrades(json);
       return trades.length > 0 ? trades : parseTickerChannel(json);
     },
   },
+  subscriptionEvent: parseSubscriptionEvent,
+  // Coinbase sends server-side `heartbeats` frames; freshness is tracked from message arrival.
+  freshnessMs: 60_000,
   defaultSymbols: COINBASE_DEFAULTS,
 };

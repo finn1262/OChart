@@ -2,8 +2,8 @@ import type { Bar, SymbolInfo, Timeframe, Trade } from '../../shared/types.js';
 import type { HistoryRequest } from '../../shared/contracts.js';
 import { parseTimeframe, timeframeMs } from '../timeframes.js';
 import {
-  asArray, asObject, field, num, str, toBar, toTrade,
-  type JsonValue, type NativeInterval, type VenueSpec,
+  asArray, asObject, bool, field, num, str, toBar, toTrade, toVenueTrade, unmarkedBar,
+  type JsonValue, type NativeInterval, type SubscriptionEvent, type VenueSpec,
 } from './support.js';
 
 const REST = 'https://api.kraken.com';
@@ -147,9 +147,29 @@ export function parseV2Trade(json: JsonValue): readonly Trade[] {
     const price = num(field(item, 'price'));
     const size = num(field(item, 'qty'));
     if (time === null || price === null || size === null) continue;
-    trades.push(toTrade(time, price, size));
+    const idNum = num(field(item, 'trade_id'));
+    trades.push(toVenueTrade(time, price, size, str(field(item, 'trade_id')) ?? (idNum === null ? null : String(idNum))));
   }
   return trades;
+}
+
+/** Detects Kraken v2 WS subscription ACK and error frames. */
+export function parseSubscriptionEvent(json: JsonValue): SubscriptionEvent | null {
+  const obj = asObject(json);
+  if (obj === null) return null;
+  const ok = bool(field(obj, 'success'));
+  const method = str(field(obj, 'method'));
+  const errorText = str(field(obj, 'error'));
+  const errors = asArray(field(obj, 'error'));
+  if (ok === false || errorText !== null || (errors !== null && errors.length > 0)) {
+    let detail = errorText ?? 'subscription error';
+    if (errorText === null && errors !== null && typeof errors[0] === 'string') detail = errors[0];
+    return { kind: 'error', detail: `Kraken: ${detail}` };
+  }
+  if (ok === true && (method === 'subscribe' || method === 'unsubscribe' || method === 'pong')) {
+    return { kind: 'ack' };
+  }
+  return null;
 }
 
 export function krakenNativeInterval(timeframe: Timeframe): NativeInterval | null {
@@ -200,8 +220,12 @@ export const krakenSpec: VenueSpec = {
     history: parseOhlc,
     trades: parseTrades,
     symbols: parseAssetPairs,
-    candleMessage: (json) => parseV2Ohlc(json).map((bar) => ({ ...bar, forming: true })),
+    candleMessage: (json) => parseV2Ohlc(json).map(unmarkedBar),
     tradeMessage: parseV2Trade,
   },
+  subscriptionEvent: parseSubscriptionEvent,
+  keepaliveMs: 30_000,
+  keepalive: () => JSON.stringify({ method: 'ping' }),
+  freshnessMs: 60_000,
   defaultSymbols: KRAKEN_DEFAULTS,
 };

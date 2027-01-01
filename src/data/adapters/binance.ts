@@ -2,8 +2,8 @@ import type { Bar, SymbolInfo, Timeframe, Trade } from '../../shared/types.js';
 import type { HistoryRequest } from '../../shared/contracts.js';
 import { parseTimeframe, timeframeMs } from '../timeframes.js';
 import {
-  asArray, asObject, bool, chooseNativeInterval, field, num, str, toBar, toTrade,
-  type JsonValue, type NativeInterval, type VenueSpec,
+  asArray, asObject, bool, chooseNativeInterval, field, num, str, toBar, toTrade, toVenueTrade,
+  type JsonValue, type NativeInterval, type SubscriptionEvent, type VenueSpec,
 } from './support.js';
 
 const REST = 'https://data-api.binance.vision';
@@ -108,8 +108,25 @@ export function parseTradeEvent(json: JsonValue): readonly Trade[] {
   const time = num(field(obj, 'T'));
   const price = num(field(obj, 'p'));
   const size = num(field(obj, 'q'));
+  const idNum = num(field(obj, 'a')) ?? num(field(obj, 't'));
   if (time === null || price === null || size === null) return [];
-  return [toTrade(time, price, size)];
+  return [toVenueTrade(time, price, size, idNum === null ? null : String(idNum))];
+}
+
+/** Detects Binance market-data WS server shutdown / error frames. */
+export function parseSubscriptionEvent(json: JsonValue): SubscriptionEvent | null {
+  const obj = asObject(json);
+  if (obj === null) return null;
+  if (str(field(obj, 'e')) === 'serverShutdown') {
+    return { kind: 'error', detail: 'Binance serverShutdown' };
+  }
+  const error = asObject(field(obj, 'error'));
+  if (error !== null) {
+    const code = num(field(error, 'code'));
+    const msg = str(field(error, 'msg')) ?? 'Binance subscription error';
+    return { kind: 'error', detail: code === null ? msg : `Binance error ${code}: ${msg}` };
+  }
+  return null;
 }
 
 export function binanceNativeInterval(timeframe: Timeframe): NativeInterval | null {
@@ -149,5 +166,7 @@ export const binanceSpec: VenueSpec = {
     candleMessage: parseKlineEvent,
     tradeMessage: parseTradeEvent,
   },
+  // Binance market-data streams use RFC 6455 ping control frames answered by the WebSocket stack.
+  subscriptionEvent: parseSubscriptionEvent,
   defaultSymbols: BINANCE_DEFAULTS,
 };
