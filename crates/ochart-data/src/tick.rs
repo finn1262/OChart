@@ -6,9 +6,11 @@
 //! [`FormingBar`]. Trades are processed in ascending time order within each batch (so
 //! newest-first venue snapshots are handled deterministically); duplicate trades are dropped when
 //! either their venue id was already seen or their canonical `(time, price, quantity, side)`
-//! fingerprint matches an already-seen trade (the fingerprint is always checked in addition to
-//! the id, so feeds whose REST backfill and live stream use different id namespaces - for
-//! example Binance aggregate-trade ids vs live trade ids - still deduplicate overlapping fills).
+//! fingerprint matches an already-seen trade from a different id namespace or without an id
+//! (so feeds whose REST backfill and live stream use different id namespaces - for example
+//! Binance aggregate-trade ids vs live trade ids - still deduplicate overlapping fills).
+//! Distinct trades with unique ids in the same namespace or opaque venue ids are never collapsed
+//! by fingerprint, even when several real fills share one millisecond and identical price/size.
 //! Trades older than the open forming bar, or older than the last closed bar when no forming bar
 //! is open, are dropped and counted as late rather than rewriting closed history.
 //!
@@ -17,7 +19,7 @@
 //! bars or bursts) has its stored open time nudged forward by one millisecond; the original
 //! first trade time is still reported by the history summary.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 
 use ochart_core::{
@@ -115,23 +117,66 @@ impl TradeFingerprint {
     }
 }
 
+/// Id namespace used to distinguish cross-namespace overlap from distinct same-ms fills.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum IdNamespace {
+    /// Prefixed id such as Binance `"a:123"` or `"t:123"`; same-prefix ids are unique fills.
+    Prefixed(String),
+    /// Opaque venue id without a namespace prefix; authoritative and unique on its own.
+    Opaque,
+    /// No venue id; rely on the canonical fingerprint.
+    Absent,
+}
+
+fn id_namespace(id: Option<&str>) -> IdNamespace {
+    match id {
+        Some(id) => match id.split_once(':') {
+            Some((prefix, _)) if !prefix.is_empty() => IdNamespace::Prefixed(prefix.to_owned()),
+            _ => IdNamespace::Opaque,
+        },
+        None => IdNamespace::Absent,
+    }
+}
+
+/// True when `observed` is a duplicate of `recorded` under the fingerprint fallback.
+///
+/// Fingerprint dedupe applies to cross-namespace overlap (`"t:7"` vs `"a:7"`) and to
+/// id-less trades. Same-namespace prefixed ids and opaque venue ids are distinct fills even
+/// when they share a millisecond and identical price/quantity/side.
+fn fingerprint_is_duplicate(recorded: &Option<String>, observed: &IdNamespace) -> bool {
+    match observed {
+        IdNamespace::Opaque => false,
+        IdNamespace::Absent => true,
+        IdNamespace::Prefixed(prefix) => match recorded {
+            Some(other) => other != prefix,
+            None => true,
+        },
+    }
+}
+
 /// Bounded duplicate detector shared by tick and range bar builders.
 #[derive(Default)]
 pub(crate) struct TradeDedupe {
     seen_ids: VecDeque<String>,
     seen_id_set: HashSet<String>,
-    seen_fingerprints: VecDeque<TradeFingerprint>,
-    seen_fingerprint_set: HashSet<TradeFingerprint>,
+    seen_fingerprints: VecDeque<(TradeFingerprint, Option<String>)>,
+    seen_fingerprint_namespace: HashMap<TradeFingerprint, Option<String>>,
 }
 
 impl TradeDedupe {
-    /// True when the venue id or canonical fingerprint was already recorded.
+    /// True when the venue id was already recorded, or the canonical fingerprint matches a
+    /// trade from a different id namespace / without an id.
     pub(crate) fn is_duplicate(&self, trade: &Trade) -> bool {
-        let duplicate_id = trade.id().is_some_and(|id| self.seen_id_set.contains(id));
-        duplicate_id
-            || self
-                .seen_fingerprint_set
-                .contains(&TradeFingerprint::of(trade))
+        if trade.id().is_some_and(|id| self.seen_id_set.contains(id)) {
+            return true;
+        }
+        let observed = id_namespace(trade.id());
+        if observed == IdNamespace::Opaque {
+            return false;
+        }
+        self.seen_fingerprint_namespace
+            .get(&TradeFingerprint::of(trade))
+            .is_some_and(|recorded| fingerprint_is_duplicate(recorded, &observed))
     }
 
     /// Records an accepted trade, evicting the oldest entries past [`TICK_DEDUPE_MEMORY`].
@@ -145,13 +190,21 @@ impl TradeDedupe {
                 self.seen_id_set.remove(&oldest);
             }
         }
+        let namespace = match id_namespace(trade.id()) {
+            IdNamespace::Prefixed(prefix) => Some(prefix),
+            IdNamespace::Absent => None,
+            IdNamespace::Opaque => return,
+        };
         let fingerprint = TradeFingerprint::of(trade);
-        self.seen_fingerprints.push_back(fingerprint);
-        self.seen_fingerprint_set.insert(fingerprint);
+        self.seen_fingerprints
+            .push_back((fingerprint, namespace.clone()));
+        self.seen_fingerprint_namespace
+            .insert(fingerprint, namespace);
         if self.seen_fingerprints.len() > TICK_DEDUPE_MEMORY
-            && let Some(oldest) = self.seen_fingerprints.pop_front()
+            && let Some((oldest, old_namespace)) = self.seen_fingerprints.pop_front()
+            && self.seen_fingerprint_namespace.get(&oldest) == Some(&old_namespace)
         {
-            self.seen_fingerprint_set.remove(&oldest);
+            self.seen_fingerprint_namespace.remove(&oldest);
         }
     }
 }
@@ -228,6 +281,7 @@ pub struct TickBarBuilder {
     ticks_per_bar: u32,
     dedupe: TradeDedupe,
     current: Option<CurrentBar>,
+    /// Stored open time of the last closed bar (may be nudged +1 ms on a same-ms clash).
     last_closed_time: Option<Time>,
     first_trade_time: Option<Time>,
     last_trade_time: Option<Time>,
@@ -330,6 +384,9 @@ impl TickBarBuilder {
     /// Returns [`TickBuildError::InvalidBar`] when accumulated volume overflows or a bar is
     /// rejected by the core bar invariants.
     pub fn apply_trades(&mut self, trades: &[Trade]) -> Result<TickUpdate, TickBuildError> {
+        // Only the boundary from *earlier* batches is a late-trade cutoff; bars closed during
+        // this batch must not drop the remaining trades of a same-millisecond burst.
+        let prior_last_closed_time = self.last_closed_time;
         let mut ordered: Vec<&Trade> = trades.iter().collect();
         ordered.sort_by(|left, right| compare_trades(left, right));
         let mut update = TickUpdate {
@@ -355,11 +412,11 @@ impl TickBarBuilder {
                     update.late_dropped += 1;
                     continue;
                 }
-            } else if let Some(last_closed) = self.last_closed_time
+            } else if let Some(last_closed) = prior_last_closed_time
                 && trade.time() < last_closed
             {
-                // No forming bar is open and the trade predates the last closed bar's open
-                // time: drop it as late instead of starting a nudged bar out of order.
+                // No forming bar is open and the trade predates the last closed bar from an
+                // earlier batch: drop it as late instead of starting a nudged bar out of order.
                 update.late_dropped += 1;
                 continue;
             }
@@ -455,7 +512,8 @@ pub fn build_aligned_tick_bars(
 }
 
 /// Sorts trades ascending by time and deterministic id tie-break and removes exact duplicates
-/// (matching venue id, or identical `(time, price, quantity, side)` fingerprint).
+/// (matching venue id, or identical `(time, price, quantity, side)` fingerprint from another
+/// id namespace or without an id).
 ///
 /// Finite input slices use unbounded exact sets: unlike the bounded streaming builders
 /// ([`TickBarBuilder`], `crate::range::RangeBarBuilder`), a duplicate encountered after more
@@ -465,18 +523,30 @@ pub fn sorted_unique_trades(trades: &[Trade]) -> Vec<Trade> {
     let mut ordered: Vec<Trade> = trades.to_vec();
     ordered.sort_by(compare_trades);
     let mut ids: HashSet<String> = HashSet::new();
-    let mut fingerprints: HashSet<TradeFingerprint> = HashSet::new();
+    let mut fingerprints: HashMap<TradeFingerprint, Option<String>> = HashMap::new();
     let mut out = Vec::with_capacity(ordered.len());
     for trade in ordered {
-        let fingerprint = TradeFingerprint::of(&trade);
-        let duplicate_id = trade.id().is_some_and(|id| ids.contains(id));
-        if duplicate_id || fingerprints.contains(&fingerprint) {
+        let observed = id_namespace(trade.id());
+        if trade.id().is_some_and(|id| ids.contains(id))
+            || (observed != IdNamespace::Opaque
+                && fingerprints
+                    .get(&TradeFingerprint::of(&trade))
+                    .is_some_and(|recorded| fingerprint_is_duplicate(recorded, &observed)))
+        {
             continue;
         }
         if let Some(id) = trade.id() {
             ids.insert(id.to_owned());
         }
-        fingerprints.insert(fingerprint);
+        match observed {
+            IdNamespace::Prefixed(prefix) => {
+                fingerprints.insert(TradeFingerprint::of(&trade), Some(prefix));
+            }
+            IdNamespace::Absent => {
+                fingerprints.insert(TradeFingerprint::of(&trade), None);
+            }
+            IdNamespace::Opaque => {}
+        }
         out.push(trade);
     }
     out
@@ -835,5 +905,45 @@ mod tests {
         assert_eq!(update.accepted, 1);
         assert_eq!(update.late_dropped, 0);
         assert_eq!(update.forming.expect("forming").time(), 1_001);
+    }
+
+    #[test]
+    fn distinct_same_millisecond_trades_with_unique_ids_are_not_collapsed() {
+        // Binance spot aggTrades can contain multiple distinct fills in one millisecond with
+        // identical (time, price, quantity, side). Their unique venue ids make them distinct;
+        // fingerprint dedupe must not collapse them into one trade (10T exact-count invariant).
+        let trades: Vec<Trade> = (1..=50)
+            .map(|id| trade(1_000, 100.0, 1.0, &format!("a:{id}")))
+            .collect();
+        let unique = sorted_unique_trades(&trades);
+        assert_eq!(unique.len(), 50);
+        let (_builder, history) = TickBarBuilder::from_history(10, &trades).expect("history");
+        assert_eq!(history.closed.len(), 5);
+        assert_eq!(history.trades, 50);
+        assert_eq!(history.duplicates, 0);
+        assert_eq!(
+            build_aligned_tick_bars(10, &trades).expect("aligned").len(),
+            5
+        );
+
+        // Exact id repeats still dedupe, and cross-namespace overlap ("t:" live vs "a:" REST)
+        // still dedupes by canonical fingerprint.
+        let overlap = vec![
+            trade(1_000, 100.0, 1.0, "a:7"),
+            trade(1_000, 100.0, 1.0, "a:7"),
+            trade(1_000, 100.0, 1.0, "t:7"),
+        ];
+        assert_eq!(sorted_unique_trades(&overlap).len(), 1);
+        let (_builder, overlap_history) =
+            TickBarBuilder::from_history(10, &overlap).expect("overlap history");
+        assert_eq!(overlap_history.trades, 1);
+        assert_eq!(overlap_history.duplicates, 2);
+
+        // Id-less venues keep canonical fingerprint dedupe for identical trades.
+        let no_id = vec![
+            trade_no_id(1_000, 100.0, 1.0),
+            trade_no_id(1_000, 100.0, 1.0),
+        ];
+        assert_eq!(sorted_unique_trades(&no_id).len(), 1);
     }
 }
