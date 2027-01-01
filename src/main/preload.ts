@@ -69,7 +69,7 @@ const bridge: OChartBridge = {
     ? (url) => mockHistory(url)
     : (url, initJson) => ipcRenderer.invoke('net:fetch', url, initJson),
   openSocket: testMode
-    ? () => ipcRenderer.invoke('latency:mock:open')
+    ? (url) => ipcRenderer.invoke('latency:mock:open', url)
     : (url, protocols) => ipcRenderer.invoke('net:socket:open', url, protocols),
   sendSocket: testMode
     ? () => Promise.resolve()
