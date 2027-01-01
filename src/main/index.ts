@@ -14,7 +14,7 @@ function createWindow(): void {
     minHeight: 600,
     backgroundColor: '#0e1117',
     show: false,
-    webPreferences: { ...WEB_PREFERENCES, preload: fileURLToPath(new URL('./preload.js', import.meta.url)) },
+    webPreferences: { ...WEB_PREFERENCES, preload: fileURLToPath(new URL('../preload/main/preload.js', import.meta.url)) },
   });
   win.once('ready-to-show', () => win.show());
   win.webContents.on('will-navigate', (event, url) => {
