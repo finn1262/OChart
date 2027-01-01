@@ -368,7 +368,17 @@ pub fn compute_layout(chart: &Chart) -> ChartLayout {
     };
     let splitter_height = sanitize_metric(chart.theme.pane_gap, 6.0).min(24.0);
     let plot_height_total = (area.h - time_height).max(0.0);
-    let time_axis = Rect::new(area.x, area.y + plot_height_total, plot_width, time_height);
+    let time_axis_x = if chart.price_scale_on_left {
+        area.x + axis_width
+    } else {
+        area.x
+    };
+    let time_axis = Rect::new(
+        time_axis_x,
+        area.y + plot_height_total,
+        plot_width,
+        time_height,
+    );
     let count = chart.panes.len();
     if count == 0 {
         return ChartLayout {

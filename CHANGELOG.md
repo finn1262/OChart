@@ -5,6 +5,12 @@ All notable changes to OChart are documented in this file. The format follows Ke
 
 ## [Unreleased]
 
+- **Review follow-ups on PR #142 (issue #140):** wired `Lock price to bar ratio` into
+  `Chart::zoom_time_at` so interactive wheel/axis zoom scales the locked price range with bar
+  width (manual price zoom or re-enabled auto-scale releases the lock); shifted the time-axis
+  strip with the left price axis; restored pane order when invoking Single layout while
+  maximized; added regression tests for interactive lock coupling, plain `a` symbol search,
+  left-axis time strip and maximize exit.
 - **Running-app P2 QA follow-ups (issue #140, tracking #123):** fixed per-symbol drawing stashing
   on symbol-search instrument switches (D1/P2-22), kept the Remove objects flyout open when
   toggling "Always remove locked drawings" (D2/P2-25), disabled the inert "Snap to indicators"

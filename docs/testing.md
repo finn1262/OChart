@@ -333,6 +333,15 @@ drawings" toggle without closing the Remove objects flyout (D2/P2-25), and disab
 `Alt+W` adding the active DEMO symbol without duplicates. Icon picker groups (P2-19) and
 cursor long-press values tooltip (P2-01) remain explicit v1 gaps.
 
+An independent review of PR #142 requested wiring `Lock price to bar ratio` into interactive
+zoom paths: `Chart::zoom_time_at` now calls `refresh_scales()` so wheel, `Ctrl+Arrows`, `-`/`+`
+and time-axis drag scale the locked manual price range with bar width (manual price zoom or
+auto-scale re-enable releases the lock). `headless_flows::p1_10_price_bar_ratio_lock_couples_interactive_wheel_and_axis_zoom`
+first reproduced the frozen range and now asserts coupling for wheel and `-` control;
+`plain_a_opens_symbol_search_instead_of_auto_scale` guards the #141 clarification, and
+`left_price_axis_shifts_time_axis_and_single_layout_exits_maximize` covers the left-axis time
+strip and invoking Single while maximized.
+
 
 ## 4. Manual checks before public beta/v1.0 (not yet run / blocked)
 

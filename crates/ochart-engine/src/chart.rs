@@ -736,6 +736,16 @@ impl Chart {
     /// Recomputes stored auto price bounds from the currently visible data. Manual scales are
     /// left untouched.
     pub fn refresh_scales(&mut self) {
+        // Re-enabling auto-scale (including from the app via `enable_auto`) releases the lock.
+        if self.price_bar_ratio_lock
+            && self.bar_ratio_anchor.is_some_and(|anchor| {
+                self.panes
+                    .get(anchor.pane)
+                    .is_some_and(|p| p.price_scale.auto)
+            })
+        {
+            self.release_bar_ratio_lock();
+        }
         // `Lock price to bar ratio` keeps price pixels per bar-width pixel constant: when the
         // time scale zooms, scale the frozen manual range around its captured midpoint.
         if self.price_bar_ratio_lock
@@ -919,6 +929,7 @@ impl Chart {
             Some(false)
         } else {
             pane.price_scale.enable_auto();
+            self.release_bar_ratio_lock();
             self.refresh_scales();
             Some(true)
         }
@@ -953,6 +964,12 @@ impl Chart {
         pane.price_scale.set_mode(mode);
         self.refresh_scales();
         true
+    }
+
+    /// Releases the bar-ratio lock when a manual price zoom or auto-scale re-enables takes over.
+    fn release_bar_ratio_lock(&mut self) {
+        self.price_bar_ratio_lock = false;
+        self.bar_ratio_anchor = None;
     }
 
     /// Locks `pane_index`'s manual price range to its bar width (P1-10).
@@ -1149,6 +1166,11 @@ impl Chart {
                     .zoom_at(clamped_x, factor, plot.x, plot.w, total);
             }
         }
+        if changed {
+            // Interactive zoom (wheel, Ctrl+Arrows, `-`/`+`, time-axis drag) goes through
+            // `zoom_time_at`; recompute auto scales and apply `Lock price to bar ratio` there.
+            self.refresh_scales();
+        }
         changed
     }
 
@@ -1209,6 +1231,7 @@ impl Chart {
             let mut scale = effective_price_scale(self.panes.get(pane_index)?, plot);
             if scale.zoom_at(pixel.y, factor, plot.y, plot.h) {
                 scale.auto = false;
+                self.release_bar_ratio_lock();
                 self.panes[pane_index].price_scale = scale;
                 return Some(ChartEvent::ViewChanged);
             }
@@ -1740,10 +1763,11 @@ impl Chart {
                     let plot = layout.plots.get(pane_index).map(|p| p.main_plot)?;
                     // Drag up stretches the price scale (narrows the visible price range);
                     // dragging back to the press y restores the exact starting scale.
-                    if scale.zoom_at(anchor_y, (-dy / 100.0).exp(), plot.y, plot.h)
-                        && let Some(pane) = self.panes.get_mut(pane_index)
-                    {
-                        pane.price_scale = scale;
+                    if scale.zoom_at(anchor_y, (-dy / 100.0).exp(), plot.y, plot.h) {
+                        self.release_bar_ratio_lock();
+                        if let Some(pane) = self.panes.get_mut(pane_index) {
+                            pane.price_scale = scale;
+                        }
                         return Some(ChartEvent::ViewChanged);
                     }
                     None

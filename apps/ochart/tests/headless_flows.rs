@@ -1415,3 +1415,148 @@ fn alt_w_adds_active_symbol_to_demo_watchlist() {
         "duplicate watchlist entries must not be added"
     );
 }
+#[test]
+fn p1_10_price_bar_ratio_lock_couples_interactive_wheel_and_axis_zoom() {
+    use ochart_platform::{Modifiers, MouseButton};
+
+    let root = TestRoot::new();
+    let mut t = TestApp::launch(&root, 300);
+    let price_axis = t.app.pane_chart(0).unwrap().layout().plots[0].price_axis;
+    let x = price_axis.x + price_axis.w * 0.5;
+    let y = price_axis.y + price_axis.h * 0.5;
+    t.events.push(InputEvent::MouseDown {
+        button: MouseButton::Right,
+        x,
+        y,
+        modifiers: Modifiers::NONE,
+    });
+    t.frame();
+    t.events.push(InputEvent::MouseUp {
+        button: MouseButton::Right,
+        x,
+        y,
+        modifiers: Modifiers::NONE,
+    });
+    t.frame();
+    t.click_id(ids::ctx_price_lock_bar_ratio());
+    assert!(t.app.pane_chart(0).unwrap().price_bar_ratio_lock);
+
+    let scale = |t: &TestApp| {
+        let chart = t.app.pane_chart(0).unwrap();
+        let pane = &chart.panes[0];
+        (
+            pane.time_scale.bar_width,
+            pane.price_scale.max - pane.price_scale.min,
+        )
+    };
+    let (width0, range0) = scale(&t);
+    let plot = t.app.pane_chart(0).unwrap().layout().plots[0].main_plot;
+    // Real wheel zoom over the plot widens bars by 10%; the locked price range must follow.
+    t.wheel_event(plot.x + plot.w * 0.5, plot.y + plot.h * 0.5, 100.0);
+    t.frame();
+    let (width1, range1) = scale(&t);
+    assert!(width1 > width0, "wheel zoom must widen bars");
+    assert!(
+        ((range1 / range0) / (f64::from(width1) / f64::from(width0)) - 1.0).abs() < 0.02,
+        "locked price range must scale with bar width on wheel zoom: {range0} -> {range1}"
+    );
+
+    // Time-axis drag reveals the zoom-out control; clicking it must also keep the ratio coupled.
+    let axis = t.app.pane_chart(0).unwrap().layout().time_axis;
+    let press_x = axis.x + axis.w * 0.4;
+    let press_y = axis.y + axis.h * 0.5;
+    t.events.push(InputEvent::MouseDown {
+        button: MouseButton::Left,
+        x: press_x,
+        y: press_y,
+        modifiers: Modifiers::NONE,
+    });
+    t.frame();
+    t.events.push(InputEvent::MouseUp {
+        button: MouseButton::Left,
+        x: press_x,
+        y: press_y,
+        modifiers: Modifiers::NONE,
+    });
+    t.frame();
+    let zoom_out = t
+        .app
+        .pane_chart(0)
+        .unwrap()
+        .time_axis_control_rects()
+        .into_iter()
+        .find(|(_, control)| *control == ochart_engine::TimeAxisControl::ZoomOut)
+        .expect("zoom out control")
+        .0;
+    let (width_before, range_before) = scale(&t);
+    t.click_at(zoom_out.x + zoom_out.w * 0.5, zoom_out.y + zoom_out.h * 0.5);
+    let (width2, range2) = scale(&t);
+    assert!(width2 < width_before, "`-` control must narrow bars");
+    assert!(
+        ((range2 / range_before) / (f64::from(width2) / f64::from(width_before)) - 1.0).abs()
+            < 0.02,
+        "locked price range must scale with bar width on `-` control: {range_before} -> {range2}"
+    );
+}
+
+#[test]
+fn plain_a_opens_symbol_search_instead_of_auto_scale() {
+    let root = TestRoot::new();
+    let mut t = TestApp::launch(&root, 300);
+    assert!(t.app.pane_chart(0).unwrap().panes[0].price_scale.auto);
+    t.type_text("a");
+    t.frame();
+    assert!(t.app.symbol_search_open(), "plain `a` opens symbol search");
+    assert_eq!(t.app.symbol_search_query(), "a");
+    assert!(t.app.pane_chart(0).unwrap().panes[0].price_scale.auto);
+}
+
+#[test]
+fn left_price_axis_shifts_time_axis_and_single_layout_exits_maximize() {
+    use ochart::LayoutMode;
+    use ochart_platform::{Modifiers, MouseButton};
+
+    let root = TestRoot::new();
+    let mut t = TestApp::launch(&root, 300);
+    let price_axis = t.app.pane_chart(0).unwrap().layout().plots[0].price_axis;
+    let x = price_axis.x + price_axis.w * 0.5;
+    let y = price_axis.y + price_axis.h * 0.5;
+    t.events.push(InputEvent::MouseDown {
+        button: MouseButton::Right,
+        x,
+        y,
+        modifiers: Modifiers::NONE,
+    });
+    t.frame();
+    t.events.push(InputEvent::MouseUp {
+        button: MouseButton::Right,
+        x,
+        y,
+        modifiers: Modifiers::NONE,
+    });
+    t.frame();
+    t.click_id(ids::ctx_price_move_left());
+    let layout = t.app.pane_chart(0).unwrap().layout();
+    assert_eq!(
+        layout.time_axis.x, layout.plots[0].main_plot.x,
+        "time axis must shift with the left price axis"
+    );
+    assert!(layout.time_axis.x > layout.area.x);
+
+    // Maximize pane 1 (swapped into slot 0), then invoking Single layout restores pane order.
+    t.app.set_layout_mode(LayoutMode::TwoVertical);
+    t.app.set_active_pane(1);
+    t.frame_n(3);
+    let second = t.app.pane_symbol(1).expect("pane 1 symbol").to_owned();
+    t.key_mods(Key::Enter, Modifiers::NONE.with_alt());
+    t.frame();
+    assert_eq!(t.app.visible_pane_count(), 1);
+    assert_eq!(t.app.pane_symbol(0), Some(second.as_str()));
+    t.app.set_layout_mode(LayoutMode::Single);
+    t.frame();
+    assert_eq!(
+        t.app.pane_symbol(0),
+        Some("BTCUSD"),
+        "invoking Single while maximized must restore original pane order"
+    );
+}
