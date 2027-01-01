@@ -3,7 +3,7 @@ import type { Bar, Plot } from '../../src/shared/types.js';
 import { ChartControllerImpl, createChartController, toHeikinAshi } from '../../src/chart/index.js';
 import { EnvelopeCache } from '../../src/chart/envelope.js';
 import { ChartRenderer, type RenderState } from '../../src/chart/renderer.js';
-import { applyFormingBarToViewport, displayBars, formingTailDirtyX, priceRect, refitPrice, type ViewportState } from '../../src/chart/viewport.js';
+import { applyFormingBarToViewport, displayBars, formingTailDirtyX, refitPrice, type ViewportState } from '../../src/chart/viewport.js';
 import { createDrawing } from '../../src/chart/drawings.js';
 import { MockDrawContext, MockRenderSurface } from './mock-canvas.js';
 import { makeBars } from './fixtures.js';
@@ -337,24 +337,33 @@ describe('Incremental forming-bar commit', () => {
     controller.destroy();
   });
 
-  it('falls back to a full repaint when the price scale reference changes', () => {
+  it('falls back to a full repaint when only the price scale reference changes', () => {
     const container = installDom();
     const controller = createChartController();
     controller.attach(container);
     const bars = makeBars(30, { seed: 182100 });
+    // Exact percent-scale values so scaling all OHLC by 1.05 leaves low/high bitwise
+    // identical (-8 / 108) while changing the reference from 100 to 105.
+    bars[bars.length - 1] = { ...bars[bars.length - 1]!, open: 100, high: 200, low: 100, close: 100, volume: 10 };
     controller.setBars(bars);
     const vp = viewportOf(controller);
-    vp.firstVisibleIndex = bars.length; // visible range starts at the last (forming) bar
+    vp.firstVisibleIndex = bars.length; // visible range contains only the last (forming) bar
     controller.setPriceScale({ mode: 'percent', auto: true, invert: false });
+    const beforeLow = vp.priceRange.low;
+    const beforeHigh = vp.priceRange.high;
     const beforeReference = vp.priceRange.reference;
+    expect(beforeReference).toBe(100);
     const last = vp.bars[vp.bars.length - 1]!;
     const fullRender = vi.spyOn(ChartRenderer.prototype, 'render');
     const tailRender = vi.spyOn(ChartRenderer.prototype, 'renderFormingTail');
 
-    controller.updateFormingBar({ ...last, close: last.close * 1.05, high: last.high * 1.05, forming: true });
+    controller.updateFormingBar({
+      ...last, open: 105, high: 210, low: 105, close: 105, volume: 20, forming: true,
+    });
 
-    expect(vp.priceRange.reference).toBeCloseTo(beforeReference * 1.05, 10);
-    expect(vp.priceRange.reference).not.toBe(beforeReference);
+    expect(vp.priceRange.low).toBe(beforeLow);
+    expect(vp.priceRange.high).toBe(beforeHigh);
+    expect(vp.priceRange.reference).toBe(beforeReference * 1.05);
     expect(fullRender).toHaveBeenCalledTimes(1);
     expect(tailRender).not.toHaveBeenCalled();
     controller.destroy();
@@ -365,15 +374,16 @@ describe('Incremental forming-bar commit', () => {
     const vp: ViewportState = {
       bars: [...bars], chartType: 'candles', volume: true,
       priceScale: { mode: 'regular', auto: true, invert: false },
-      firstVisibleIndex: 0,
+      firstVisibleIndex: 50_000, // positive: range.start = 49_999, phase 40 mod 91
       barSpacing: 0.011, // step = ceil(1 / 0.011) = 91
       priceRange: { low: 0, high: 100, reference: 100 },
       autoPrice: true, barsVersion: 0, envelopeCache: new EnvelopeCache(),
       haBars: null, haBarsVersion: -1, width: 1200, height: 800,
     };
-    vp.firstVisibleIndex = bars.length - priceRect(vp).width / vp.barSpacing;
     refitPrice(vp);
     const step = Math.ceil(1 / vp.barSpacing);
+    const rangeStart = Math.max(0, Math.floor(vp.firstVisibleIndex) - 1);
+    expect(rangeStart % step).not.toBe(0); // phase differs from Math.floor(firstPlot / step) * step
     const lastIndex = vp.bars.length - 1;
     const plot: Plot = {
       id: 'dots', name: 'dots', kind: 'dots', color: '#2962ff',
@@ -390,7 +400,6 @@ describe('Incremental forming-bar commit', () => {
     });
     new ChartRenderer(surfaceOf(fullCtx), surfaceOf(new ArcRecordingContext())).render(state);
     const rangeEnd = Math.min(lastIndex, plot.values.length - 1);
-    const rangeStart = Math.max(0, Math.floor(vp.firstVisibleIndex) - 1);
     const expectedIndices: number[] = [];
     for (let i = rangeStart; i <= rangeEnd; i += step) {
       if (plot.values[i] !== null) expectedIndices.push(i);
