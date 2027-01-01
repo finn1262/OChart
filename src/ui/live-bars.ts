@@ -52,6 +52,103 @@ export function applyLiveBar(bars: Bar[], bar: Bar, maxBars = MAX_BARS): LiveBar
   return { changed: true, applied: 'appended', trimmed };
 }
 
+/** Minimal chart surface needed for incremental live commits. */
+export interface IncrementalChartTarget {
+  updateFormingBar(bar: Bar): void;
+  setBars(bars: readonly Bar[]): void;
+}
+
+export interface IncrementalCommitOptions {
+  readonly maxBars?: number;
+  /** Force a full setBars commit on refit, layout or history replacement. */
+  readonly structural?: boolean;
+  /** Shell buffer used for the full setBars fallback. */
+  readonly bars?: readonly Bar[];
+}
+
+export interface FrameCoalescer {
+  readonly pending: boolean;
+  schedule(): void;
+  flush(): void;
+  cancel(): void;
+}
+
+/**
+ * Applies one incoming live bar to the shell buffer and commits incrementally to the
+ * chart controller. Forming replacements and single closed-bucket appends use
+ * updateFormingBar (O(1) tail invalidation); trims, empty history and explicit
+ * structural changes fall back to setBars.
+ */
+export function applyLiveBarIncremental(
+  target: IncrementalChartTarget,
+  bars: Bar[],
+  bar: Bar,
+  options: IncrementalCommitOptions = {},
+): LiveBarResult {
+  const update = applyLiveBar(bars, bar, options.maxBars ?? MAX_BARS);
+  if (!update.changed) return update;
+  if (options.structural === true || update.trimmed > 0 || bars.length === 0) {
+    target.setBars(bars);
+  } else {
+    target.updateFormingBar(bar);
+  }
+  return update;
+}
+
+/**
+ * Commits an already-applied live bar to the chart controller (used by frame coalescers
+ * where the shell buffer was mutated on message arrival). Falls back to setBars for
+ * structural refit/layout changes when the shell buffer is provided.
+ */
+export function commitLiveBarIncremental(
+  target: IncrementalChartTarget,
+  bar: Bar,
+  options: IncrementalCommitOptions = {},
+): 'incremental' | 'full' | 'ignored' {
+  if (!isFiniteBar(bar)) return 'ignored';
+  if (options.structural === true) {
+    if (!options.bars) return 'ignored';
+    target.setBars(options.bars);
+    return 'full';
+  }
+  target.updateFormingBar(bar);
+  return 'incremental';
+}
+
+/**
+ * Coalesces a burst of live updates into one commit per animation frame.
+ * Frame scheduling is injected by the caller (typically window.requestAnimationFrame);
+ * this helper adds no fixed timer wait.
+ */
+export function createFrameCoalescer(
+  commit: () => void,
+  requestFrame: (callback: () => void) => number,
+  cancelFrame: (handle: number) => void,
+): FrameCoalescer {
+  let handle: number | null = null;
+  const invoke = (): void => {
+    handle = null;
+    commit();
+  };
+  return {
+    get pending(): boolean { return handle !== null; },
+    schedule(): void { if (handle === null) handle = requestFrame(invoke); },
+    flush(): void {
+      if (handle !== null) {
+        cancelFrame(handle);
+        handle = null;
+        commit();
+      }
+    },
+    cancel(): void {
+      if (handle !== null) {
+        cancelFrame(handle);
+        handle = null;
+      }
+    },
+  };
+}
+
 export function quoteFromBars(bars: readonly Bar[]): PriceQuote | null {
   const last = bars[bars.length - 1];
   if (!last || !Number.isFinite(last.close)) return null;
