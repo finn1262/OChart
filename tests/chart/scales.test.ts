@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { fitPriceRange, fromScale, PriceMapper, toScale } from '../../src/chart/scales.js';
-import { makeRect, TimeMapper, zoomHorizontal, panHorizontal, type ViewportState } from '../../src/chart/viewport.js';
+import {
+  fitPriceRange, fromScale, panPriceRange, PriceMapper, toScale, zoomPriceRange,
+} from '../../src/chart/scales.js';
+import {
+  DEFAULT_BAR_SPACING, makeRect, panPrice, resetPriceScale, resetTimeScale,
+  scalePrice, setBarSpacing, TimeMapper, zoomHorizontal, panHorizontal, type ViewportState,
+} from '../../src/chart/viewport.js';
 import { makeBars } from './fixtures.js';
 
 const rect = makeRect(0, 0, 1000, 500);
@@ -107,4 +112,49 @@ describe('Time scale and viewport', () => {
     expect(mapper.xOfTime(bars[123]!.time)).toBeCloseTo(mapper.xOfIndex(123));
     expect(TimeMapper.formatUtc(Date.UTC(2026, 0, 2, 13, 45), false)).toBe('13:45');
   });
+
+  it('pans and scales the price axis with pure range helpers and inverted support', () => {
+    const range = { low: 100, high: 200, reference: 100 };
+    const normal = panPriceRange(range, 50, rect, false);
+    expect(normal.low).toBeCloseTo(110, 8);
+    expect(normal.high).toBeCloseTo(210, 8);
+    const inverted = panPriceRange(range, 50, rect, true);
+    expect(inverted.low).toBeCloseTo(90, 8);
+    const zoomed = zoomPriceRange(range, 0.5, 250, rect, false);
+    expect(zoomed.high - zoomed.low).toBeCloseTo(50, 8);
+    expect(zoomed.low + (zoomed.high - zoomed.low) / 2).toBeCloseTo(150, 8);
+    const invertedZoom = zoomPriceRange(range, 0.5, 250, rect, true);
+    expect(invertedZoom.high - invertedZoom.low).toBeCloseTo(50, 8);
+  });
+
+  it('supports price-axis pan/scale, bar spacing and double-click resets', () => {
+    const bars = makeBars(500, { seed: 13 });
+    const state: ViewportState = {
+      bars, chartType: 'candles', volume: false, priceScale: regularScale,
+      firstVisibleIndex: 100, barSpacing: 8,
+      priceRange: { low: 90, high: 110, reference: 100 }, autoPrice: true,
+      width: 1000, height: 600,
+    };
+    const before = state.priceRange.high - state.priceRange.low;
+    scalePrice(state, 0.5, 250);
+    expect(state.autoPrice).toBe(false);
+    expect(state.priceScale.auto).toBe(false);
+    expect(state.priceRange.high - state.priceRange.low).toBeCloseTo(before / 2, 8);
+    panPrice(state, 50);
+    expect(state.priceRange.low).toBeGreaterThan(90);
+    const fittedLow = state.priceRange.low;
+    resetPriceScale(state);
+    expect(state.autoPrice).toBe(true);
+    expect(state.priceRange.low).not.toBe(fittedLow);
+
+    setBarSpacing(state, 14, 300);
+    expect(state.barSpacing).toBe(14);
+    resetTimeScale(state);
+    expect(state.barSpacing).toBe(DEFAULT_BAR_SPACING);
+    expect(state.firstVisibleIndex + priceRectWidth(state) / state.barSpacing).toBeGreaterThan(bars.length - 2);
+  });
 });
+
+function priceRectWidth(state: ViewportState): number {
+  return Math.max(1, state.width - 68);
+}

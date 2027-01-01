@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import type { Bar } from '../../src/shared/types.js';
 import { createChartController } from '../../src/chart/index.js';
+import { formatDisplayTime } from '../../src/chart/viewport.js';
 import { MockDrawContext } from './mock-canvas.js';
 import { makeBars } from './fixtures.js';
 
@@ -44,7 +45,7 @@ class FakeContainer {
   removeEventListener(type: string): void { this.handlers.delete(type); }
 }
 
-function installDom(): FakeContainer {
+function installDom(cssVars: Record<string, string> = {}): FakeContainer {
   Object.defineProperty(globalThis, 'window', { value: { devicePixelRatio: 2 }, configurable: true });
   Object.defineProperty(globalThis, 'document', {
     value: { createElement: (tag: string) => {
@@ -54,7 +55,11 @@ function installDom(): FakeContainer {
     configurable: true,
   });
   Object.defineProperty(globalThis, 'getComputedStyle', {
-    value: () => ({ position: 'relative' }), configurable: true,
+    value: () => ({
+      position: 'relative',
+      getPropertyValue: (name: string) => cssVars[name] ?? '',
+    }),
+    configurable: true,
   });
   return new FakeContainer();
 }
@@ -159,6 +164,94 @@ describe('ChartController interaction contract', () => {
     controller.redo();
     expect(controller.getDrawings().length).toBe(1);
     unsubscribe();
+    controller.destroy();
+  });
+
+  it('drags price and time axes, resets on double-click and never creates drawings on axes', () => {
+    const container = installDom();
+    const controller = createChartController();
+    controller.attach(container);
+    controller.setBars(makeBars(400, { seed: 17 }));
+    const overlay = container.children[1]!;
+    const sync: Array<{ time: number | null; price: number | null }> = [];
+    controller.setCrosshairSync((time, price) => sync.push({ time, price }));
+    controller.setActiveTool('trendline');
+
+    fire(overlay, 'pointermove', pointer(300, 200));
+    const beforePrice = sync[sync.length - 1]!.price;
+    fire(overlay, 'pointerdown', pointer(950, 200));
+    fire(overlay, 'pointermove', pointer(950, 140));
+    fire(overlay, 'pointerup', pointer(950, 140));
+    expect(controller.getDrawings().length).toBe(0);
+    expect((controller as typeof controller & { readonly priceScale: { readonly auto: boolean } }).priceScale.auto).toBe(false);
+    fire(overlay, 'pointermove', pointer(300, 200));
+    expect(sync[sync.length - 1]!.price).not.toBe(beforePrice);
+
+    fire(overlay, 'dblclick', { clientX: 950, clientY: 200, preventDefault: () => {} });
+    fire(overlay, 'pointermove', pointer(300, 200));
+    expect(sync[sync.length - 1]!.price).toBeCloseTo(beforePrice!, 6);
+
+    fire(overlay, 'pointermove', pointer(300, 200));
+    const beforeTime = sync[sync.length - 1]!.time;
+    const impl = controller as typeof controller & { getBarSpacing(): number };
+    expect(impl.getBarSpacing()).toBe(8);
+    fire(overlay, 'pointerdown', pointer(300, 585));
+    fire(overlay, 'pointermove', pointer(380, 585));
+    fire(overlay, 'pointerup', pointer(380, 585));
+    expect(controller.getDrawings().length).toBe(0);
+    expect(impl.getBarSpacing()).toBeGreaterThan(8);
+    fire(overlay, 'pointermove', pointer(300, 200));
+    expect(sync[sync.length - 1]!.time).not.toBe(beforeTime);
+
+    fire(overlay, 'dblclick', { clientX: 300, clientY: 585, preventDefault: () => {} });
+    expect(impl.getBarSpacing()).toBe(8);
+    controller.destroy();
+  });
+
+  it('consumes grid/magnet/timezone CSS vars, renders hollow candles and leaves document undo to the shell', () => {
+    const container = installDom({
+      '--grid-visible': '0',
+      '--crosshair-magnet': '1',
+      '--display-timezone': 'America/New_York',
+      '--bar-spacing': '12',
+    });
+    const controller = createChartController();
+    controller.attach(container);
+    const impl = controller as typeof controller & { getBarSpacing(): number };
+    expect(impl.getBarSpacing()).toBe(12);
+    const bars = makeBars(40, { seed: 19, startMs: Date.UTC(2026, 0, 1, 19, 0, 0), stepMs: 3_600_000 });
+    controller.setBars(bars);
+    const overlay = container.children[1]!;
+    const history = container.children[0]!;
+    const sync: Array<{ time: number | null; price: number | null }> = [];
+    controller.setCrosshairSync((time, price) => sync.push({ time, price }));
+
+    const hiddenGridOps = history.context.ops;
+    const expectedAxisLabel = formatDisplayTime(bars[9]!.time, 'America/New_York', true);
+    expect(history.context.texts.some((text) => text.includes(expectedAxisLabel))).toBe(true);
+    controller.setShowGrid(true);
+    expect(history.context.ops).toBeGreaterThan(hiddenGridOps);
+
+    // Magnet crosshair snaps to bar OHLC without holding Ctrl.
+    fire(overlay, 'pointermove', pointer(300, 137));
+    const snapped = sync[sync.length - 1]!;
+    const hovered = bars.find((bar) => bar.time === snapped.time)!;
+    expect([hovered.open, hovered.high, hovered.low, hovered.close]).toContain(snapped.price);
+    const expectedCrosshairLabel = formatDisplayTime(snapped.time!, 'America/New_York', true);
+    expect(overlay.context.texts).toContain(expectedCrosshairLabel);
+
+    controller.setChartType('hollow-candles');
+    expect(history.context.ops).toBeGreaterThan(0);
+
+    controller.setActiveTool('horizontal-line');
+    fire(overlay, 'pointerdown', pointer(300, 250));
+    fire(overlay, 'pointermove', pointer(340, 250));
+    fire(overlay, 'pointerup', pointer(340, 250));
+    expect(controller.getDrawings().length).toBe(1);
+    fire(container, 'keydown', { key: 'z', ctrlKey: true, shiftKey: false, preventDefault: () => {} });
+    expect(controller.getDrawings().length).toBe(1); // shell handles Ctrl+Z once
+    controller.undo();
+    expect(controller.getDrawings().length).toBe(0);
     controller.destroy();
   });
 });

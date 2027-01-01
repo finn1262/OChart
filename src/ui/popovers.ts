@@ -503,28 +503,32 @@ export function buildContextMenu(
   const items: ContextMenuItem[] = [];
   const add = (
     id: string, label: string, action: ContextMenuAction,
-    section?: string, checked = false, value?: number | string,
+    section?: string, checked = false, value?: number | string, itemTargetId?: string,
   ): void => {
-    items.push({ id, label, action, ...(section ? { section } : {}), ...(checked ? { checked: true } : {}), ...(value !== undefined ? { value } : {}) });
+    items.push({
+      id, label, action,
+      ...(section ? { section } : {}),
+      ...(checked ? { checked: true } : {}),
+      ...(value !== undefined ? { value } : {}),
+      ...(itemTargetId !== undefined ? { targetId: itemTargetId } : {}),
+    });
   };
 
   if (target === 'drawing') {
-    const id = targetId ?? state.drawingId ?? null;
-    const itemId = id ?? '';
-    add('drawing-properties', 'Properties…', 'drawing-properties', 'Drawing', false, itemId);
-    add('duplicate-drawing', 'Duplicate', 'duplicate-drawing', undefined, false, itemId);
-    add('toggle-drawing-lock', state.drawingLocked ? 'Unlock' : 'Lock', 'toggle-drawing-lock', undefined, state.drawingLocked === true, itemId);
-    add('toggle-drawing-hidden', state.drawingHidden ? 'Show' : 'Hide', 'toggle-drawing-hidden', undefined, state.drawingHidden === true, itemId);
-    add('delete-drawing', 'Delete', 'delete-drawing', undefined, false, itemId);
+    const itemId = targetId ?? state.drawingId ?? '';
+    add('drawing-properties', 'Properties…', 'drawing-properties', 'Drawing', false, undefined, itemId);
+    add('duplicate-drawing', 'Duplicate', 'duplicate-drawing', undefined, false, undefined, itemId);
+    add('toggle-drawing-lock', state.drawingLocked ? 'Unlock' : 'Lock', 'toggle-drawing-lock', undefined, state.drawingLocked === true, undefined, itemId);
+    add('toggle-drawing-hidden', state.drawingHidden ? 'Show' : 'Hide', 'toggle-drawing-hidden', undefined, state.drawingHidden === true, undefined, itemId);
+    add('delete-drawing', 'Delete', 'delete-drawing', undefined, false, undefined, itemId);
     return items;
   }
 
   if (target === 'study') {
-    const id = targetId ?? state.studyId ?? null;
-    const itemId = id ?? '';
-    add('edit-study', 'Edit indicator…', 'edit-study', 'Indicator', false, itemId);
-    add('toggle-study', state.studyVisible === false ? 'Show indicator' : 'Hide indicator', 'toggle-study', undefined, state.studyVisible === false, itemId);
-    add('remove-study', 'Remove indicator', 'remove-study', undefined, false, itemId);
+    const itemId = targetId ?? state.studyId ?? '';
+    add('edit-study', 'Edit indicator…', 'edit-study', 'Indicator', false, undefined, itemId);
+    add('toggle-study', state.studyVisible === false ? 'Show indicator' : 'Hide indicator', 'toggle-study', undefined, state.studyVisible === false, undefined, itemId);
+    add('remove-study', 'Remove indicator', 'remove-study', undefined, false, undefined, itemId);
     add('add-study', 'Add indicator…', 'add-study', undefined);
     return items;
   }

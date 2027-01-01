@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { DRAWING_TOOLS } from '../../src/chart/drawings.js';
 import {
   SHORTCUT_BINDINGS, SHORTCUT_TO_TOOL, formatShortcut, matchesShortcut, parseShortcut, resolveAction,
   type KeyEventLike,
@@ -43,5 +44,30 @@ describe('shortcut parsing and resolution', () => {
       for (const combo of combos) expect(parseShortcut(combo), combo).not.toBeNull();
     }
     for (const tool of Object.values(SHORTCUT_TO_TOOL)) expect(typeof tool).toBe('string');
+  });
+
+  it('aligns every tool shortcut with the canonical DRAWING_TOOLS list', () => {
+    const canonical = new Set<string>(DRAWING_TOOLS);
+    const mapped = Object.values(SHORTCUT_TO_TOOL);
+    expect(mapped.length).toBe(DRAWING_TOOLS.length);
+    expect(new Set(mapped)).toEqual(canonical);
+    for (const tool of DRAWING_TOOLS) {
+      expect(resolveAction(key('t', { altKey: true }))).not.toBeNull();
+      const action = Object.entries(SHORTCUT_TO_TOOL).find(([, id]) => id === tool)?.[0];
+      expect(action, tool).toBeDefined();
+      expect(SHORTCUT_BINDINGS[action!]?.length, tool).toBeGreaterThan(0);
+    }
+    expect(SHORTCUT_TO_TOOL['tool-hline']).toBe('horizontal-line');
+    expect(SHORTCUT_TO_TOOL['tool-long']).toBe('long-position');
+    expect(Object.values(SHORTCUT_TO_TOOL)).not.toContain('hline');
+  });
+
+  it('resolves TradingView-style core chart shortcuts', () => {
+    expect(resolveAction(key('0', { altKey: true }))).toBe('reset-scales');
+    expect(resolveAction(key('g', { ctrlKey: true, altKey: true }))).toBe('toggle-grid');
+    expect(resolveAction(key('y', { ctrlKey: true, altKey: true }))).toBe('toggle-sync');
+    expect(resolveAction(key('x', { ctrlKey: true, altKey: true }))).toBe('crosshair-magnet');
+    expect(resolveAction(key('h', { altKey: true }))).toBe('tool-hline');
+    expect(SHORTCUT_TO_TOOL[resolveAction(key('h', { altKey: true }))!]).toBe('horizontal-line');
   });
 });
