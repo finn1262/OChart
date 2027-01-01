@@ -2,7 +2,7 @@ import type { Bar, SymbolInfo, Timeframe, Trade } from '../../shared/types.js';
 import type {
   AdapterCapabilities, DataAdapter, FeedStatusListener, HistoryRequest, OChartBridge, Unsubscribe,
 } from '../../shared/contracts.js';
-import { aggregateBars, aggregateTrades, DataValidationError, validateBar } from '../aggregation.js';
+import { aggregateBars, aggregateTrades, DataValidationError, LiveBarAggregator, validateBar } from '../aggregation.js';
 import { bucketEndMs, bucketOpenMs, formatTimeframe, timeframeMs } from '../timeframes.js';
 
 /** Safe JSON value representation for untrusted provider payloads. */
@@ -262,11 +262,13 @@ export class BridgeVenueAdapter implements DataAdapter {
     if (native === null) {
       return this.aggregateFromTrades(symbol, timeframe, onBar, onStatus);
     }
+    const aggregator = native.timeframe.id === timeframe.id
+      ? null
+      : new LiveBarAggregator(timeframe, native.timeframe);
     return this.openFeed(symbol, 'bars', native, (data) => {
       for (const bar of this.spec.parsers.candleMessage(parseJson(data))) {
-        onBar(native.timeframe.id === timeframe.id
-          ? bar
-          : this.convertLiveBar(bar, timeframe, native.timeframe));
+        if (aggregator === null) onBar(bar);
+        else for (const emitted of aggregator.push(bar)) onBar(emitted);
       }
     }, onStatus);
   }
@@ -369,16 +371,6 @@ export class BridgeVenueAdapter implements DataAdapter {
     }, onStatus);
   }
 
-  /** Aggregates a native WebSocket candle into a larger requested timeframe bucket. */
-  private convertLiveBar(bar: Bar, target: Timeframe, native: Timeframe): Bar {
-    const result = aggregateBars([{ ...bar, forming: false }], target, {
-      sourceTimeframe: native,
-      now: Number.POSITIVE_INFINITY,
-    });
-    const emitted = result.forming ?? result.closed[result.closed.length - 1];
-    if (emitted === undefined) throw new DataValidationError('Live bar aggregation produced no bar');
-    return bar.forming ? { ...emitted, forming: true } : emitted;
-  }
 }
 
 /** Default helper for venues whose REST history endpoint is a plain GET returning bars. */

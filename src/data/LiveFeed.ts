@@ -225,6 +225,12 @@ export class LiveFeed {
         if (active !== null && active.time === bar.time) {
           applied = this.store.finalize(bar);
         } else if (this.store.lastTime === null || bar.time > this.store.lastTime) {
+          // A gap jump past the active forming bucket finalizes its last known snapshot
+          // instead of silently discarding it via setClosedBars.
+          if (active !== null && active.time < bar.time) {
+            const previousClosed = { ...active, forming: false };
+            if (this.store.finalize(previousClosed)) this.onBar?.(previousClosed);
+          }
           this.store.setClosedBars([...this.store.closed, bar]);
           applied = true;
         }

@@ -140,9 +140,8 @@ export function aggregateTrades(
   for (const trade of trades) {
     const open = bucketOpenMs(trade.time, timeframe);
     if (current === null || open !== current.time) {
-      if (current !== null) {
-        closed.push(toBar(current, currentEnd > now));
-      }
+      // Only the tail bucket can be provisional; earlier buckets are always closed.
+      if (current !== null) closed.push(toBar(current, false));
       current = { time: open, open: trade.price, high: trade.price, low: trade.price, close: trade.price, volume: trade.size };
       currentEnd = bucketEndMs(open, timeframe);
     } else {
@@ -207,8 +206,8 @@ export function aggregateBars(
       throw new DataValidationError(`Bar at ${bar.time} crosses ${formatTimeframe(timeframe)} bucket boundaries`);
     }
     if (current === null || open !== current.time) {
-      if (current !== null) closed.push(toBar(current, currentEnd > now));
-      current = { ...bar };
+      if (current !== null) closed.push(toBar(current, false));
+      current = { ...bar, time: open };
       currentEnd = bucketEndMs(open, timeframe);
     } else {
       if (bar.high > current.high) current.high = bar.high;
@@ -221,4 +220,44 @@ export function aggregateBars(
   if (currentEnd > now) return { closed, forming: toBar(current, true) };
   closed.push(toBar(current, false));
   return { closed, forming: null };
+}
+/**
+ * Stateful aggregator for streaming native venue candles into a forming target
+ * timeframe bucket, emitting the previous target bucket as closed on advance.
+ */
+export class LiveBarAggregator {
+  private current: BucketAccumulator | null = null;
+  private readonly targetMs: number;
+  private readonly sourceMs: number;
+
+  constructor(private readonly target: Timeframe, private readonly source: Timeframe) {
+    const targetMs = timeframeMs(target) ?? (target.unit === 'months' ? 28 * 86_400_000 : null);
+    const sourceMs = timeframeMs(source);
+    if (targetMs === null || sourceMs === null || sourceMs >= targetMs) {
+      throw new DataValidationError(`Cannot stream ${formatTimeframe(source)} into ${formatTimeframe(target)}`);
+    }
+    this.targetMs = targetMs;
+    this.sourceMs = sourceMs;
+  }
+
+  /** Returns the closed previous bucket and/or the updated forming target bucket. */
+  push(bar: Bar): Bar[] {
+    validateBar(bar, 0);
+    const open = bucketOpenMs(bar.time, this.target);
+    if (bucketOpenMs(bar.time + this.sourceMs - 1, this.target) !== open) {
+      throw new DataValidationError(`Native bar at ${bar.time} crosses ${formatTimeframe(this.target)} bucket boundaries`);
+    }
+    const out: Bar[] = [];
+    if (this.current === null || this.current.time !== open) {
+      if (this.current !== null) out.push(toBar(this.current, false));
+      this.current = { time: open, open: bar.open, high: bar.high, low: bar.low, close: bar.close, volume: bar.volume };
+    } else {
+      if (bar.high > this.current.high) this.current.high = bar.high;
+      if (bar.low < this.current.low) this.current.low = bar.low;
+      this.current.close = bar.close;
+      this.current.volume += bar.volume;
+    }
+    out.push(toBar(this.current, true));
+    return out;
+  }
 }
