@@ -39,4 +39,4 @@ See [SECURITY.md](../SECURITY.md) and [ADR 0005](adr/0005-script-sandbox.md). Us
 
 - Visible-range culling and cached min/max envelopes for 100,000 bars.
 - Coalesced live bar updates commit once per animation frame; in-place forming-bar updates avoid copying the full series.
-- Heavy parsing, aggregation and script execution run in main/worker contexts, never blocking the UI thread.
+- Heavy parsing, aggregation and script execution are designed to run in main/worker contexts; script execution runs in Web Workers, and live-bar updates are coalesced to one animation-frame commit. Full worker offloading of CSV/JSON parsing is a follow-up.

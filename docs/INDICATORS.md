@@ -1,8 +1,6 @@
-Indicator reference for O-Chart: built-in studies, the single plugin contract, and the documented TypeScript/JavaScript, Pine Script v5 subset and Python runtimes. See [PLAN.md](PLAN.md), [ARCHITECTURE.md](ARCHITECTURE.md) and [ADR 0005](adr/0005-script-sandbox.md).
-
 # O-Chart Indicator & Sandboxed Script Reference
 
-Canonical specification for the indicator plugin contract and the three sandboxed script languages. See also ADR 0005 (`docs/adr/0005-script-sandbox.md`) and `docs/PLAN.md`.
+Canonical specification for the indicator plugin contract and the three sandboxed script languages. See also [ADR 0005](adr/0005-script-sandbox.md) and [PLAN.md](PLAN.md).
 
 ## 1. Single plugin contract
 
