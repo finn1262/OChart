@@ -99,7 +99,7 @@ test('workspace: symbol search, drawing, layouts and persistence', async () => {
     const canvas = page.locator('canvas').first();
     const box = await canvas.boundingBox();
     if (box) {
-      const trend = page.locator('[aria-label="Drawing tools"] button[title*="Trendline"]').first();
+      const trend = page.locator('[aria-label="Drawing tools"] button[title^="Trend line"]').first();
       if (await trend.count()) {
         await trend.click();
         await page.mouse.move(box.x + 100, box.y + 120);
@@ -113,6 +113,9 @@ test('workspace: symbol search, drawing, layouts and persistence', async () => {
     if (await grid.count()) await grid.click();
     await expect(page.locator('canvas').first()).toBeVisible();
     await page.keyboard.press('Control+s');
+    await page.waitForTimeout(400);
+    const saved = await page.evaluate(() => window.ochart.loadWorkspace());
+    expect(saved?.layouts[0]?.panes[0]?.drawings.length ?? 0).toBeGreaterThan(0);
     expect(errors).toEqual([]);
   } finally {
     await app.close();
