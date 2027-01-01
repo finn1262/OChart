@@ -3,7 +3,7 @@
 ## Process model
 
 - **Main process (`src/main/`)** owns the window, filesystem, dialogs and all outbound network access. It has full Node capability and is never exposed to the renderer.
-- **Renderer process (`src/renderer/`)** runs with `contextIsolation: true`, `sandbox: true`, `nodeIntegration: false`, `webSecurity: true` and CSP `connect-src 'self'` (bundled WASM assets only; external hosts blocked). It has no direct network or disk access; all privileged operations go through a narrow frozen `contextBridge` API (`OChartBridge`).
+- **Renderer process (`src/renderer/`)** runs with `contextIsolation: true`, `sandbox: true`, `nodeIntegration: false`, `webSecurity: true` and CSP `connect-src 'self'` scoped to the dedicated `ochart://renderer/` custom scheme (bundled WASM assets only; `file://` and external hosts blocked). It has no direct network or disk access; all privileged operations go through a narrow frozen `contextBridge` API (`OChartBridge`).
 - **Preload (`src/main/preload.ts`)** is compiled to CommonJS (`dist/preload/main/preload.js`) because Electron sandboxed preloads do not load ESM.
 
 ## Module boundaries

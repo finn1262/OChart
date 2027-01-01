@@ -7,6 +7,7 @@ async function launchApp(): Promise<{ app: ElectronApplication; page: Page }> {
     : { args: ['.', '--disable-gpu'] });
   const page = await app.firstWindow();
   await page.waitForLoadState('domcontentloaded');
+  await page.waitForFunction(() => typeof window.ochart === 'object');
   await page.locator('canvas').first().waitFor();
   return { app, page };
 }
@@ -16,8 +17,10 @@ test('renderer sandbox, CSP and O-Chart identity', async () => {
   try {
     await expect(page).toHaveTitle('O-Chart');
     const env = await page.evaluate(async () => {
-      let networkBlocked = false;
-      try { await fetch('https://data-api.binance.vision/api/v3/time'); } catch { networkBlocked = true; }
+      const networkBlocked = await fetch('https://data-api.binance.vision/api/v3/time')
+        .then(() => false, () => true);
+      const localFileBlocked = await fetch('file:///C:/Windows/win.ini')
+        .then((r) => !r.ok, () => true);
       return {
         bridge: typeof window.ochart,
         bridgeFrozen: Object.isFrozen(window.ochart),
@@ -25,6 +28,7 @@ test('renderer sandbox, CSP and O-Chart identity', async () => {
         nodeProcess: typeof (globalThis as { process?: unknown }).process,
         theme: getComputedStyle(document.documentElement).colorScheme,
         networkBlocked,
+        localFileBlocked,
         text: document.body.innerText,
       };
     });
@@ -34,6 +38,7 @@ test('renderer sandbox, CSP and O-Chart identity', async () => {
     expect(env.nodeProcess).toBe('undefined');
     expect(env.theme).toBe('dark');
     expect(env.networkBlocked).toBe(true);
+    expect(env.localFileBlocked).toBe(true);
     expect(env.text).toContain('O-Chart');
   } finally {
     await app.close();

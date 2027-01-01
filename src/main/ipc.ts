@@ -38,7 +38,7 @@ export function bindIpcOwner(win: BrowserWindow): void {
 function assertSender(event: Electron.IpcMainInvokeEvent): Electron.WebContents {
   if (event.sender.isDestroyed()) throw new Error('Sender is destroyed');
   const frameUrl = event.senderFrame?.url ?? '';
-  if (ownerWebContentsId < 0 || event.sender.id !== ownerWebContentsId || frameUrl !== expectedFrameUrl) {
+  if (ownerWebContentsId < 0 || event.sender.id !== ownerWebContentsId || !frameUrl.startsWith('ochart://renderer/') || frameUrl !== expectedFrameUrl) {
     throw new Error('Invalid IPC sender');
   }
   return event.sender;
