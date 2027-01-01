@@ -24,7 +24,7 @@ Both processes use `performance.timeOrigin + performance.now()` (epoch-aligned m
 
 ## Baseline (in-process only, from `bench/latency/report.md`)
 
-Rebased onto `origin/main` @ `3d96d6b` (PR #179), where `bench/latency/report.md` is merged; the citation below resolves on `main`.
+Rebased onto fresh `origin/main` @ `cf35632` (PR #179 added `bench/latency/report.md`; PRs #188/#189 added #181/#182). The citation below resolves on `main`.
 
 Hardware: AMD Ryzen 5 2600, Windows 10 Pro 10.0.19045 x64, Node v26.4.0; 25 warmup + 1,000 measured iterations. `t0` was *after* main-process WebSocket receive and IPC; end was `ChartRenderer.render` on a `MockDrawContext` (no real Canvas2D compositor).
 
@@ -46,18 +46,18 @@ Run from the git root (`E:\AI Vault\OChart\.worktrees\183-latency` for this bran
 | --- | --- |
 | `npm run lint` | Passed (0 errors, 0 warnings) |
 | `npm run typecheck` | Passed |
-| `npm test` | 33 test files passed, 183 tests passed |
-| `npm run test:e2e` | 9 passed (59.5 s), including 4 latency specs |
+| `npm test` | 35 test files passed, 228 tests passed |
+| `npm run test:e2e` | 9 passed (1.1 m), including 4 latency specs |
 
-Recorded latency output from the full `npm run test:e2e` run (p50 / p95 / p99 / max in ms):
+Recorded latency output from the full `npm run test:e2e` run on the rebased tree (p50 / p95 / p99 / max in ms):
 
 ```
-[latency 1s] samples=250 bars=10500 p50=13.03ms p95=26.35ms p99=27.94ms max=29.26ms dropped=0 exchangeToScreen=unavailable
-[latency 1m] samples=250 bars=10500 p50=12.97ms p95=26.57ms p99=28.78ms max=29.65ms dropped=0 exchangeToScreen=unavailable
-[latency 5m] samples=250 bars=10500 p50=17.10ms p95=28.09ms p99=28.76ms max=29.90ms dropped=0 exchangeToScreen=unavailable
+[latency 1s] samples=250 bars=10500 p50=13.55ms p95=26.93ms p99=28.26ms max=29.67ms dropped=0 exchangeToScreen=unavailable
+[latency 1m] samples=250 bars=10500 p50=13.07ms p95=27.71ms p99=28.98ms max=29.33ms dropped=0 exchangeToScreen=unavailable
+[latency 5m] samples=252 bars=10501 p50=14.31ms p95=27.72ms p99=29.22ms max=41.77ms dropped=0 exchangeToScreen=unavailable
 ```
 
-The measured floor (~13–29 ms p50/p95) is consistent with the ~30.8 ms `coalesceMs=16` timer plus the rAF commit under batched traffic, confirming that instrumentation sees the real IPC + coalesce + frame-commit path rather than only in-process CPU work.
+The measured floor (~13–28 ms p50/p95) is consistent with the ~30.8 ms `coalesceMs=16` timer plus the rAF commit under batched traffic, confirming that instrumentation sees the real IPC + coalesce + frame-commit path rather than only in-process CPU work.
 
 ## Opt-in read-only live probe (`bench/latency/live-probe.mjs`)
 
@@ -89,5 +89,5 @@ Limitations: the **first message may be an ack/heartbeat, not a candle**; this s
 - **Exchange-to-screen is NOT measured** (reported as unavailable). Real exchange event timestamps are not parsed or propagated; the live probe above does not establish exchange event time.
 - **Hardware paint / compositor presentation is NOT measured.** The end timestamp is the rAF frame commit after `controller.setBars` and DOM updates; `--disable-gpu` avoids GPU variance, and Chromium `DrawFrame`/`PresentFrame` tracing was not used.
 - **Synthetic payloads only in E2E:** 10,000 identical-shape Binance kline events per timeframe (1s/1m/5m), one venue, one pane. Real mixed-venue traffic, >=100k-bar stress and live-app venue matrix remain unverified.
-- **AC5 (#181/#182 shell wiring is not in this PR):** the integrator will wire the cache and incremental-commit APIs into `src/ui/shell.ts` after those PRs merge; the current benchmark therefore still includes the existing duplicate REST/backfill behavior and full `setBars` on forming ticks.
+- **AC5 (#181/#182 shell wiring is not in this PR):** PRs #188/#189 are now on `main`, but this branch does not wire their cache/incremental-commit APIs into `src/ui/shell.ts`; the integrator will do that after this PR merges. The numbers above therefore reflect the existing shell commit path.
 - Clock skew between main and renderer `performance.timeOrigin` is assumed sub-millisecond on the same host; a future cross-process calibration would tighten sub-ms accuracy.
