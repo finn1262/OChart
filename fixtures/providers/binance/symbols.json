@@ -1,0 +1,22 @@
+{
+  "symbols": [
+    {
+      "symbol": "SIMBTCUSDT",
+      "status": "TRADING",
+      "baseAsset": "SIMBTC",
+      "quoteAsset": "USDT"
+    },
+    {
+      "symbol": "SIMETHUSDT",
+      "status": "TRADING",
+      "baseAsset": "SIMETH",
+      "quoteAsset": "USDT"
+    },
+    {
+      "symbol": "SIMHALTED",
+      "status": "BREAK",
+      "baseAsset": "SIM",
+      "quoteAsset": "USDT"
+    }
+  ]
+}

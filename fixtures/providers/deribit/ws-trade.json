@@ -1,0 +1,15 @@
+{
+  "jsonrpc": "2.0",
+  "method": "subscription",
+  "params": {
+    "channel": "trades.SIMBTC-PERPETUAL",
+    "data": [
+      {
+        "trade_seq": 1,
+        "timestamp": 1699999201000,
+        "price": 100.5,
+        "amount": 0.25
+      }
+    ]
+  }
+}

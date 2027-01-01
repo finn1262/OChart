@@ -1,0 +1,41 @@
+{
+  "result": {
+    "trades": [
+      {
+        "trade_seq": 1,
+        "timestamp": 1699999201000,
+        "price": 100.5,
+        "amount": 0.25,
+        "instrument_name": "SIMBTC-PERPETUAL"
+      },
+      {
+        "trade_seq": 2,
+        "timestamp": 1699999261010,
+        "price": 101.5,
+        "amount": 0.35,
+        "instrument_name": "SIMBTC-PERPETUAL"
+      },
+      {
+        "trade_seq": 3,
+        "timestamp": 1699999321020,
+        "price": 100,
+        "amount": 0.45,
+        "instrument_name": "SIMBTC-PERPETUAL"
+      },
+      {
+        "trade_seq": 4,
+        "timestamp": 1699999381030,
+        "price": 99.25,
+        "amount": 0.55,
+        "instrument_name": "SIMBTC-PERPETUAL"
+      },
+      {
+        "trade_seq": 5,
+        "timestamp": 1699999441040,
+        "price": 100.25,
+        "amount": 0.65,
+        "instrument_name": "SIMBTC-PERPETUAL"
+      }
+    ]
+  }
+}

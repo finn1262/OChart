@@ -1,0 +1,15 @@
+{
+  "arg": {
+    "channel": "trades",
+    "instId": "SIMBTC-USDT"
+  },
+  "data": [
+    {
+      "ts": "1699999201000",
+      "px": "100.5",
+      "sz": "0.25",
+      "side": "buy",
+      "tradeId": "1"
+    }
+  ]
+}

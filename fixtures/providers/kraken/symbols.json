@@ -1,0 +1,12 @@
+{
+  "error": [],
+  "result": {
+    "SIMBTCUSD": {
+      "altname": "SIMBTCUSD",
+      "wsname": "SIMBTC/USD",
+      "base": "SIMBTC",
+      "quote": "USD",
+      "status": "online"
+    }
+  }
+}

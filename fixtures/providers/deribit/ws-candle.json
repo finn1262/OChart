@@ -1,0 +1,17 @@
+{
+  "jsonrpc": "2.0",
+  "method": "subscription",
+  "params": {
+    "channel": "chart.trades.SIMBTC-PERPETUAL.1",
+    "data": [
+      {
+        "t": 1699999200000,
+        "o": 100,
+        "h": 101,
+        "l": 99.5,
+        "c": 100.5,
+        "v": 12.5
+      }
+    ]
+  }
+}

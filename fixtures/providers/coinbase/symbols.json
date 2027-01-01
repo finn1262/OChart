@@ -1,0 +1,14 @@
+{
+  "products": [
+    {
+      "product_id": "SIMBTC-USD",
+      "display_name": "SIMBTC / USD",
+      "status": "online"
+    },
+    {
+      "product_id": "SIMETH-USD",
+      "display_name": "SIMETH / USD",
+      "status": "online"
+    }
+  ]
+}

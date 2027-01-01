@@ -1,0 +1,19 @@
+{
+  "code": "0",
+  "data": [
+    {
+      "instId": "SIMBTC-USDT",
+      "instType": "SPOT",
+      "baseCcy": "SIMBTC",
+      "quoteCcy": "USDT",
+      "state": "live"
+    },
+    {
+      "instId": "SIMBTC-USDT-SWAP",
+      "instType": "SWAP",
+      "baseCcy": "SIMBTC",
+      "quoteCcy": "USDT",
+      "state": "live"
+    }
+  ]
+}

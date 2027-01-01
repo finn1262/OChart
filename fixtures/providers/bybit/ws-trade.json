@@ -1,0 +1,14 @@
+{
+  "topic": "publicTrade.SIMBTCUSDT",
+  "type": "snapshot",
+  "ts": 1699999201000,
+  "data": [
+    {
+      "T": "1699999201000",
+      "p": "100.5",
+      "v": "0.25",
+      "S": "Buy",
+      "i": "1"
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "universe": [
+    {
+      "name": "SIMBTC",
+      "szDecimals": 5,
+      "maxLeverage": 20
+    },
+    {
+      "name": "SIMETH",
+      "szDecimals": 4,
+      "maxLeverage": 20
+    }
+  ]
+}

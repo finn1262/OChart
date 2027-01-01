@@ -1,0 +1,17 @@
+{
+  "result": [
+    {
+      "instrument_name": "SIMBTC-PERPETUAL",
+      "kind": "future",
+      "base_currency": "SIMBTC",
+      "quote_currency": "USD"
+    },
+    {
+      "instrument_name": "SIMBTC-27MAR26",
+      "kind": "future",
+      "base_currency": "SIMBTC",
+      "quote_currency": "USD",
+      "expiration_timestamp": 1774588800000
+    }
+  ]
+}
