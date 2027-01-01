@@ -1,10 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
-  createDrawing, distanceToSegment, DrawingStore, drawingHandles, hitTestDrawing,
-  parseDrawings, serializeDrawings, snapAnchor, type DrawingView,
+  applyShiftConstraint, constrainAnchor, createDrawing, derivedAnchors, distanceToSegment,
+  DrawingStore, drawingHandles, drawingPoints, DRAWING_TOOLS, FIB_EXTENSION_LEVELS,
+  hitTestDrawing, infoLineLabel, parseDrawings, renderDrawing, renderDrawings,
+  requiredAnchors, serializeDrawings, snapAnchor, type DrawingView,
 } from '../../src/chart/drawings.js';
 import { PriceMapper } from '../../src/chart/scales.js';
 import { makeRect, TimeMapper } from '../../src/chart/viewport.js';
+import { MockDrawContext } from './mock-canvas.js';
 import { makeBars } from './fixtures.js';
 
 const bars = makeBars(120, { seed: 42 });
@@ -135,5 +138,179 @@ describe('Drawing serialization and undo/redo', () => {
     expect(store.all.length).toBe(1);
     store.redo();
     expect(store.all.length).toBe(2);
+  });
+});
+
+
+describe('Phase 2B drawing catalogue', () => {
+  it('exposes a unique canonical tool list with correct anchor requirements', () => {
+    expect(new Set(DRAWING_TOOLS).size).toBe(DRAWING_TOOLS.length);
+    expect(DRAWING_TOOLS.length).toBe(23);
+    for (const tool of ['horizontal-line', 'vertical-line', 'horizontal-ray', 'text', 'note']) {
+      expect(requiredAnchors(tool)).toBe(1);
+    }
+    for (const tool of DRAWING_TOOLS) {
+      if (requiredAnchors(tool) === 1) {
+        expect(() => createDrawing(tool, [anchor(10, 100)])).not.toThrow();
+      } else {
+        expect(() => createDrawing(tool, [anchor(10, 100), anchor(30, 120)])).not.toThrow();
+      }
+    }
+    expect(() => createDrawing('cursor', [anchor(10, 100)])).toThrow(/Unknown drawing tool/);
+  });
+
+  it('creates, renders, selects and hit-tests every catalogue tool', () => {
+    const ctx = new MockDrawContext();
+    for (const tool of DRAWING_TOOLS) {
+      const anchors = requiredAnchors(tool) === 1
+        ? [anchor(15, 100)]
+        : [anchor(10, 100), anchor(30, 140)];
+      const drawing = createDrawing(tool, anchors, { symbol: 'BTCUSDT' });
+      expect(drawing.anchors.length).toBe(derivedAnchors(tool, anchors).length);
+      const handles = drawingHandles(drawing, view);
+      expect(handles.length).toBe(drawing.anchors.length);
+      expect(hitTestDrawing(drawing, handles[0]!.x, handles[0]!.y, view).handleIndex).toBe(0);
+
+      const before = ctx.ops;
+      renderDrawing(ctx, drawing, view, { selected: true });
+      expect(ctx.ops).toBeGreaterThan(before);
+      const hiddenOps = ctx.ops;
+      renderDrawing(ctx, { ...drawing, hidden: true }, view, { selected: true });
+      expect(ctx.ops).toBe(hiddenOps);
+
+      const restored = parseDrawings(JSON.parse(JSON.stringify(serializeDrawings([drawing]))));
+      expect(restored[0]).toEqual(drawing);
+    }
+    renderDrawings(ctx, [], view, { preview: createDrawing('trendline', [anchor(5, 90), anchor(20, 110)]) });
+    expect(ctx.texts.some((t) => t.includes('bars'))).toBe(true);
+  });
+
+  it('derives an editable third anchor for parallel channel and pitchfork', () => {
+    const channel = createDrawing('parallel-channel', [anchor(10, 100), anchor(30, 120)]);
+    expect(channel.anchors.length).toBe(3);
+    expect(channel.anchors[2]!.price).not.toBe(channel.anchors[0]!.price);
+    const pivot = bars[20]!.time;
+    const fork = createDrawing('pitchfork', [anchor(20, 100), anchor(35, 120)]);
+    expect(fork.anchors.length).toBe(3);
+    expect(fork.anchors[2]!.time).toBeCloseTo(2 * pivot - bars[35]!.time);
+
+    const mid = xy(20, channel.anchors[2]!.price + (channel.anchors[1]!.price - channel.anchors[0]!.price) * 0.5);
+    expect(hitTestDrawing(channel, mid.x, mid.y, view).hit).toBe(true);
+    const midFork = xy(27, 120);
+    expect(hitTestDrawing(fork, midFork.x, midFork.y, view).hit).toBe(true);
+  });
+
+  it('hit-tests new tool geometry precisely', () => {
+    const hray = createDrawing('horizontal-ray', [anchor(20, 110)]);
+    expect(hitTestDrawing(hray, xy(80, 110).x, xy(80, 110).y, view).hit).toBe(true);
+    expect(hitTestDrawing(hray, xy(5, 110).x, xy(5, 110).y, view).hit).toBe(false);
+
+    const cross = createDrawing('crossline', [anchor(20, 110)]);
+    expect(hitTestDrawing(cross, xy(80, 110).x, xy(80, 110).y, view).hit).toBe(true);
+    expect(hitTestDrawing(cross, xy(20, 160).x, xy(20, 160).y, view).hit).toBe(true);
+    expect(hitTestDrawing(cross, xy(60, 160).x, xy(60, 160).y, view).hit).toBe(false);
+
+    const ellipse = createDrawing('ellipse', [anchor(10, 100), anchor(30, 140)]);
+    const center = xy(20, 120);
+    expect(hitTestDrawing(ellipse, center.x, center.y, view).hit).toBe(false);
+    expect(hitTestDrawing(ellipse, xy(20, 140).x, xy(20, 140).y, view).hit).toBe(true);
+
+    const triangle = createDrawing('triangle', [anchor(10, 100), anchor(30, 140)]);
+    expect(hitTestDrawing(triangle, xy(20, 140).x, xy(20, 140).y, view).hit).toBe(true);
+    expect(hitTestDrawing(triangle, xy(20, 120).x, xy(20, 120).y, view).hit).toBe(false);
+
+    const note = createDrawing('note', [anchor(10, 100)], { style: { text: 'Check level' } });
+    const notePoint = xy(10, 95);
+    expect(hitTestDrawing(note, notePoint.x, notePoint.y, view).hit).toBe(true);
+
+    const arrow = createDrawing('arrow', [anchor(10, 100), anchor(30, 140)]);
+    const mid = xy(20, 120);
+    expect(hitTestDrawing(arrow, mid.x, mid.y, view).hit).toBe(true);
+
+    const ext = createDrawing('fib-extension', [anchor(10, 100), anchor(30, 140)]);
+    const extLevel = xy(70, 100 + 40 * FIB_EXTENSION_LEVELS[5]!);
+    expect(hitTestDrawing(ext, extLevel.x, extLevel.y, view).hit).toBe(true);
+
+    const info = createDrawing('info-line', [anchor(10, 100), anchor(30, 140)]);
+    expect(infoLineLabel(info, view)).toContain('bars');
+    expect(infoLineLabel({ ...info, style: { ...info.style, text: 'Custom' } }, view)).toBe('Custom');
+    expect(hitTestDrawing(info, xy(70, 100).x, xy(70, 100).y, view).hit).toBe(true);
+
+    const range = createDrawing('price-range', [anchor(10, 100), anchor(30, 140)]);
+    expect(hitTestDrawing(range, xy(70, 100).x, xy(70, 100).y, view).hit).toBe(true);
+    expect(hitTestDrawing(range, xy(70, 140).x, xy(70, 140).y, view).hit).toBe(true);
+    expect(hitTestDrawing(range, xy(70, 120).x, xy(70, 120).y, view).hit).toBe(false);
+
+    const regression = createDrawing('regression-trend', [anchor(10, 100), anchor(40, 140)]);
+    expect(drawingPoints(regression, view).length).toBe(2);
+    expect(hitTestDrawing(regression, xy(25, bars[25]!.close).x, xy(25, bars[25]!.close).y, view).hit).toBe(true);
+  });
+
+  it('applies Shift constraints and magnet modes to drawing anchors', () => {
+    const origin = anchor(20, 100);
+    const target = anchor(30, 128);
+    const square = applyShiftConstraint(target, origin, 'rectangle', view);
+    const a = xy(20, 100);
+    const constrained = { x: timeMapper.xOfTime(square.time), y: priceMapper.map(square.price) };
+    expect(Math.abs(Math.abs(constrained.x - a.x) - Math.abs(constrained.y - a.y))).toBeLessThan(0.5);
+
+    const diag = applyShiftConstraint(target, origin, 'trendline', view);
+    const d = { x: timeMapper.xOfTime(diag.time), y: priceMapper.map(diag.price) };
+    expect(Math.abs(Math.abs(d.x - a.x) - Math.abs(d.y - a.y))).toBeLessThan(0.5);
+
+    const unaffected = applyShiftConstraint(target, origin, 'horizontal-line', view);
+    expect(unaffected).toEqual(target);
+
+    const bar = bars[20]!;
+    const combined = constrainAnchor(
+      { time: bar.time + 1000, price: bar.close + 0.02 }, origin, 'trendline', true, 'strong', view,
+    );
+    expect(combined.time).toBe(bar.time);
+    expect(snapAnchor({ time: bar.time + 1000, price: bar.close + 0.02 }, view, 'off').time).toBe(bar.time + 1000);
+    expect(snapAnchor({ time: bar.time + 1000, price: bar.close + 0.02 }, view, 'weak').time).toBe(bar.time);
+  });
+
+  it('supports store-aware editing, flags, z-order, cloning and undo/redo', () => {
+    const store = new DrawingStore();
+    const changes: number[] = [];
+    store.onChange((drawings) => changes.push(drawings.length));
+    const a = createDrawing('trendline', [anchor(10, 100), anchor(30, 120)], { zIndex: 0 });
+    const b = createDrawing('note', [anchor(15, 90)], { zIndex: 1 });
+    store.add(a);
+    store.add(b);
+
+    expect(store.mutateDrawing(a.id, { style: { color: '#ff0000', text: 'Level' }, anchors: [anchor(11, 101), anchor(31, 121)] })).toBe(true);
+    expect(store.all[0]!.style.color).toBe('#ff0000');
+    expect(store.all[0]!.anchors[0]).toEqual(anchor(11, 101));
+    expect(store.mutateDrawing(a.id, { anchors: [{ time: Number.NaN, price: 1 }] })).toBe(false);
+
+    expect(store.toggleLock(a.id)).toBe(true);
+    expect(store.toggleHidden(a.id)).toBe(true);
+    expect(store.mutateDrawing(a.id, { style: { color: '#00ff00' } })).toBe(false);
+    expect(store.removeDrawing(a.id)).toBe(false);
+    expect(store.toggleLock(a.id)).toBe(true);
+    expect(store.removeDrawing(a.id)).toBe(true);
+    expect(store.all.length).toBe(1);
+    store.undo(); // undo delete
+    expect(store.all.length).toBe(2);
+    store.undo(); // undo unlock (relocks)
+    expect(store.all[0]!.locked).toBe(true);
+
+    expect(store.reorder(b.id, 'back')).toBe(true);
+    expect(store.all.find((d) => d.id === b.id)?.zIndex).toBe(0);
+    expect(store.reorder(b.id, 'front')).toBe(true);
+    expect(store.all.find((d) => d.id === b.id)?.zIndex).toBe(1);
+    expect(store.reorder(b.id, 'forward')).toBe(false);
+
+    const clone = store.cloneDrawing(b.id, { time: 60_000, price: 1 });
+    expect(clone).not.toBeNull();
+    expect(clone!.id).not.toBe(b.id);
+    expect(clone!.anchors[0]).toEqual({ time: b.anchors[0]!.time + 60_000, price: b.anchors[0]!.price + 1 });
+    expect(store.all.length).toBe(3);
+    store.undo(); // undo clone
+    expect(store.all.length).toBe(2);
+    store.redo();
+    expect(store.all.length).toBe(3);
+    expect(changes.length).toBeGreaterThan(5);
   });
 });
