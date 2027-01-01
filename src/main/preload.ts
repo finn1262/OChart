@@ -1,15 +1,85 @@
 import { contextBridge, ipcRenderer } from 'electron';
-import type { OChartBridge } from '../shared/contracts.js';
+import type {
+  LatencyPercentiles, LatencyRecorder, LatencyStats, OChartBridge,
+} from '../shared/contracts.js';
+
+const MAX_LATENCY_SAMPLES = 2000;
+const LATENCY_CLOCK = 'performance.timeOrigin + performance.now() (epoch-aligned main + renderer monotonic clocks)';
+const EXCHANGE_UNAVAILABLE = 'Venue event timestamps are not exposed to the renderer; Bar.time is bucket-open time, not exchange event time.';
+
+// Bounded rolling sample store lives in preload; the renderer shell computes each
+// receipt-to-commit delta and pushes it via the read/write recorder below.
+const samples: number[] = [];
+let droppedSamples = 0;
+let lastBarCount: number | null = null;
+
+function summarize(values: readonly number[]): LatencyPercentiles {
+  if (values.length === 0) return { count: 0, p50: null, p95: null, p99: null, max: null };
+  const sorted = [...values].sort((a, b) => a - b);
+  const rank = (quantile: number): number =>
+    sorted[Math.min(sorted.length - 1, Math.ceil(quantile * sorted.length) - 1)] as number;
+  return {
+    count: sorted.length,
+    p50: rank(0.5),
+    p95: rank(0.95),
+    p99: rank(0.99),
+    max: sorted[sorted.length - 1] as number,
+  };
+}
+
+function latencyStats(): LatencyStats {
+  return Object.freeze({
+    messageToScreen: Object.freeze(summarize(samples)),
+    exchangeToScreen: Object.freeze({ ...summarize([]), available: false, reason: EXCHANGE_UNAVAILABLE }),
+    lastBarCount,
+    droppedSamples,
+    windowSize: MAX_LATENCY_SAMPLES,
+    clock: LATENCY_CLOCK,
+  });
+}
+
+const recorder: LatencyRecorder = {
+  recordMessageToScreen(latencyMs: number, barCount: number): void {
+    if (!Number.isFinite(latencyMs) || latencyMs < 0 || latencyMs > 60_000) return;
+    if (samples.length >= MAX_LATENCY_SAMPLES) {
+      samples.shift();
+      droppedSamples++;
+    }
+    samples.push(latencyMs);
+    if (Number.isFinite(barCount) && barCount >= 0) lastBarCount = Math.trunc(barCount);
+  },
+  reset(): void {
+    samples.length = 0;
+    droppedSamples = 0;
+    lastBarCount = null;
+  },
+};
+
+// Env-var gated deterministic mock bridge for latency E2E tests only.
+const testMode = process.env.OCHART_LATENCY_TEST === '1';
+const mockHistory = (url: string): Promise<string> =>
+  url.includes('/api/v3/klines')
+    ? ipcRenderer.invoke('latency:mock:history', url)
+    : Promise.resolve('{"symbols":[]}');
 
 const bridge: OChartBridge = {
   platform: process.platform,
   version: process.env.npm_package_version ?? '0.2.0',
-  fetchJson: (url, initJson) => ipcRenderer.invoke('net:fetch', url, initJson),
-  openSocket: (url, protocols) => ipcRenderer.invoke('net:socket:open', url, protocols),
-  sendSocket: (id, payload) => ipcRenderer.invoke('net:socket:send', id, payload),
-  closeSocket: (id) => ipcRenderer.invoke('net:socket:close', id),
+  fetchJson: testMode
+    ? (url) => mockHistory(url)
+    : (url, initJson) => ipcRenderer.invoke('net:fetch', url, initJson),
+  openSocket: testMode
+    ? () => ipcRenderer.invoke('latency:mock:open')
+    : (url, protocols) => ipcRenderer.invoke('net:socket:open', url, protocols),
+  sendSocket: testMode
+    ? () => Promise.resolve()
+    : (id, payload) => ipcRenderer.invoke('net:socket:send', id, payload),
+  closeSocket: testMode
+    ? () => Promise.resolve()
+    : (id) => ipcRenderer.invoke('net:socket:close', id),
   onSocketMessage: (listener) => {
-    const handler = (_event: unknown, socketId: string, data: string): void => listener(socketId, data);
+    const handler = (_event: unknown, socketId: string, data: string, receivedAt?: number): void =>
+      listener(socketId, data, receivedAt);
     ipcRenderer.on('net:socket:message', handler);
     return () => ipcRenderer.removeListener('net:socket:message', handler);
   },
@@ -25,6 +95,14 @@ const bridge: OChartBridge = {
   writeWorkspaceFile: (relativePath, content) => ipcRenderer.invoke('workspace:write', relativePath, content),
   showOpenDialog: (filters) => ipcRenderer.invoke('dialog:open', filters),
   showSaveDialog: (defaultName) => ipcRenderer.invoke('dialog:save', defaultName),
+  latencyStats,
 };
 
 contextBridge.exposeInMainWorld('ochart', Object.freeze(bridge));
+contextBridge.exposeInMainWorld('ochartLatency', Object.freeze(recorder));
+if (testMode) {
+  contextBridge.exposeInMainWorld('ochartLatencyTest', Object.freeze({
+    mockSocketId: 'mock-latency',
+    emitMockMessage: (text: string): Promise<number> => ipcRenderer.invoke('latency:mock:emit', text),
+  }));
+}

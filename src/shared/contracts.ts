@@ -57,6 +57,39 @@ export interface DialogResult {
   readonly filePaths?: readonly string[];
 }
 
+/** Bounded rolling latency percentiles in milliseconds (nearest-rank). */
+export interface LatencyPercentiles {
+  readonly count: number;
+  readonly p50: number | null;
+  readonly p95: number | null;
+  readonly p99: number | null;
+  readonly max: number | null;
+}
+
+/**
+ * Read-only latency snapshot. `messageToScreen` measures main-process WebSocket
+ * message receipt to the completed live frame commit in the renderer.
+ * `exchangeToScreen` is only available when a real venue event timestamp is parsed;
+ * `Bar.time` is bucket-open time and is never treated as an exchange event timestamp.
+ */
+export interface LatencyStats {
+  readonly messageToScreen: LatencyPercentiles;
+  readonly exchangeToScreen: LatencyPercentiles & {
+    readonly available: boolean;
+    readonly reason?: string;
+  };
+  readonly lastBarCount: number | null;
+  readonly droppedSamples: number;
+  readonly windowSize: number;
+  readonly clock: string;
+}
+
+/** Write-only recorder used by the renderer shell; bounds and validation live in preload. */
+export interface LatencyRecorder {
+  recordMessageToScreen(latencyMs: number, barCount: number): void;
+  reset(): void;
+}
+
 /** Narrow contextBridge API available in the sandboxed renderer. No Node APIs. */
 export interface OChartBridge {
   readonly platform: string;
@@ -65,7 +98,8 @@ export interface OChartBridge {
   openSocket(url: string, protocols?: readonly string[]): Promise<string>;
   sendSocket(socketId: string, payload: string): Promise<void>;
   closeSocket(socketId: string): Promise<void>;
-  onSocketMessage(listener: (socketId: string, data: string) => void): Unsubscribe;
+  /** `receivedAt` is a main-process epoch-aligned monotonic timestamp (ms), when present. */
+  onSocketMessage(listener: (socketId: string, data: string, receivedAt?: number) => void): Unsubscribe;
   onSocketStatus(listener: (socketId: string, status: string) => void): Unsubscribe;
   loadWorkspace(): Promise<WorkspaceDocument | null>;
   saveWorkspace(document: WorkspaceDocument): Promise<void>;
@@ -74,11 +108,20 @@ export interface OChartBridge {
   writeWorkspaceFile(relativePath: string, content: string): Promise<void>;
   showOpenDialog(filters?: readonly { name: string; extensions: readonly string[] }[]): Promise<DialogResult>;
   showSaveDialog(defaultName?: string): Promise<DialogResult>;
+  latencyStats(): LatencyStats;
+}
+
+/** Env-var gated (`OCHART_LATENCY_TEST=1`) deterministic mock socket bridge for E2E tests. */
+export interface LatencyTestBridge {
+  readonly mockSocketId: string;
+  emitMockMessage(text: string): Promise<number>;
 }
 
 declare global {
   interface Window {
     ochart: OChartBridge;
+    ochartLatency: LatencyRecorder;
+    ochartLatencyTest?: LatencyTestBridge;
   }
 }
 

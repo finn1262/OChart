@@ -12,10 +12,33 @@ import { validateFetchInit, validateWorkspaceDocument } from './validation.js';
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 const MAX_FILE_BYTES = 32 * 1024 * 1024;
 const MAX_REDIRECTS = 3;
+const MOCK_SOCKET_ID = 'mock-latency';
+const MOCK_BUCKET_MS = 60_000;
 let expectedFrameUrl = '';
 let ownerWebContentsId = -1;
 const sockets = new Map<string, { ws: WebSocket; owner: number }>();
 let socketSequence = 0;
+
+/** Epoch-aligned monotonic timestamp: comparable with `performance.timeOrigin + performance.now()` in the renderer. */
+function monotonicEpochMs(): number {
+  return performance.timeOrigin + performance.now();
+}
+
+/** Deterministic synthetic Binance-shaped klines used only by the env-gated latency test bridge. */
+function mockKlines(limit: number, endTime: number): string {
+  const count = Math.max(1, Math.min(Math.trunc(limit), 1000));
+  const lastOpen = Math.floor(endTime / MOCK_BUCKET_MS) * MOCK_BUCKET_MS;
+  const rows: (number | string)[][] = [];
+  for (let i = count - 1; i >= 0; i--) {
+    const t = lastOpen - i * MOCK_BUCKET_MS;
+    const open = 100 + Math.sin(t / MOCK_BUCKET_MS / 17) * 4;
+    const close = 100 + Math.sin((t / MOCK_BUCKET_MS + 1) / 17) * 4;
+    const high = Math.max(open, close) + 0.5;
+    const low = Math.min(open, close) - 0.5;
+    rows.push([t, open.toFixed(2), high.toFixed(2), low.toFixed(2), close.toFixed(2), '10.0']);
+  }
+  return JSON.stringify(rows);
+}
 
 export function bindIpcOwner(win: BrowserWindow): void {
   expectedFrameUrl = win.webContents.getURL();
@@ -83,6 +106,32 @@ async function fetchAllowed(rawUrl: string, init: RequestInit): Promise<string> 
 }
 
 export function registerIpc(): void {
+  // Narrowly scoped deterministic mock bridge for E2E latency tests. Never registered in normal runs.
+  if (process.env.OCHART_LATENCY_TEST === '1') {
+    ipcMain.handle('latency:mock:open', (event) => {
+      const sender = assertSender(event);
+      sender.send('net:socket:status', MOCK_SOCKET_ID, 'OPEN');
+      return MOCK_SOCKET_ID;
+    });
+    ipcMain.handle('latency:mock:history', (event, rawUrl: string) => {
+      assertSender(event);
+      if (typeof rawUrl !== 'string') throw new Error('Invalid mock history URL');
+      const url = new URL(rawUrl);
+      const limit = Number(url.searchParams.get('limit') ?? '500');
+      const endTime = Number(url.searchParams.get('endTime') ?? Date.now());
+      return mockKlines(Number.isFinite(limit) ? limit : 500, Number.isFinite(endTime) ? endTime : Date.now());
+    });
+    ipcMain.handle('latency:mock:emit', (event, text: string) => {
+      const sender = assertSender(event);
+      if (typeof text !== 'string' || Buffer.byteLength(text) > MAX_SOCKET_MESSAGE_BYTES) {
+        throw new Error('Invalid mock message');
+      }
+      const receivedAt = monotonicEpochMs();
+      sender.send('net:socket:message', MOCK_SOCKET_ID, text, receivedAt);
+      return receivedAt;
+    });
+  }
+
   ipcMain.handle('net:fetch', async (event, rawUrl: string, initJson?: string) => {
     assertSender(event);
     if (typeof rawUrl !== 'string' || (initJson !== undefined && typeof initJson !== 'string')) {
@@ -104,13 +153,15 @@ export function registerIpc(): void {
       if (!sender.isDestroyed()) sender.send('net:socket:status', id, status);
     };
     ws.addEventListener('message', (msg) => {
+      // Capture receipt before any decoding or size validation so the timestamp marks the true message event.
+      const receivedAt = monotonicEpochMs();
       const text = String(msg.data);
       if (Buffer.byteLength(text) > MAX_SOCKET_MESSAGE_BYTES) {
         ws.close();
         sendStatus('ERROR');
         return;
       }
-      if (!sender.isDestroyed()) sender.send('net:socket:message', id, text);
+      if (!sender.isDestroyed()) sender.send('net:socket:message', id, text, receivedAt);
     });
     ws.addEventListener('open', () => sendStatus('OPEN'));
     ws.addEventListener('close', () => {
