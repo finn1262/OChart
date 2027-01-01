@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import type { Bar } from '../../src/shared/types.js';
-import { LIVE_TRIM_CHUNK, applyLiveBar, isFiniteBar, quoteFromBars } from '../../src/ui/live-bars.js';
+import {
+  LIVE_TRIM_CHUNK, applyLiveBar, applyLiveBarIncremental, commitLiveBarIncremental,
+  createFrameCoalescer, isFiniteBar, quoteFromBars,
+} from '../../src/ui/live-bars.js';
 
 function bar(time: number, close: number, forming = false): Bar {
   return { time, open: close, high: close, low: close, close, volume: 1, forming };
@@ -44,5 +47,62 @@ describe('live bar updates', () => {
     expect(quoteFromBars([bar(1000, 100)])).toEqual({ lastPrice: 100 });
     expect(quoteFromBars([bar(1000, 100), bar(2000, 110)])).toEqual({ lastPrice: 110, changePercent: 10 });
     expect(quoteFromBars([bar(1000, 0), bar(2000, 10)])).toEqual({ lastPrice: 10 });
+  });
+
+  it('commits forming updates incrementally and falls back to setBars for structural changes', () => {
+    const commits: Array<'incremental' | 'full'> = [];
+    const target = {
+      updateFormingBar: () => commits.push('incremental'),
+      setBars: () => commits.push('full'),
+    };
+    const bars = [bar(1000, 10), bar(2000, 11, true)];
+    expect(applyLiveBarIncremental(target, bars, bar(2000, 12, true))).toEqual({
+      changed: true, applied: 'replaced', trimmed: 0,
+    });
+    expect(commits).toEqual(['incremental']);
+    // Closed-bucket append is handled by tail invalidation in updateFormingBar.
+    expect(applyLiveBarIncremental(target, bars, bar(3000, 13, true)).applied).toBe('appended');
+    expect(commits).toEqual(['incremental', 'incremental']);
+    // Explicit structural refit/layout change forces setBars.
+    applyLiveBarIncremental(target, bars, bar(3000, 14, true), { structural: true });
+    expect(commits).toEqual(['incremental', 'incremental', 'full']);
+    // Trimming above maxBars + LIVE_TRIM_CHUNK also forces a full commit.
+    const capped = Array.from({ length: 1027 }, (_, i) => bar((i + 1) * 1000, 10 + i));
+    applyLiveBarIncremental(target, capped, bar(1028_000, 1100), { maxBars: 2 });
+    expect(commits[commits.length - 1]).toBe('full');
+  });
+
+  it('coalesces 30 rapid updates into 1 commit per animation frame with no fixed timer', () => {
+    const queue: Array<() => void> = [];
+    let nextHandle = 1;
+    let commits = 0;
+    let pending: Bar | null = null;
+    const bars = [bar(1000, 10), bar(2000, 11, true)];
+    const target = {
+      updateFormingBar: () => commits++,
+      setBars: () => commits++,
+    };
+    const coalescer = createFrameCoalescer(
+      () => {
+        if (pending) {
+          expect(commitLiveBarIncremental(target, pending)).toBe('incremental');
+          pending = null;
+        }
+      },
+      (callback) => { const id = nextHandle++; queue.push(callback); return id; },
+      (handle) => { const index = queue.findIndex((_, i) => i + 1 === handle); if (index >= 0) queue.splice(index, 1); },
+    );
+
+    for (let i = 0; i < 30; i++) {
+      pending = bar(2000, 12 + i, true);
+      applyLiveBar(bars, pending);
+      coalescer.schedule();
+    }
+    expect(queue.length).toBe(1);
+    expect(commits).toBe(0);
+    queue.shift()!();
+    expect(commits).toBe(1);
+    expect(coalescer.pending).toBe(false);
+    expect(bars[bars.length - 1]?.close).toBe(41);
   });
 });
