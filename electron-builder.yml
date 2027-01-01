@@ -1,0 +1,39 @@
+appId: io.ochart.desktop
+productName: O-Chart
+version: 0.2.0
+directories:
+  output: release
+  buildResources: packaging
+files:
+  - dist/**/*
+  - package.json
+  - LICENSE
+  - README.md
+  - docs/third-party-notices.md
+  - node_modules/quickjs-emscripten/**/*
+  - node_modules/pyodide/**/*
+asar: true
+win:
+  target:
+    - target: nsis
+      arch: [x64]
+  artifactName: O-Chart-${version}-win-${arch}.${ext}
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+mac:
+  target:
+    - target: dmg
+      arch: [x64, arm64]
+  category: public.app-category.finance
+  artifactName: O-Chart-${version}-mac-${arch}.${ext}
+linux:
+  target:
+    - target: AppImage
+      arch: [x64]
+    - target: deb
+      arch: [x64]
+  category: Finance
+  artifactName: O-Chart-${version}-linux-${arch}.${ext}
