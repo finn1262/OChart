@@ -1,7 +1,10 @@
 import { _electron as electron, expect, test, type ElectronApplication, type Page } from '@playwright/test';
 
 async function launchApp(): Promise<{ app: ElectronApplication; page: Page }> {
-  const app = await electron.launch({ args: ['.', '--disable-gpu'] });
+  const exe = process.env.OCHART_E2E_EXE;
+  const app = await electron.launch(exe
+    ? { executablePath: exe, args: ['--disable-gpu'] }
+    : { args: ['.', '--disable-gpu'] });
   const page = await app.firstWindow();
   await page.waitForLoadState('domcontentloaded');
   await page.locator('canvas').first().waitFor();
