@@ -1,7 +1,7 @@
 import type { Bar, ChartType, Plot, PriceScale } from '../shared/types.js';
 import { EnvelopeCache, fitPriceRangeFromEnvelope } from './envelope.js';
 import { fitPriceRange, makeRect, scaleReference, type PriceRange, type Rect } from './scales.js';
-import { toHeikinAshi } from './heikin-ashi.js';
+import { toHeikinAshi, updateHeikinAshiTail } from './heikin-ashi.js';
 
 export const RIGHT_AXIS_WIDTH = 68;
 export const TIME_AXIS_HEIGHT = 26;
@@ -69,6 +69,51 @@ export function displayBars(state: ViewportState): readonly Bar[] {
   state.haBars = ha;
   state.haBarsVersion = state.barsVersion;
   return ha;
+}
+
+export type FormingBarChange = 'ignored' | 'replaced' | 'appended';
+
+/**
+ * Mutates only the tail bar slot of a viewport buffer and refreshes affected derived
+ * caches (Heikin Ashi tail, envelope pyramid tail and virtual columns). Unlike setBars,
+ * barsVersion is deliberately unchanged so the 100k-bar pyramid and HA caches stay warm.
+ */
+export function applyFormingBarToViewport(state: ViewportState, bar: Bar): FormingBarChange {
+  const bars = state.bars as Bar[];
+  const lastIndex = bars.length - 1;
+  if (lastIndex < 0) return 'ignored';
+  const last = bars[lastIndex]!;
+  if (bar.time < last.time) return 'ignored';
+  if (bar.time > last.time) {
+    if (last.forming === true) {
+      bars[lastIndex] = {
+        time: last.time, open: last.open, high: last.high,
+        low: last.low, close: last.close, volume: last.volume,
+      };
+    }
+    bars.push(bar);
+    state.firstVisibleIndex += 1;
+  } else {
+    bars[lastIndex] = bar;
+  }
+  const ha = state.haBars as Bar[] | null;
+  if (ha !== null && state.haBarsVersion === state.barsVersion) {
+    updateHeikinAshiTail(ha, bars);
+  }
+  const display = displayBars(state);
+  state.envelopeCache?.updateTail(display, state.barSpacing, state.barsVersion, state.chartType);
+  return bar.time > last.time ? 'appended' : 'replaced';
+}
+
+/** Left edge of the static-canvas dirty band covering the forming bar and adjacent axis labels. */
+export function formingTailDirtyX(state: ViewportState): number {
+  const rect = priceRect(state);
+  const display = displayBars(state);
+  if (display.length === 0) return 0;
+  const x = new TimeMapper(state.firstVisibleIndex, state.barSpacing, rect.left, display)
+    .xOfIndex(display.length - 1);
+  const margin = Math.max(44, state.barSpacing < 1 ? 4 : Math.min(20, state.barSpacing * 0.7) + 4);
+  return Math.max(0, Math.floor(Math.min(rect.left + rect.width, x - margin)));
 }
 
 export function refitPrice(state: ViewportState, plots: readonly Plot[] = []): void {

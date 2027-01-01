@@ -71,11 +71,51 @@ export interface VirtualEnvelope extends PixelEnvelope {
 export interface EnvelopeLevel {
   readonly barsPerCell: number;
   readonly columns: number;
+  /** Allocated typed-array capacity; tail appends reuse buffers until growth is needed. */
+  readonly capacity: number;
   readonly low: Float64Array;
   readonly high: Float64Array;
   readonly open: Float64Array;
   readonly close: Float64Array;
   readonly volume: Float64Array;
+}
+
+type MutableLevel = { -readonly [K in keyof EnvelopeLevel]: EnvelopeLevel[K] };
+type MutableVirtual = { -readonly [K in keyof VirtualEnvelope]: VirtualEnvelope[K] };
+
+function copyFloats(source: Float64Array, capacity: number): Float64Array {
+  const next = new Float64Array(capacity);
+  next.set(source, 0);
+  return next;
+}
+
+function growLevel(level: EnvelopeLevel, needed: number): MutableLevel {
+  const capacity = Math.max(needed, level.capacity * 2, 64);
+  return {
+    barsPerCell: level.barsPerCell,
+    columns: level.columns,
+    capacity,
+    low: copyFloats(level.low, capacity),
+    high: copyFloats(level.high, capacity),
+    open: copyFloats(level.open, capacity),
+    close: copyFloats(level.close, capacity),
+    volume: copyFloats(level.volume, capacity),
+  };
+}
+
+function mergeCell(level: MutableLevel, previous: EnvelopeLevel, cell: number): void {
+  const left = 2 * cell;
+  const right = left + 1;
+  const hasRight = right < previous.columns;
+  level.low[cell] = hasRight ? Math.min(previous.low[left]!, previous.low[right]!) : previous.low[left]!;
+  level.high[cell] = hasRight ? Math.max(previous.high[left]!, previous.high[right]!) : previous.high[left]!;
+  level.open[cell] = previous.open[left]!;
+  level.close[cell] = hasRight ? previous.close[right]! : previous.close[left]!;
+  level.volume[cell] = previous.volume[left]! + (hasRight ? previous.volume[right]! : 0);
+}
+
+function targetLevelForSpacing(spacing: number): number {
+  return Math.max(0, Math.min(20, Math.floor(Math.log2(1 / spacing))));
 }
 
 /** Builds level 0 (one cell per bar) or merges adjacent cells from the previous level. */
@@ -99,25 +139,22 @@ export function buildEnvelopeLevel(
       close[i] = bar.close;
       volume[i] = bar.volume;
     }
-    return { barsPerCell: 1, columns, low, high, open, close, volume };
+    return { barsPerCell: 1, columns, capacity: columns, low, high, open, close, volume };
   }
   const columns = Math.ceil(previous.columns / 2);
-  const low = new Float64Array(columns);
-  const high = new Float64Array(columns);
-  const open = new Float64Array(columns);
-  const close = new Float64Array(columns);
-  const volume = new Float64Array(columns);
-  for (let c = 0; c < columns; c++) {
-    const left = 2 * c;
-    const right = left + 1;
-    const hasRight = right < previous.columns;
-    low[c] = hasRight ? Math.min(previous.low[left]!, previous.low[right]!) : previous.low[left]!;
-    high[c] = hasRight ? Math.max(previous.high[left]!, previous.high[right]!) : previous.high[left]!;
-    open[c] = previous.open[left]!;
-    close[c] = hasRight ? previous.close[right]! : previous.close[left]!;
-    volume[c] = previous.volume[left]! + (hasRight ? previous.volume[right]! : 0);
-  }
-  return { barsPerCell: previous.barsPerCell * 2, columns, low, high, open, close, volume };
+  const capacity = Math.max(columns, previous.capacity >> 1);
+  const level: MutableLevel = {
+    barsPerCell: previous.barsPerCell * 2,
+    columns,
+    capacity,
+    low: new Float64Array(capacity),
+    high: new Float64Array(capacity),
+    open: new Float64Array(capacity),
+    close: new Float64Array(capacity),
+    volume: new Float64Array(capacity),
+  };
+  for (let c = 0; c < columns; c++) mergeCell(level, previous, c);
+  return level;
 }
 
 /** Builds a pan-invariant envelope directly from bars (used by exact envelope tests). */
@@ -225,7 +262,7 @@ export class EnvelopeCache {
   private virtualKey = '';
   private virtualCached: VirtualEnvelope | null = null;
   private pyramidKey = '';
-  private pyramid: EnvelopeLevel[] = [];
+  private pyramid: MutableLevel[] = [];
 
   get(params: EnvelopeParams): PixelEnvelope {
     const key = [
@@ -245,7 +282,7 @@ export class EnvelopeCache {
   }
 
   getVirtual(bars: readonly Bar[], barSpacing: number, version: number, tag = ''): VirtualEnvelope {
-    const key = `${version}|${tag}|${bars.length}|${barSpacing.toFixed(6)}|${bars[0]?.time ?? 0}|${bars[bars.length - 1]?.time ?? 0}`;
+    const key = this.virtualKeyOf(bars, barSpacing, version, tag);
     if (this.virtualCached && this.virtualKey === key) return this.virtualCached;
     const spacing = Math.max(0.0001, Math.min(1, barSpacing));
     const columns = Math.max(1, Math.ceil(bars.length * spacing) + 2);
@@ -266,6 +303,132 @@ export class EnvelopeCache {
     filled.fill(0, 0, columns);
 
     const level = this.levelFor(bars, version, tag, spacing);
+    this.accumulateVirtualColumns(level, spacing, low, high, open, close, volume, filled, columns);
+    const envelope: VirtualEnvelope = { columns, capacity, barSpacing: spacing, low, high, open, close, volume, filled };
+    this.virtualCached = envelope;
+    this.virtualKey = key;
+    return envelope;
+  }
+
+  /**
+   * Incrementally refreshes the cached pyramid tail and the last virtual columns after
+   * an in-place forming-bar replacement or a single closed-bar append. Returns false
+   * when the cache is cold or structurally incompatible (caller falls back to a full build).
+   * Typed-array identities are preserved so autoscale and rendering stay O(1) in bar count.
+   */
+  updateTail(bars: readonly Bar[], barSpacing: number, version: number, tag = ''): boolean {
+    if (bars.length === 0 || this.pyramid.length === 0) return false;
+    const parts = this.pyramidKey ? this.pyramidKey.split('|') : [];
+    const previousLength = Number(parts[2]);
+    if (parts[0] !== String(version) || parts[1] !== tag || parts[3] !== String(bars[0]?.time ?? 0)) return false;
+    if (bars.length !== previousLength && bars.length !== previousLength + 1) return false;
+
+    for (let l = 0; l < this.pyramid.length; l++) {
+      let level = this.pyramid[l]!;
+      const previous = l > 0 ? this.pyramid[l - 1]! : null;
+      const needed = l === 0 ? bars.length : Math.ceil(previous!.columns / 2);
+      if (needed > level.capacity) {
+        level = growLevel(level, needed);
+        this.pyramid[l] = level;
+      }
+      level.columns = needed;
+      if (l === 0) {
+        for (let cell = Math.max(0, bars.length - 2); cell < bars.length; cell++) {
+          const bar = bars[cell]!;
+          level.low[cell] = bar.low;
+          level.high[cell] = bar.high;
+          level.open[cell] = bar.open;
+          level.close[cell] = bar.close;
+          level.volume[cell] = bar.volume;
+        }
+      } else {
+        for (let cell = Math.max(0, needed - 2); cell < needed; cell++) {
+          mergeCell(level, previous!, cell);
+        }
+      }
+    }
+    this.pyramidKey = this.pyramidKeyOf(bars, version, tag);
+
+    const env = this.virtualCached;
+    const expectedKey = this.virtualKeyOf(bars, barSpacing, version, tag);
+    const previousKey = `${parts[0]}|${parts[1]}|${parts[2]}|${barSpacing.toFixed(6)}|${parts[3]}|${parts[4]}`;
+    if (env && (this.virtualKey === expectedKey || this.virtualKey === previousKey)) {
+      const spacing = env.barSpacing;
+      const neededColumns = Math.max(1, Math.ceil(bars.length * spacing) + 2);
+      if (neededColumns > env.capacity) return false;
+      const level = this.pyramid[targetLevelForSpacing(spacing)];
+      if (!level) return false;
+      const mutable = env as MutableVirtual;
+      const cellsPerColumn = level.barsPerCell * spacing;
+      const maxColumn = neededColumns - 1;
+      const lastCellColumn = Math.max(0, Math.min(maxColumn, Math.floor((level.columns - 1) / cellsPerColumn)));
+      const firstColumn = Math.max(0, lastCellColumn - 2);
+      for (let col = firstColumn; col <= maxColumn; col++) {
+        env.low[col] = Infinity;
+        env.high[col] = -Infinity;
+        env.open[col] = 0;
+        env.close[col] = 0;
+        env.volume[col] = 0;
+        env.filled[col] = 0;
+      }
+      const firstCell = Math.max(0, Math.floor(firstColumn * cellsPerColumn) - 1);
+      for (let cell = firstCell; cell < level.columns; cell++) {
+        const col = Math.max(0, Math.min(maxColumn, Math.floor(cell / cellsPerColumn)));
+        if (col < firstColumn) continue;
+        const lo = level.low[cell]!;
+        const hi = level.high[cell]!;
+        if (env.filled[col] === 0) {
+          env.filled[col] = 1;
+          env.low[col] = lo;
+          env.high[col] = hi;
+          env.open[col] = level.open[cell]!;
+          env.close[col] = level.close[cell]!;
+          env.volume[col] = level.volume[cell]!;
+        } else {
+          if (lo < env.low[col]!) env.low[col] = lo;
+          if (hi > env.high[col]!) env.high[col] = hi;
+          env.close[col] = level.close[cell]!;
+          env.volume[col] = env.volume[col]! + level.volume[cell]!;
+        }
+      }
+      mutable.columns = neededColumns;
+      this.virtualKey = expectedKey;
+    }
+    // The per-pixel envelope (rarely used) is keyed without version; drop it without
+    // touching the pyramid or virtual envelope.
+    this.cached = null;
+    this.key = '';
+    return true;
+  }
+
+  clear(): void {
+    this.cached = null;
+    this.key = '';
+    this.virtualCached = null;
+    this.virtualKey = '';
+    this.pyramid = [];
+    this.pyramidKey = '';
+  }
+
+  private pyramidKeyOf(bars: readonly Bar[], version: number, tag: string): string {
+    return `${version}|${tag}|${bars.length}|${bars[0]?.time ?? 0}|${bars[bars.length - 1]?.time ?? 0}`;
+  }
+
+  private virtualKeyOf(bars: readonly Bar[], barSpacing: number, version: number, tag: string): string {
+    return `${version}|${tag}|${bars.length}|${barSpacing.toFixed(6)}|${bars[0]?.time ?? 0}|${bars[bars.length - 1]?.time ?? 0}`;
+  }
+
+  private accumulateVirtualColumns(
+    level: EnvelopeLevel,
+    spacing: number,
+    low: Float64Array,
+    high: Float64Array,
+    open: Float64Array,
+    close: Float64Array,
+    volume: Float64Array,
+    filled: Uint8Array,
+    columns: number,
+  ): void {
     const cellsPerColumn = level.barsPerCell * spacing;
     const maxColumn = columns - 1;
     for (let cell = 0; cell < level.columns; cell++) {
@@ -286,31 +449,18 @@ export class EnvelopeCache {
         volume[col] = volume[col]! + level.volume[cell]!;
       }
     }
-    const envelope: VirtualEnvelope = { columns, capacity, barSpacing: spacing, low, high, open, close, volume, filled };
-    this.virtualCached = envelope;
-    this.virtualKey = key;
-    return envelope;
-  }
-
-  clear(): void {
-    this.cached = null;
-    this.key = '';
-    this.virtualCached = null;
-    this.virtualKey = '';
-    this.pyramid = [];
-    this.pyramidKey = '';
   }
 
   private levelFor(bars: readonly Bar[], version: number, tag: string, spacing: number): EnvelopeLevel {
-    const pyramidKey = `${version}|${tag}|${bars.length}|${bars[0]?.time ?? 0}|${bars[bars.length - 1]?.time ?? 0}`;
+    const pyramidKey = this.pyramidKeyOf(bars, version, tag);
     if (this.pyramidKey !== pyramidKey) {
       this.pyramid = [];
       this.pyramidKey = pyramidKey;
     }
-    const targetLevel = Math.max(0, Math.min(20, Math.floor(Math.log2(1 / spacing))));
+    const targetLevel = targetLevelForSpacing(spacing);
     while (this.pyramid.length <= targetLevel) {
       const previous = this.pyramid.length > 0 ? this.pyramid[this.pyramid.length - 1] : undefined;
-      this.pyramid.push(buildEnvelopeLevel(bars, 1 << this.pyramid.length, previous));
+      this.pyramid.push(buildEnvelopeLevel(bars, 1 << this.pyramid.length, previous) as MutableLevel);
     }
     return this.pyramid[targetLevel]!;
   }

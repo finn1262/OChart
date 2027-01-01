@@ -46,8 +46,22 @@ export class ChartRenderer {
     this.renderOverlay(state);
   }
 
+  /** Repaints only the dirty tail band on the static canvas, then refreshes the overlay. */
+  renderFormingTail(state: RenderState, dirtyFromX: number): void {
+    const { viewport } = state;
+    const left = Math.max(0, Math.min(viewport.width, Math.floor(dirtyFromX)));
+    const ctx = this.history.context;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(left, 0, viewport.width - left, viewport.height);
+    ctx.clip();
+    this.renderStatic(state, left);
+    ctx.restore();
+    this.renderOverlay(state);
+  }
+
   /** Draws background, axes, grid, price series, volume lane and indicator plots. */
-  renderStatic(state: RenderState): void {
+  renderStatic(state: RenderState, clipLeft = 0): void {
     const ctx = this.history.context;
     const { viewport } = state;
     const rect = priceRect(viewport);
@@ -71,17 +85,17 @@ export class ChartRenderer {
       ctx.fillRect(vol.left, vol.top, vol.width, 1);
     }
 
-    this.drawGrid(ctx, rect, mapper, time, timeMapper, bars, viewport);
+    this.drawGrid(ctx, rect, mapper, time, timeMapper, bars, viewport, clipLeft);
 
     ctx.beginPath();
     ctx.rect(rect.left, rect.top, rect.width, rect.height);
     ctx.clip();
     if (aggregated) {
-      this.drawAggregatedSeries(ctx, rect, mapper, viewport);
+      this.drawAggregatedSeries(ctx, rect, mapper, viewport, clipLeft);
     } else {
-      this.drawSeries(ctx, rect, mapper, bars, viewport, timeMapper, range);
+      this.drawSeries(ctx, rect, mapper, bars, viewport, timeMapper, range, clipLeft);
     }
-    this.drawPlots(ctx, rect, mapper, timeMapper, state.plots, range, viewport.barSpacing);
+    this.drawPlots(ctx, rect, mapper, timeMapper, state.plots, range, viewport.barSpacing, clipLeft);
     ctx.restore();
 
     if (viewport.volume) {
@@ -89,12 +103,12 @@ export class ChartRenderer {
       ctx.beginPath();
       ctx.rect(vol.left, vol.top, vol.width, vol.height);
       ctx.clip();
-      if (aggregated) this.drawAggregatedVolume(ctx, vol, viewport);
-      else this.drawVolume(ctx, vol, bars, viewport, timeMapper, range);
+      if (aggregated) this.drawAggregatedVolume(ctx, vol, viewport, clipLeft);
+      else this.drawVolume(ctx, vol, bars, viewport, timeMapper, range, clipLeft);
       ctx.restore();
     }
 
-    this.drawAxes(ctx, rect, time, mapper, timeMapper, bars, viewport);
+    this.drawAxes(ctx, rect, time, mapper, timeMapper, bars, viewport, clipLeft);
   }
 
   /** Draws crosshairs, synced crosshair and all drawing objects. */
@@ -129,16 +143,18 @@ export class ChartRenderer {
     timeMapper: TimeMapper,
     bars: readonly Bar[],
     viewport: ViewportState,
+    clipLeft: number,
   ): void {
     ctx.strokeStyle = THEME.grid;
     ctx.lineWidth = 1;
     ctx.setLineDash([]);
     ctx.globalAlpha = 1;
     const ticks = 5;
+    const lineLeft = Math.max(rect.left, clipLeft);
     for (let i = 0; i <= ticks; i++) {
       const y = Math.round(rect.top + (i / ticks) * rect.height) + 0.5;
       ctx.beginPath();
-      ctx.moveTo(rect.left, y);
+      ctx.moveTo(lineLeft, y);
       ctx.lineTo(rect.left + rect.width, y);
       ctx.stroke();
     }
@@ -146,7 +162,7 @@ export class ChartRenderer {
     const first = Math.max(0, Math.floor(viewport.firstVisibleIndex / step) * step);
     for (let i = first; i < bars.length && timeMapper.xOfIndex(i) < rect.left + rect.width; i += step) {
       const x = Math.round(timeMapper.xOfIndex(i)) + 0.5;
-      if (x < rect.left) continue;
+      if (x < lineLeft) continue;
       ctx.beginPath();
       ctx.moveTo(x, rect.top);
       ctx.lineTo(x, time.top);
@@ -163,6 +179,7 @@ export class ChartRenderer {
     timeMapper: TimeMapper,
     bars: readonly Bar[],
     viewport: ViewportState,
+    clipLeft: number,
   ): void {
     ctx.globalAlpha = 1;
     ctx.fillStyle = THEME.muted;
@@ -191,7 +208,7 @@ export class ChartRenderer {
     ctx.textBaseline = 'middle';
     for (let i = first; i < bars.length && timeMapper.xOfIndex(i) < rect.left + rect.width; i += step) {
       const x = timeMapper.xOfIndex(i);
-      if (x < rect.left + 28 || x > rect.left + rect.width - 28) continue;
+      if (x < Math.max(rect.left + 28, clipLeft - 28) || x > rect.left + rect.width - 28) continue;
       const bar = bars[i];
       if (bar) ctx.fillText(TimeMapper.formatUtc(bar.time, showDate), x, time.top + time.height / 2);
     }
@@ -205,14 +222,16 @@ export class ChartRenderer {
     viewport: ViewportState,
     timeMapper: TimeMapper,
     range: { readonly start: number; readonly end: number },
+    clipLeft: number,
   ): void {
     const bodyWidth = Math.max(1, Math.min(20, viewport.barSpacing * 0.7));
     const type = viewport.chartType;
+    const start = clippedBarStart(range, viewport.firstVisibleIndex, viewport.barSpacing, rect.left, clipLeft);
     if (type === 'line' || type === 'area') {
       if (type === 'area') {
         ctx.beginPath();
         let started = false;
-        for (let i = range.start; i <= range.end; i++) {
+        for (let i = start; i <= range.end; i++) {
           const bar = bars[i];
           if (!bar) continue;
           const x = timeMapper.xOfIndex(i);
@@ -222,6 +241,7 @@ export class ChartRenderer {
         }
         if (started) {
           ctx.lineTo(timeMapper.xOfIndex(range.end), rect.bottom);
+          ctx.lineTo(timeMapper.xOfIndex(start), rect.bottom);
           ctx.closePath();
           ctx.fillStyle = 'rgba(41, 98, 255, 0.18)';
           ctx.globalAlpha = 1;
@@ -234,7 +254,7 @@ export class ChartRenderer {
       ctx.lineWidth = Math.max(1, Math.min(2, viewport.barSpacing * 0.4));
       ctx.setLineDash([]);
       ctx.globalAlpha = 1;
-      for (let i = range.start; i <= range.end; i++) {
+      for (let i = start; i <= range.end; i++) {
         const bar = bars[i];
         if (!bar) continue;
         const x = timeMapper.xOfIndex(i);
@@ -249,7 +269,7 @@ export class ChartRenderer {
     ctx.setLineDash([]);
     ctx.globalAlpha = 1;
     ctx.lineWidth = 1;
-    for (let i = range.start; i <= range.end; i++) {
+    for (let i = start; i <= range.end; i++) {
       const bar = bars[i];
       if (!bar) continue;
       const x = Math.round(timeMapper.xOfIndex(i)) + 0.5;
@@ -288,9 +308,11 @@ export class ChartRenderer {
     rect: Rect,
     mapper: PriceMapper,
     viewport: ViewportState,
+    clipLeft: number,
   ): void {
     const env = this.virtualEnvelope(viewport);
     const offset = rect.left - viewport.firstVisibleIndex * viewport.barSpacing;
+    const colStart = clippedColumnStart(rect.left, clipLeft);
     ctx.setLineDash([]);
     ctx.globalAlpha = 1;
     ctx.lineWidth = 1;
@@ -301,7 +323,7 @@ export class ChartRenderer {
       ctx.lineWidth = 1;
       ctx.beginPath();
       let started = false;
-      for (let col = 0; col < rect.width; col++) {
+      for (let col = colStart; col < rect.width; col++) {
         const v = virtualColumnAt(env, col, offset);
         if (env.filled[v] !== 1) continue;
         const x = rect.left + col + 0.5;
@@ -310,7 +332,7 @@ export class ChartRenderer {
         else ctx.lineTo(x, y);
       }
       if (started) {
-        for (let col = rect.width - 1; col >= 0; col--) {
+        for (let col = rect.width - 1; col >= colStart; col--) {
           const v = virtualColumnAt(env, col, offset);
           if (env.filled[v] !== 1) continue;
           ctx.lineTo(rect.left + col + 0.5, mapper.map(env.low[v] ?? 0));
@@ -320,7 +342,7 @@ export class ChartRenderer {
       }
       ctx.beginPath();
       started = false;
-      for (let col = 0; col < rect.width; col++) {
+      for (let col = colStart; col < rect.width; col++) {
         const v = virtualColumnAt(env, col, offset);
         if (env.filled[v] !== 1) continue;
         const x = rect.left + col + 0.5;
@@ -331,7 +353,7 @@ export class ChartRenderer {
       ctx.stroke();
       return;
     }
-    for (let col = 0; col < rect.width; col++) {
+    for (let col = colStart; col < rect.width; col++) {
       const v = virtualColumnAt(env, col, offset);
       if (env.filled[v] !== 1) continue;
       const x = rect.left + col + 0.5;
@@ -374,12 +396,13 @@ export class ChartRenderer {
     viewport: ViewportState,
     timeMapper: TimeMapper,
     range: { readonly start: number; readonly end: number },
+    clipLeft: number,
   ): void {
     const max = this.volumeMax(bars, viewport, range);
     const width = Math.max(1, Math.min(20, viewport.barSpacing * 0.7));
     ctx.setLineDash([]);
     ctx.globalAlpha = 1;
-    for (let i = range.start; i <= range.end; i++) {
+    for (let i = clippedBarStart(range, viewport.firstVisibleIndex, viewport.barSpacing, vol.left, clipLeft); i <= range.end; i++) {
       const bar = bars[i];
       if (!bar || bar.volume <= 0) continue;
       const h = Math.max(1, (bar.volume / max) * vol.height);
@@ -388,7 +411,7 @@ export class ChartRenderer {
     }
   }
 
-  private drawAggregatedVolume(ctx: DrawContext, vol: Rect, viewport: ViewportState): void {
+  private drawAggregatedVolume(ctx: DrawContext, vol: Rect, viewport: ViewportState, clipLeft: number): void {
     const env = this.virtualEnvelope(viewport);
     const offset = vol.left - viewport.firstVisibleIndex * viewport.barSpacing;
     let max = 0;
@@ -400,7 +423,7 @@ export class ChartRenderer {
     const scale = max > 0 ? vol.height / (max * 1.1) : 0;
     ctx.setLineDash([]);
     ctx.globalAlpha = 1;
-    for (let col = 0; col < vol.width; col++) {
+    for (let col = clippedColumnStart(vol.left, clipLeft); col < vol.width; col++) {
       const v = virtualColumnAt(env, col, offset);
       if (env.filled[v] !== 1) continue;
       const h = Math.max(1, (env.volume[v] ?? 0) * scale);
@@ -418,8 +441,11 @@ export class ChartRenderer {
     plots: readonly Plot[],
     range: { readonly start: number; readonly end: number },
     barSpacing: number,
+    clipLeft: number,
   ): void {
     const step = barSpacing < 1 ? Math.max(1, Math.ceil(1 / barSpacing)) : 1;
+    const firstPlot = clippedBarStart(range, timeMapper.firstVisibleIndex, barSpacing, timeMapper.plotLeft, clipLeft);
+    const start = Math.floor(firstPlot / step) * step;
     ctx.setLineDash([]);
     for (const plot of plots) {
       ctx.strokeStyle = plot.color;
@@ -427,7 +453,7 @@ export class ChartRenderer {
       ctx.lineWidth = plot.lineWidth ?? 1.5;
       ctx.globalAlpha = 1;
       if (plot.kind === 'band' && plot.values2) {
-        for (let i = range.start; i <= Math.min(range.end, plot.values.length - 1, plot.values2.length - 1); i += step) {
+        for (let i = start; i <= Math.min(range.end, plot.values.length - 1, plot.values2.length - 1); i += step) {
           const a = plot.values[i];
           const b = plot.values2[i];
           if (a === null || b === null || a === undefined || b === undefined) continue;
@@ -440,7 +466,7 @@ export class ChartRenderer {
         ctx.globalAlpha = 1;
       }
       if (plot.kind === 'histogram') {
-        for (let i = range.start; i <= Math.min(range.end, plot.values.length - 1); i += step) {
+        for (let i = start; i <= Math.min(range.end, plot.values.length - 1); i += step) {
           const v = plot.values[i];
           if (v === null || v === undefined || !Number.isFinite(v)) continue;
           const y = mapper.map(v);
@@ -450,7 +476,7 @@ export class ChartRenderer {
         continue;
       }
       if (plot.kind === 'dots') {
-        for (let i = range.start; i <= Math.min(range.end, plot.values.length - 1); i += step) {
+        for (let i = start; i <= Math.min(range.end, plot.values.length - 1); i += step) {
           const v = plot.values[i];
           if (v === null || v === undefined || !Number.isFinite(v)) continue;
           ctx.beginPath();
@@ -461,7 +487,7 @@ export class ChartRenderer {
       }
       ctx.beginPath();
       let started = false;
-      for (let i = range.start; i <= Math.min(range.end, plot.values.length - 1); i += step) {
+      for (let i = start; i <= Math.min(range.end, plot.values.length - 1); i += step) {
         const v = plot.values[i];
         if (v === null || v === undefined || !Number.isFinite(v)) { started = false; continue; }
         const x = timeMapper.xOfIndex(i);
@@ -526,4 +552,22 @@ export class ChartRenderer {
     }
     ctx.restore();
   }
+}
+
+/** Skips bars entirely to the left of a dirty-region clip without changing visible geometry. */
+function clippedBarStart(
+  range: { readonly start: number; readonly end: number },
+  firstVisibleIndex: number,
+  barSpacing: number,
+  plotLeft: number,
+  clipLeft: number,
+): number {
+  if (clipLeft <= plotLeft || barSpacing <= 0) return range.start;
+  const index = Math.floor(firstVisibleIndex + (clipLeft - plotLeft) / barSpacing) - 1;
+  return Math.max(range.start, Math.min(range.end, index));
+}
+
+/** Skips aggregated pixel columns entirely to the left of a dirty-region clip. */
+function clippedColumnStart(plotLeft: number, clipLeft: number): number {
+  return Math.max(0, Math.floor(clipLeft - plotLeft) - 1);
 }
