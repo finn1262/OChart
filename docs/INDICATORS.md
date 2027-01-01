@@ -1,6 +1,6 @@
 # O-Chart Indicator & Sandboxed Script Reference
 
-Canonical specification for the indicator plugin contract and the three sandboxed script languages. See also [ADR 0005](adr/0005-script-sandbox.md) and [PLAN.md](PLAN.md).
+Canonical specification for the indicator plugin contract and the three sandboxed script languages. See also ADR 0005 (`docs/adr/0005-script-sandbox.md`) and `docs/PLAN.md`.
 
 ## 1. Single plugin contract
 
@@ -56,7 +56,7 @@ Engine: `quickjs-emscripten` 0.32.0 (`getQuickJS()` / `getQuickJSSync()`, which 
 
 ### Plugin API
 
-Declare metadata once at top level using a literal object (evaluated statically, never executing user code):
+Declare metadata once at top level using a literal object. The `defineStudy` argument expression is evaluated in a separate, bounded QuickJS runtime (500 ms CPU / 4 MiB memory / 4,096-character metadata limit, interrupt handler, no `eval`/`Function`/constructor-chain escape) so loops or oversized expressions cannot hang registration:
 
 ```js
 defineStudy({
@@ -80,7 +80,7 @@ Input `type` is one of `number`, `integer`, `boolean`, `string`, `color`. Global
 
 TypeScript support (`stripTypeScript` in `src/indicators/ts-strip.ts`) erases `interface` / `type` declarations, variable/parameter/return annotations, `<T>` generic parameter lists, `as Type` casts and `!` non-null assertions, preserving line numbers. Unsupported: `class`, `enum`, `namespace`, `declare`, `abstract`, decorators, `import`, `export`.
 
-Limits: 64,000 source characters, default 1,000 ms CPU (max 5,000 ms) enforced by QuickJS interrupt handler (50M ticks cap), default 32 MiB memory (max 128 MiB), at most 16 plots, values length <= `bars.length`.
+Limits: 64,000 source characters, default 1,000 ms CPU (max 5,000 ms) enforced by QuickJS interrupt handler (50M ticks cap), default 32 MiB memory (max 128 MiB), at most 16 plots, values length <= `bars.length`. `SANDBOX_BOOTSTRAP` deletes `eval`, `Function` and `constructor` properties on built-in globals/prototypes to block the `({}).constructor.constructor` escape chain.
 
 ## 4. Pine Script v5 documented subset (original transpiler)
 
@@ -129,8 +129,8 @@ def compute(bars, inputs):
 
 ### Sandbox limits
 
-Pyodide 314.0.8 (Python 3.14, MPL-2.0, kept as an unmodified separate package with its own notices) is loaded with `jsglobals: Object.create(null)` (no `js` bridge), an `fsInit` guard that unmounts anything other than MEMFS, and a Python bootstrap (`PYTHON_SANDBOX_BOOTSTRAP`) installing a `sys.meta_path` blocker and removing forbidden modules. Static validation rejects `import`/`from` of `js`, `pyodide`, `os`, `subprocess`, `socket`, `urllib`, `http`, `sys`, `ctypes`, `importlib`, `micropip`, `pathlib`, `shutil`, `ssl`, `ftplib`, `requests`, `tempfile`, `webbrowser`, plus `open`, `__import__`, `exec`, `eval`, `compile`, `breakpoint` and direct `js.*`/`pyodide.*` access before any Python runs. Dynamic builtins are also replaced with a raising stub at runtime. CPU time is bounded (default 1,000 ms, max 5,000 ms) by a SIGINT interrupt buffer (`Uint8Array` backed by `SharedArrayBuffer`; host thread writes `2` into the byte, or terminates the worker). A same-thread timer cannot interrupt a tight Python loop, so the host must drive the shared byte or terminate the worker; `executePythonScript({ interruptBuffer })` accepts a host-owned buffer. Python scripts are evaluated synchronously (no top-level `await`; `asyncio` is blocked); source limit is 64,000 characters; 16 plots maximum.
+Pyodide 314.0.8 (Python 3.14, MPL-2.0, kept as an unmodified separate package with its own notices) is loaded with `jsglobals: Object.create(null)` (no `js` bridge), an `fsInit` guard that unmounts anything other than MEMFS, and a Python bootstrap (`PYTHON_SANDBOX_BOOTSTRAP`) installing a `sys.meta_path` blocker and removing forbidden modules. Static validation rejects `import`/`from` of `js`, `pyodide`, `os`, `subprocess`, `socket`, `urllib`, `http`, `sys`, `ctypes`, `importlib`, `micropip`, `pathlib`, `shutil`, `ssl`, `ftplib`, `requests`, `tempfile`, `webbrowser`, plus `open`, `__import__`, `exec`, `eval`, `compile`, `breakpoint` and direct `js.*`/`pyodide.*` access before any Python runs. Runtime stubs replace `open`, `exec`, `breakpoint` (always raise `PermissionError`), `__import__` (guards every import root against the blocked list, including obfuscated builtins lookups), and `eval`/`compile` (allowed only when the calling frame belongs to Pyodide/stdlib under `/lib/python`, denied for user script frames); `sys.meta_path` also blocks forbidden modules and user `import sys`. CPU time is bounded (default 1,000 ms, max 5,000 ms) by a SIGINT interrupt buffer (`Uint8Array` backed by `SharedArrayBuffer`; host thread writes `2` into the byte, or terminates the worker). A same-thread timer cannot interrupt a tight Python loop, so the host must drive the shared byte or terminate the worker; `executePythonScript({ interruptBuffer })` accepts a host-owned buffer. Python scripts are evaluated synchronously (no top-level `await`; `asyncio` is blocked); source limit is 64,000 characters; 16 plots maximum.
 
 ## 6. Sandbox boundary (honest statement)
 
-QuickJS and Pyodide are **WASM capability sandboxes, not hardened OS isolation**. The worker hosting them must run in a Chromium-sandboxed Electron renderer (`sandbox: true`, `contextIsolation: true`, `nodeIntegration: false`, `webSecurity: true`, CSP `connect-src 'none'`), with `worker-src 'self'`. No `require`, `process`, `fetch`, `WebSocket`, `fs` or DOM globals are provided to scripts; the host passes only pure bar/input/style data and receives validated plot arrays. Adversarial scripts should still be considered a CPU/memory risk within the configured limits, and the host should terminate the worker if it exceeds them. Pyodide does not load third-party wheels or packages from the network; only the bundled standard library is available.
+QuickJS and Pyodide are **WASM capability sandboxes, not hardened OS isolation**. The worker hosting them must run in a Chromium-sandboxed Electron renderer (`sandbox: true`, `contextIsolation: true`, `nodeIntegration: false`, `webSecurity: true`, CSP `connect-src 'none'`), with `worker-src 'self'`. No `require`, `process`, `fetch`, `WebSocket`, `fs` or DOM globals are provided to scripts, and QuickJS prototype constructor chains are removed; the host passes only pure bar/input/style data and receives validated plot arrays. Adversarial scripts should still be considered a CPU/memory risk within the configured limits, and the host should terminate the worker if it exceeds them. Pyodide does not load third-party wheels or packages from the network; only the bundled standard library is available.

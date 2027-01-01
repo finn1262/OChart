@@ -13,7 +13,7 @@ import type { IndicatorService } from '../shared/controller.js';
 import { BUILTIN_EXECUTORS } from './builtins.js';
 import { compileScript, createScriptExecutor } from './quickjs-core.js';
 import { createPineRuntime } from './pine/transpiler.js';
-import { compilePythonScript, createPythonRuntime } from './python-worker.js';
+import { createPythonRuntime } from './python-worker.js';
 
 export { BUILTIN_EXECUTORS, builtinPlugins } from './builtins.js';
 export { compileScript, createScriptExecutor, executeScript } from './quickjs-core.js';
@@ -107,12 +107,12 @@ export class IndicatorRegistry {
         });
         return { id: compiled.module.id };
       }
-      const compiled = await compilePythonScript(source, name);
+      const runtime = this.runtimes.python ?? createPythonRuntime();
+      this.runtimes.python = runtime;
+      const compiled = await runtime.compile(source, name);
       if (compiled.error || !compiled.module) {
         return { error: formatScriptError(compiled.error?.message ?? 'Python compilation failed', compiled.error?.line, compiled.error?.unsupported) };
       }
-      const runtime = this.runtimes.python ?? createPythonRuntime();
-      this.runtimes.python = runtime;
       this.textSources.set(compiled.module.id, source);
       this.scripts.set(compiled.module.id, {
         module: compiled.module,
@@ -154,8 +154,8 @@ function formatScriptError(message: string, line?: number, unsupported?: string)
 }
 
 /** Creates the IndicatorService used by the renderer shell (src/shared/controller.ts). */
-export function createIndicatorService(): IndicatorService {
-  const registry = new IndicatorRegistry();
+export function createIndicatorService(options?: ConstructorParameters<typeof IndicatorRegistry>[0]): IndicatorService {
+  const registry = new IndicatorRegistry(options);
   return {
     compute(pluginId, bars, inputs) {
       return registry.compute(pluginId, bars, inputs);

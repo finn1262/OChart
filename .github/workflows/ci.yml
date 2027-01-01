@@ -21,6 +21,8 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run check
+      - name: Running-app QA (Playwright Electron)
+        run: npm run test:e2e
 
   build-win:
     name: build-win

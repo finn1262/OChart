@@ -1,0 +1,15 @@
+import { _electron as electron } from '@playwright/test';
+const app = await electron.launch({ args: ['.', '--disable-gpu'] });
+const page = await app.firstWindow();
+page.on('console', (m) => console.log('CONSOLE', m.type(), m.text().slice(0, 300)));
+page.on('pageerror', (e) => console.log('PAGEERROR', e.message));
+await page.locator('button[title="Indicators and scripts (/)"]').click();
+await page.getByRole('button', { name: 'Script editor', exact: true }).click();
+await page.getByLabel('Language').selectOption('python');
+await page.getByLabel('Script source').fill("STUDY = {'name': 'QA Python', 'pane': 'overlay', 'inputs': [{'key': 'period', 'label': 'Length', 'type': 'integer', 'default': 3}], 'styles': [{'key': 'line', 'label': 'Color', 'default': '#2dd4bf'}]}\ndef compute(bars, inputs):\n    return []");
+await page.locator('button[title="Compile script and add to the chart"]').click();
+await page.waitForTimeout(5000);
+console.log('BACKDROP', await page.locator('.ochart-dialog-backdrop').count());
+console.log('ERR', await page.locator('.ochart-form-error').allTextContents());
+console.log('BODY', (await page.locator('body').innerText()).slice(-400));
+await app.close();
