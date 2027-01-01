@@ -310,6 +310,39 @@ QA found no blocking defect in the five features and recorded these non-blocking
 **P3-09..P3-15 evidence status:** P3-09 session alignment verified against observed exchange open times and live D1/W1 boundary checks (0 misaligned); P3-10 finest reliable source verified by native interval mapping (including Coinbase `FOUR_HOUR`) and M1-derived vs native OHLCV comparison; P3-11/P3-12 exact tick/range close and no-lookahead verified deterministically and against live raw trades; P3-13 honest coverage notes and history-start markers enforced with explicit skips for Kraken Futures and Hyperliquid REST; P3-14 verified for 11/12 cells with the Deribit dated-future discrepancy recorded above; P3-15 verified for bucket alignment, forming/closed update counts and no duplicate/rewrite in mock reconnect tests and live forming probes (forming OHLCV value parity against REST is not asserted by the live probe). **Not verified:** no exchange publishes native tick/range candles for a direct price comparison; the 1-hour real-endpoint reconnect/soak matrix remains an open manual check (section 4); full 20-cell market matrix and multi-day live sampling were not part of this run.
 
 
+### 3.11 Parity QA follow-ups headless evidence (issue #140, tracking #123)
+
+Regression tests were written before the implementation and pass in
+`cargo xtask check` on this branch: `ochart-engine::chart_experience` covers `A`/`L` badge
+rects/hit-testing/toggles, `<`/`>` time-axis scroll controls, `Lock price to bar ratio`
+price-range coupling to bar width and left-side price-axis layout; `ochart::headless_flows`
+covers price-axis badge clicks, plot double-click maximize/restore, price-scale menu lock/move,
+`Alt+D` Object tree toggle, `Alt+Enter` maximize and bottom time-axis scroll buttons;
+`ochart::timeframe_menu_flows` covers Edit list disabled capability states and single
+bounds-help inline errors. New golden `price_axis_a_and_l_controls.png` was inspected (A
+inactive, L active at the bottom of the right price axis); all other goldens were refreshed
+for the always-visible badges. **Running-app side-by-side QA beside TradingView and `[x]`
+criteria in `docs/parity.md` remain the separate pass in #130**, not claimed here. Explicit
+v1-unavailable official shortcuts are listed in `docs/shortcuts.md`.
+
+The same branch also fixes the running-app P2 QA defects from `.swarm/parity-run-qa-p2.md`
+with failing regression tests first: `ochart::drawing_ux_flows` covers per-symbol drawing
+stash/restore through `set_pane_instrument` (D1/P2-22), in-place "Always remove locked
+drawings" toggle without closing the Remove objects flyout (D2/P2-25), and disabled
+"Snap to indicators" with its v1 note (D3/P2-20, P2-23); `ochart::headless_flows` covers
+`Alt+W` adding the active DEMO symbol without duplicates. Icon picker groups (P2-19) and
+cursor long-press values tooltip (P2-01) remain explicit v1 gaps.
+
+An independent review of PR #142 requested wiring `Lock price to bar ratio` into interactive
+zoom paths: `Chart::zoom_time_at` now calls `refresh_scales()` so wheel, `Ctrl+Arrows`, `-`/`+`
+and time-axis drag scale the locked manual price range with bar width (manual price zoom or
+auto-scale re-enable releases the lock). `headless_flows::p1_10_price_bar_ratio_lock_couples_interactive_wheel_and_axis_zoom`
+first reproduced the frozen range and now asserts coupling for wheel and `-` control;
+`plain_a_opens_symbol_search_instead_of_auto_scale` guards the #141 clarification, and
+`left_price_axis_shifts_time_axis_and_single_layout_exits_maximize` covers the left-axis time
+strip and invoking Single while maximized.
+
+
 ## 4. Manual checks before public beta/v1.0 (not yet run / blocked)
 
 These cannot run in `cargo xtask verify` and are **not claimed**; they remain open and are required before `v1.0.0` (explicitly risk-accepted by the owner for `v0.1.0-beta.1`, published 2026-12-30). The local silent installer test in section 3.4 is reference-machine evidence only and does not satisfy the clean-VM checks.

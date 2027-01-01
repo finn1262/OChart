@@ -49,6 +49,8 @@ pub const CMD_LAYOUT_HORIZONTAL: &str = "app.layout_horizontal";
 pub const CMD_LAYOUT_GRID: &str = "app.layout_grid";
 /// Command id: show/hide the watchlist column.
 pub const CMD_TOGGLE_WATCHLIST: &str = "app.toggle_watchlist";
+/// Command id: add the active pane's symbol to the local DEMO watchlist (`Alt+W`).
+pub const CMD_WATCHLIST_ADD: &str = "app.watchlist_add";
 /// Command id: zoom the active pane in.
 pub const CMD_ZOOM_IN: &str = "app.zoom_in";
 /// Command id: zoom the active pane out.
@@ -381,6 +383,11 @@ pub fn command_specs() -> Vec<CommandSpec> {
             Some("Ctrl+Shift+4"),
         ),
         spec(CMD_TOGGLE_WATCHLIST, "Toggle watchlist", Some("Ctrl+B")),
+        spec(
+            CMD_WATCHLIST_ADD,
+            "Add active symbol to watchlist",
+            Some("Alt+W"),
+        ),
         spec(CMD_ZOOM_IN, "Zoom in active pane", Some("Ctrl+=")),
         spec(CMD_ZOOM_OUT, "Zoom out active pane", Some("Ctrl+-")),
         spec(CMD_RESET_VIEW, "Reset active chart view", Some("Ctrl+0")),
@@ -448,7 +455,7 @@ pub fn command_specs() -> Vec<CommandSpec> {
         spec(CMD_TOOL_SELECT, "Tool: Select", None),
         spec(CMD_DRAW_HIDE_ALL, "Drawing: hide all", Some("Ctrl+Alt+H")),
         spec(CMD_DRAW_KEEP, "Drawing: keep drawing", None),
-        spec(CMD_OBJECT_TREE, "Object tree / Data window", None),
+        spec(CMD_OBJECT_TREE, "Object tree / Data window", Some("Alt+D")),
         spec(CMD_MAGNETS, "Magnets: Off / Weak / Strong", None),
         spec(CMD_ZOOM_IN_RECT, "Zoom in (drag rectangle)", None),
     ];

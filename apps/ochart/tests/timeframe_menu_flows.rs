@@ -76,12 +76,12 @@ fn edit_list_star_and_checkbox_persist_across_restart() {
         .expect("1m row");
     t.click_id(ids::tf_row_star(two_m));
     t.click_id(ids::tf_row_star(one_m));
-    // Uncheck 45s so it leaves the compact menu.
-    let forty_five_s = rows
+    // Uncheck an enabled preset (3m) so it leaves the compact menu.
+    let two_h = rows
         .iter()
-        .position(|row| row.timeframe == Timeframe::Seconds(45))
-        .expect("45s row");
-    t.click_id(ids::tf_row_check(forty_five_s));
+        .position(|row| row.timeframe == Timeframe::Minutes(3))
+        .expect("2h row");
+    t.click_id(ids::tf_row_check(two_h));
     t.frame();
     assert!(
         t.app
@@ -103,7 +103,7 @@ fn edit_list_star_and_checkbox_persist_across_restart() {
     assert!(
         !compact
             .iter()
-            .any(|row| row.timeframe == Timeframe::Seconds(45))
+            .any(|row| row.timeframe == Timeframe::Minutes(3))
     );
 
     t.key(Key::Escape);
@@ -122,7 +122,7 @@ fn edit_list_star_and_checkbox_persist_across_restart() {
         !t2.app
             .settings()
             .timeframe_menu_intervals
-            .contains(&Timeframe::Seconds(45))
+            .contains(&Timeframe::Minutes(3))
     );
     assert!(root.workspace_dir().join("app-prefs.conf").exists());
     let prefs = std::fs::read_to_string(root.workspace_dir().join("app-prefs.conf"))
@@ -232,4 +232,61 @@ fn disabled_entries_explain_capability_and_refuse_custom_entry() {
     t.frame();
     assert_eq!(t.app.pane_timeframe(0), Some(Timeframe::Months(3)));
     t.wait_ready();
+}
+
+#[test]
+fn edit_list_rows_apply_disabled_capability_states() {
+    let root = TestRoot::new();
+    let mut t = TestApp::launch(&root, 160);
+    t.click_id(ids::top_timeframe());
+    t.frame();
+    t.click_id(ids::tf_edit_list_toggle());
+    t.frame();
+    let rows = t.app.timeframe_menu_rows();
+    for timeframe in [
+        Timeframe::Seconds(1),
+        Timeframe::Ticks(10),
+        Timeframe::Ranges(100),
+    ] {
+        let index = rows
+            .iter()
+            .position(|row| row.timeframe == timeframe)
+            .expect("edit list row");
+        assert!(!rows[index].enabled);
+        assert!(
+            t.ensure_node(ids::tf_row_check(index))
+                .state
+                .contains(StateFlags::DISABLED)
+        );
+        assert!(
+            !t.ensure_node(ids::tf_row_star(index))
+                .state
+                .contains(StateFlags::DISABLED)
+        );
+    }
+    let minute = rows
+        .iter()
+        .position(|row| row.timeframe == Timeframe::M1)
+        .expect("1m row");
+    assert!(
+        !t.ensure_node(ids::tf_row_check(minute))
+            .state
+            .contains(StateFlags::DISABLED)
+    );
+}
+
+#[test]
+fn invalid_interval_error_does_not_duplicate_bounds_help() {
+    let root = TestRoot::new();
+    let mut t = TestApp::launch(&root, 160);
+    t.click_id(ids::top_timeframe());
+    t.frame();
+    t.set_text_input(ids::tf_search_input(), "99x");
+    t.frame();
+    let error = t.app.timeframe_search_error().expect("inline error");
+    assert_eq!(
+        error.matches("Expected <N>s").count() + error.matches("expected <N>s").count(),
+        1,
+        "bounds help must appear at most once: {error}"
+    );
 }

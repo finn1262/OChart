@@ -151,6 +151,16 @@ pub fn ctx_price_auto() -> Id {
     ochart_ui::id("ctx.price_scale.auto")
 }
 
+/// Context menu item: lock the price-to-bar-width ratio (P1-10).
+pub fn ctx_price_lock_bar_ratio() -> Id {
+    ochart_ui::id("ctx.price_scale.lock_bar_ratio")
+}
+
+/// Context menu item: move the price scale to the left / right (P1-10).
+pub fn ctx_price_move_left() -> Id {
+    ochart_ui::id("ctx.price_scale.move_left")
+}
+
 /// Context menu item: invert the price scale (Alt+I).
 pub fn ctx_price_invert() -> Id {
     ochart_ui::id("ctx.price_scale.invert")

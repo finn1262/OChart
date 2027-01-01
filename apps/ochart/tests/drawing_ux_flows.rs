@@ -276,17 +276,121 @@ fn lock_hide_and_remove_flyouts_honor_counts_and_locked_option() {
         "locked kept"
     );
 
-    // Opt in to removing locked drawings and undo/redo the removal.
+    // Opt in to removing locked drawings in place (flyout stays open), then remove both.
     open_flyout(&mut t, ids::rail_remove_flyout(), ids::remove_menu());
     t.click_id(ids::remove_locked_checkbox());
     t.frame();
     assert!(t.app.always_remove_locked());
-    open_flyout(&mut t, ids::rail_remove_flyout(), ids::remove_menu());
+    assert!(t.node(ids::remove_menu().child("popup")).is_some());
     click_item(&mut t, ids::remove_both());
     assert!(t.app.pane_chart(0).unwrap().drawings.is_empty());
     assert!(t.app.undo_depth() > 0);
     t.app.undo();
     assert_eq!(t.app.pane_chart(0).unwrap().drawings.len(), 2);
+}
+
+struct BinanceOnlyProvider;
+
+impl ochart::live_feed::AdapterProvider for BinanceOnlyProvider {
+    fn adapter(&self, venue: &str) -> Option<std::sync::Arc<dyn ochart_adapters::VenueAdapter>> {
+        if venue.trim().eq_ignore_ascii_case("BINANCE") {
+            ochart_adapters::BinanceAdapter::with_endpoints(
+                "http://127.0.0.1:1",
+                "ws://127.0.0.1:1",
+            )
+            .ok()
+            .map(|adapter| {
+                std::sync::Arc::new(adapter) as std::sync::Arc<dyn ochart_adapters::VenueAdapter>
+            })
+        } else {
+            None
+        }
+    }
+}
+
+#[test]
+fn symbol_search_switch_stashes_and_restores_drawings_per_symbol() {
+    let root = TestRoot::new();
+    // Same instrument-switch path as `symbol_search_activate`, with a local-only Binance
+    // descriptor so `canonical_symbol` succeeds without any real venue network traffic.
+    let options = ochart::AppOptions::headless(root.path())
+        .with_demo_bars(BARS)
+        .with_adapter_provider(std::sync::Arc::new(BinanceOnlyProvider));
+    let app = ochart::App::open(options).expect("open headless app");
+    let mut t = TestApp::from_app(app, 1440, 900, 1.0);
+    t.wait_ready();
+    let plot = plot_rect(&t);
+    draw_two_click(
+        &mut t,
+        DrawingTool::Trendline,
+        Point::new(plot.x + 120.0, plot.y + 120.0),
+        Point::new(plot.x + 260.0, plot.y + 220.0),
+    );
+    assert_eq!(t.app.pane_chart(0).unwrap().drawings.len(), 1);
+    assert_eq!(t.app.pane_symbol(0), Some("BTCUSD"));
+
+    // Switching via the centred symbol search popup must stash BTCUSD drawings and load
+    // ETHUSDT's own (empty) drawing set, matching set_pane_venue.
+    assert!(t.app.set_pane_instrument(
+        0,
+        "BINANCE",
+        "ETHUSDT",
+        ochart_adapters::MarketType::Spot,
+        None,
+        "Change symbol",
+    ));
+    t.frame();
+    assert_eq!(t.app.pane_symbol(0), Some("ETHUSDT"));
+    assert!(
+        t.app.pane_chart(0).unwrap().drawings.is_empty(),
+        "previous symbol's drawings leaked into ETHUSDT"
+    );
+
+    // Returning to DEMO:BTCUSD restores the stashed drawing by its series binding.
+    assert!(t.app.set_pane_venue("DEMO"));
+    assert!(t.app.set_pane_symbol("BTCUSD"));
+    t.frame();
+    assert_eq!(t.app.pane_symbol(0), Some("BTCUSD"));
+    assert_eq!(
+        t.app.pane_chart(0).unwrap().drawings.len(),
+        1,
+        "stashed BTCUSD drawing was not restored"
+    );
+}
+
+#[test]
+fn remove_locked_checkbox_toggles_in_place_without_closing_flyout() {
+    let root = TestRoot::new();
+    let mut t = TestApp::launch(&root, BARS);
+    open_flyout(&mut t, ids::rail_remove_flyout(), ids::remove_menu());
+    assert!(!t.app.always_remove_locked());
+    t.click_id(ids::remove_locked_checkbox());
+    t.frame();
+    assert!(t.app.always_remove_locked());
+    assert!(
+        t.node(ids::remove_menu().child("popup")).is_some(),
+        "Remove objects flyout must stay open when toggling Always remove locked drawings"
+    );
+    t.click_id(ids::remove_locked_checkbox());
+    t.frame();
+    assert!(!t.app.always_remove_locked());
+    assert!(t.node(ids::remove_menu().child("popup")).is_some());
+}
+
+#[test]
+fn snap_to_indicators_is_disabled_with_v1_note() {
+    let root = TestRoot::new();
+    let mut t = TestApp::launch(&root, BARS);
+    open_flyout(&mut t, ids::rail_magnets(), ids::magnets_menu());
+    let node = t.ensure_node(ids::magnet_snap_indicators());
+    assert!(
+        node.state.contains(ochart_ui::StateFlags::DISABLED),
+        "Snap to indicators has no snapping logic in v1 and must not be checkable"
+    );
+    assert!(
+        t.semantics_text()
+            .contains("Indicator line snapping is not available in v1")
+    );
 }
 
 #[test]

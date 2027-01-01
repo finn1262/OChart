@@ -622,7 +622,11 @@ fn render_pane(
 
     // Vertical axis rule between plot and price axis.
     if plot.is_finite_non_empty() {
-        let x = snap_half(plot.right() - 0.5);
+        let x = if pane_layout.price_axis.x < plot.x {
+            snap_half(plot.x + 0.5)
+        } else {
+            snap_half(plot.right() - 0.5)
+        };
         list.line(
             Point::new(x, bounds.y),
             Point::new(x, bounds.bottom()),
@@ -630,6 +634,14 @@ fn render_pane(
             theme.grid_width,
         );
     }
+    render_price_axis_controls(
+        list,
+        pane_layout.price_axis,
+        scale.auto,
+        scale.mode == crate::PriceScaleMode::Logarithmic,
+        theme,
+        axis_style,
+    );
 
     // Own-pane study sub-plots.
     for sub in &pane_layout.sub_plots {
@@ -835,6 +847,57 @@ fn render_sub_plot(
     );
 }
 
+/// Draws the unobtrusive `A` (auto-scale) and `L` (logarithmic) badges at the bottom of a
+/// pane's price axis. Geometry matches [`Chart::price_axis_control_rects`].
+fn render_price_axis_controls(
+    list: &mut DisplayList,
+    axis: Rect,
+    auto: bool,
+    log: bool,
+    theme: &ChartTheme,
+    axis_style: &TextStyle,
+) {
+    if !axis.is_finite_non_empty() || axis.w < 30.0 || axis.h < 24.0 {
+        return;
+    }
+    let size = (axis.w - 6.0).clamp(12.0, 18.0).min(axis.h - 4.0);
+    if size < 12.0 {
+        return;
+    }
+    let right = axis.right() - 3.0;
+    let y = axis.bottom() - size - 3.0;
+    let l_rect = Rect::new(right - size, y, size, size);
+    let a_rect = Rect::new(l_rect.x - 3.0 - size, y, size, size);
+    let mut badge_style = axis_style.clone();
+    badge_style.size_px = badge_style.size_px.min(size - 2.0);
+    badge_style.weight = 600;
+    for (rect, label, active) in [(a_rect, "A", auto), (l_rect, "L", log)] {
+        let fill = if active {
+            theme.selection
+        } else {
+            theme.axis_background.with_alpha(255)
+        };
+        list.rounded_rect(rect, 2.0, Some(fill), Some(Border::new(1.0, theme.border)));
+        let color = if active {
+            contrast_label_color(fill)
+        } else {
+            theme.axis_text_color()
+        };
+        let text_y = rect.y + ((size - badge_style.size_px * 1.2) * 0.5).max(0.0);
+        list.text_with(
+            rect.x,
+            text_y,
+            Some(rect.w),
+            label,
+            badge_style.clone(),
+            color,
+            TextAlign::Center,
+            false,
+            false,
+        );
+    }
+}
+
 fn render_time_axis(
     list: &mut DisplayList,
     layout: &ChartLayout,
@@ -900,6 +963,8 @@ fn render_time_axis(
             crate::chart::TimeAxisControl::ZoomOut => "-",
             crate::chart::TimeAxisControl::ZoomIn => "+",
             crate::chart::TimeAxisControl::Reset => "Reset",
+            crate::chart::TimeAxisControl::ScrollLeft => "<",
+            crate::chart::TimeAxisControl::ScrollRight => ">",
         };
         list.rounded_rect(
             rect,

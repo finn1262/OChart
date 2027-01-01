@@ -2823,6 +2823,7 @@ impl<'a> UiFrame<'a> {
             enabled: true,
             danger: false,
             checked: None,
+            keep_open: false,
         };
         self.menu_item_with(id, options)
     }
@@ -2847,6 +2848,7 @@ impl<'a> UiFrame<'a> {
                 enabled: options.enabled,
                 danger: options.danger,
                 checked: options.checked,
+                keep_open: options.keep_open,
                 width,
             },
             LRect::new(0.0, 0.0, width, self.theme.sizes.menu_row),
@@ -2872,6 +2874,7 @@ impl<'a> UiFrame<'a> {
                 enabled: false,
                 danger: false,
                 checked: None,
+                keep_open: false,
                 width: 0.0,
             },
             LRect::new(0.0, 0.0, 0.0, 9.0),

@@ -116,12 +116,22 @@ pub(super) fn timeframe_menu(ui: &mut UiFrame<'_>, data: &AppData) {
                             if data.timeframe_menu.edit_list {
                                 ui.tooltip(&row.note, |ui| {
                                     ui.row_centered(ids::tf_row_container(index), 6.0, |ui| {
-                                        ui.checkbox(
-                                            ids::tf_row_check(index),
-                                            row.shown,
-                                            &row.label(),
-                                        );
+                                        ui.with_enabled(row.enabled, |ui| {
+                                            ui.checkbox(
+                                                ids::tf_row_check(index),
+                                                row.shown,
+                                                &row.label(),
+                                            );
+                                        });
                                         ui.spacer();
+                                        if !row.enabled {
+                                            ui.styled_text(
+                                                &note,
+                                                TypeToken::Small,
+                                                theme.status.warning,
+                                            );
+                                            ui.spacer();
+                                        }
                                         ui.icon_button_active(
                                             ids::tf_row_star(index),
                                             BuiltinIcon::Star,

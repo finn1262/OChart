@@ -1099,6 +1099,13 @@ impl App {
     // ----- chart edits used by commands ---------------------------------------------------
 
     pub(crate) fn set_layout_mode_impl(&mut self, mode: LayoutMode) {
+        // Switching layout explicitly leaves pane-maximize mode and restores pane order,
+        // even when the requested layout is already `Single` (the maximized layout).
+        if let Some(maximized) = self.data.maximized_pane.take()
+            && maximized.source_index < self.data.panes.len()
+        {
+            self.data.panes.swap(0, maximized.source_index);
+        }
         if self.data.layout_mode == mode {
             return;
         }

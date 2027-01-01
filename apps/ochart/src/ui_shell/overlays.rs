@@ -116,7 +116,9 @@ pub(super) fn utility_flyouts(ui: &mut UiFrame<'_>, data: &AppData) {
         ui.menu_separator();
         ui.menu_item_with(
             ids::magnet_snap_indicators(),
-            MenuItemOptions::new("Snap to indicators").checked(data.settings.snap_to_indicators),
+            MenuItemOptions::new("Snap to indicators")
+                .checked(data.settings.snap_to_indicators)
+                .enabled(false),
         );
         ui.menu_item_with(
             ids::magnets_indicators_note(),
@@ -221,7 +223,8 @@ pub(super) fn utility_flyouts(ui: &mut UiFrame<'_>, data: &AppData) {
         ui.menu_item_with(
             ids::remove_locked_checkbox(),
             MenuItemOptions::new("Always remove locked drawings")
-                .checked(data.settings.always_remove_locked),
+                .checked(data.settings.always_remove_locked)
+                .keep_open(),
         );
     });
 }
@@ -271,8 +274,14 @@ pub(super) fn price_scale_context_menu(ui: &mut UiFrame<'_>, data: &AppData) {
     let scale = pane.chart.panes.first().map(|p| &p.price_scale);
     let inverted = scale.is_some_and(|scale| scale.invert);
     let mode = scale.map(|scale| scale.mode);
+    let locked_ratio = pane.chart.price_bar_ratio_lock;
+    let on_left = pane.chart.price_scale_on_left;
     ui.context_menu(ids::price_scale_context_menu(), |ui| {
         ui.menu_item_with(ids::ctx_price_auto(), MenuItemOptions::new("Auto"));
+        ui.menu_item_with(
+            ids::ctx_price_lock_bar_ratio(),
+            MenuItemOptions::new("Lock price to bar ratio").checked(locked_ratio),
+        );
         ui.menu_item_with(
             ids::ctx_price_invert(),
             MenuItemOptions::new("Invert scale")
@@ -300,6 +309,15 @@ pub(super) fn price_scale_context_menu(ui: &mut UiFrame<'_>, data: &AppData) {
             MenuItemOptions::new("Logarithmic")
                 .shortcut("Alt+L")
                 .checked(mode == Some(PriceScaleMode::Logarithmic)),
+        );
+        ui.menu_item_with(
+            ids::ctx_price_move_left(),
+            MenuItemOptions::new(if on_left {
+                "Move scale to right"
+            } else {
+                "Move scale to left"
+            })
+            .checked(on_left),
         );
         ui.menu_separator();
         ui.menu_item_with(

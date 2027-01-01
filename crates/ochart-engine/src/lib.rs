@@ -60,7 +60,7 @@ pub mod watermark;
 
 pub use chart::{
     Chart, ChartEvent, CrosshairInfo, HistoryStart, InputModifiers, LegendInfo, LegendPlot,
-    TimeAxisControl,
+    PriceAxisControl, TimeAxisControl,
 };
 pub use countdown::format_countdown;
 pub use drawing::{
