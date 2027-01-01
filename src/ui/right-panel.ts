@@ -1,0 +1,155 @@
+import type { Drawing, StudyInstance, SymbolInfo, Watchlist } from '../shared/types.js';
+import { clearChildren, el, makeButton } from './dom.js';
+import { drawingToolIcon, drawingToolLabel } from './drawing-rail.js';
+import { formatChange, formatPrice } from './workspace.js';
+
+/** Right dock: watchlist and drawing/indicator object tree. */
+
+export type RightPanelTab = 'watchlist' | 'objects';
+
+export interface RightPanelState {
+  readonly activeTab: RightPanelTab;
+  readonly watchlist: Watchlist;
+  readonly drawings: readonly Drawing[];
+  readonly studies: readonly StudyInstance[];
+  readonly selectedDrawingId: string | null;
+  readonly prices: ReadonlyMap<string, { readonly lastPrice: number; readonly changePercent?: number }>;
+}
+
+export interface RightPanelCallbacks {
+  readonly onTab: (tab: RightPanelTab) => void;
+  readonly onSelectSymbol: (symbol: SymbolInfo) => void;
+  readonly onAddWatchlist: () => void;
+  readonly onRemoveWatchlist: (symbol: string) => void;
+  readonly onSelectDrawing: (id: string) => void;
+  readonly onPropertiesDrawing: (id: string) => void;
+  readonly onDeleteDrawing: (id: string) => void;
+}
+
+export interface RightPanelController {
+  readonly element: HTMLElement;
+  update(state: RightPanelState): void;
+}
+
+function priceKey(symbol: SymbolInfo): string {
+  return `${symbol.symbol.toUpperCase()}@${symbol.venue.toUpperCase()}`;
+}
+
+export function createRightPanel(callbacks: RightPanelCallbacks): RightPanelController {
+  const element = el('aside', 'ochart-right-panel');
+  element.setAttribute('aria-label', 'Watchlist and object tree');
+
+  const tabs = el('div', 'ochart-panel-tabs');
+  const tabButtons = new Map<RightPanelTab, HTMLButtonElement>();
+  for (const [tab, label, iconName] of [
+    ['watchlist', 'Watchlist', 'watchlist'], ['objects', 'Objects', 'tree'],
+  ] as const) {
+    const button = makeButton({
+      className: 'ochart-panel-tab',
+      iconName,
+      label,
+      title: label,
+      onClick: () => callbacks.onTab(tab),
+    });
+    tabButtons.set(tab, button);
+    tabs.appendChild(button);
+  }
+  const content = el('div', 'ochart-panel-content');
+  element.append(tabs, content);
+
+  return {
+    element,
+    update(state) {
+      for (const [tab, button] of tabButtons) button.classList.toggle('is-active', state.activeTab === tab);
+      clearChildren(content);
+      if (state.activeTab === 'watchlist') {
+        const header = el('div', 'ochart-panel-header');
+        header.appendChild(el('span', 'ochart-panel-title', state.watchlist.name));
+        header.appendChild(makeButton({ className: 'ochart-icon-btn', iconName: 'plus', title: 'Add symbol to watchlist', onClick: callbacks.onAddWatchlist }));
+        content.appendChild(header);
+        if (state.watchlist.entries.length === 0) {
+          content.appendChild(el('div', 'ochart-empty', 'Watchlist is empty. Use + to add a symbol.'));
+          return;
+        }
+        const list = el('div', 'ochart-list');
+        for (const entry of state.watchlist.entries) {
+          const row = el('div', 'ochart-watch-row');
+          const select = makeButton({
+            className: 'ochart-watch-main',
+            label: entry.symbol.symbol,
+            title: `${entry.symbol.description} · ${entry.symbol.venue}`,
+            onClick: () => callbacks.onSelectSymbol(entry.symbol),
+          });
+          const quote = state.prices.get(priceKey(entry.symbol)) ?? {
+            lastPrice: entry.lastPrice,
+            changePercent: entry.changePercent,
+          };
+          const priceBox = el('div', 'ochart-watch-quote');
+          const last = el('span', 'ochart-watch-price', quote.lastPrice === undefined ? '—' : formatPrice(quote.lastPrice));
+          const change = el('span', 'ochart-watch-change', formatChange(quote.changePercent));
+          if (quote.changePercent !== undefined && Number.isFinite(quote.changePercent)) {
+            change.classList.add(quote.changePercent >= 0 ? 'is-up' : 'is-down');
+          }
+          priceBox.append(last, change);
+          row.append(select, priceBox, makeButton({
+            className: 'ochart-icon-btn',
+            iconName: 'close',
+            title: `Remove ${entry.symbol.symbol}`,
+            onClick: () => callbacks.onRemoveWatchlist(entry.symbol.symbol),
+          }));
+          list.appendChild(row);
+        }
+        content.appendChild(list);
+        return;
+      }
+
+      const header = el('div', 'ochart-panel-header');
+      header.appendChild(el('span', 'ochart-panel-title', `Objects (${state.drawings.length + state.studies.length})`));
+      content.appendChild(header);
+      if (state.drawings.length === 0 && state.studies.length === 0) {
+        content.appendChild(el('div', 'ochart-empty', 'No drawings or studies on this chart'));
+        return;
+      }
+      const list = el('div', 'ochart-list');
+      for (const drawing of state.drawings) {
+        const row = el('div', drawing.id === state.selectedDrawingId ? 'ochart-object-row is-selected' : 'ochart-object-row');
+        row.appendChild(makeButton({
+          className: 'ochart-object-main',
+          iconName: drawingToolIcon(drawing.tool),
+          label: drawingToolLabel(drawing.tool),
+          title: drawing.style.text || drawingToolLabel(drawing.tool),
+          onClick: () => callbacks.onSelectDrawing(drawing.id),
+        }));
+        if (drawing.locked) row.appendChild(el('span', 'ochart-object-flag', 'L'));
+        if (drawing.hidden) row.appendChild(el('span', 'ochart-object-flag', 'H'));
+        row.addEventListener('dblclick', () => callbacks.onPropertiesDrawing(drawing.id));
+        row.appendChild(makeButton({
+          className: 'ochart-icon-btn',
+          iconName: 'sliders',
+          title: 'Drawing properties',
+          onClick: () => callbacks.onPropertiesDrawing(drawing.id),
+        }));
+        row.appendChild(makeButton({
+          className: 'ochart-icon-btn',
+          iconName: 'trash',
+          title: 'Delete drawing',
+          onClick: () => callbacks.onDeleteDrawing(drawing.id),
+        }));
+        list.appendChild(row);
+      }
+      for (const study of state.studies) {
+        const row = el('div', 'ochart-object-row');
+        row.appendChild(makeButton({
+          className: 'ochart-object-main',
+          iconName: 'indicator',
+          label: study.pluginId,
+          title: study.pluginId,
+          onClick: () => callbacks.onTab('objects'),
+        }));
+        if (!study.visible) row.appendChild(el('span', 'ochart-object-flag', 'H'));
+        list.appendChild(row);
+      }
+      content.appendChild(list);
+    },
+  };
+}
