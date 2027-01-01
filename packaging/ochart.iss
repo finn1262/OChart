@@ -1,7 +1,7 @@
 ; OChart Inno Setup script (Inno Setup 6).
 ;
 ; Built by `cargo xtask package`, which passes:
-;   /DAppVersion=0.1.0-beta.1  /DAppVersionQuad=0.1.0.0  /DAppExe=<path to ochart.exe>
+;   /DAppVersion=0.1.0-beta.2  /DAppVersionQuad=0.1.0.0  /DAppExe=<path to ochart.exe>
 ;   /DOutputDir=<repo>/dist    /DLicenseFile=...  /DReadmeFile=...  /DChangeLogFile=...
 ;   /DApacheLicenseFile=...    /DThirdPartyFile=...
 ;
@@ -12,7 +12,7 @@
 ; asks before removing it (silent uninstall keeps user data).
 
 #ifndef AppVersion
-  #define AppVersion "0.1.0-beta.1"
+  #define AppVersion "0.1.0-beta.2"
 #endif
 #ifndef AppVersionQuad
   #define AppVersionQuad "0.1.0.0"
