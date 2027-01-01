@@ -1,4 +1,14 @@
 import { describe, expect, it } from 'vitest';
+import type { Bar, ChartLayout, ChartPaneState, SymbolInfo, Timeframe } from '../../src/shared/types.js';
+import type { OChartBridge } from '../../src/shared/contracts.js';
+import { createDefaultWorkspace } from '../../src/ui/workspace.js';
+import { MAX_SPLIT } from '../../src/ui/layout.js';
+import {
+  applyLinkedSymbol, applyLinkedTimeframe, DEFAULT_LAYOUT_LINKS, detectImportFormat,
+  loadLayoutLinkSettings, parseImportText, parseLayoutLinks, parseWorkspaceImport,
+  saveLayoutLinkSettings, serializeBars, serializeWorkspace, updateLayoutSplit, validateImportExportPath,
+} from '../../src/ui/feature-dialogs.js';
+import type { LayoutLinkSettings } from '../../src/ui/feature-dialogs.js';
 import { SymbolCatalog, inferColumnMapping, parseCsvImport, parseJsonImport } from '../../src/data/adapters/catalog.js';
 import { DEMO_SYMBOLS } from '../../src/data/adapters/demo.js';
 
@@ -58,5 +68,76 @@ describe('CSV/JSON import and symbol catalog', () => {
     expect(catalog.search('sim', 10, 'binance').map((s) => s.symbol)).toEqual(['SIMBTCUSDT', 'SIMETHUSDT']);
     expect(catalog.search('btc')[0]?.symbol).toBe('DEMO-BTC');
     expect(catalog.search('nonexistent')).toEqual([]);
+  });
+});
+describe('import/export helpers, workspace migration and layout linking', () => {
+  const sampleBars: Bar[] = [
+    { time: Date.UTC(2023, 0, 1), open: 100, high: 102, low: 99, close: 101, volume: 10 },
+    { time: Date.UTC(2023, 0, 1, 1), open: 101, high: 103, low: 100, close: 102, volume: 12.5 },
+  ];
+
+  it('round-trips bars through CSV and JSON and rejects malformed input', () => {
+    const csv = serializeBars(sampleBars, 'csv');
+    expect(csv.startsWith('time,open,high,low,close,volume\n')).toBe(true);
+    expect(parseImportText(csv, 'csv').bars).toEqual(sampleBars);
+    const json = serializeBars(sampleBars, 'json');
+    expect(parseImportText(json, 'json').bars).toEqual(sampleBars);
+    expect(detectImportFormat('C:\\data\\bars.CSV')).toBe('csv');
+    expect(detectImportFormat('bars.json')).toBe('json');
+    expect(detectImportFormat('bars.exe')).toBeNull();
+    expect(() => parseImportText('{bad json', 'json')).toThrow(/Malformed JSON/);
+    expect(parseImportText('time,open,high,low,close,volume\n1,bad,2,1,1,1', 'csv').skipped).toBe(1);
+    expect(() => serializeBars([{ ...sampleBars[0] as Bar, high: Number.NaN }], 'csv')).toThrow();
+  });
+
+  it('serializes, imports and migrates workspaces while quarantining corrupt files', () => {
+    const doc = createDefaultWorkspace();
+    const exported = serializeWorkspace(doc);
+    const imported = parseWorkspaceImport(exported);
+    expect(imported.warnings).toEqual([]);
+    expect(imported.document?.activeLayoutId).toBe(doc.activeLayoutId);
+    expect(imported.document?.layouts).toHaveLength(1);
+
+    const migrated = parseWorkspaceImport(JSON.stringify({ version: 0, activeLayoutId: 'main' }));
+    expect(migrated.document?.version).toBe(1);
+    expect(migrated.warnings.some((w) => w.includes('version 0'))).toBe(true);
+
+    const corrupt = parseWorkspaceImport('{not-json');
+    expect(corrupt.document).toBeNull();
+    expect(corrupt.warnings[0]).toMatch(/quarantined/);
+    expect(parseWorkspaceImport('{"version":99}').document).toBeNull();
+  });
+
+  it('validates external file paths for import/export IPC', () => {
+    expect(validateImportExportPath('C:\\data\\bars.csv')).toBe('C:\\data\\bars.csv');
+    expect(() => validateImportExportPath('relative/bars.csv')).toThrow(/Invalid file path/);
+    expect(() => validateImportExportPath('C:\\data\\bars.exe')).toThrow(/Unsupported file extension/);
+    expect(() => validateImportExportPath('C:\\data\\bars.csv\0')).toThrow(/Invalid file path/);
+  });
+
+  it('synchronizes linked panes and clamps persisted split ratios', async () => {
+    const links: LayoutLinkSettings = { linkSymbols: true, linkTimeframes: false, splits: {} };
+    const layout = createDefaultWorkspace().layouts[0] as ChartLayout;
+    const added: ChartLayout = { ...layout, panes: [layout.panes[0] as ChartPaneState, { ...layout.panes[0] as ChartPaneState, id: 'pane-2' }] };
+    const eth: SymbolInfo = { symbol: 'ETHUSDT', description: 'Ethereum', venue: 'BINANCE', market: 'spot' };
+    const linked = applyLinkedSymbol(added, 'pane-1', eth, links);
+    expect(linked.panes.map((p) => p.symbol.symbol)).toEqual(['ETHUSDT', 'ETHUSDT']);
+    const tf: Timeframe = { id: '5m', value: 5, unit: 'minutes' };
+    expect(applyLinkedTimeframe(linked, 'pane-1', tf, links).panes[1]?.timeframe).toEqual(layout.panes[0]?.timeframe);
+
+    const updated = updateLayoutSplit(links, layout.id, 'x', 0.99);
+    expect(updated.splits[layout.id]?.x).toBe(MAX_SPLIT);
+    expect(parseLayoutLinks('{"linkTimeframes":true,"splits":{"a":{"x":0.2,"y":9}}}')).toEqual({
+      linkSymbols: false, linkTimeframes: true, splits: { a: { x: 0.2, y: MAX_SPLIT } },
+    });
+    expect(parseLayoutLinks('bad-json')).toEqual(DEFAULT_LAYOUT_LINKS);
+
+    const store: Record<string, string> = {};
+    const bridge = {
+      readWorkspaceFile: async (key: string): Promise<string> => store[key] ?? '',
+      writeWorkspaceFile: async (key: string, value: string): Promise<void> => { store[key] = value; },
+    } as unknown as OChartBridge;
+    await saveLayoutLinkSettings(bridge, updated);
+    expect((await loadLayoutLinkSettings(bridge)).splits[layout.id]?.x).toBe(MAX_SPLIT);
   });
 });
