@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { Bar } from '../../src/shared/types.js';
+import { LiveFeed } from '../../src/data/LiveFeed.js';
 import { createAdapter } from '../../src/data/adapters/index.js';
 import { parseTimeframe } from '../../src/data/timeframes.js';
 import { createMockBridge } from './helpers.js';
@@ -111,5 +112,68 @@ describe('Phase 1A regressions: trade-derived forming bars and live kline reconc
     mock.emitMessage(0, JSON.stringify({ success: false, ret_msg: 'invalid kline topic', op: 'subscribe' }));
     expect(statuses.some((s) => s.state === 'ERROR' && s.detail?.includes('invalid kline topic'))).toBe(true);
     unsub();
+  });
+});
+describe('end-to-end LiveFeed regression: authoritative close before forming T1', () => {
+  it('delivers kline-authoritative closed T0 and buffered forming T1 with no duplicates', async () => {
+    vi.useFakeTimers();
+    try {
+      const mock = createMockBridge({
+        'https://data-api.binance.vision/api/v3/klines': '[]',
+      });
+      const adapter = createAdapter('binance', mock.bridge);
+      const feed = new LiveFeed(adapter, {
+        now: () => Date.now(),
+        staleMs: 60_000,
+        delayedMs: 60_000,
+        coalesceMs: 16,
+      });
+      const received: Bar[] = [];
+      const states: string[] = [];
+      const symbol = { symbol: 'SIMBTCUSDT', description: 'SIM / USDT Spot', venue: 'binance', market: 'spot' as const };
+      const stop = feed.start(symbol, parseTimeframe('1m'), (b) => received.push(b), (s) => states.push(s));
+      for (let i = 0; i < 12; i++) await Promise.resolve();
+      expect(mock.sockets).toHaveLength(2);
+      mock.emitStatus(0, 'OPEN');
+      mock.emitStatus(1, 'OPEN');
+
+      const T0 = 1699999200000;
+      const T1 = T0 + 60_000;
+      const trade = (time: number, price: string, size: string, id: number) => JSON.stringify({
+        e: 'trade', T: time, p: price, q: size, a: id,
+      });
+      const kline = JSON.stringify({
+        e: 'kline', s: 'simbtcusdt',
+        k: { t: T0, T: T0 + 59_999, s: 'simbtcusdt', i: '1m', o: '100', h: '101', l: '99.5', c: '100.5', v: '12.5', x: true },
+      });
+
+      mock.emitMessage(1, trade(T0 + 1000, '100.5', '0.25', 1));
+      vi.advanceTimersByTime(20);
+      expect(received).toHaveLength(1);
+      expect(received[0]).toMatchObject({ time: T0, volume: 0.25, forming: true });
+
+      // Trade in T1 must be held so LiveFeed does not finalise T0 from trades.
+      mock.emitMessage(1, trade(T1 + 1000, '102', '2', 2));
+      vi.advanceTimersByTime(25);
+      expect(received).toHaveLength(1);
+      expect(states).not.toContain('STALE');
+
+      // Authoritative T0 close arrives >16 ms after the T1 trade (within the 800 ms hold).
+      mock.emitMessage(0, kline);
+      vi.advanceTimersByTime(25);
+      expect(received).toHaveLength(3);
+      expect(received[1]).toMatchObject({
+        time: T0, open: 100, high: 101, low: 99.5, close: 100.5, volume: 12.5,
+      });
+      expect(received[1]?.forming).toBeUndefined();
+      expect(received[2]).toMatchObject({
+        time: T1, open: 102, high: 102, low: 102, close: 102, volume: 2, forming: true,
+      });
+      expect(feed.bars.filter((b) => b.time === T0)).toHaveLength(1);
+      expect(feed.bars.filter((b) => b.time === T1)).toHaveLength(1);
+      stop();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

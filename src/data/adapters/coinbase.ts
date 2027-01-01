@@ -208,6 +208,7 @@ export const coinbaseSpec: VenueSpec = {
     },
   },
   subscriptionEvent: parseSubscriptionEvent,
-  // Coinbase emits server-side `heartbeats` frames; freshness is tracked from message arrival.
+  // Coinbase sends server-side `heartbeats` frames; freshness is tracked from message arrival.
+  freshnessMs: 60_000,
   defaultSymbols: COINBASE_DEFAULTS,
 };

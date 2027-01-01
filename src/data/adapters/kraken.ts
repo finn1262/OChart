@@ -226,5 +226,6 @@ export const krakenSpec: VenueSpec = {
   subscriptionEvent: parseSubscriptionEvent,
   keepaliveMs: 30_000,
   keepalive: () => JSON.stringify({ method: 'ping' }),
+  freshnessMs: 60_000,
   defaultSymbols: KRAKEN_DEFAULTS,
 };

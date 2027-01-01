@@ -160,6 +160,7 @@ export const hyperliquidSpec: VenueSpec = {
   subscriptionEvent: parseSubscriptionEvent,
   keepaliveMs: 30_000,
   keepalive: () => JSON.stringify({ method: 'ping' }),
+  freshnessMs: 60_000,
   // Hyperliquid has no public REST trade history endpoint; live `trades` WS drives forming bars.
   defaultSymbols: HYPERLIQUID_DEFAULTS,
 };

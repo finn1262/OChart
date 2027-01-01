@@ -554,12 +554,14 @@ describe('trade-derived forming candles, WS heartbeats and ACK/error handling', 
       e: 'trade', T: time, p: price, q: size, a: id,
     });
 
-    // Trade-derived forming T0, then a trade in T1 advances to the next forming bucket
-    // without emitting a trade-derived closed bar for T0.
+    // Trade-derived forming T0, then a trade in T1 is buffered (no forming T1 emission
+    // and no provisional T0 close) until the authoritative kline closes T0.
     mock.emitMessage(1, trade(T0 + 1000, '100.5', '0.25', 1));
+    expect(bars).toHaveLength(1);
     mock.emitMessage(1, trade(T1 + 1000, '102', '2', 2));
+    expect(bars).toHaveLength(1);
     expect(bars.some((b) => b.time === T0 && b.forming === undefined)).toBe(false);
-    expect(bars.some((b) => b.time === T1 && b.forming === true && b.volume === 2)).toBe(true);
+    expect(bars.some((b) => b.time === T1 && b.forming === true)).toBe(false);
 
     // Authoritative closed kline for T0 arrives later and is the only close for T0.
     mock.emitMessage(0, JSON.stringify({
@@ -587,5 +589,70 @@ describe('trade-derived forming candles, WS heartbeats and ACK/error handling', 
     expect(VENUE_SPECS.hyperliquid?.keepaliveMs).toBe(30_000);
     expect(VENUE_SPECS.hyperliquid?.keepalive?.()).toBe('{"method":"ping"}');
     expect(VENUE_SPECS.hyperliquid?.capabilities.trades).toBe(true);
+    expect(VENUE_SPECS.coinbase?.freshnessMs).toBeGreaterThan(0);
+    expect(VENUE_SPECS.kraken?.freshnessMs).toBeGreaterThan(0);
+    expect(VENUE_SPECS.hyperliquid?.freshnessMs).toBeGreaterThan(0);
+    expect(VENUE_SPECS.binance?.freshnessMs).toBeUndefined();
+    expect(VENUE_SPECS.bybit?.freshnessMs).toBeUndefined();
+    expect(VENUE_SPECS.okx?.freshnessMs).toBeUndefined();
+    expect(VENUE_SPECS.deribit?.freshnessMs).toBeUndefined();
+  });
+
+  it('falls back to a provisional close plus buffered forming T1 when no authoritative kline arrives', async () => {
+    vi.useFakeTimers();
+    try {
+      const mock = createMockBridge();
+      const adapter = createAdapter('binance', mock.bridge);
+      const bars: Bar[] = [];
+      const unsub = adapter.subscribeBars('SIMBTCUSDT', parseTimeframe('1m'), (b) => bars.push(b), () => undefined);
+      for (let i = 0; i < 6; i++) await Promise.resolve();
+      const trade = (time: number, price: string, size: string, id: number) => JSON.stringify({
+        e: 'trade', T: time, p: price, q: size, a: id,
+      });
+
+      mock.emitMessage(1, trade(T0 + 1000, '100.5', '0.25', 1));
+      mock.emitMessage(1, trade(T1 + 1000, '102', '2', 2));
+      mock.emitMessage(1, trade(T1 + 2000, '103', '3', 3));
+      expect(bars).toHaveLength(1);
+
+      vi.advanceTimersByTime(800);
+      expect(bars).toHaveLength(3);
+      expect(bars[1]).toMatchObject({ time: T0, open: 100.5, high: 100.5, low: 100.5, close: 100.5, volume: 0.25 });
+      expect(bars[1]?.forming).toBeUndefined();
+      expect(bars[2]).toMatchObject({ time: T1, open: 102, high: 103, low: 102, close: 103, volume: 5, forming: true });
+
+      // A late authoritative kline T0 still corrects the buffered provisional close.
+      mock.emitMessage(0, JSON.stringify({
+        e: 'kline', s: 'simbtcusdt',
+        k: { t: T0, T: T0 + 59_999, s: 'simbtcusdt', i: '1m', o: '100', h: '101', l: '99.5', c: '100.5', v: '12.5', x: true },
+      }));
+      const closedT0 = bars.filter((b) => b.time === T0 && b.forming === undefined);
+      expect(closedT0).toHaveLength(2);
+      expect(closedT0[1]).toMatchObject(EXPECTED[0] as Bar);
+      unsub();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not mark a quiet Binance feed STALE when no JSON frames arrive', async () => {
+    vi.useFakeTimers();
+    try {
+      const mock = createMockBridge();
+      const adapter = createAdapter('binance', mock.bridge);
+      const statuses: { state: string; detail?: string }[] = [];
+      const unsub = adapter.subscribeBars('SIMBTCUSDT', parseTimeframe('1m'), () => undefined, (state, detail) => statuses.push({ state, detail }));
+      for (let i = 0; i < 6; i++) await Promise.resolve();
+      mock.emitStatus(0, 'OPEN');
+      mock.emitStatus(1, 'OPEN');
+      vi.advanceTimersByTime(120_000);
+      expect(statuses.some((s) => s.state === 'STALE')).toBe(false);
+      expect(statuses.filter((s) => s.state === 'LIVE')).toHaveLength(1);
+      mock.emitMessage(1, JSON.stringify({ e: 'trade', T: T0 + 1000, p: '100.5', q: '0.25', a: 1 }));
+      expect(statuses.some((s) => s.state === 'STALE')).toBe(false);
+      unsub();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
