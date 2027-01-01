@@ -35,6 +35,8 @@ export const ALLOWED_HOSTS: ReadonlySet<string> = new Set([
 ]);
 
 export type SocketKind = 'https' | 'wss';
+export const MAX_SOCKETS_PER_WINDOW = 16;
+export const MAX_SOCKET_MESSAGE_BYTES = 1024 * 1024;
 
 export function validateOutboundUrl(raw: string, kind: SocketKind): URL {
   let url: URL;

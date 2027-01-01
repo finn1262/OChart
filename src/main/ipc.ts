@@ -1,17 +1,46 @@
-import { app, dialog, ipcMain } from 'electron';
+import { BrowserWindow, app, dialog, ipcMain } from 'electron';
 import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { sanitizeRelativePath, validateOutboundUrl } from './security.js';
+import {
+  MAX_SOCKET_MESSAGE_BYTES, MAX_SOCKETS_PER_WINDOW,
+  sanitizeRelativePath, validateOutboundUrl,
+} from './security.js';
 import type { WorkspaceDocument } from '../shared/types.js';
 
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 const MAX_FILE_BYTES = 32 * 1024 * 1024;
-const sockets = new Map<string, WebSocket>();
+const MAX_REDIRECTS = 3;
+let expectedFrameUrl = '';
+let ownerWebContentsId = -1;
+const sockets = new Map<string, { ws: WebSocket; owner: number }>();
 let socketSequence = 0;
 
-function workspaceDir(): string {
-  return path.join(app.getPath('userData'), 'workspace');
+export function bindIpcOwner(win: BrowserWindow): void {
+  expectedFrameUrl = win.webContents.getURL();
+  ownerWebContentsId = win.webContents.id;
+  win.webContents.on('did-navigate', () => {
+    expectedFrameUrl = win.webContents.getURL();
+  });
+  win.on('closed', () => {
+    for (const [id, entry] of sockets) {
+      if (entry.owner === ownerWebContentsId) {
+        entry.ws.close();
+        sockets.delete(id);
+      }
+    }
+    ownerWebContentsId = -1;
+    expectedFrameUrl = '';
+  });
+}
+
+function assertSender(event: Electron.IpcMainInvokeEvent): Electron.WebContents {
+  if (event.sender.isDestroyed()) throw new Error('Sender is destroyed');
+  const frameUrl = event.senderFrame?.url ?? '';
+  if (ownerWebContentsId < 0 || event.sender.id !== ownerWebContentsId || frameUrl !== expectedFrameUrl) {
+    throw new Error('Invalid IPC sender');
+  }
+  return event.sender;
 }
 
 function checksum(content: string): string {
@@ -31,53 +60,83 @@ async function atomicWrite(target: string, content: string): Promise<void> {
   await fs.rename(temp, target);
 }
 
-function assertSender(event: Electron.IpcMainInvokeEvent): void {
-  const url = event.senderFrame?.url ?? '';
-  if (!url.startsWith('file://')) throw new Error('Invalid IPC sender');
+function workspaceDir(): string {
+  return path.join(app.getPath('userData'), 'workspace');
+}
+
+async function fetchAllowed(rawUrl: string, init: RequestInit): Promise<string> {
+  let current = validateOutboundUrl(rawUrl, 'https').toString();
+  for (let redirect = 0; redirect <= MAX_REDIRECTS; redirect++) {
+    const response = await fetch(current, { ...init, redirect: 'manual', signal: AbortSignal.timeout(20000) });
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get('location');
+      if (!location) throw new Error('Redirect without location');
+      current = validateOutboundUrl(new URL(location, current).toString(), 'https').toString();
+      continue;
+    }
+    const array = await response.arrayBuffer();
+    if (array.byteLength > MAX_RESPONSE_BYTES) throw new Error('Response exceeds limit');
+    return new TextDecoder().decode(array);
+  }
+  throw new Error('Too many redirects');
 }
 
 export function registerIpc(): void {
   ipcMain.handle('net:fetch', async (event, rawUrl: string, initJson?: string) => {
     assertSender(event);
-    validateOutboundUrl(rawUrl, 'https');
+    if (typeof rawUrl !== 'string' || (initJson !== undefined && typeof initJson !== 'string')) {
+      throw new Error('Invalid fetch arguments');
+    }
     const init = initJson ? (JSON.parse(initJson) as RequestInit) : {};
-    const response = await fetch(rawUrl, { ...init, signal: AbortSignal.timeout(20000) });
-    const array = await response.arrayBuffer();
-    if (array.byteLength > MAX_RESPONSE_BYTES) throw new Error('Response exceeds limit');
-    return new TextDecoder().decode(array);
+    return fetchAllowed(rawUrl, init);
   });
 
   ipcMain.handle('net:socket:open', (event, rawUrl: string, protocols?: readonly string[]) => {
-    assertSender(event);
+    const sender = assertSender(event);
+    if (typeof rawUrl !== 'string') throw new Error('Invalid socket URL');
     validateOutboundUrl(rawUrl, 'wss');
+    const owned = [...sockets.values()].filter((s) => s.owner === sender.id).length;
+    if (owned >= MAX_SOCKETS_PER_WINDOW) throw new Error('Socket limit reached');
     const id = `sock-${++socketSequence}`;
     const ws = new WebSocket(rawUrl, protocols ? [...protocols] : undefined);
-    sockets.set(id, ws);
+    sockets.set(id, { ws, owner: sender.id });
+    const sendStatus = (status: string): void => {
+      if (!sender.isDestroyed()) sender.send('net:socket:status', id, status);
+    };
     ws.addEventListener('message', (msg) => {
-      if (!event.sender.isDestroyed()) event.sender.send('net:socket:message', id, String(msg.data));
+      const text = String(msg.data);
+      if (Buffer.byteLength(text) > MAX_SOCKET_MESSAGE_BYTES) {
+        ws.close();
+        sendStatus('ERROR');
+        return;
+      }
+      if (!sender.isDestroyed()) sender.send('net:socket:message', id, text);
     });
-    ws.addEventListener('open', () => event.sender.send('net:socket:status', id, 'OPEN'));
+    ws.addEventListener('open', () => sendStatus('OPEN'));
     ws.addEventListener('close', () => {
       sockets.delete(id);
-      if (!event.sender.isDestroyed()) event.sender.send('net:socket:status', id, 'CLOSED');
+      sendStatus('CLOSED');
     });
-    ws.addEventListener('error', () => {
-      if (!event.sender.isDestroyed()) event.sender.send('net:socket:status', id, 'ERROR');
-    });
+    ws.addEventListener('error', () => sendStatus('ERROR'));
     return id;
   });
 
   ipcMain.handle('net:socket:send', (event, id: string, payload: string) => {
-    assertSender(event);
-    const ws = sockets.get(id);
-    if (!ws || ws.readyState !== WebSocket.OPEN) throw new Error('Socket is not open');
-    ws.send(payload);
+    const sender = assertSender(event);
+    const entry = sockets.get(id);
+    if (!entry || entry.owner !== sender.id) throw new Error('Unknown socket');
+    if (Buffer.byteLength(payload) > MAX_SOCKET_MESSAGE_BYTES) throw new Error('Payload exceeds limit');
+    if (entry.ws.readyState !== WebSocket.OPEN) throw new Error('Socket is not open');
+    entry.ws.send(payload);
   });
 
   ipcMain.handle('net:socket:close', (event, id: string) => {
-    assertSender(event);
-    sockets.get(id)?.close();
-    sockets.delete(id);
+    const sender = assertSender(event);
+    const entry = sockets.get(id);
+    if (entry && entry.owner === sender.id) {
+      entry.ws.close();
+      sockets.delete(id);
+    }
   });
 
   ipcMain.handle('workspace:load', async (event) => {
@@ -86,11 +145,12 @@ export function registerIpc(): void {
     try {
       const raw = await fs.readFile(file, 'utf8');
       const parsed = JSON.parse(raw) as { checksum?: string; document?: WorkspaceDocument };
-      if (parsed.checksum !== checksum(JSON.stringify(parsed.document))) {
+      if (!parsed.document || parsed.checksum !== checksum(JSON.stringify(parsed.document))) {
+        await fs.mkdir(workspaceDir(), { recursive: true });
         await fs.writeFile(path.join(workspaceDir(), `workspace.corrupt.${Date.now()}.json`), raw);
         return null;
       }
-      return parsed.document ?? null;
+      return parsed.document;
     } catch {
       return null;
     }
@@ -98,8 +158,9 @@ export function registerIpc(): void {
 
   ipcMain.handle('workspace:save', async (event, document: WorkspaceDocument) => {
     assertSender(event);
-    if (document.version !== 1) throw new Error('Unsupported workspace version');
+    if (!document || document.version !== 1) throw new Error('Unsupported workspace version');
     const dir = workspaceDir();
+    await fs.mkdir(dir, { recursive: true });
     const payload = JSON.stringify({ version: 1, checksum: checksum(JSON.stringify(document)), document });
     await fs.appendFile(path.join(dir, 'journal.jsonl'), `${JSON.stringify({ time: Date.now(), document })}\n`, 'utf8');
     await atomicWrite(path.join(dir, 'workspace.json'), payload);
@@ -113,6 +174,7 @@ export function registerIpc(): void {
 
   ipcMain.handle('workspace:read', async (event, relative: string) => {
     assertSender(event);
+    if (typeof relative !== 'string') throw new Error('Invalid path');
     const target = path.join(workspaceDir(), sanitizeRelativePath(relative));
     const stat = await fs.stat(target);
     if (stat.size > MAX_FILE_BYTES) throw new Error('File exceeds limit');
@@ -121,6 +183,7 @@ export function registerIpc(): void {
 
   ipcMain.handle('workspace:write', async (event, relative: string, content: string) => {
     assertSender(event);
+    if (typeof relative !== 'string' || typeof content !== 'string') throw new Error('Invalid arguments');
     if (Buffer.byteLength(content) > MAX_FILE_BYTES) throw new Error('File exceeds limit');
     await atomicWrite(path.join(workspaceDir(), sanitizeRelativePath(relative)), content);
   });

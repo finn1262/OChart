@@ -1,7 +1,7 @@
 import { app, BrowserWindow, session, shell } from 'electron';
 import { fileURLToPath } from 'node:url';
 import { CSP, WEB_PREFERENCES } from './security.js';
-import { registerIpc } from './ipc.js';
+import { bindIpcOwner, registerIpc } from './ipc.js';
 
 const htmlPath = fileURLToPath(new URL('../renderer/index.html', import.meta.url));
 
@@ -26,6 +26,7 @@ function createWindow(): void {
     }
     return { action: 'deny' };
   });
+  bindIpcOwner(win);
   void win.loadFile(htmlPath);
 }
 

@@ -32,6 +32,9 @@ jobs:
         with: { node-version: 24, cache: npm }
       - run: npm ci
       - run: npm run package:win
+      - name: Packaged executable smoke
+        shell: pwsh
+        run: ./scripts/smoke-win.ps1
       - uses: actions/upload-artifact@v4
         with: { name: installer-win, path: release/* }
 
