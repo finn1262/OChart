@@ -2,7 +2,8 @@ import type {
   IndicatorInputDef, IndicatorInputs, IndicatorPlugin, IndicatorStyles,
 } from '../shared/types.js';
 import {
-  resolveIndicatorConfiguration, STYLE_INPUT_PREFIX, validateIndicatorInputs,
+  isValidColor, resolveIndicatorConfiguration, STYLE_INPUT_PREFIX, styleInputsFromStyles,
+  validateIndicatorInputs,
 } from '../indicators/settings.js';
 import { el, makeButton } from './dom.js';
 
@@ -13,8 +14,8 @@ export interface IndicatorDialogHost {
 
 export interface IndicatorSettingsEditorOptions {
   readonly plugin: IndicatorPlugin;
-  /** Current study inputs, including `style.<key>` overrides. */
-  readonly initialInputs?: IndicatorInputs;
+  /** Current study inputs/styles, including `style.<key>` or bare style keys. */
+  readonly initialInputs?: IndicatorInputs | IndicatorStyles;
   readonly onSave: (inputs: IndicatorInputs, styles: IndicatorStyles) => void;
   readonly onCancel?: () => void;
   readonly onReset?: () => void;
@@ -73,14 +74,17 @@ export function createIndicatorSettingsEditor(
     ...Object.fromEntries(plugin.inputs.map((input) => [input.key, input.default])),
     ...Object.fromEntries(plugin.styles.map((style) => [STYLE_INPUT_PREFIX + style.key, style.default])),
   };
+  const bareStyles: IndicatorStyles = {};
+  for (const def of plugin.styles) {
+    const candidate = initial[def.key] ?? initial[STYLE_INPUT_PREFIX + def.key];
+    if (isValidColor(candidate)) bareStyles[def.key] = candidate.trim();
+  }
   const starting: IndicatorInputs = {
     ...defaults,
     ...Object.fromEntries(
-      Object.entries(initial).filter(([key]) =>
-        plugin.inputs.some((input) => input.key === key) ||
-        plugin.styles.some((style) => key === STYLE_INPUT_PREFIX + style.key || key === style.key),
-      ),
+      Object.entries(initial).filter(([key]) => plugin.inputs.some((input) => input.key === key)),
     ),
+    ...styleInputsFromStyles(bareStyles),
   };
 
   const inputControls = new Map<string, HTMLInputElement>();
@@ -241,7 +245,7 @@ function controlForInput(def: IndicatorInputDef, value: number | boolean | strin
 export function openIndicatorSettingsDialog(
   host: IndicatorDialogHost,
   plugin: IndicatorPlugin,
-  initialInputs: IndicatorInputs | undefined,
+  initialInputs: IndicatorInputs | IndicatorStyles | undefined,
   onSave: (inputs: IndicatorInputs, styles: IndicatorStyles) => void,
   options?: { readonly onCancel?: () => void; readonly onReset?: () => void },
 ): { readonly element: HTMLElement; readonly editor: IndicatorSettingsEditor; close(): void } {

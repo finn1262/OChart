@@ -194,6 +194,31 @@ describe('descriptor-driven indicator settings editor', () => {
     expect(canceled).toBe(true);
   });
 
+  it('preserves bare study.styles colour overrides when editing an existing study', () => {
+    installDom();
+    const plugin = builtinPlugins().find((p) => p.id === 'sma') as IndicatorPlugin;
+    let saved: IndicatorInputs = {};
+    let styles: IndicatorStyles = {};
+    const editor = createIndicatorSettingsEditor({
+      plugin,
+      initialInputs: { period: 9, line: '#ff0000' },
+      onSave: (inputs, nextStyles) => { saved = inputs; styles = nextStyles; },
+    });
+    expect(control(editor, 'period').value).toBe('9');
+    expect(control(editor, 'style.line').value).toBe('#ff0000');
+    clickButton(editor, 'Save indicator');
+    expect(saved).toMatchObject({ period: 9, 'style.line': '#ff0000' });
+    expect(styles).toEqual({ line: '#ff0000' });
+    const plots = BUILTIN_EXECUTORS.find((e) => e.plugin.id === 'sma')?.compute(
+      Array.from({ length: 12 }, (_, i) => ({
+        time: 1_700_000_000_000 + i * 60_000,
+        open: 100 + i, high: 101 + i, low: 99 + i, close: 100 + i, volume: 10,
+      })),
+      saved,
+    ).plots ?? [];
+    expect(plots[0]?.color).toBe('#ff0000');
+  });
+
   it('opens inside a DialogLayer-compatible host and closes on save', () => {
     installDom();
     const plugin = builtinPlugins().find((p) => p.id === 'rsi') as IndicatorPlugin;

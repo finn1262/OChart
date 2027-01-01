@@ -168,6 +168,41 @@ describe('script persistence, reload, edit and delete', () => {
     expect(report.failed.some((f) => f.error.includes('Invalid persisted script record'))).toBe(true);
   });
 
+  it('quarantines a corrupt manifest on writes, warns visibly and preserves recoverable entries', async () => {
+    const corruptJson = '{ "version": 1, "entries": [ {"id":"bad","language":"pine"},';
+    const bridge = memoryBridge({ 'scripts/index.json': corruptJson });
+    const service = createIndicatorService({ bridge });
+
+    const first = await service.registerScript(jsSource, 'javascript', 'Persisted SMA');
+    const second = await service.registerScript(pineSource, 'pine', 'Persisted Pine');
+    const written = await service.persistScript(first.id as string, bridge);
+    expect(written.ok).toBe(true);
+    expect(written.warnings?.some((w) => w.includes('quarantined'))).toBe(true);
+    const quarantined = [...bridge.files.keys()].filter((f) => f.startsWith('scripts/index.corrupt.'));
+    expect(quarantined.length).toBe(1);
+    expect(bridge.files.get(quarantined[0] as string)).toBe(corruptJson);
+
+    await service.persistScript(second.id as string, bridge);
+    const manifest = JSON.parse(bridge.files.get('scripts/index.json') as string) as {
+      entries: readonly { id: string }[];
+    };
+    expect(manifest.entries.map((e) => e.id).sort()).toEqual([first.id, second.id].sort());
+
+    // A malformed individual entry is skipped with a warning rather than silently dropped.
+    const withBadEntry = JSON.stringify({ version: 1, entries: [
+      { id: second.id, language: 'pine', name: 'Persisted Pine', file: `scripts/${second.id}.pine` },
+      { id: 'broken', language: 'unknown', file: 'scripts/broken.pine' },
+    ] });
+    bridge.files.set('scripts/index.json', withBadEntry);
+    const removed = await service.deleteScript(first.id as string, bridge);
+    expect(removed.ok).toBe(true);
+    expect(removed.warnings?.some((w) => w.includes('Skipped malformed script manifest entry'))).toBe(true);
+    const afterDelete = JSON.parse(bridge.files.get('scripts/index.json') as string) as {
+      entries: readonly { id: string }[];
+    };
+    expect(afterDelete.entries.map((e) => e.id)).toEqual([second.id]);
+  });
+
   it('surfaces script compute errors as structured ScriptError with line and message', async () => {
     const service = createIndicatorService();
     const registered = await service.registerScript(

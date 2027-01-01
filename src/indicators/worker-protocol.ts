@@ -29,7 +29,17 @@ export interface IndicatorWorkerExecuteRequest {
   readonly interruptBuffer?: Uint8Array;
 }
 
-export type IndicatorWorkerRequest = IndicatorWorkerCompileRequest | IndicatorWorkerExecuteRequest;
+export interface IndicatorWorkerProbeRequest {
+  readonly channel: typeof INDICATOR_WORKER_CHANNEL;
+  readonly id: number;
+  readonly runtime: 'quickjs' | 'python';
+  readonly kind: 'probe';
+}
+
+export type IndicatorWorkerRequest =
+  | IndicatorWorkerCompileRequest
+  | IndicatorWorkerExecuteRequest
+  | IndicatorWorkerProbeRequest;
 
 export type IndicatorWorkerResponse =
   | { readonly channel: typeof INDICATOR_WORKER_CHANNEL; readonly id: number; readonly ok: true; readonly module?: ScriptModule; readonly plots?: readonly Plot[] }
@@ -41,5 +51,5 @@ export function isIndicatorWorkerRequest(value: unknown): value is IndicatorWork
   return obj['channel'] === INDICATOR_WORKER_CHANNEL &&
     typeof obj['id'] === 'number' &&
     (obj['runtime'] === 'quickjs' || obj['runtime'] === 'python') &&
-    (obj['kind'] === 'compile' || obj['kind'] === 'execute');
+    (obj['kind'] === 'compile' || obj['kind'] === 'execute' || obj['kind'] === 'probe');
 }

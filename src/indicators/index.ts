@@ -22,7 +22,13 @@ export { computeStudyPanes, studyPaneIndex, studyPaneKind, studyPaneRects, paneH
 export type { StudyPane, StudyPaneLayout, StudyPanePlot, RectLike } from './panes.js';
 export { ScriptComputeError, formatScriptError, toScriptError } from './errors.js';
 export type { ScriptError } from './errors.js';
-export { handleIndicatorWorkerMessage, mountIndicatorWorker, createIndicatorWorkerRuntimes, IndicatorWorkerBridge } from './worker-runtime.js';
+export {
+  handleIndicatorWorkerMessage, mountIndicatorWorker, probeIndicatorWorker,
+  createIndicatorWorkerRuntimes, createMainThreadScriptRuntime, IndicatorWorkerBridge,
+} from './worker-runtime.js';
+export type { IndicatorWorkerRuntimes } from './worker-runtime.js';
+export { bootstrapIndicatorService } from './bootstrap.js';
+export type { IndicatorBootstrapOptions } from './bootstrap.js';
 export type { IndicatorExecutor } from '../shared/contracts.js';
 export type { IndicatorService } from '../shared/controller.js';
 
@@ -51,6 +57,12 @@ export interface PersistedScriptEntry {
 export interface ScriptRestoreReport {
   readonly restored: readonly string[];
   readonly failed: readonly { readonly id?: string; readonly error: string }[];
+}
+
+export interface ScriptWriteResult {
+  readonly ok: boolean;
+  readonly error?: string;
+  readonly warnings?: readonly string[];
 }
 
 export interface RestoreScriptsOptions {
@@ -243,37 +255,44 @@ export class IndicatorRegistry {
   }
 
   /** Writes a registered user script and updates the scripts/index.json manifest. */
-  async persistScript(id: string, bridge = this.bridge): Promise<{ ok: boolean; error?: string }> {
+  async persistScript(id: string, bridge = this.bridge): Promise<ScriptWriteResult> {
     const source = this.getScriptSource(id);
     const plugin = this.scripts.get(id)?.module;
     if (source === undefined || !plugin) return { ok: false, error: `Unknown user script '${id}'` };
     if (!bridge) return { ok: false, error: 'Workspace file bridge unavailable' };
     const file = `${this.scriptDirectory}/${id}.${SCRIPT_EXTENSIONS[plugin.language]}`;
+    const warnings: string[] = [];
     try {
       await bridge.writeWorkspaceFile(file, source);
-      let entries = await this.readManifest(bridge);
-      entries = [...entries.filter((entry) => entry.id !== id), {
+      const { entries } = await this.readManifest(bridge, warnings);
+      const updated = [...entries.filter((entry) => entry.id !== id), {
         id, language: plugin.language, name: plugin.name, file,
       }];
-      await bridge.writeWorkspaceFile(`${this.scriptDirectory}/index.json`, JSON.stringify({ version: 1, entries }));
-      return { ok: true };
+      await bridge.writeWorkspaceFile(`${this.scriptDirectory}/index.json`, JSON.stringify({ version: 1, entries: updated }));
+      return warnings.length > 0 ? { ok: true, warnings } : { ok: true };
     } catch (failure) {
-      return { ok: false, error: failure instanceof Error ? failure.message : String(failure) };
+      const error = failure instanceof Error ? failure.message : String(failure);
+      return warnings.length > 0 ? { ok: false, error, warnings } : { ok: false, error };
     }
   }
 
   /** Removes a user script from the registry and from the reload manifest. */
-  async deleteScript(id: string, bridge = this.bridge): Promise<{ ok: boolean; error?: string }> {
+  async deleteScript(id: string, bridge = this.bridge): Promise<ScriptWriteResult> {
     if (!this.scripts.has(id)) return { ok: false, error: `Unknown user script '${id}'` };
     this.scripts.delete(id);
     this.textSources.delete(id);
     if (!bridge) return { ok: true };
+    const warnings: string[] = [];
     try {
-      const entries = (await this.readManifest(bridge)).filter((entry) => entry.id !== id);
-      await bridge.writeWorkspaceFile(`${this.scriptDirectory}/index.json`, JSON.stringify({ version: 1, entries }));
-      return { ok: true };
+      const { entries } = await this.readManifest(bridge, warnings);
+      await bridge.writeWorkspaceFile(
+        `${this.scriptDirectory}/index.json`,
+        JSON.stringify({ version: 1, entries: entries.filter((entry) => entry.id !== id) }),
+      );
+      return warnings.length > 0 ? { ok: true, warnings } : { ok: true };
     } catch (failure) {
-      return { ok: false, error: failure instanceof Error ? failure.message : String(failure) };
+      const error = failure instanceof Error ? failure.message : String(failure);
+      return warnings.length > 0 ? { ok: false, error, warnings } : { ok: false, error };
     }
   }
 
@@ -285,7 +304,10 @@ export class IndicatorRegistry {
     if (!bridge) {
       return { restored, failed: [{ error: 'Workspace file bridge unavailable' }] };
     }
-    let entries = await this.readManifest(bridge, failed);
+    const manifestWarnings: string[] = [];
+    const manifestResult = await this.readManifest(bridge, manifestWarnings);
+    for (const warning of manifestWarnings) failed.push({ error: warning });
+    let entries = manifestResult.entries;
     const known = new Set(entries.map((entry) => entry.id));
     for (const id of options.knownIds ?? []) {
       if (known.has(id) || this.scripts.has(id)) continue;
@@ -326,38 +348,74 @@ export class IndicatorRegistry {
     return { restored, failed };
   }
 
+  private async quarantineManifest(
+    bridge: WorkspaceFileBridge,
+    raw: string,
+    warnings: string[],
+  ): Promise<string | undefined> {
+    const file = `${this.scriptDirectory}/index.corrupt.${Date.now()}.json`;
+    try {
+      await bridge.writeWorkspaceFile(file, raw);
+      warnings.push(`Corrupt script manifest quarantined at ${file}`);
+      return file;
+    } catch (failure) {
+      warnings.push(`Could not quarantine corrupt script manifest: ${failure instanceof Error ? failure.message : String(failure)}`);
+      return undefined;
+    }
+  }
+
   private async readManifest(
     bridge: WorkspaceFileBridge,
-    failed?: { readonly id?: string; readonly error: string }[],
-  ): Promise<PersistedScriptEntry[]> {
+    warnings: string[],
+  ): Promise<{ readonly entries: PersistedScriptEntry[]; readonly warnings: readonly string[] }> {
+    let raw: string;
     try {
-      const raw = await bridge.readWorkspaceFile(`${this.scriptDirectory}/index.json`);
-      const parsed: unknown = JSON.parse(raw);
-      if (!parsed || typeof parsed !== 'object') return [];
-      const entries = (parsed as Record<string, unknown>)['entries'];
-      if (!Array.isArray(entries)) return [];
-      const out: PersistedScriptEntry[] = [];
-      for (const item of entries.slice(0, 200)) {
-        if (!item || typeof item !== 'object') continue;
-        const obj = item as Record<string, unknown>;
-        if (typeof obj['id'] !== 'string' || typeof obj['file'] !== 'string' || typeof obj['language'] !== 'string') continue;
-        if (!SCRIPT_LANGUAGES.has(obj['language'] as ScriptLanguage)) continue;
-        out.push({
-          id: obj['id'].slice(0, 120),
-          language: obj['language'] as ScriptLanguage,
-          name: typeof obj['name'] === 'string' ? obj['name'].slice(0, 80) : '',
-          file: obj['file'].slice(0, 240),
-        });
-      }
-      return out;
+      raw = await bridge.readWorkspaceFile(`${this.scriptDirectory}/index.json`);
     } catch (failure) {
-      // A missing manifest is normal on first launch; surface malformed manifests explicitly.
+      // A missing manifest is normal on first launch; surface read errors explicitly.
       const message = failure instanceof Error ? failure.message : String(failure);
-      if (failed && !/ENOENT|not found|does not exist/i.test(message)) {
-        failed.push({ error: `Cannot read script manifest: ${message}` });
+      if (!/ENOENT|not found|does not exist/i.test(message)) {
+        warnings.push(`Cannot read script manifest: ${message}`);
       }
-      return [];
+      return { entries: [], warnings };
     }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (failure) {
+      warnings.push(`Invalid script manifest JSON: ${failure instanceof Error ? failure.message : String(failure)}`);
+      await this.quarantineManifest(bridge, raw, warnings);
+      return { entries: [], warnings };
+    }
+    const rawEntries = parsed && typeof parsed === 'object'
+      ? (parsed as Record<string, unknown>)['entries']
+      : undefined;
+    if (!Array.isArray(rawEntries)) {
+      warnings.push('Script manifest is missing an entries array');
+      await this.quarantineManifest(bridge, raw, warnings);
+      return { entries: [], warnings };
+    }
+    const out: PersistedScriptEntry[] = [];
+    for (let i = 0; i < Math.min(rawEntries.length, 200); i++) {
+      const item = rawEntries[i];
+      if (!item || typeof item !== 'object') {
+        warnings.push(`Skipped malformed script manifest entry #${i + 1}`);
+        continue;
+      }
+      const obj = item as Record<string, unknown>;
+      if (typeof obj['id'] !== 'string' || typeof obj['file'] !== 'string' ||
+          typeof obj['language'] !== 'string' || !SCRIPT_LANGUAGES.has(obj['language'] as ScriptLanguage)) {
+        warnings.push(`Skipped malformed script manifest entry #${i + 1} (${String(obj['id'] ?? 'unknown')})`);
+        continue;
+      }
+      out.push({
+        id: obj['id'].slice(0, 120),
+        language: obj['language'] as ScriptLanguage,
+        name: typeof obj['name'] === 'string' ? obj['name'].slice(0, 80) : '',
+        file: obj['file'].slice(0, 240),
+      });
+    }
+    return { entries: out, warnings };
   }
 
   /** Structured compute result; never swallows script errors. */
