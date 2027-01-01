@@ -7,6 +7,8 @@ import type { Unsubscribe } from './contracts.js';
 export interface ChartController {
   attach(container: HTMLElement): void;
   setBars(bars: readonly Bar[]): void;
+  /** Incrementally commits a forming-bar revision or single new tail bucket without copying full history. */
+  updateFormingBar(bar: Bar): void;
   setChartType(type: ChartType): void;
   setVolume(enabled: boolean): void;
   setPriceScale(scale: PriceScale): void;
