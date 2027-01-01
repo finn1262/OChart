@@ -1,0 +1,65 @@
+import type { Bar, SymbolInfo, Timeframe } from '../shared/types.js';
+import type { DataEngine } from '../shared/controller.js';
+import type { DataAdapter, OChartBridge, Unsubscribe } from '../shared/contracts.js';
+import { createAdapter, VENUE_IDS, VENUE_SPECS } from './adapters/index.js';
+import { DEMO_SYMBOLS } from './adapters/demo.js';
+import { SymbolCatalog } from './adapters/catalog.js';
+import { LiveFeed } from './LiveFeed.js';
+
+export { parseTimeframe, tryParseTimeframe, formatTimeframe, timeframeMs, bucketOpenMs, bucketEndMs, bucketOpens, TIMEFRAME_PRESETS } from './timeframes.js';
+export { aggregateTrades, aggregateBars, DataValidationError, validateBar, validateTrade } from './aggregation.js';
+export { SeriesStore, barsEqual } from './series.js';
+export { detectGaps, mergeBackfill } from './gap.js';
+export { LiveFeed } from './LiveFeed.js';
+export { SymbolCatalog, parseCsvImport, parseJsonImport, inferColumnMapping } from './adapters/catalog.js';
+export { createAdapter, VENUE_IDS, VENUE_SPECS } from './adapters/index.js';
+export { generateDemoBars, generateDemoTrades, DEMO_SYMBOLS } from './adapters/demo.js';
+
+/** Creates the renderer-side data engine wired to the keyless venue registry and bridge. */
+export function createDataEngine(bridge?: OChartBridge): DataEngine {
+  const catalog = new SymbolCatalog();
+  const adapters = new Map<string, DataAdapter>();
+  let activeVenue = 'demo';
+  let activeFeed: LiveFeed | null = null;
+
+  for (const id of VENUE_IDS) {
+    const adapter = createAdapter(id, bridge);
+    adapters.set(id, adapter);
+    catalog.upsert(adapter.id === 'demo' ? DEMO_SYMBOLS : (VENUE_SPECS[id]?.defaultSymbols ?? []), id);
+  }
+
+  function adapterFor(symbol?: SymbolInfo): DataAdapter {
+    const requested = symbol?.venue.trim().toLowerCase();
+    const id = requested !== undefined && adapters.has(requested) ? requested : activeVenue;
+    return adapters.get(id) ?? (adapters.get('demo') as DataAdapter);
+  }
+
+  return {
+    async loadHistory(symbol: SymbolInfo, timeframe: Timeframe, limit = 500): Promise<readonly Bar[]> {
+      return adapterFor(symbol).fetchHistory({ symbol: symbol.symbol, timeframe, limit });
+    },
+    startLive(
+      symbol: SymbolInfo,
+      timeframe: Timeframe,
+      onBar: (bar: Bar) => void,
+      onState: (state: 'DEMO' | 'CONNECTING' | 'LIVE' | 'RECONNECTING' | 'STALE' | 'DELAYED' | 'OFFLINE' | 'ERROR') => void,
+    ): Unsubscribe {
+      activeFeed?.stop();
+      activeFeed = new LiveFeed(adapterFor(symbol));
+      return activeFeed.start(symbol, timeframe, onBar, onState);
+    },
+    setVenue(venue: string): void {
+      const id = venue.trim().toLowerCase();
+      if (!adapters.has(id)) throw new Error(`Unknown venue: ${venue}`);
+      activeVenue = id;
+      if (activeFeed !== null && activeFeed.isDemo !== (id === 'demo')) activeFeed.setAdapter(adapters.get(id) as DataAdapter);
+    },
+    async searchSymbols(query: string, limit = 100): Promise<readonly SymbolInfo[]> {
+      const local = catalog.search(query, limit, activeVenue);
+      return local.length > 0 ? local : catalog.search(query, limit);
+    },
+    async refreshCatalog(): Promise<void> {
+      await catalog.refresh(adapterFor());
+    },
+  };
+}

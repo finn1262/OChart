@@ -1,0 +1,13 @@
+{
+  "channel": "trade",
+  "type": "update",
+  "data": [
+    {
+      "symbol": "SIMBTC/USD",
+      "price": "100.5",
+      "qty": "0.25",
+      "timestamp": "2023-11-14T22:00:01.000Z",
+      "side": "buy"
+    }
+  ]
+}

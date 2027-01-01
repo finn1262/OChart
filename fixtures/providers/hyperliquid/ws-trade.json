@@ -1,0 +1,13 @@
+{
+  "channel": "trades",
+  "data": [
+    {
+      "coin": "SIMBTC",
+      "px": "100.5",
+      "sz": "0.25",
+      "time": 1699999201000,
+      "tid": 1,
+      "side": "B"
+    }
+  ]
+}

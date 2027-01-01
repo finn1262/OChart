@@ -1,0 +1,263 @@
+import type { Bar, Timeframe, Trade } from '../shared/types.js';
+import { bucketEndMs, bucketOpenMs, formatTimeframe, timeframeMs } from './timeframes.js';
+
+/** Result of an aggregation, with the provisional current bucket kept separate from closed history. */
+export interface AggregationResult {
+  readonly closed: readonly Bar[];
+  readonly forming: Bar | null;
+}
+
+export interface AggregateOptions {
+  /** Reference wall clock in epoch ms; buckets ending after `now` are forming. */
+  readonly now?: number;
+  /** Declared timeframe of input bars for `aggregateBars`; prevents inventing smaller bars. */
+  readonly sourceTimeframe?: Timeframe;
+}
+
+/** Explicit error for invalid market data or impossible timeframe conversions. */
+export class DataValidationError extends Error {
+  override readonly name = 'DataValidationError';
+}
+
+function assertNumber(value: number, label: string): void {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new DataValidationError(`${label} must be finite`);
+  }
+}
+
+/** Validates one trade's numeric fields. Array order/duplicates are checked by callers. */
+export function validateTrade(trade: Trade, index = 0): void {
+  assertNumber(trade.time, `Trade[${index}].time`);
+  assertNumber(trade.price, `Trade[${index}].price`);
+  assertNumber(trade.size, `Trade[${index}].size`);
+  if (!Number.isInteger(trade.time) || trade.time < 0) {
+    throw new DataValidationError(`Trade[${index}].time must be a non-negative epoch ms integer`);
+  }
+  if (trade.price <= 0) throw new DataValidationError(`Trade[${index}].price must be positive`);
+  if (trade.size < 0) throw new DataValidationError(`Trade[${index}].size must be non-negative`);
+}
+
+/** Validates one bar's OHLCV invariants. */
+export function validateBar(bar: Bar, index = 0): void {
+  assertNumber(bar.time, `Bar[${index}].time`);
+  assertNumber(bar.open, `Bar[${index}].open`);
+  assertNumber(bar.high, `Bar[${index}].high`);
+  assertNumber(bar.low, `Bar[${index}].low`);
+  assertNumber(bar.close, `Bar[${index}].close`);
+  assertNumber(bar.volume, `Bar[${index}].volume`);
+  if (!Number.isInteger(bar.time) || bar.time < 0) {
+    throw new DataValidationError(`Bar[${index}].time must be a non-negative epoch ms integer`);
+  }
+  if (bar.open <= 0 || bar.high <= 0 || bar.low <= 0 || bar.close <= 0) {
+    throw new DataValidationError(`Bar[${index}] prices must be positive`);
+  }
+  if (bar.high < Math.max(bar.open, bar.close) || bar.low > Math.min(bar.open, bar.close)) {
+    throw new DataValidationError(`Bar[${index}] high/low must enclose open and close`);
+  }
+  if (bar.volume < 0) throw new DataValidationError(`Bar[${index}].volume must be non-negative`);
+}
+
+function assertAscending(times: readonly number[], kind: string): void {
+  for (let i = 1; i < times.length; i++) {
+    const prev = times[i - 1] as number;
+    const curr = times[i] as number;
+    if (curr <= prev) {
+      throw new DataValidationError(`${kind} timestamps must be strictly ascending and unique (${prev} -> ${curr} at ${i})`);
+    }
+  }
+}
+
+interface BucketAccumulator {
+  time: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
+function appendToBucket(bucket: BucketAccumulator, price: number, size: number): void {
+  if (price > bucket.high) bucket.high = price;
+  if (price < bucket.low) bucket.low = price;
+  bucket.close = price;
+  bucket.volume += size;
+}
+
+function toBar(bucket: BucketAccumulator, forming: boolean): Bar {
+  return Object.freeze({
+    time: bucket.time,
+    open: bucket.open,
+    high: bucket.high,
+    low: bucket.low,
+    close: bucket.close,
+    volume: bucket.volume,
+    ...(forming ? { forming: true } : {}),
+  });
+}
+
+/**
+ * Builds tick bars by trade count and UTC-aligned time bars from raw trades.
+ *
+ * Time-based buckets whose end is after `options.now` (default: current wall clock)
+ * are returned as the single `forming` bar; all earlier buckets are closed.
+ * Tick-count groups smaller than the configured count are provisional.
+ */
+export function aggregateTrades(
+  trades: readonly Trade[],
+  timeframe: Timeframe,
+  options: AggregateOptions = {},
+): AggregationResult {
+  for (let i = 0; i < trades.length; i++) validateTrade(trades[i] as Trade, i);
+  assertAscending(trades.map((t) => t.time), 'Trade');
+
+  if (trades.length === 0) return Object.freeze({ closed: [], forming: null });
+  const now = options.now ?? Date.now();
+
+  if (timeframe.unit === 'ticks') {
+    const closed: Bar[] = [];
+    let bucket: BucketAccumulator | null = null;
+    let count = 0;
+    for (const trade of trades) {
+      if (bucket === null) {
+        bucket = { time: trade.time, open: trade.price, high: trade.price, low: trade.price, close: trade.price, volume: trade.size };
+        count = 1;
+      } else {
+        appendToBucket(bucket, trade.price, trade.size);
+        count++;
+      }
+      if (count === timeframe.value) {
+        closed.push(toBar(bucket, false));
+        bucket = null;
+        count = 0;
+      }
+    }
+    return { closed, forming: bucket === null ? null : toBar(bucket, true) };
+  }
+
+  const closed: Bar[] = [];
+  let current: BucketAccumulator | null = null;
+  let currentEnd = 0;
+  for (const trade of trades) {
+    const open = bucketOpenMs(trade.time, timeframe);
+    if (current === null || open !== current.time) {
+      // Only the tail bucket can be provisional; earlier buckets are always closed.
+      if (current !== null) closed.push(toBar(current, false));
+      current = { time: open, open: trade.price, high: trade.price, low: trade.price, close: trade.price, volume: trade.size };
+      currentEnd = bucketEndMs(open, timeframe);
+    } else {
+      appendToBucket(current, trade.price, trade.size);
+    }
+  }
+  if (current === null) return Object.freeze({ closed: [], forming: null });
+  if (currentEnd > now) return { closed, forming: toBar(current, true) };
+  closed.push(toBar(current, false));
+  return { closed, forming: null };
+}
+
+/**
+ * Aggregates complete, strictly smaller bars into larger UTC-aligned buckets.
+ *
+ * Forming input bars are rejected. If `sourceTimeframe` is declared (or inferred from
+ * the minimum spacing between input bars), it must be strictly smaller than the target;
+ * larger or equal bars are never subdivided and no ticks are invented.
+ */
+export function aggregateBars(
+  bars: readonly Bar[],
+  timeframe: Timeframe,
+  options: AggregateOptions = {},
+): AggregationResult {
+  for (let i = 0; i < bars.length; i++) {
+    const bar = bars[i] as Bar;
+    validateBar(bar, i);
+    if (bar.forming) throw new DataValidationError(`Forming bar at index ${i} cannot be aggregated as closed input`);
+  }
+  assertAscending(bars.map((b) => b.time), 'Bar');
+
+  // Calendar months have no fixed ms; the shortest calendar month bounds valid source bars.
+  const targetMs = timeframeMs(timeframe)
+    ?? (timeframe.unit === 'months' ? 28 * 86_400_000 : null);
+  if (targetMs === null) {
+    throw new DataValidationError(`Cannot aggregate closed bars into ${formatTimeframe(timeframe)}`);
+  }
+
+  let sourceMs: number;
+  if (options.sourceTimeframe !== undefined) {
+    const declared = timeframeMs(options.sourceTimeframe);
+    if (declared === null) {
+      throw new DataValidationError(`Source timeframe ${formatTimeframe(options.sourceTimeframe)} has no fixed UTC duration`);
+    }
+    sourceMs = declared;
+  } else {
+    let minDelta = Number.POSITIVE_INFINITY;
+    for (let i = 1; i < bars.length; i++) minDelta = Math.min(minDelta, (bars[i] as Bar).time - (bars[i - 1] as Bar).time);
+    sourceMs = minDelta;
+  }
+  if (!Number.isFinite(sourceMs) || sourceMs <= 0 || sourceMs >= targetMs) {
+    throw new DataValidationError('Cannot invent smaller bars from larger or equal candles');
+  }
+
+  const now = options.now ?? Date.now();
+  const closed: Bar[] = [];
+  let current: BucketAccumulator | null = null;
+  let currentEnd = 0;
+  for (const bar of bars) {
+    const open = bucketOpenMs(bar.time, timeframe);
+    if (bucketOpenMs(bar.time + sourceMs - 1, timeframe) !== open) {
+      throw new DataValidationError(`Bar at ${bar.time} crosses ${formatTimeframe(timeframe)} bucket boundaries`);
+    }
+    if (current === null || open !== current.time) {
+      if (current !== null) closed.push(toBar(current, false));
+      current = { ...bar, time: open };
+      currentEnd = bucketEndMs(open, timeframe);
+    } else {
+      if (bar.high > current.high) current.high = bar.high;
+      if (bar.low < current.low) current.low = bar.low;
+      current.close = bar.close;
+      current.volume += bar.volume;
+    }
+  }
+  if (current === null) return Object.freeze({ closed: [], forming: null });
+  if (currentEnd > now) return { closed, forming: toBar(current, true) };
+  closed.push(toBar(current, false));
+  return { closed, forming: null };
+}
+/**
+ * Stateful aggregator for streaming native venue candles into a forming target
+ * timeframe bucket, emitting the previous target bucket as closed on advance.
+ */
+export class LiveBarAggregator {
+  private current: BucketAccumulator | null = null;
+  private readonly targetMs: number;
+  private readonly sourceMs: number;
+
+  constructor(private readonly target: Timeframe, private readonly source: Timeframe) {
+    const targetMs = timeframeMs(target) ?? (target.unit === 'months' ? 28 * 86_400_000 : null);
+    const sourceMs = timeframeMs(source);
+    if (targetMs === null || sourceMs === null || sourceMs >= targetMs) {
+      throw new DataValidationError(`Cannot stream ${formatTimeframe(source)} into ${formatTimeframe(target)}`);
+    }
+    this.targetMs = targetMs;
+    this.sourceMs = sourceMs;
+  }
+
+  /** Returns the closed previous bucket and/or the updated forming target bucket. */
+  push(bar: Bar): Bar[] {
+    validateBar(bar, 0);
+    const open = bucketOpenMs(bar.time, this.target);
+    if (bucketOpenMs(bar.time + this.sourceMs - 1, this.target) !== open) {
+      throw new DataValidationError(`Native bar at ${bar.time} crosses ${formatTimeframe(this.target)} bucket boundaries`);
+    }
+    const out: Bar[] = [];
+    if (this.current === null || this.current.time !== open) {
+      if (this.current !== null) out.push(toBar(this.current, false));
+      this.current = { time: open, open: bar.open, high: bar.high, low: bar.low, close: bar.close, volume: bar.volume };
+    } else {
+      if (bar.high > this.current.high) this.current.high = bar.high;
+      if (bar.low < this.current.low) this.current.low = bar.low;
+      this.current.close = bar.close;
+      this.current.volume += bar.volume;
+    }
+    out.push(toBar(this.current, true));
+    return out;
+  }
+}

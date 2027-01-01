@@ -1,0 +1,19 @@
+{
+  "retCode": 0,
+  "result": {
+    "list": [
+      {
+        "symbol": "SIMBTCUSDT",
+        "status": "Trading",
+        "baseCoin": "SIMBTC",
+        "quoteCoin": "USDT"
+      },
+      {
+        "symbol": "SIMETHUSDT",
+        "status": "Trading",
+        "baseCoin": "SIMETH",
+        "quoteCoin": "USDT"
+      }
+    ]
+  }
+}

@@ -1,0 +1,39 @@
+{
+  "trades": [
+    {
+      "time": "2023-11-14T22:00:01.000Z",
+      "trade_id": "1",
+      "price": "100.5",
+      "size": "0.25",
+      "product_id": "SIMBTC-USD"
+    },
+    {
+      "time": "2023-11-14T22:01:01.010Z",
+      "trade_id": "2",
+      "price": "101.5",
+      "size": "0.35",
+      "product_id": "SIMBTC-USD"
+    },
+    {
+      "time": "2023-11-14T22:02:01.020Z",
+      "trade_id": "3",
+      "price": "100",
+      "size": "0.45",
+      "product_id": "SIMBTC-USD"
+    },
+    {
+      "time": "2023-11-14T22:03:01.030Z",
+      "trade_id": "4",
+      "price": "99.25",
+      "size": "0.55",
+      "product_id": "SIMBTC-USD"
+    },
+    {
+      "time": "2023-11-14T22:04:01.040Z",
+      "trade_id": "5",
+      "price": "100.25",
+      "size": "0.65",
+      "product_id": "SIMBTC-USD"
+    }
+  ]
+}

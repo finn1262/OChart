@@ -1,0 +1,16 @@
+{
+  "channel": "market_trades",
+  "events": [
+    {
+      "trades": [
+        {
+          "time": "2023-11-14T22:00:01.000Z",
+          "price": "100.5",
+          "size": "0.25",
+          "trade_id": "1",
+          "product_id": "SIMBTC-USD"
+        }
+      ]
+    }
+  ]
+}
