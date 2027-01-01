@@ -10,8 +10,8 @@ import {
 import { ChartRenderer, type CrosshairState, type RenderState } from './renderer.js';
 import { PriceMapper } from './scales.js';
 import {
-  nearestBarIndex, panHorizontal, priceRect, refitPrice, TimeMapper,
-  zoomHorizontal, type ViewportState,
+  applyFormingBarToViewport, formingTailDirtyX, nearestBarIndex, panHorizontal, priceRect,
+  refitPrice, TimeMapper, zoomHorizontal, type ViewportState,
 } from './viewport.js';
 
 type DragMode =
@@ -121,6 +121,31 @@ export class ChartControllerImpl implements ChartController {
     this.renderer?.invalidateCache();
     refitPrice(this.viewport, this.plots);
     this.render();
+  }
+
+  /**
+   * Incremental forming-bar commit. Mutates only the tail bar slot, refreshes affected
+   * envelope/pyramid/Heikin Ashi cache entries and repaints only the dirty tail column
+   * unless autoscale changed the price range (in which case a full repaint is required).
+   * Full history loads still go through setBars.
+   */
+  updateFormingBar(bar: Bar): void {
+    if (!isFiniteBar(bar)) return;
+    if (this.viewport.bars.length === 0) {
+      this.setBars([bar]);
+      return;
+    }
+    const change = applyFormingBarToViewport(this.viewport, bar);
+    if (change === 'ignored') return;
+    const previous = this.viewport.priceRange;
+    refitPrice(this.viewport, this.plots);
+    if (previous.low !== this.viewport.priceRange.low ||
+        previous.high !== this.viewport.priceRange.high ||
+        previous.reference !== this.viewport.priceRange.reference) {
+      this.render();
+      return;
+    }
+    this.renderer?.renderFormingTail(this.renderState(), formingTailDirtyX(this.viewport));
   }
 
   setChartType(type: ChartType): void {
@@ -550,6 +575,12 @@ export class ChartControllerImpl implements ChartController {
     const step = (last.time - first.time) / (bars.length - 1);
     return step > 0 ? step : 60_000;
   }
+}
+
+function isFiniteBar(bar: Bar): boolean {
+  return Number.isFinite(bar.time) && Number.isFinite(bar.open) &&
+    Number.isFinite(bar.high) && Number.isFinite(bar.low) &&
+    Number.isFinite(bar.close) && Number.isFinite(bar.volume);
 }
 
 function getComputedStyleSafe(element: HTMLElement): { readonly position: string } {

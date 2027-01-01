@@ -1,15 +1,21 @@
 import { ChartControllerImpl } from './controller.js';
+import type { Bar } from '../shared/types.js';
 import type { ChartController } from '../shared/controller.js';
 
+/** Chart controller with the incremental forming-bar commit entry point. */
+export type IncrementalChartController = ChartController & {
+  updateFormingBar(bar: Bar): void;
+};
+
 /** Creates a Canvas2D chart pane controller matching the shared contract. */
-export function createChartController(): ChartController {
+export function createChartController(): IncrementalChartController {
   return new ChartControllerImpl();
 }
 
 export { ChartControllerImpl } from './controller.js';
 export { ChartRenderer, type CrosshairState, type RenderState } from './renderer.js';
 export { PriceMapper, fitPriceRange, fromScale, makeRect, toScale, type PriceRange, type Rect } from './scales.js';
-export { toHeikinAshi } from './heikin-ashi.js';
+export { toHeikinAshi, toHeikinAshiBar, updateHeikinAshiTail } from './heikin-ashi.js';
 export { buildPixelEnvelope, EnvelopeCache, type EnvelopeParams, type PixelEnvelope } from './envelope.js';
 export {
   createDrawing, defaultStyleFor, distanceToSegment, drawingHandles, drawingPoints,
@@ -20,6 +26,7 @@ export {
 export { DomRenderSurface, type DrawContext, type RenderSurface } from './canvas.js';
 export { THEME } from './theme.js';
 export {
-  TimeMapper, displayBars, nearestBarIndex, panHorizontal, priceRect, refitPrice, timeRect,
-  visibleBarRange, volumeRect, zoomHorizontal, type ViewportState,
+  TimeMapper, applyFormingBarToViewport, displayBars, formingTailDirtyX, nearestBarIndex,
+  panHorizontal, priceRect, refitPrice, timeRect, visibleBarRange, volumeRect, zoomHorizontal,
+  type FormingBarChange, type ViewportState,
 } from './viewport.js';
