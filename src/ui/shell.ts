@@ -300,6 +300,7 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       window.cancelAnimationFrame(runtime.pendingCommit);
       runtime.pendingCommit = null;
     }
+    latestReceivedAt = null;
     pendingReceivedAt = null;
     runtime.stopLive?.();
     runtime.stopLive = null;
@@ -317,6 +318,9 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     }
     if (destroyed || loadGeneration.get(index) !== generation) return;
     void applyStudies(index, generation);
+    // Initial history emitted by startLive is REST data, not a socket message; drop any stale receipt.
+    latestReceivedAt = null;
+    pendingReceivedAt = null;
     runtime.stopLive = deps.data.startLive(
       state.symbol,
       state.timeframe,
@@ -351,10 +355,12 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     if (index === activePane) statusOhlc = formatOhlc(runtime.bars[runtime.bars.length - 1]);
     rightPanel.updatePrices(prices);
     refreshStatus();
-    if (pendingReceivedAt !== null) {
-      const delta = epochNow() - pendingReceivedAt;
+    const receivedAt = pendingReceivedAt;
+    pendingReceivedAt = null;
+    latestReceivedAt = null;
+    if (receivedAt !== null) {
+      const delta = epochNow() - receivedAt;
       if (delta >= 0 && delta < 60_000) window.ochartLatency.recordMessageToScreen(delta, runtime.bars.length);
-      pendingReceivedAt = null;
     }
   }
 
@@ -375,6 +381,7 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
   }
 
   function destroyPanes(): void {
+    latestReceivedAt = null;
     pendingReceivedAt = null;
     for (const runtime of panes) {
       if (runtime.pendingCommit !== null) {
