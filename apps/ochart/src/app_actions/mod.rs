@@ -98,6 +98,24 @@ impl App {
                 self.data.show_watchlist = !self.data.show_watchlist;
                 self.mark_dirty();
             }
+            CMD_WATCHLIST_ADD => {
+                let symbol = self.data.panes[self.data.active_index()]
+                    .config
+                    .symbol
+                    .clone();
+                if !self.add_watchlist_symbol(&symbol) {
+                    self.push_toast(
+                        StatusKind::Info,
+                        "Watchlist",
+                        if DEMO_SYMBOLS.contains(&symbol.as_str()) {
+                            format!("{symbol} is already in the DEMO watchlist.")
+                        } else {
+                            String::from("The local watchlist tracks DEMO symbols only in v1.")
+                        },
+                        None,
+                    );
+                }
+            }
             CMD_ZOOM_IN => {
                 self.data.active_pane_mut().chart.zoom_in();
             }
@@ -304,9 +322,6 @@ impl App {
         }
         if widget == ids::rail_magnets() {
             self.open_flyout(ids::magnets_menu(), widget);
-        } else if widget == ids::magnet_snap_indicators() {
-            self.data.settings.snap_to_indicators = !self.data.settings.snap_to_indicators;
-            self.mark_dirty();
         } else if widget == ids::rail_magnet() {
             self.set_magnet(!self.data.settings.magnet);
         } else if widget == ids::rail_keep_drawing() {
@@ -616,6 +631,19 @@ impl App {
             self.apply_price_scale_menu_action(pane, |chart| {
                 chart.panes[0].price_scale.enable_auto();
                 chart.refresh_scales();
+            });
+        } else if let Some(pane) = self.data.price_scale_menu.map(|menu| menu.pane)
+            && widget == ids::ctx_price_lock_bar_ratio()
+        {
+            self.apply_price_scale_menu_action(pane, |chart| {
+                chart.toggle_price_bar_ratio_lock(0);
+            });
+        } else if let Some(pane) = self.data.price_scale_menu.map(|menu| menu.pane)
+            && widget == ids::ctx_price_move_left()
+        {
+            self.apply_price_scale_menu_action(pane, |chart| {
+                let on_left = chart.price_scale_on_left;
+                chart.set_price_scale_on_left(!on_left);
             });
         } else if let Some(pane) = self.data.price_scale_menu.map(|menu| menu.pane)
             && widget == ids::ctx_price_invert()

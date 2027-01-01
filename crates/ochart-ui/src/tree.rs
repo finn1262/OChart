@@ -311,6 +311,7 @@ pub(crate) enum NodeKind {
         enabled: bool,
         danger: bool,
         checked: Option<bool>,
+        keep_open: bool,
         width: f32,
     },
     ContextMenu,

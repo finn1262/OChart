@@ -303,8 +303,12 @@ impl App {
                         continue;
                     };
                     let is_double_click = self.record_chart_click(*x, *y, index, dpi);
-                    if is_double_click && self.handle_axis_double_click(*x, *y, index) {
+                    if is_double_click
+                        && (self.handle_axis_double_click(*x, *y, index)
+                            || self.handle_plot_double_click(*x, *y, index, *modifiers))
+                    {
                         self.interaction_pane = None;
+                        self.last_chart_click = None;
                         continue;
                     }
                     if self.data.active_pane != index {
@@ -813,8 +817,10 @@ impl App {
                 }
                 true
             }
-            Key::Char('a') if modifiers.is_empty() => {
-                chart.toggle_auto_scale(0);
+            // TradingView: plain letter keys open symbol search; auto-scale uses the `A`
+            // badge, price-axis double-click or the Auto menu entry (P1-09).
+            Key::Enter if modifiers.alt && !modifiers.ctrl && !modifiers.shift => {
+                self.toggle_pane_maximize();
                 true
             }
             Key::Char('r') if modifiers.alt && !modifiers.ctrl && !modifiers.shift => {
@@ -886,7 +892,67 @@ impl App {
         false
     }
 
-    /// Applies one of the time-axis `- / + / reset` controls.
+    /// Double-click inside a plot maximizes that pane (sole visible pane); a second double-click
+    /// restores the previous layout. Double-click on a drawing is left to drawing tools.
+    fn handle_plot_double_click(
+        &mut self,
+        x: f32,
+        y: f32,
+        pane: usize,
+        modifiers: Modifiers,
+    ) -> bool {
+        if modifiers.shift || modifiers.alt {
+            return false;
+        }
+        let point = Point::new(x, y);
+        let Some(chart) = self.data.panes.get(pane).map(|p| &p.chart) else {
+            return false;
+        };
+        if (self.data.maximized_pane.is_none() && self.data.visible_panes() <= 1)
+            || chart.drawing_tool != DrawingTool::Select
+            || !chart.layout().in_plot_region(0, point)
+            || self.chart_drawing_hit(pane, point).is_some()
+        {
+            return false;
+        }
+        self.toggle_pane_maximize();
+        true
+    }
+
+    /// Toggles pane maximization for `Alt+Enter` and plot double-click (P1-08).
+    pub(crate) fn toggle_pane_maximize(&mut self) {
+        if let Some(maximized) = self.data.maximized_pane.take() {
+            let source = maximized
+                .source_index
+                .min(self.data.panes.len().saturating_sub(1));
+            self.data.panes.swap(0, source);
+            self.data.layout_mode = maximized.layout_mode;
+            self.data.active_pane = source.min(self.data.visible_panes().saturating_sub(1));
+            self.relabel_inactive_drawings_layout();
+            self.sync_visible_loads();
+            self.mark_dirty();
+            return;
+        }
+        if self.data.visible_panes() <= 1 {
+            return;
+        }
+        let index = self.data.active_index();
+        let before = self.capture_edit();
+        self.data.maximized_pane = Some(crate::state::MaximizedPane {
+            layout_mode: self.data.layout_mode,
+            source_index: index,
+        });
+        if index != 0 {
+            self.data.panes.swap(0, index);
+        }
+        self.data.layout_mode = LayoutMode::Single;
+        self.data.active_pane = 0;
+        self.relabel_inactive_drawings_layout();
+        self.sync_visible_loads();
+        self.record_edit("Maximize pane", before);
+    }
+
+    /// Applies one of the time-axis `- / + / reset / < / >` controls.
     fn apply_time_axis_control(&mut self, control: ochart_engine::TimeAxisControl) {
         let active = self.data.active_index();
         let Some(chart) = self.data.panes.get_mut(active).map(|pane| &mut pane.chart) else {
@@ -902,8 +968,21 @@ impl App {
             ochart_engine::TimeAxisControl::Reset => {
                 chart.fit_time_all();
             }
+            ochart_engine::TimeAxisControl::ScrollLeft => {
+                chart.pan_by_bars(-10.0);
+            }
+            ochart_engine::TimeAxisControl::ScrollRight => {
+                chart.pan_by_bars(10.0);
+            }
         }
-        chart.time_axis_controls = false;
+        // Scroll arrows remain available for repeated clicks; zoom/reset hide the cluster.
+        if !matches!(
+            control,
+            ochart_engine::TimeAxisControl::ScrollLeft
+                | ochart_engine::TimeAxisControl::ScrollRight
+        ) {
+            chart.time_axis_controls = false;
+        }
         self.last_chart_click = None;
     }
 
@@ -1266,6 +1345,8 @@ fn flyout_consumed(action: &UiAction) -> bool {
                 || *widget == ids::ctx_toggle_lock_drawing()
                 || *widget == ids::ctx_hide_drawing()
                 || *widget == ids::ctx_price_auto()
+                || *widget == ids::ctx_price_lock_bar_ratio()
+                || *widget == ids::ctx_price_move_left()
                 || *widget == ids::ctx_price_invert()
                 || *widget == ids::ctx_price_regular()
                 || *widget == ids::ctx_price_percent()

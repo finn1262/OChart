@@ -1102,7 +1102,7 @@ fn p1_time_axis_drag_stretches_and_compresses_without_panning() {
 
     assert_eq!(chart.pointer_down(press, InputModifiers::NONE), None);
     assert!(chart.time_axis_controls);
-    assert_eq!(chart.time_axis_control_rects().len(), 3);
+    assert_eq!(chart.time_axis_control_rects().len(), 5);
     assert!(
         chart
             .time_axis_control_at(center(chart.time_axis_control_rects()[1].0))
@@ -1416,4 +1416,111 @@ fn p1_display_list_cache_invalidates_on_in_place_bar_and_study_color_changes() {
         "study colour change was cached"
     );
     assert_eq!(after_color.items, chart.build_display_list().items);
+}
+
+#[test]
+fn p1_09_price_axis_a_and_l_badges_toggle_auto_and_log_scale() {
+    use ochart_engine::PriceAxisControl;
+
+    let mut chart = parity_chart(200);
+    let rects = chart.price_axis_control_rects();
+    assert_eq!(
+        rects.len(),
+        2,
+        "A and L badges must be visible on the price axis"
+    );
+    assert_eq!(rects[0].1, PriceAxisControl::AutoScale);
+    assert_eq!(rects[1].1, PriceAxisControl::Logarithmic);
+    assert!(rects[0].2, "auto-scale badge is active by default");
+    assert!(!rects[1].2, "log badge is inactive by default");
+
+    let a_center = Point::new(
+        rects[0].0.x + rects[0].0.w * 0.5,
+        rects[0].0.y + rects[0].0.h * 0.5,
+    );
+    let l_center = Point::new(
+        rects[1].0.x + rects[1].0.w * 0.5,
+        rects[1].0.y + rects[1].0.h * 0.5,
+    );
+    assert_eq!(
+        chart.price_axis_control_at(a_center),
+        Some(PriceAxisControl::AutoScale)
+    );
+    assert_eq!(
+        chart.price_axis_control_at(l_center),
+        Some(PriceAxisControl::Logarithmic)
+    );
+
+    chart.pointer_down(a_center, InputModifiers::NONE);
+    assert!(!chart.panes[0].price_scale.auto);
+    assert!(!chart.price_axis_control_rects()[0].2);
+    chart.pointer_down(l_center, InputModifiers::NONE);
+    assert!(chart.panes[0].price_scale.log);
+    assert!(chart.price_axis_control_rects()[1].2);
+    chart.pointer_down(a_center, InputModifiers::NONE);
+    assert!(chart.panes[0].price_scale.auto);
+    chart.pointer_down(l_center, InputModifiers::NONE);
+    assert!(!chart.panes[0].price_scale.log);
+}
+
+#[test]
+fn p1_13_time_axis_scroll_buttons_pan_without_resizing() {
+    use ochart_engine::TimeAxisControl;
+
+    let mut chart = parity_chart(200);
+    chart.time_axis_controls = true;
+    let rects = chart.time_axis_control_rects();
+    let scroll_left = rects
+        .iter()
+        .find(|(_, control)| *control == TimeAxisControl::ScrollLeft);
+    let scroll_right = rects
+        .iter()
+        .find(|(_, control)| *control == TimeAxisControl::ScrollRight);
+    assert!(scroll_left.is_some() && scroll_right.is_some());
+    let width_before = chart.panes[0].time_scale.bar_width;
+    let offset_before = chart.panes[0].time_scale.right_offset;
+    let (left_rect, _) = scroll_left.expect("left");
+    chart.pointer_down(
+        Point::new(left_rect.x + 1.0, left_rect.y + 1.0),
+        InputModifiers::NONE,
+    );
+    assert_eq!(chart.panes[0].time_scale.right_offset, offset_before);
+    assert!((chart.panes[0].time_scale.bar_width - width_before).abs() < 1e-4);
+}
+
+#[test]
+fn p1_10_lock_price_to_bar_ratio_couples_manual_price_range_to_bar_width() {
+    let mut chart = parity_chart(200);
+    let width_before = chart.panes[0].time_scale.bar_width;
+    let range_before = chart.panes[0].price_scale.max - chart.panes[0].price_scale.min;
+    assert_eq!(chart.toggle_price_bar_ratio_lock(0), Some(true));
+    assert!(chart.price_bar_ratio_lock);
+    assert!(!chart.panes[0].price_scale.auto);
+    chart.panes[0].time_scale.bar_width = width_before * 2.0;
+    chart.refresh_scales();
+    let range_after = chart.panes[0].price_scale.max - chart.panes[0].price_scale.min;
+    assert!(
+        (range_after / range_before - 2.0).abs() < 1e-3,
+        "price range must scale with bar width: {range_before} -> {range_after}"
+    );
+    assert_eq!(chart.toggle_price_bar_ratio_lock(0), Some(false));
+    assert!(!chart.price_bar_ratio_lock);
+}
+
+#[test]
+fn p1_10_move_scale_to_left_places_price_axis_before_plot() {
+    let mut chart = parity_chart(200);
+    assert!(!chart.price_scale_on_left);
+    let right = chart.layout().plots[0].price_axis.x;
+    let plot_x = chart.layout().plots[0].main_plot.x;
+    assert!(right > plot_x);
+    chart.set_price_scale_on_left(true);
+    let layout = chart.layout();
+    assert!(layout.plots[0].price_axis.x < layout.plots[0].main_plot.x);
+    assert_eq!(
+        layout.plots[0].price_axis.right(),
+        layout.plots[0].main_plot.x
+    );
+    chart.set_price_scale_on_left(false);
+    assert!(chart.layout().plots[0].price_axis.x > chart.layout().plots[0].main_plot.x);
 }

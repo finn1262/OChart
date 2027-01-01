@@ -1675,11 +1675,22 @@ impl SymbolSearchState {
     }
 }
 
+/// State saved while one pane is maximized by a plot double-click or `Alt+Enter` (P1-08).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MaximizedPane {
+    /// Layout to restore on the second toggle.
+    pub layout_mode: LayoutMode,
+    /// Pane slot swapped into slot 0 while maximized.
+    pub source_index: usize,
+}
+
 /// Complete mutable app state shared by the shell renderer, dialogs and event handlers.
 pub(crate) struct AppData {
     pub dirs: AppDirs,
     pub settings: AppSettings,
     pub layout_mode: LayoutMode,
+    /// Non-None while a pane is maximized (sole visible pane).
+    pub maximized_pane: Option<MaximizedPane>,
     pub panes: Vec<PaneRuntime>,
     pub active_pane: usize,
     pub watchlist: Vec<String>,
@@ -1845,6 +1856,7 @@ impl AppData {
             dirs,
             settings: AppSettings::default(),
             layout_mode: LayoutMode::Single,
+            maximized_pane: None,
             panes,
             active_pane: 0,
             watchlist: DEFAULT_WATCHLIST.iter().map(|s| (*s).to_owned()).collect(),

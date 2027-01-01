@@ -1102,6 +1102,12 @@ impl App {
         if self.data.layout_mode == mode {
             return;
         }
+        // Switching layout explicitly leaves pane-maximize mode and restores pane order.
+        if let Some(maximized) = self.data.maximized_pane.take()
+            && maximized.source_index < self.data.panes.len()
+        {
+            self.data.panes.swap(0, maximized.source_index);
+        }
         let before = self.capture_edit();
         self.data.layout_mode = mode;
         let visible = mode.pane_count();

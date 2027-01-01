@@ -1372,11 +1372,25 @@ impl Route<'_, '_> {
                 else {
                     return;
                 };
-                let item_id = item
+                let (item_id, keep_open) = item
                     .node
                     .and_then(|node| self.frame.nodes.get(node))
-                    .map(|node| node.id);
-                self.close_popup(false);
+                    .map(|node| {
+                        (
+                            Some(node.id),
+                            matches!(
+                                &node.kind,
+                                NodeKind::MenuItem {
+                                    keep_open: true,
+                                    ..
+                                }
+                            ),
+                        )
+                    })
+                    .unwrap_or((None, false));
+                if !keep_open {
+                    self.close_popup(false);
+                }
                 if let Some(item_id) = item_id {
                     self.actions.push(UiAction::Clicked(item_id));
                 }

@@ -85,13 +85,11 @@ pub fn parse_custom_interval(input: &str) -> Result<Timeframe, String> {
     }
     if trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
         return match trimmed.parse::<u32>() {
-            Ok(0) => Err(format!("Interval count must be at least 1. {bounds_help}")),
+            Ok(0) => Err(String::from("Interval count must be at least 1.")),
             Ok(count) if count <= MAX_MINUTES_PER_BAR => {
                 Ok(Timeframe::minutes(count).expect("validated minute count"))
             }
-            _ => Err(format!(
-                "Minute count must be 1-{MAX_MINUTES_PER_BAR}. {bounds_help}"
-            )),
+            _ => Err(format!("Minute count must be 1-{MAX_MINUTES_PER_BAR}.")),
         };
     }
     let Some((digits, suffix)) = trimmed.split_at_checked(trimmed.len().saturating_sub(1)) else {
@@ -104,7 +102,7 @@ pub fn parse_custom_interval(input: &str) -> Result<Timeframe, String> {
     .flatten();
     if matches!(suffix, "s" | "m" | "h" | "D" | "W" | "M" | "T" | "R") {
         if parsed_count == Some(0) {
-            return Err(format!("Interval count must be at least 1. {bounds_help}"));
+            return Err(String::from("Interval count must be at least 1."));
         }
         if let Some(count) = parsed_count {
             let valid = match suffix {
@@ -119,7 +117,7 @@ pub fn parse_custom_interval(input: &str) -> Result<Timeframe, String> {
                 _ => false,
             };
             if !valid {
-                return Err(format!("{trimmed} is out of range. {bounds_help}"));
+                return Err(format!("{trimmed} is out of range."));
             }
         }
     }
@@ -129,7 +127,8 @@ pub fn parse_custom_interval(input: &str) -> Result<Timeframe, String> {
         } else {
             String::new()
         };
-        format!("{hint}{error}. {bounds_help}")
+        // `TimeframeParseError` already lists accepted forms and bounds once.
+        format!("{hint}{error}")
     })
 }
 

@@ -3016,8 +3016,8 @@ fn micro_priced_pane_shows_nonzero_header_status_and_axis_ticks() {
         "last-price tag {tag:?} missing from axis texts: {axis_texts:?}"
     );
     for (text, max_width) in &axis_texts {
-        if text.contains(':') {
-            continue; // countdown label
+        if text.contains(':') || *text == "A" || *text == "L" {
+            continue; // countdown label and the A/L price-axis badges
         }
         let value: f64 = text
             .replace(',', "")

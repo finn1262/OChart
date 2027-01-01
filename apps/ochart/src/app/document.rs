@@ -245,6 +245,7 @@ impl App {
         let old_watchlist = self.data.watchlist.clone();
         self.data.watchlist = view.watchlist;
         self.data.layout_mode = view.layout_mode;
+        self.data.maximized_pane = None;
         self.relabel_inactive_drawings_layout();
         self.data.active_pane = view
             .active_pane

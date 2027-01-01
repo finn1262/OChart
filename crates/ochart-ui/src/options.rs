@@ -385,6 +385,8 @@ pub struct MenuItemOptions<'a> {
     pub danger: bool,
     /// Optional checkable state (shows a check glyph when `Some(true)`).
     pub checked: Option<bool>,
+    /// When true, activating this menu item leaves the popup open (for in-place toggles).
+    pub keep_open: bool,
 }
 
 impl<'a> MenuItemOptions<'a> {
@@ -396,6 +398,7 @@ impl<'a> MenuItemOptions<'a> {
             enabled: true,
             danger: false,
             checked: None,
+            keep_open: false,
         }
     }
 
@@ -420,6 +423,12 @@ impl<'a> MenuItemOptions<'a> {
     /// Sets the checkable state.
     pub fn checked(mut self, checked: bool) -> Self {
         self.checked = Some(checked);
+        self
+    }
+
+    /// Keeps the menu open when this item is activated (in-place checkbox toggles).
+    pub fn keep_open(mut self) -> Self {
+        self.keep_open = true;
         self
     }
 }

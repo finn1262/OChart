@@ -229,6 +229,28 @@ pub enum TimeAxisControl {
     ZoomIn,
     /// Fit the time scale to all bars.
     Reset,
+    /// Scroll the visible range older (left).
+    ScrollLeft,
+    /// Scroll the visible range newer (right).
+    ScrollRight,
+}
+
+/// Small controls drawn at the bottom of a pane's price axis (`A` auto-scale, `L` logarithmic).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PriceAxisControl {
+    /// Toggle automatic price fitting (the `A` badge).
+    AutoScale,
+    /// Toggle logarithmic price mapping (the `L` badge).
+    Logarithmic,
+}
+
+/// Captured bar-width/price-range anchor for `Lock price to bar ratio`.
+#[derive(Debug, Clone, Copy)]
+struct BarRatioAnchor {
+    pane: usize,
+    bar_width: f32,
+    center: f64,
+    range: f64,
 }
 
 /// Compact fingerprint of numeric chart state that affects the non-crosshair display list.
@@ -279,6 +301,8 @@ impl BaseDisplayKey {
         key.f32(chart.area.h);
         key.u64(chart.active_pane as u64);
         key.u64(u64::from(chart.time_axis_controls));
+        key.u64(u64::from(chart.price_scale_on_left));
+        key.u64(u64::from(chart.price_bar_ratio_lock));
         for pane in &chart.panes {
             key.string(&pane.title);
             key.f32(pane.height_weight);
@@ -449,6 +473,11 @@ pub struct Chart {
     /// True while the bottom time-axis `- / + / reset` controls are visible (during/after a
     /// time-axis stretch/compress drag).
     pub time_axis_controls: bool,
+    /// When true, the price-axis column sits on the left of the plot (P1-10).
+    pub price_scale_on_left: bool,
+    /// When true, the locked pane's manual price range tracks its bar width (P1-10).
+    pub price_bar_ratio_lock: bool,
+    bar_ratio_anchor: Option<BarRatioAnchor>,
     /// When true (the platform snap modifier - Ctrl, or Cmd on macOS - is held), drawing points
     /// and the crosshair price snap to the nearest OHLC of the bar under the cursor while the
     /// modifier is held. Change it through [`Chart::set_snap_modifier`] so the active point is
@@ -519,6 +548,9 @@ impl Chart {
             magnet: false,
             magnet_mode: MagnetMode::Off,
             time_axis_controls: false,
+            price_scale_on_left: false,
+            price_bar_ratio_lock: false,
+            bar_ratio_anchor: None,
             snap_modifier: false,
             timezone: String::from("UTC"),
             sync_time: true,
@@ -704,6 +736,24 @@ impl Chart {
     /// Recomputes stored auto price bounds from the currently visible data. Manual scales are
     /// left untouched.
     pub fn refresh_scales(&mut self) {
+        // `Lock price to bar ratio` keeps price pixels per bar-width pixel constant: when the
+        // time scale zooms, scale the frozen manual range around its captured midpoint.
+        if self.price_bar_ratio_lock
+            && let Some(anchor) = self.bar_ratio_anchor
+            && anchor.bar_width > 0.0
+            && let Some(pane) = self.panes.get_mut(anchor.pane)
+        {
+            let width = pane.time_scale.safe_bar_width();
+            if (width - anchor.bar_width).abs() > 1e-4 {
+                let ratio = f64::from(width) / f64::from(anchor.bar_width);
+                let half = anchor.range * 0.5 * ratio;
+                let min = anchor.center - half;
+                let max = anchor.center + half;
+                if min.is_finite() && max.is_finite() && max > min {
+                    pane.price_scale.set_manual(min, max);
+                }
+            }
+        }
         let layout = compute_layout(self);
         for (index, pane_layout) in layout.plots.iter().enumerate() {
             if let Some(pane) = self.panes.get_mut(index)
@@ -804,6 +854,8 @@ impl Chart {
             pane.price_scale.set_mode(PriceScaleMode::Regular);
         }
         self.time_axis_controls = false;
+        self.price_bar_ratio_lock = false;
+        self.bar_ratio_anchor = None;
         self.refresh_scales();
     }
 
@@ -903,7 +955,89 @@ impl Chart {
         true
     }
 
-    /// Rectangles and actions of the bottom time-axis `- / + / reset` controls.
+    /// Locks `pane_index`'s manual price range to its bar width (P1-10).
+    ///
+    /// Captures the currently effective price scale (freezing auto-fit) and its bar width;
+    /// [`Chart::refresh_scales`] then scales the range proportionally whenever the time scale
+    /// zooms, keeping the price-to-bar-width ratio constant. Returns the new lock state.
+    pub fn toggle_price_bar_ratio_lock(&mut self, pane_index: usize) -> Option<bool> {
+        if self.price_bar_ratio_lock {
+            self.price_bar_ratio_lock = false;
+            self.bar_ratio_anchor = None;
+            return Some(false);
+        }
+        let layout = compute_layout(self);
+        let plot = layout.plots.get(pane_index)?.main_plot;
+        let pane = self.panes.get_mut(pane_index)?;
+        let scale = effective_price_scale(pane, plot);
+        let (min, max) = scale.sanitized();
+        if !min.is_finite() || !max.is_finite() || max <= min {
+            return None;
+        }
+        let bar_width = pane.time_scale.safe_bar_width();
+        pane.price_scale = scale;
+        pane.price_scale.auto = false;
+        self.bar_ratio_anchor = Some(BarRatioAnchor {
+            pane: pane_index,
+            bar_width,
+            center: (min + max) * 0.5,
+            range: max - min,
+        });
+        self.price_bar_ratio_lock = true;
+        self.refresh_scales();
+        Some(true)
+    }
+
+    /// Moves the price-axis column to the left (`true`) or back to the right (`false`).
+    pub fn set_price_scale_on_left(&mut self, on_left: bool) {
+        if self.price_scale_on_left != on_left {
+            self.price_scale_on_left = on_left;
+            self.invalidate_display_cache();
+        }
+    }
+
+    /// Rectangles, actions and active states of the `A` and `L` price-axis badges.
+    ///
+    /// Every pane with a visible price-axis column exposes two small badges at its bottom;
+    /// the third tuple element reports whether the corresponding scale mode is active.
+    pub fn price_axis_control_rects(&self) -> Vec<(Rect, PriceAxisControl, bool)> {
+        let layout = compute_layout(self);
+        let mut rects = Vec::with_capacity(layout.plots.len() * 2);
+        for (index, plot) in layout.plots.iter().enumerate() {
+            let axis = plot.price_axis;
+            if !axis.is_finite_non_empty() || axis.w < 30.0 || axis.h < 24.0 {
+                continue;
+            }
+            let Some(pane) = self.panes.get(index) else {
+                continue;
+            };
+            let size = (axis.w - 6.0).clamp(12.0, 18.0).min(axis.h - 4.0);
+            if size < 12.0 {
+                continue;
+            }
+            let right = axis.right() - 3.0;
+            let y = axis.bottom() - size - 3.0;
+            let l_rect = Rect::new(right - size, y, size, size);
+            let a_rect = Rect::new(l_rect.x - 3.0 - size, y, size, size);
+            rects.push((a_rect, PriceAxisControl::AutoScale, pane.price_scale.auto));
+            rects.push((
+                l_rect,
+                PriceAxisControl::Logarithmic,
+                pane.price_scale.mode == PriceScaleMode::Logarithmic,
+            ));
+        }
+        rects
+    }
+
+    /// Price-axis badge under `pixel`, if any.
+    pub fn price_axis_control_at(&self, pixel: Point) -> Option<PriceAxisControl> {
+        self.price_axis_control_rects()
+            .into_iter()
+            .find(|(rect, _, _)| rect.contains(pixel.x, pixel.y))
+            .map(|(_, control, _)| control)
+    }
+
+    /// Rectangles and actions of the bottom time-axis `- / + / reset / < / >` controls.
     ///
     /// Empty when [`Chart::time_axis_controls`] is false or the time axis is hidden.
     pub fn time_axis_control_rects(&self) -> Vec<(Rect, TimeAxisControl)> {
@@ -911,17 +1045,19 @@ impl Chart {
             return Vec::new();
         }
         let axis = self.layout().time_axis;
-        if !axis.is_finite_non_empty() || axis.w < 90.0 {
+        if !axis.is_finite_non_empty() || axis.w < 140.0 {
             return Vec::new();
         }
-        let size = (axis.h - 4.0).max(10.0).min(axis.w / 5.0);
+        let size = (axis.h - 4.0).max(10.0).min(axis.w / 7.0).min(22.0);
         let gap = 4.0;
         let mut right = axis.right() - 4.0;
-        let mut rects = Vec::with_capacity(3);
+        let mut rects = Vec::with_capacity(5);
         for (control, label_width) in [
             (TimeAxisControl::Reset, size * 1.6),
             (TimeAxisControl::ZoomIn, size),
             (TimeAxisControl::ZoomOut, size),
+            (TimeAxisControl::ScrollRight, size),
+            (TimeAxisControl::ScrollLeft, size),
         ] {
             let x = right - label_width;
             rects.push((Rect::new(x, axis.y + 2.0, label_width, size), control));
@@ -1213,8 +1349,38 @@ impl Chart {
             return None;
         }
         let layout = compute_layout(self);
-        if self.time_axis_control_at(pixel).is_some() {
+        if let Some(control) = self.price_axis_control_at(pixel) {
+            let price_pane = layout
+                .plots
+                .iter()
+                .position(|plot| {
+                    plot.price_axis.contains(pixel.x, pixel.y) && !plot.main_plot.is_empty()
+                })
+                .unwrap_or(self.active_pane.min(self.panes.len().saturating_sub(1)));
+            let mut event = None;
+            if price_pane != self.active_pane {
+                self.active_pane = price_pane;
+                event = Some(ChartEvent::ActivePaneChanged(price_pane));
+            }
+            match control {
+                PriceAxisControl::AutoScale => {
+                    self.toggle_auto_scale(price_pane);
+                }
+                PriceAxisControl::Logarithmic => {
+                    self.toggle_log_scale(price_pane);
+                }
+            }
             self.time_axis_controls = false;
+            return event;
+        }
+        if let Some(control) = self.time_axis_control_at(pixel) {
+            // Scroll buttons stay visible for repeated clicks; zoom/reset dismiss the cluster.
+            if !matches!(
+                control,
+                TimeAxisControl::ScrollLeft | TimeAxisControl::ScrollRight
+            ) {
+                self.time_axis_controls = false;
+            }
             return None;
         }
         if let Some(splitter) = layout.splitter_at(pixel, 3.0) {

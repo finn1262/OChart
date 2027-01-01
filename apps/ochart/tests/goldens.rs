@@ -1086,6 +1086,44 @@ fn golden_timeframe_menu_custom_entry() {
 }
 
 #[test]
+fn golden_price_axis_a_and_l_controls() {
+    let root = TestRoot::new();
+    let mut t = TestApp::launch(&root, BARS);
+    let rect = t.app.pane_chart_rect(0).expect("chart rect");
+    let price_axis = t.app.pane_chart(0).unwrap().layout().plots[0].price_axis;
+    // Drag the price axis to freeze auto-scale, then toggle L so both badge states are visible.
+    let x = price_axis.x + price_axis.w * 0.5;
+    let y = price_axis.y + price_axis.h * 0.5;
+    t.events.push(InputEvent::MouseDown {
+        button: MouseButton::Left,
+        x,
+        y,
+        modifiers: Modifiers::NONE,
+    });
+    t.frame();
+    t.mouse_move_frame(x, y - 30.0);
+    t.events.push(InputEvent::MouseUp {
+        button: MouseButton::Left,
+        x,
+        y: y - 30.0,
+        modifiers: Modifiers::NONE,
+    });
+    t.frame();
+    let rects = t.app.pane_chart(0).unwrap().price_axis_control_rects();
+    assert_eq!(rects.len(), 2);
+    let l = rects[1].0;
+    t.click_at(l.x + l.w * 0.5, l.y + l.h * 0.5);
+    assert!(t.app.pane_chart(0).unwrap().panes[0].price_scale.log);
+    assert!(!t.app.pane_chart(0).unwrap().panes[0].price_scale.auto);
+    let _ = rect;
+    // No `finish` here: its "Workspace saved" toast covers the bottom-right price axis.
+    t.mouse_move(8.0, 880.0);
+    t.frame();
+    t.frame();
+    assert_golden("price_axis_a_and_l_controls", &t.render());
+}
+
+#[test]
 fn goldens_exist_and_are_decodable_png() {
     // Non-bless runs must still see every committed golden on disk.
     for name in [
@@ -1118,6 +1156,7 @@ fn goldens_exist_and_are_decodable_png() {
         "tick_pane_history_start_marker",
         "timeframe_menu_tick_entries",
         "timeframe_menu_custom_entry",
+        "price_axis_a_and_l_controls",
     ] {
         let path = golden_path(name);
         if std::env::var("OCHART_BLESS_GOLDENS").as_deref() == Ok("1") {

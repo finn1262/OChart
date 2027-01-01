@@ -5,6 +5,20 @@ All notable changes to OChart are documented in this file. The format follows Ke
 
 ## [Unreleased]
 
+- **Running-app P2 QA follow-ups (issue #140, tracking #123):** fixed per-symbol drawing stashing
+  on symbol-search instrument switches (D1/P2-22), kept the Remove objects flyout open when
+  toggling "Always remove locked drawings" (D2/P2-25), disabled the inert "Snap to indicators"
+  option with a v1-unavailable note (D3/P2-20, P2-23), and bound `Alt+W` to add the active DEMO
+  symbol to the local watchlist. Failing regression tests first in `drawing_ux_flows` and
+  `headless_flows`.
+- **Parity QA follow-ups (issue #140, tracking #123):** visible `A` (auto-scale) and `L`
+  (logarithmic) badges at the bottom of each price axis with active/inactive state and click
+  hit-testing; plot double-click and `Alt+Enter` pane maximize/restore; `Lock price to bar ratio`
+  (manual price range coupled to bar width) and `Move scale to left/right` in the price-scale
+  context menu; `Alt+D` Object tree / Data window shortcut and `<`/`>` bottom time-axis scroll
+  buttons; P3-A Edit list disabled capability states and single bounds help in invalid-interval
+  errors. Plain letter keys no longer shadow symbol search with an auto-scale shortcut;
+  explicitly v1-unavailable official shortcuts are documented in `docs/shortcuts.md`.
 - **P2-B app drawing UX (issue #127, on top of #125's 102-tool catalogue):** 19 category `>`
   flyouts with OChart-native vector icons and shortcut hints; Magnets (Off/Weak/Strong persisted),
   Keep drawing, Lock/Hide/Remove objects flyouts with counts and locked-drawing protection (Hide indicators wires to study visibility; indicator locking, cross-layout sync and order hiding are disabled with v1 notes); right-side

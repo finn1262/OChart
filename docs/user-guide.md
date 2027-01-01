@@ -471,16 +471,25 @@ to the next candle's duration.
   price axis around the cursor price (switching auto-scale off); `Shift`+wheel pans horizontally;
   left-drag on empty plot pans 1:1 with pointer capture outside the chart.
 - **Axes:** drag the bottom time axis to stretch/compress the time scale without panning (the
-  `-`, `+` and `Reset` controls appear at the axis's right end); double-click the time axis to fit
-  all bars. Drag the right price axis to stretch/compress that pane's price scale and turn
-  `Auto` off (other panes stay independent); double-click it to re-enable auto-fit. Right-click
-  the price axis for **Auto**, **Invert scale** (`Alt+I`), **Regular**, **Percent** (`Alt+P`),
-  **Indexed to 100**, **Logarithmic** (`Alt+L`) and **Labels and lines settings...**. Press `A`
-  to toggle auto price fitting.
+  `<`, `>`, `-`, `+` and `Reset` controls appear at the axis's right end; `<`/`>` scroll 10 bars
+  older/newer); double-click the time axis to fit all bars. Drag the right price axis to
+  stretch/compress that pane's price scale and turn `Auto` off (other panes stay independent);
+  double-click it to re-enable auto-fit. Small `A` (auto-scale) and `L` (logarithmic) badges at
+  the bottom of each price axis show the active state (filled) and toggle those modes on click.
+  Right-click the price axis for **Auto**, **Lock price to bar ratio** (freezes the manual price
+  range and scales it with bar width), **Invert scale** (`Alt+I`), **Regular**, **Percent**
+  (`Alt+P`), **Indexed to 100**, **Logarithmic** (`Alt+L`), **Move scale to left** (or back to
+  right) and **Labels and lines settings...**.
+- **Pane maximize:** double-click empty plot space in Select mode (or press `Alt+Enter`) to make
+  that pane the sole visible pane; repeat to restore the previous layout. Double-clicking a
+  drawing is left to drawing tools.
 - **Keyboard:** `Left`/`Right` move 1 bar; `Ctrl+Left`/`Right` move 10 bars;
   `Ctrl+Up`/`Down` zoom in/out; `Alt+Shift+Left`/`Right` or `Home`/`End` jump to the first/last
   bar; `Alt+R` or `Ctrl+0` resets the whole view; `Alt+L` toggles logarithmic scale; `Alt+I`
-  inverts the price scale; `A` toggles auto-scale; `Esc` cancels a pending drawing preview.
+  inverts the price scale; `Alt+D` toggles the Object tree / Data window panel; `Alt+Enter`
+  maximizes/restores the active pane; plain letter keys open symbol search (auto-scale uses the
+  `A` badge, price-axis double-click or the Auto menu item); `Esc` cancels a pending drawing
+  preview.
   While a drawing is selected, arrow keys are reserved for drawing nudge.
 - The engine supports linear, logarithmic, percent and indexed price labels, inverted mapping,
   auto-fit and manual price zoom; candles never rely on colour alone (hollow up candles, solid
@@ -1385,9 +1394,9 @@ shortcuts appear in flyouts and tooltips. The floating favourites toolbar can ho
 tool (`F4` toggles the armed tool), and its favourites persist in `app-prefs.conf`.
 
 - **Magnets flyout:** Off / Weak magnet / Strong magnet, persisted across restarts (`magnet_mode`
-  in `app-prefs.conf`, mirrored to the workspace `snap_to_ohlc` preference), plus a "Snap to
-  indicators" option. In v1 indicator-line snapping is not yet available; the flyout states this
-  explicitly. Holding `Ctrl` temporarily engages Strong magnet and restoring it returns to the
+  in `app-prefs.conf`, mirrored to the workspace `snap_to_ohlc` preference). "Snap to indicators"
+  is disabled in v1 with an explicit note (no indicator-line snapping logic exists yet, so the
+  option is not an inert toggle). Holding `Ctrl` temporarily engages Strong magnet and restoring it returns to the
   persistent mode.
 - **Keep drawing:** when armed, placing a drawing immediately readies another of the same tool;
   when off, the cursor returns to Select. Persisted in `app-prefs.conf`.
@@ -1399,8 +1408,8 @@ tool (`F4` toggles the armed tool), and its favourites persist in `app-prefs.con
   **v1 limitations:** Indicator locking, cross-layout drawing sync, order hiding and indicator-line
   snapping are not available; their flyout items are explicitly disabled with explanatory notes.
 - **Remove objects flyout:** Remove drawings / indicators / both with live counts and an "Always
-  remove locked drawings" option (locked drawings are preserved by default). Every removal is
-  undoable (`Ctrl+Z`).
+  remove locked drawings" in-place checkbox (locked drawings are preserved by default; clicking
+  the checkbox toggles it without closing the flyout). Every removal is undoable (`Ctrl+Z`).
 - **Chart utilities:** Measure ruler, Zoom in (drag a rectangle over the plot), Magnets, Keep
   drawing, Object tree toggle, Undo/Redo/Delete.
 - **Object tree panel (right side):** tabs **Object tree** / **Data window**; lists the active

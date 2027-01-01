@@ -439,8 +439,8 @@ impl App {
 
     /// Loads the row at `index`: closes the popup and switches the active pane to the row's
     /// exact venue, market type, symbol and expiry in a single edit (one feed cancellation,
-    /// one reset, one history request). Timeframe, indicators and saved drawings are preserved
-    /// by [`Self::set_pane_instrument`].
+    /// one reset, one history request). Timeframe and indicators are preserved and saved
+    /// drawings are stashed and restored per symbol by [`Self::set_pane_instrument`].
     pub(crate) fn symbol_search_activate(&mut self, index: usize) {
         let hit = self
             .data
@@ -468,7 +468,7 @@ impl App {
     /// pane's [`crate::state::PaneConfig::series_key`], so spot and perpetual contracts sharing
     /// a ticker never share a feed, cache, drawing or setting. Re-selecting the same full
     /// identity retries an offline feed.
-    pub(crate) fn set_pane_instrument(
+    pub fn set_pane_instrument(
         &mut self,
         index: usize,
         venue: &str,
@@ -510,6 +510,7 @@ impl App {
             .adapter(&target)
             .is_some_and(|adapter| adapter.descriptor().supports_trades());
         let before = self.capture_edit();
+        self.stash_pane_drawings(index);
         self.live_feed.cancel_pane(index);
         let Some(pane) = self.data.panes.get_mut(index) else {
             return false;
@@ -523,6 +524,7 @@ impl App {
             pane.config.timeframe = Timeframe::M1;
         }
         self.reset_pane_runtime(index);
+        self.load_pane_series_drawings(index);
         self.ensure_symbol_catalog(&target, true, false);
         if index < self.data.visible_panes() {
             self.request_pane_history(index);

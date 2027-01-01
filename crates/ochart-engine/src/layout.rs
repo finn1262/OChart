@@ -396,8 +396,17 @@ pub fn compute_layout(chart: &Chart) -> ChartLayout {
         } else {
             height * 0.55
         };
-        let main_plot = Rect::new(area.x, y, plot_width, main_height);
-        let price_axis = Rect::new(area.x + plot_width, y, axis_width, main_height);
+        let (main_plot, price_axis) = if chart.price_scale_on_left {
+            (
+                Rect::new(area.x + axis_width, y, plot_width, main_height),
+                Rect::new(area.x, y, axis_width, main_height),
+            )
+        } else {
+            (
+                Rect::new(area.x, y, plot_width, main_height),
+                Rect::new(area.x + plot_width, y, axis_width, main_height),
+            )
+        };
         let mut sub_plots = Vec::with_capacity(groups.len());
         if !groups.is_empty() {
             let sub_height = ((height - main_height) / groups.len() as f32).max(0.0);

@@ -267,16 +267,20 @@ reverts; changing a study input revalidates the draft immediately.
 | Mouse wheel | Zoom time around the pointer (10% per notch). |
 | `Ctrl` + wheel | Zoom the price axis of the pane around the cursor price (switches that pane to a manual scale). |
 | `Shift` + wheel | Pan horizontally (positive delta = older bars). |
-| Drag bottom time axis | Stretch (drag right) / compress (drag left) the time scale around the press position without panning; reveals `- / + / Reset` controls at the right end of the time axis. Double-click the time axis to fit all bars. |
-| Drag right price axis | Stretch (drag up) / compress (drag down) that pane's price scale and turn `Auto` off; other panes stay independent. Double-click the price axis to re-enable auto-fit. |
-| Right-click right price axis | Open the price-scale menu: **Auto**, **Invert scale** (`Alt+I`), **Regular**, **Percent** (`Alt+P`), **Indexed to 100**, **Logarithmic** (`Alt+L`), **Labels and lines settings...**. |
-| `A` | Toggle auto price scale on the active pane. |
+| Drag bottom time axis | Stretch (drag right) / compress (drag left) the time scale around the press position without panning; reveals `<`, `>`, `-`, `+` and `Reset` controls at the right end of the time axis (`<`/`>` scroll 10 bars older/newer and stay visible for repeated clicks). Double-click the time axis to fit all bars. |
+| Drag right (or left) price axis | Stretch (drag up) / compress (drag down) that pane's price scale and turn `Auto` off (`A` badge inactive); other panes stay independent. Double-click the price axis to re-enable auto-fit. |
+| Click `A` / `L` badge on the price axis | Toggle auto price fitting / logarithmic price mapping on that pane; active badges are filled with the theme accent. Always visible at the bottom of each price axis. |
+| Right-click the price axis | Open the price-scale menu: **Auto**, **Lock price to bar ratio**, **Invert scale** (`Alt+I`), **Regular**, **Percent** (`Alt+P`), **Indexed to 100**, **Logarithmic** (`Alt+L`), **Move scale to left** (or **Move scale to right** when left), **Labels and lines settings...**. |
+| Double-click inside a plot (Select tool, empty space) | Maximize that pane (sole visible pane); double-click again to restore the previous layout. Also available as `Alt+Enter`. Double-clicking a drawing is left to drawing tools. |
 | `ArrowLeft` / `ArrowRight` | Move the chart 1 bar older / newer (when no drawing is selected and replay is inactive). |
 | `Ctrl` + `ArrowLeft` / `ArrowRight` | Move 10 bars older / newer. |
 | `Ctrl` + `ArrowUp` / `Ctrl` + `ArrowDown` | Zoom in / out. |
 | `Alt+Shift+ArrowLeft` / `Alt+Shift+ArrowRight`, `Home` / `End` | Jump to the first / last bar. |
 | `Alt+R` / `Ctrl+0` | Reset the whole chart view (default bar width, auto price scales). |
 | `Alt+L` / `Alt+I` / `Alt+P` | Toggle logarithmic scale / invert scale / percent labels on the active pane. |
+| `Alt+D` | Toggle the right-side Object tree / Data window panel (`app.object_tree`). |
+| `Alt+W` | Add the active pane's DEMO symbol to the local watchlist (`app.watchlist_add`); live-venue symbols show an honest v1 limitation toast. |
+| `Alt+Enter` | Maximize / restore the active pane (same as plot double-click). |
 Drawings are bound to the pane slot they were drawn on and persist in the workspace document as
 data-space anchors (UTC milliseconds + price, prices rounded to four decimals on save). Invalid
 saved drawing or study records are skipped with a visible recovery notice and Details dialog.
@@ -316,6 +320,31 @@ saved drawing or study records are skipped with a visible recovery notice and De
   ticker).
 - The symbol search popup's `Enter` loads the active pane only; opening the row in a new split
   pane (`Ctrl+Enter` in the design target) is not implemented.
+
+## TradingView parity shortcuts (2027-01-01, issue #140)
+
+Implemented for the chart interaction pass (P1-07..P1-13):
+
+- `A` / `L` badges on each price axis: auto-scale and logarithmic toggle (plain letter keys open
+  symbol search on TradingView; `a` is **not** an auto-scale key).
+- `Alt+D` opens the Object tree / Data window panel.
+- `Alt+Enter` and double-clicking empty plot space maximize/restore the active pane.
+- `<` / `>` time-axis scroll buttons (alongside `-`, `+`, `Reset`) appear after a time-axis drag.
+
+Explicitly **unavailable in v1** (documented, not bound to inert controls):
+
+- `Alt+G` (Go to date dialog) and dedicated date-range picker buttons; first/last bar navigation
+  uses `Alt+Shift+Left`/`Right` and `Home`/`End` instead.
+- `Alt+Click` maximize/minimize alternative (use plot double-click or `Alt+Enter`).
+- `Ctrl+Double-click` as a distinct pane collapse/expand gesture (plain plot double-click already
+  maximizes/restores the pane in Select mode).
+- `Shift+F` fullscreen (windowed desktop fullscreen is not implemented in v1).
+- Any letter key switching the symbol immediately (letters open the symbol search popup; `Enter`
+  loads the highlighted result) and any number/Comma key switching the interval immediately
+  (they open the grouped interval menu seeded with the typed digits).
+- Weak magnet is selectable in the Magnets flyout; the crosshair Ctrl snap uses Strong magnet
+  sensitivity (weak-magnet crosshair distance threshold is engine-only). **Snap to indicators**
+  is explicitly disabled with a v1-unavailable note (no snapping logic).
 
 ## Not yet implemented
 

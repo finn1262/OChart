@@ -1052,10 +1052,8 @@ fn p1_keyboard_navigation_and_scale_shortcuts() {
             < initial
     );
 
-    t.key(Key::Char('a'));
-    assert!(!t.app.pane_chart(0).unwrap().panes[0].price_scale.auto);
-    t.key(Key::Char('a'));
-    assert!(t.app.pane_chart(0).unwrap().panes[0].price_scale.auto);
+    // Plain letter keys belong to symbol search (P1-09); the price-axis `A` badge is
+    // exercised by `p1_07_09_price_axis_a_and_l_badges_route_clicks`.
     t.key_mods(Key::Char('l'), Modifiers::NONE.with_alt());
     assert!(t.app.pane_chart(0).unwrap().panes[0].price_scale.log);
     t.key_mods(Key::Char('i'), Modifiers::NONE.with_alt());
@@ -1091,7 +1089,7 @@ fn p1_axis_drag_double_click_and_price_scale_menu() {
     assert!(t.app.pane_chart(0).unwrap().time_axis_controls);
     assert_eq!(
         t.app.pane_chart(0).unwrap().time_axis_control_rects().len(),
-        3
+        5
     );
     t.mouse_move_frame(press_x + 50.0, press_y);
     assert!(t.app.pane_chart(0).unwrap().panes[0].time_scale.bar_width > width_before);
@@ -1179,4 +1177,241 @@ fn p1_axis_drag_double_click_and_price_scale_menu() {
             .is_none()
     );
     let _ = rect;
+}
+
+#[test]
+fn p1_07_09_price_axis_a_and_l_badges_route_clicks() {
+    use ochart_platform::{Modifiers, MouseButton};
+    use ochart_render::Point;
+
+    let root = TestRoot::new();
+    let mut t = TestApp::launch(&root, 300);
+    let rect = chart_pane_rect(&t);
+    let price_axis = t.app.pane_chart(0).unwrap().layout().plots[0].price_axis;
+    // Freeze auto-scale with a price-axis drag first (TradingView shows A inactive after drag).
+    let drag_y = price_axis.y + price_axis.h * 0.5;
+    let drag_x = price_axis.x + price_axis.w * 0.5;
+    t.events.push(InputEvent::MouseDown {
+        button: MouseButton::Left,
+        x: drag_x,
+        y: drag_y,
+        modifiers: Modifiers::NONE,
+    });
+    t.frame();
+    t.mouse_move_frame(drag_x, drag_y - 40.0);
+    t.events.push(InputEvent::MouseUp {
+        button: MouseButton::Left,
+        x: drag_x,
+        y: drag_y - 40.0,
+        modifiers: Modifiers::NONE,
+    });
+    t.frame();
+    assert!(!t.app.pane_chart(0).unwrap().panes[0].price_scale.auto);
+
+    let rects = t.app.pane_chart(0).unwrap().price_axis_control_rects();
+    assert_eq!(rects.len(), 2);
+    let center = |index: usize| -> (f32, f32) {
+        let rect = rects[index].0;
+        (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5)
+    };
+    let (ax, ay) = center(0);
+    let (lx, ly) = center(1);
+    t.click_at(ax, ay);
+    assert!(t.app.pane_chart(0).unwrap().panes[0].price_scale.auto);
+    t.click_at(lx, ly);
+    assert!(t.app.pane_chart(0).unwrap().panes[0].price_scale.log);
+    t.advance_ms(500);
+    t.click_at(lx, ly);
+    assert!(!t.app.pane_chart(0).unwrap().panes[0].price_scale.log);
+    let _ = rect;
+    let _ = Point::new(0.0, 0.0);
+}
+
+#[test]
+fn p1_08_plot_double_click_maximizes_and_restores_a_pane() {
+    use ochart::LayoutMode;
+
+    let root = TestRoot::new();
+    let mut t = TestApp::launch(&root, 300);
+    t.app.set_layout_mode(LayoutMode::TwoVertical);
+    t.frame_n(3);
+    assert_eq!(t.app.visible_pane_count(), 2);
+    let plot = t.app.pane_chart(1).unwrap().layout().plots[0].main_plot;
+    let px = plot.x + plot.w * 0.5;
+    let py = plot.y + plot.h * 0.5;
+    let second_symbol = t.app.pane_symbol(1).expect("pane 1 symbol").to_owned();
+
+    t.advance_ms(100);
+    t.click_at(px, py);
+    t.advance_ms(100);
+    t.click_at(px, py);
+    assert_eq!(
+        t.app.visible_pane_count(),
+        1,
+        "plot double-click must maximize"
+    );
+    assert_eq!(t.app.pane_symbol(0), Some(second_symbol.as_str()));
+
+    // Double-click again in the maximized plot restores the two-pane layout and order.
+    let plot = t.app.pane_chart(0).unwrap().layout().plots[0].main_plot;
+    let px = plot.x + plot.w * 0.5;
+    let py = plot.y + plot.h * 0.5;
+    t.advance_ms(100);
+    t.click_at(px, py);
+    t.advance_ms(100);
+    t.click_at(px, py);
+    assert_eq!(
+        t.app.visible_pane_count(),
+        2,
+        "second double-click must restore"
+    );
+    assert_eq!(t.app.layout_mode(), LayoutMode::TwoVertical);
+    assert_eq!(t.app.pane_symbol(1), Some(second_symbol.as_str()));
+}
+
+#[test]
+fn p1_10_price_scale_menu_lock_ratio_and_move_scale_left() {
+    use ochart_platform::{Modifiers, MouseButton};
+
+    let root = TestRoot::new();
+    let mut t = TestApp::launch(&root, 300);
+    let price_axis = t.app.pane_chart(0).unwrap().layout().plots[0].price_axis;
+    let x = price_axis.x + price_axis.w * 0.5;
+    let y = price_axis.y + price_axis.h * 0.5;
+    t.events.push(InputEvent::MouseDown {
+        button: MouseButton::Right,
+        x,
+        y,
+        modifiers: Modifiers::NONE,
+    });
+    t.frame();
+    t.events.push(InputEvent::MouseUp {
+        button: MouseButton::Right,
+        x,
+        y,
+        modifiers: Modifiers::NONE,
+    });
+    t.frame();
+    let text = t.semantics_text();
+    assert!(text.contains("Lock price to bar ratio"), "{text}");
+    assert!(text.contains("Move scale to left"), "{text}");
+    t.click_id(ids::ctx_price_lock_bar_ratio());
+    assert!(t.app.pane_chart(0).unwrap().price_bar_ratio_lock);
+    assert!(!t.app.pane_chart(0).unwrap().panes[0].price_scale.auto);
+
+    let price_axis = t.app.pane_chart(0).unwrap().layout().plots[0].price_axis;
+    let x = price_axis.x + price_axis.w * 0.5;
+    let y = price_axis.y + price_axis.h * 0.5;
+    t.events.push(InputEvent::MouseDown {
+        button: MouseButton::Right,
+        x,
+        y,
+        modifiers: Modifiers::NONE,
+    });
+    t.frame();
+    t.events.push(InputEvent::MouseUp {
+        button: MouseButton::Right,
+        x,
+        y,
+        modifiers: Modifiers::NONE,
+    });
+    t.frame();
+    t.click_id(ids::ctx_price_move_left());
+    assert!(t.app.pane_chart(0).unwrap().price_scale_on_left);
+    assert!(
+        t.app.pane_chart(0).unwrap().layout().plots[0].price_axis.x
+            < t.app.pane_chart(0).unwrap().layout().plots[0].main_plot.x
+    );
+}
+
+#[test]
+fn p1_11_alt_d_opens_object_tree_and_alt_enter_toggles_maximize() {
+    use ochart::LayoutMode;
+    use ochart_platform::Modifiers;
+
+    let root = TestRoot::new();
+    let mut t = TestApp::launch(&root, 300);
+    assert!(!t.app.object_tree_visible());
+    t.key_mods(Key::Char('d'), Modifiers::NONE.with_alt());
+    assert!(t.app.object_tree_visible());
+    assert!(t.semantics_text().contains("Object tree"));
+
+    t.app.set_layout_mode(LayoutMode::TwoVertical);
+    t.frame_n(3);
+    t.key_mods(Key::Enter, Modifiers::NONE.with_alt());
+    t.frame();
+    assert_eq!(t.app.visible_pane_count(), 1);
+    t.key_mods(Key::Enter, Modifiers::NONE.with_alt());
+    t.frame();
+    assert_eq!(t.app.visible_pane_count(), 2);
+}
+
+#[test]
+fn p1_13_bottom_time_axis_scroll_buttons() {
+    use ochart_engine::TimeAxisControl;
+    use ochart_platform::{Modifiers, MouseButton};
+
+    let root = TestRoot::new();
+    let mut t = TestApp::launch(&root, 300);
+    let axis = t.app.pane_chart(0).unwrap().layout().time_axis;
+    let press_x = axis.x + axis.w * 0.4;
+    let press_y = axis.y + axis.h * 0.5;
+    t.events.push(InputEvent::MouseDown {
+        button: MouseButton::Left,
+        x: press_x,
+        y: press_y,
+        modifiers: Modifiers::NONE,
+    });
+    t.frame();
+    t.events.push(InputEvent::MouseUp {
+        button: MouseButton::Left,
+        x: press_x,
+        y: press_y,
+        modifiers: Modifiers::NONE,
+    });
+    t.frame();
+    let rects = t.app.pane_chart(0).unwrap().time_axis_control_rects();
+    let (scroll_rect, _control) = rects
+        .iter()
+        .find(|(_, control)| *control == TimeAxisControl::ScrollLeft)
+        .expect("scroll left control");
+    assert!(
+        rects
+            .iter()
+            .any(|(_, c)| *c == TimeAxisControl::ScrollRight)
+    );
+    let width_before = t.app.pane_chart(0).unwrap().panes[0].time_scale.bar_width;
+    let offset_before = t.app.pane_chart(0).unwrap().panes[0]
+        .time_scale
+        .right_offset;
+    t.click_at(
+        scroll_rect.x + scroll_rect.w * 0.5,
+        scroll_rect.y + scroll_rect.h * 0.5,
+    );
+    assert!(
+        (t.app.pane_chart(0).unwrap().panes[0].time_scale.bar_width - width_before).abs() < 1e-4
+    );
+    assert_ne!(
+        t.app.pane_chart(0).unwrap().panes[0]
+            .time_scale
+            .right_offset,
+        offset_before
+    );
+}
+#[test]
+fn alt_w_adds_active_symbol_to_demo_watchlist() {
+    use ochart_platform::Modifiers;
+
+    let root = TestRoot::new();
+    let mut t = TestApp::launch(&root, 300);
+    assert!(t.app.set_pane_symbol("ADAUSD"));
+    assert!(!t.app.watchlist().contains(&String::from("ADAUSD")));
+    t.key_mods(Key::Char('w'), Modifiers::NONE.with_alt());
+    assert!(t.app.watchlist().contains(&String::from("ADAUSD")));
+    t.key_mods(Key::Char('w'), Modifiers::NONE.with_alt());
+    assert_eq!(
+        t.app.watchlist().iter().filter(|s| *s == "ADAUSD").count(),
+        1,
+        "duplicate watchlist entries must not be added"
+    );
 }
