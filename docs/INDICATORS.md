@@ -1,0 +1,136 @@
+# O-Chart Indicator & Sandboxed Script Reference
+
+Canonical specification for the indicator plugin contract and the three sandboxed script languages. See also [ADR 0005](adr/0005-script-sandbox.md) and [PLAN.md](PLAN.md).
+
+## 1. Single plugin contract
+
+Built-ins, TypeScript/JavaScript scripts, Pine v5 subset scripts and Python scripts all implement the same contract from `src/shared/contracts.ts` and `src/shared/types.ts`:
+
+```ts
+export interface IndicatorPlugin {
+  readonly id: string;
+  readonly name: string;
+  readonly inputs: readonly IndicatorInputDef[];
+  readonly styles: readonly IndicatorStyleDef[];
+  readonly pane: 'overlay' | 'pane';
+  readonly description?: string;
+}
+
+export interface IndicatorExecutor {
+  readonly plugin: IndicatorPlugin;
+  compute(bars: readonly Bar[], inputs: IndicatorInputs): IndicatorResult;
+}
+```
+
+`createIndicatorService(): IndicatorService` (`src/shared/controller.ts`) exposes:
+
+- `compute(pluginId, bars, inputs): Promise<readonly Plot[]>` — a script error throws `Error('<message> (line N) [unsupported: X]')` so the renderer can show it.
+- `registerScript(source, language, name?): Promise<{ id?: string; error?: string }>` — returns a deterministic `script-<language>-<hash>` / `pine-<hash>` / `python-<hash>` id or a structured error string.
+- `listPlugins(): readonly { id, name, pane }[]`.
+
+`inputs` carries declared input values; style overrides use the key `style.<styleKey>` (for example `{ period: 10, 'style.line': '#ff0000' }`). Bars are `{ time, open, high, low, close, volume, forming? }` with UTC epoch-ms `time`, strictly ascending unique times and finite OHLCV. Plot values are index-aligned with the input `bars` array; `null` means no value (warmup). Non-finite numbers inside scripts become `null` at the host boundary.
+
+`Plot`: `{ id, name, kind: 'line' | 'histogram' | 'dots' | 'band', color, lineWidth?, values, values2? }`. `band` uses `values` as upper and `values2` as lower.
+
+## 2. Built-in indicators (9)
+
+All have editable numeric inputs and editable colour styles.
+
+| id | Inputs (defaults) | Plots |
+|---|---|---|
+| `sma` | `period` (20) | SMA line |
+| `ema` | `period` (20) | EMA line (SMA-seeded, alpha = 2/(period+1)) |
+| `vwap` | — | Cumulative typical-price × volume / cumulative volume |
+| `bollinger` | `period` (20), `stdDev` (2) | `bollinger-basis` line, `bollinger-band` band (`values` = upper, `values2` = lower, population std dev) |
+| `rsi` | `period` (14) | Wilder RSI line |
+| `macd` | `fast` (12), `slow` (26), `signal` (9) | `macd`, `macd-signal` lines, `macd-histogram` |
+| `atr` | `period` (14) | Wilder average true range |
+| `stochastic` | `kPeriod` (14), `dPeriod` (3) | `%K`, `%D` lines (flat range = 50) |
+| `volume` | — | `volume-up`, `volume-down` histograms |
+
+Computations are pure functions of the bar array, so any prefix + appended bar reproduces the same values for prior indices (incremental equals batch within 1e-9).
+
+## 3. TypeScript / JavaScript scripts (QuickJS WASM)
+
+Engine: `quickjs-emscripten` 0.32.0 (`getQuickJS()` / `getQuickJSSync()`, which load the shared QuickJS WASM module; this version does not export a function named `getQuickJSWASMModule`). Entry: `src/indicators/quickjs-worker.ts`; testable core: `executeScript`, `executeScriptSync`, `compileScript`, `createScriptExecutor` in `src/indicators/quickjs-core.ts`.
+
+### Plugin API
+
+Declare metadata once at top level using a literal object (evaluated statically, never executing user code):
+
+```js
+defineStudy({
+  name: 'My EMA',
+  pane: 'overlay', // or 'pane'
+  inputs: [{ key: 'period', label: 'Length', type: 'integer', default: 20, min: 1, max: 500 }],
+  styles: [{ key: 'line', label: 'Line color', default: '#26a69a' }],
+});
+```
+
+Input `type` is one of `number`, `integer`, `boolean`, `string`, `color`. Globals available inside the script:
+
+| Name | Shape |
+|---|---|
+| `bars` | frozen array of frozen `{ time, open, high, low, close, volume, forming }` |
+| `inputs` | frozen object of resolved input values |
+| `styles` | frozen object of resolved style strings |
+| `plot(name, values, style?)` | host callback; `style` is a colour string or `{ color, kind, lineWidth, values2 }`; at most 16 plots |
+| `input(key, defaultValue?)` | returns `inputs[key]` or `defaultValue` |
+| `defineStudy(...)` | metadata declaration (no-op at execution) |
+
+TypeScript support (`stripTypeScript` in `src/indicators/ts-strip.ts`) erases `interface` / `type` declarations, variable/parameter/return annotations, `<T>` generic parameter lists, `as Type` casts and `!` non-null assertions, preserving line numbers. Unsupported: `class`, `enum`, `namespace`, `declare`, `abstract`, decorators, `import`, `export`.
+
+Limits: 64,000 source characters, default 1,000 ms CPU (max 5,000 ms) enforced by QuickJS interrupt handler (50M ticks cap), default 32 MiB memory (max 128 MiB), at most 16 plots, values length <= `bars.length`.
+
+## 4. Pine Script v5 documented subset (original transpiler)
+
+`src/indicators/pine/transpiler.ts` is an original implementation of a documented subset. It does **not** use TradingView source, Pine stdlib or branding. `transpilePine(source)` returns `{ ok: true, code, module }` or `{ ok: false, error: { message, line, unsupported } }`; `createPineRuntime()` implements `ScriptRuntime` and executes the emitted JavaScript in the same QuickJS sandbox.
+
+### Supported syntax
+
+- First non-empty line must be `//@version=5`. Exactly one `indicator(title, shorttitle?, overlay?)` declaration (`timeframe` unsupported).
+- Inputs: `input.int`, `input.float`, `input.bool`, `input.string`, `input.color`, `input.source` with positional or named `defval`, `title`, `minval`, `maxval`.
+- Built-in series: `open`, `high`, `low`, `close`, `volume`, `hl2`, `hlc3`, `ohlc4`, `bar_index`, `na`, `true`, `false`; history reference `[n]` for non-negative `n`.
+- Assignment `=` (declare), `:=` (reassign declared series), tuple `[macd, signal, histogram] = ta.macd(...)`.
+- Operators: `+ - * / % == != > >= < <= and or not`, ternary `? :` (null-propagating arithmetic and comparisons).
+- Functions: `ta.sma`, `ta.ema`, `ta.rsi` (Wilder), `ta.macd`, `ta.highest`, `ta.lowest`, `ta.tr`, `ta.crossover`; `math.max`, `min`, `abs`, `sqrt`, `pow`, `round`, `floor`, `ceil`, `log`, `exp`, `sign`, `avg`; `color.*` constants (red, green, blue, orange, yellow, purple, white, gray, aqua, teal, lime, navy, maroon, black, silver).
+- Statements: `if` / `else if` / `else` and `for i = start to end [by step]` (indentation-based blocks); `plot(series, title?, color?, linewidth?)`, `plotshape(series, title?, color?, style?, location?)`, `hline(price, title?, color?)`, `bgcolor(condition, title?)`. `bgcolor` emits a `Background` line plot with `1` on true bars and `null` otherwise; `plotshape` emits a `dots` plot.
+- `ta.*` first arguments must be series identifiers or another hoisted `ta.*` call; lengths must be numeric literals or scalar input variables.
+
+### Unsupported (clear structured error)
+
+Other `//@version=` values, `strategy()`, `library()`, `study()`, multiple `indicator()` declarations, `indicator.timeframe`, `security()`, `request.*`, `alert*`, `plot.style`, any `ta.*` or `math.*` function not listed above, unknown identifiers, negative/lookahead offsets, multiline expressions, `switch`, `while`, user-defined functions, `import`/`export`, type annotations. Every error includes `{ message, line, unsupported }`.
+
+## 5. Python scripts (Pyodide WASM)
+
+Entry: `src/indicators/python-worker.ts`; static guard: `src/indicators/python-guard.ts`.
+
+### Plugin API
+
+```python
+STUDY = {
+    'name': 'Python EMA',
+    'pane': 'overlay',  # or 'pane'
+    'inputs': [{'key': 'period', 'label': 'Length', 'type': 'integer', 'default': 3, 'min': 1, 'max': 100}],
+    'styles': [{'key': 'line', 'label': 'Line color', 'default': '#26a69a'}],
+}
+
+def compute(bars, inputs):
+    alpha = 2.0 / (int(inputs['period']) + 1)
+    prev = None
+    values = []
+    for bar in bars:
+        prev = bar['close'] if prev is None else alpha * bar['close'] + (1 - alpha) * prev
+        values.append(prev)
+    ochart_plot('Python EMA', values, {'color': styles['line'], 'kind': 'line'})
+```
+
+`bars` is a Python `list[dict]`, `inputs`/`styles` are `dict`s, and `ochart_plot(name, values, style=None)` is the single host callback (same `Plot` fields as JS, at most 16 plots). If `compute` is absent, top-level statements may call `ochart_plot` directly.
+
+### Sandbox limits
+
+Pyodide 314.0.8 (Python 3.14, MPL-2.0, kept as an unmodified separate package with its own notices) is loaded with `jsglobals: Object.create(null)` (no `js` bridge), an `fsInit` guard that unmounts anything other than MEMFS, and a Python bootstrap (`PYTHON_SANDBOX_BOOTSTRAP`) installing a `sys.meta_path` blocker and removing forbidden modules. Static validation rejects `import`/`from` of `js`, `pyodide`, `os`, `subprocess`, `socket`, `urllib`, `http`, `sys`, `ctypes`, `importlib`, `micropip`, `pathlib`, `shutil`, `ssl`, `ftplib`, `requests`, `tempfile`, `webbrowser`, plus `open`, `__import__`, `exec`, `eval`, `compile`, `breakpoint` and direct `js.*`/`pyodide.*` access before any Python runs. Dynamic builtins are also replaced with a raising stub at runtime. CPU time is bounded (default 1,000 ms, max 5,000 ms) by a SIGINT interrupt buffer (`Uint8Array` backed by `SharedArrayBuffer`; host thread writes `2` into the byte, or terminates the worker). A same-thread timer cannot interrupt a tight Python loop, so the host must drive the shared byte or terminate the worker; `executePythonScript({ interruptBuffer })` accepts a host-owned buffer. Python scripts are evaluated synchronously (no top-level `await`; `asyncio` is blocked); source limit is 64,000 characters; 16 plots maximum.
+
+## 6. Sandbox boundary (honest statement)
+
+QuickJS and Pyodide are **WASM capability sandboxes, not hardened OS isolation**. The worker hosting them must run in a Chromium-sandboxed Electron renderer (`sandbox: true`, `contextIsolation: true`, `nodeIntegration: false`, `webSecurity: true`, CSP `connect-src 'none'`), with `worker-src 'self'`. No `require`, `process`, `fetch`, `WebSocket`, `fs` or DOM globals are provided to scripts; the host passes only pure bar/input/style data and receives validated plot arrays. Adversarial scripts should still be considered a CPU/memory risk within the configured limits, and the host should terminate the worker if it exceeds them. Pyodide does not load third-party wheels or packages from the network; only the bundled standard library is available.
