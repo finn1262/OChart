@@ -4,7 +4,7 @@
 
 ## 1. Audit of the legacy Rust app
 
-- **Charting:** single candles + volume renderer on Direct3D 11; 32 interval presets plus custom intervals (1s–45s, 1m–45m, 1h–4h, 1D–12M, 1T–1000T tick, 1R–1000R range), favourites, UTC-aligned bucket aggregation, forming/closed bar separation.
+- **Charting:** single Direct3D 11 renderer with four series kinds (`Candles`, `Ohlc`, `Line`, `Area`) plus a separate volume lane; 32 interval presets plus custom intervals (1s–45s, 1m–45m, 1h–4h, 1D–12M, 1T–1000T tick, 1R–1000R range), favourites, UTC-aligned bucket aggregation, forming/closed bar separation.
 - **Data:** synthetic DEMO feed plus seven keyless crypto venues (Binance, Bybit, OKX, Coinbase, Kraken, Hyperliquid, Deribit), REST history + WebSocket live, 5,481-symbol catalog, gap backfill, capped-backoff reconnect, 24 h local bar cache, CSV/JSON import and `.ochb` datasets.
 - **Features:** nine studies (SMA, EMA, VWAP, Bollinger, RSI, MACD, ATR, Stochastic, Volume), 102 drawing tools, 1/2/4 chart layouts, watchlist, symbol search, alerts (bar-close price crosses, signed webhooks), bar replay, journal + atomic snapshot workspace with 200-step undo/redo.
 - **Invariants to preserve:** UTC epoch-ms bar open times; strictly ascending unique finite OHLCV; forming never written into closed history; no lookahead; incremental indicator results equal batch within 1e-9; explicit feed states; corrupt records quarantined; UI thread never blocks on I/O or heavy compute.
@@ -29,9 +29,9 @@ Official docs and npm registry checked on 2027-01-01.
 | Library | Licence | 100k-bar evidence | Fit | Verdict |
 |---|---|---|---|---|
 | TradingView Lightweight Charts 5.4.0 | Apache-2.0, **mandatory TradingView attribution notice + link** | v5.1 opt-in `enableConflation`; no official 100k/60fps benchmark | Series only; no Heikin Ashi, built-in volume pane or drawing tools; all custom primitives | Rejected: attribution branding requirement conflicts with independent O-Chart identity, and no drawings/built-ins |
-| KLineChart 10.1.2 | Apache-2.0, no on-chart credit | ~50 kB gzip, Canvas2D, no published 100k/60fps benchmark | 27 indicators, 16 drawings | Rejected: limited perf evidence and fixed indicator/drawing APIs do not fit our plugin + sandbox runtime |
+| KLineChart 10.1.2 | Apache-2.0, no on-chart credit, but its `NOTICE` carries the TradingView Lightweight Charts attribution required by Apache-2.0 §4(d) | ~50 kB gzip, Canvas2D, no published 100k/60fps benchmark | 27 indicators, 16 drawings | Rejected: limited perf evidence and fixed indicator/drawing APIs do not fit our plugin + sandbox runtime |
 | TradeCanvas 3.19.0 | MIT, no attribution | Vendor benchmark: flat 500–100k bars, ~0.32 ms/frame visible 100k (independent verification not performed) | Full terminal widget, 138 indicators, 76 drawings | Rejected: monolithic third-party widget, high coupling, its script worker is not our single sandboxed plugin contract, and vendor-supplied benchmarks are unverified |
-| **Own Canvas2D renderer** | Own code (AGPL-3.0-only) | **Design:** visible-range culling (~300 bars/frame), typed-array per-pixel min/max envelope when >1 bar/pixel, static history canvas + overlay canvas for crosshair/drawings, off-UI-thread aggregation | Full control of all 6 series types, drawings, scales and plugin outputs | **Chosen:** simplest architecture satisfying 60fps/100k bars, independent branding, and clean module boundaries. Perf verified by measurement, not assumption |
+| **Own Canvas2D renderer** | Own code (AGPL-3.0-only) | **Design:** visible-range culling (~300 bars/frame), typed-array per-pixel min/max envelope when >1 bar/pixel, static history canvas + overlay canvas for crosshair/drawings, off-UI-thread aggregation | Full control of candles, OHLC bars, line, area, Heikin Ashi, volume lane, drawings, scales and plugin outputs | **Chosen:** simplest architecture satisfying 60fps/100k bars, independent branding, and clean module boundaries. Perf verified by measurement, not assumption |
 
 ## 4. Architecture and module boundaries
 
@@ -81,7 +81,11 @@ All tasks live in GitHub milestone `Electron-TS-Rewrite`, one branch and PR per 
 - Live tick updates coalesce to one commit/frame; UI thread never blocks on fetch, parsing, aggregation or script execution (Web Worker / main process).
 - Visible-range rendering and cached static history layer; bounded queues and cancellation for superseded work.
 
-## 7. Risks and mitigations
+## 7. Governance and sandbox authorization
+
+The owner's rebuild directive explicitly authorizes replacing the Rust/D3D11/native-Windows-only decisions (D4/D7/D8) with Electron + strict TypeScript and sandboxed user scripts, superseding the legacy v1 no-scripting rule. See [ADR 0005](adr/0005-script-sandbox.md) for the sandbox design and its limits. Local governance docs (`AGENTS.md`, `index.md`, `plan.md`, `overview.md`) are updated in issues #150 and #162 to match this plan.
+
+## 8. Risks and mitigations
 
 | Risk | Mitigation |
 |---|---|
@@ -89,5 +93,5 @@ All tasks live in GitHub milestone `Electron-TS-Rewrite`, one branch and PR per 
 | Pine Script is TradingView IP | Original transpiler implementing a documented subset only; no copied TradingView source, Pine stdlib implementation or branding; explicit errors for unsupported constructs |
 | macOS dmg and Linux AppImage cannot be built on Windows | GitHub Actions matrix: `windows-latest` (NSIS), `macos-latest` (dmg), `ubuntu-latest` (AppImage + deb); attach all artifacts to the release |
 | Live venue API changes or rate limits | Synthetic provider-shaped fixtures in CI; opt-in live smoke outside the gate; explicit feed states and capped-backoff reconnect |
-| Licence incompatibility | AGPL-3.0-only app with MIT/Apache-2.0/MPL-2.0 dependencies, separate notices; no GPL-only or unknown-licence runtime deps |
-| Legacy unmerged branches | `fix/144-same-ms-trade-dedupe` and `test/145-accuracy-zero-volume-carries` are left untouched and are not deleted or merged without explicit owner instruction |
+| Licence incompatibility | AGPL-3.0-only app with MIT/Apache-2.0/MPL-2.0 dependencies, separate notices; Pyodide is MPL-2.0 file-level copyleft and stays an unmodified separate package with its own notices; no GPL-only or unknown-licence runtime deps |
+| Legacy unmerged branches | Local branches `fix/144-same-ms-trade-dedupe` (also on `origin`, commit `c92c852`) and `test/145-accuracy-zero-volume-carries` remain unmerged although issues #144/#145 were closed externally; they are left untouched and are not deleted or merged without explicit owner instruction |
