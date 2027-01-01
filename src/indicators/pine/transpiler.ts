@@ -14,6 +14,7 @@ import type {
 } from '../../shared/types.js';
 import type { ScriptRuntime } from '../../shared/contracts.js';
 import { executeScript } from '../quickjs-core.js';
+import { resolveIndicatorInputs } from '../settings.js';
 import { PINE_RUNTIME_SOURCE } from './runtime.js';
 
 export type PineCompileResult =
@@ -942,7 +943,7 @@ export function createPineRuntime(): ScriptRuntime {
     async execute(module, bars: readonly Bar[], inputs: IndicatorInputs): Promise<IndicatorResult> {
       const code = compiled.get(module.id);
       if (!code) return { plots: [], error: { message: 'Pine script has not been compiled' } };
-      const resolved = Object.fromEntries(module.inputs.map((input) => [input.key, inputs[input.key] ?? input.default]));
+      const resolved = resolveIndicatorInputs(module, inputs);
       return executeScript({ source: code, language: 'javascript', bars, inputs: resolved });
     },
     dispose() {

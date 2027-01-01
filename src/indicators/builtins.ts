@@ -8,9 +8,9 @@ import type {
   PlotKind,
 } from '../shared/types.js';
 import type { IndicatorExecutor } from '../shared/contracts.js';
+import { resolveIndicatorConfiguration, STYLE_INPUT_PREFIX } from './settings.js';
 
-/** Prefix used in IndicatorInputs to override a plugin's default style value. */
-export const STYLE_INPUT_PREFIX = 'style.';
+export { STYLE_INPUT_PREFIX };
 
 type Series = readonly (number | null)[];
 
@@ -196,7 +196,8 @@ class BuiltinExecutor implements IndicatorExecutor {
   }
 
   compute(bars: readonly Bar[], inputs: IndicatorInputs): IndicatorResultPlots {
-    return { plots: this.run(bars, inputs, this.plugin) };
+    const resolved = resolveIndicatorConfiguration(this.plugin, inputs);
+    return { plots: this.run(bars, resolved.computeInputs, this.plugin) };
   }
 }
 

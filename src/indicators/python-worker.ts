@@ -14,6 +14,7 @@ import type {
 import type { ScriptRuntime } from '../shared/contracts.js';
 import { fnv1a, normalizeScriptMetadata } from './metadata.js';
 import { PYTHON_SANDBOX_BOOTSTRAP, validatePythonSource } from './python-guard.js';
+import { normalizeIndicatorStyles, resolveIndicatorInputs } from './settings.js';
 
 export const DEFAULT_PYTHON_TIMEOUT_MS = 1_000;
 export const MAX_PYTHON_TIMEOUT_MS = 5_000;
@@ -302,8 +303,8 @@ export function createPythonRuntime(options?: { readonly indexURL?: string }): S
     async execute(module, bars, inputs) {
       const source = sources.get(module.id);
       if (!source) return { plots: [], error: { message: 'Python script has not been compiled' } };
-      const resolved = Object.fromEntries(module.inputs.map((input) => [input.key, inputs[input.key] ?? input.default]));
-      const styles = Object.fromEntries(module.styles.map((style) => [style.key, style.default]));
+      const resolved = resolveIndicatorInputs(module, inputs);
+      const styles = normalizeIndicatorStyles(module, inputs);
       return executePythonScript({ source, bars, inputs: resolved, styles, ...(options?.indexURL === undefined ? {} : { indexURL: options.indexURL }) });
     },
     dispose() {
@@ -346,6 +347,7 @@ const worker = globalThis as unknown as DedicatedWorkerGlobalScope;
 if (typeof worker.addEventListener === 'function') {
   worker.addEventListener('message', (event: MessageEvent<PythonWorkerRequest>) => {
     const request = event.data;
+    if (request && (request as { channel?: unknown }).channel !== undefined) return;
     void handlePythonMessage(request).then(
       (response) => worker.postMessage(response),
       (failure: unknown) => {
