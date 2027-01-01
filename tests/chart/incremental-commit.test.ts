@@ -445,28 +445,43 @@ describe('Incremental forming-bar commit', () => {
     // A single shell buffer mutated in place: the only per-iteration copy in the
     // baseline is setBars' own full-array copy, matching the real pre-fix commit path.
     const shellBars: Bar[] = [...vp.bars];
-    const samplesBefore: number[] = [];
-    const samplesAfter: number[] = [];
+    // Measure three independent rounds so one GC/scheduling spike cannot fail the gate;
+    // report median-of-rounds p95 and require both median p50 and median p95 to stay under budget.
+    const beforeP50s: number[] = [];
+    const beforeP95s: number[] = [];
+    const afterP50s: number[] = [];
+    const afterP95s: number[] = [];
+    const rounds = 3;
     const iterations = 40;
-    for (let i = 0; i < iterations; i++) {
-      const next = formingBar(shellBars, (i % 2 === 0 ? 1 : -1) * (0.01 + i * 0.001));
-      shellBars[shellBars.length - 1] = next;
-      const startBefore = performance.now();
-      controller.setBars(shellBars);
-      samplesBefore.push(performance.now() - startBefore);
+    for (let round = 0; round < rounds; round++) {
+      const samplesBefore: number[] = [];
+      const samplesAfter: number[] = [];
+      for (let i = 0; i < iterations; i++) {
+        const next = formingBar(shellBars, (i % 2 === 0 ? 1 : -1) * (0.01 + i * 0.001));
+        shellBars[shellBars.length - 1] = next;
+        const startBefore = performance.now();
+        controller.setBars(shellBars);
+        samplesBefore.push(performance.now() - startBefore);
 
-      const startAfter = performance.now();
-      controller.updateFormingBar(next);
-      samplesAfter.push(performance.now() - startAfter);
+        const startAfter = performance.now();
+        controller.updateFormingBar(next);
+        samplesAfter.push(performance.now() - startAfter);
+      }
+      beforeP50s.push(percentile(samplesBefore, 0.5));
+      beforeP95s.push(percentile(samplesBefore, 0.95));
+      afterP50s.push(percentile(samplesAfter, 0.5));
+      afterP95s.push(percentile(samplesAfter, 0.95));
     }
-    const beforeP50 = percentile(samplesBefore, 0.5);
-    const beforeP95 = percentile(samplesBefore, 0.95);
-    const afterP50 = percentile(samplesAfter, 0.5);
-    const afterP95 = percentile(samplesAfter, 0.95);
+    const median = (xs: number[]): number => percentile([...xs].sort((a, b) => a - b), 0.5);
+    const beforeP50 = median(beforeP50s);
+    const beforeP95 = median(beforeP95s);
+    const afterP50 = median(afterP50s);
+    const afterP95 = median(afterP95s);
     console.log(
-      `100k forming-tick commit p50/p95: before(setBars)=${beforeP50.toFixed(3)}/${beforeP95.toFixed(3)} ms, ` +
+      `100k forming-tick commit p50/p95 (median of ${rounds} rounds): before(setBars)=${beforeP50.toFixed(3)}/${beforeP95.toFixed(3)} ms, ` +
       `after(updateFormingBar)=${afterP50.toFixed(3)}/${afterP95.toFixed(3)} ms`,
     );
+    expect(afterP50).toBeLessThan(0.5);
     expect(afterP95).toBeLessThan(2);
     expect(afterP95).toBeLessThan(beforeP95);
     controller.destroy();
