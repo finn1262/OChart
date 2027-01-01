@@ -242,6 +242,28 @@ describe('chart context menus', () => {
     menu.destroy();
   });
 
+  it('keeps the timezone submenu rendered when opened from the context menu', () => {
+    installDom();
+    const root = new FakeElement('div');
+    const layer = new PopoverLayer(root as unknown as HTMLElement);
+    const target = new FakeElement('div');
+    const callbacks = makeCallbacks();
+    const menu = createChartContextMenu(layer, target as unknown as HTMLElement, callbacks);
+
+    target.dispatch('contextmenu', { clientX: 300, clientY: 585 });
+    const tzRow = layer.element.descendants().find((node) => node.dataset.action === 'display-timezone');
+    expect(tzRow).toBeDefined();
+    tzRow!.dispatch('click');
+    expect(layer.hasOpen).toBe(true);
+    const submenu = layer.element.descendants().find((node) => node.textContent.includes('Display time zone (view only)'));
+    expect(submenu).toBeDefined();
+    expect(submenu!.descendants().some((node) => node.textContent === 'Asia/Tokyo')).toBe(true);
+    submenu!.descendants().find((node) => node.textContent === 'Asia/Tokyo')?.dispatch('click');
+    expect(callbacks.calls).toContainEqual({ action: 'displayTimezone', value: 'Asia/Tokyo' });
+    expect(layer.hasOpen).toBe(false);
+    menu.destroy();
+  });
+
   it('offers hollow candles, display timezone and bar spacing in popover menus', () => {
     installDom();
     const root = new FakeElement('div');

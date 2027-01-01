@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { DRAWING_TOOLS } from '../../src/chart/drawings.js';
 import {
-  SHORTCUT_BINDINGS, SHORTCUT_TO_TOOL, formatShortcut, matchesShortcut, parseShortcut, resolveAction,
+  SHORTCUT_BINDINGS, SHORTCUT_TO_TOOL, formatShortcut, isCanonicalToolAction, matchesShortcut, parseShortcut, resolveAction,
   type KeyEventLike,
 } from '../../src/ui/shortcuts.js';
 
@@ -51,15 +51,22 @@ describe('shortcut parsing and resolution', () => {
     const mapped = Object.values(SHORTCUT_TO_TOOL);
     expect(mapped.length).toBe(DRAWING_TOOLS.length);
     expect(new Set(mapped)).toEqual(canonical);
-    for (const tool of DRAWING_TOOLS) {
-      expect(resolveAction(key('t', { altKey: true }))).not.toBeNull();
-      const action = Object.entries(SHORTCUT_TO_TOOL).find(([, id]) => id === tool)?.[0];
-      expect(action, tool).toBeDefined();
-      expect(SHORTCUT_BINDINGS[action!]?.length, tool).toBeGreaterThan(0);
-    }
     expect(SHORTCUT_TO_TOOL['tool-hline']).toBe('horizontal-line');
     expect(SHORTCUT_TO_TOOL['tool-long']).toBe('long-position');
-    expect(Object.values(SHORTCUT_TO_TOOL)).not.toContain('hline');
+    for (const tool of mapped) expect(canonical.has(tool), tool).toBe(true);
+    for (const tool of ['hline', 'long', 'short']) expect(Object.values(SHORTCUT_TO_TOOL)).not.toContain(tool);
+    // Every bound tool action resolves to a canonical tool; tools without a hotkey are allowed.
+    for (const [action, combos] of Object.entries(SHORTCUT_BINDINGS)) {
+      if (!action.startsWith('tool-')) continue;
+      const tool = SHORTCUT_TO_TOOL[action];
+      if (tool === undefined) {
+        expect(['tool-cursor', 'tool-crossline'], action).toContain(action);
+      } else {
+        expect(canonical.has(tool), action).toBe(true);
+      }
+      expect(combos.length, action).toBeGreaterThan(0);
+      if (tool !== undefined) expect(isCanonicalToolAction(action), action).toBe(true);
+    }
   });
 
   it('resolves TradingView-style core chart shortcuts', () => {

@@ -615,6 +615,11 @@ export function dispatchContextMenuAction(
   }
 }
 
+function isSubmenuAction(item: ContextMenuItem): boolean {
+  return (item.action === 'bar-spacing' && typeof item.value !== 'number') ||
+    (item.action === 'display-timezone' && typeof item.value !== 'string');
+}
+
 /**
  * Reusable right-click context menu for a chart canvas. The shell mounts this once per
  * pane and supplies state/actions through callbacks. Supports mouse and keyboard navigation.
@@ -659,10 +664,7 @@ export function createChartContextMenu(
         className: item.checked ? 'ochart-menu-row is-active' : 'ochart-menu-row',
         label: item.label,
         title: item.label,
-        onClick: () => {
-          dispatchContextMenuAction(item, callbacks, state, card, layer);
-          close();
-        },
+        onClick: () => runItem(item),
       });
       row.setAttribute('role', 'menuitem');
       if (item.checked !== undefined) row.setAttribute('aria-checked', String(item.checked));
@@ -672,6 +674,17 @@ export function createChartContextMenu(
     }
 
     const handle = layer.open(card);
+    const runItem = (item: ContextMenuItem): void => {
+      if (isSubmenuAction(item)) {
+        // layer.open replaces the parent menu with the submenu; closing afterwards would hide it.
+        dispatchContextMenuAction(item, callbacks, state, card, layer);
+        rows = [];
+        activeIndex = -1;
+        return;
+      }
+      close();
+      dispatchContextMenuAction(item, callbacks, state, card, layer);
+    };
     const layerRect = typeof layer.element.getBoundingClientRect === 'function'
       ? layer.element.getBoundingClientRect()
       : null;
@@ -702,8 +715,7 @@ export function createChartContextMenu(
         const item = items[activeIndex];
         if (item) {
           keyEvent.preventDefault?.();
-          dispatchContextMenuAction(item, callbacks, state, card, layer);
-          close();
+          runItem(item);
         }
       }
     };

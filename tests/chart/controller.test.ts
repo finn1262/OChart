@@ -254,4 +254,81 @@ describe('ChartController interaction contract', () => {
     expect(controller.getDrawings().length).toBe(0);
     controller.destroy();
   });
+
+  it('gates crosshair sync propagation on syncCrosshair', () => {
+    const container = installDom({ '--sync-crosshair': '1' });
+    const controller = createChartController();
+    controller.attach(container);
+    controller.setBars(makeBars(100, { seed: 21 }));
+    const overlay = container.children[1]!;
+    const sync: Array<{ time: number | null; price: number | null }> = [];
+    controller.setCrosshairSync((time, price) => sync.push({ time, price }));
+
+    fire(overlay, 'pointermove', pointer(300, 200));
+    const before = sync.length;
+    expect(before).toBeGreaterThan(0);
+    expect(sync[before - 1]!.price).not.toBeNull();
+
+    (controller as typeof controller & { setSyncCrosshair(enabled: boolean): void }).setSyncCrosshair(false);
+    fire(overlay, 'pointermove', pointer(360, 240));
+    fire(overlay, 'pointerleave', pointer(360, 240));
+    expect(sync.length).toBe(before);
+
+    (controller as typeof controller & { setAppearance(next: { syncCrosshair?: boolean }): void })
+      .setAppearance({ syncCrosshair: true });
+    fire(overlay, 'pointermove', pointer(360, 240));
+    expect(sync.length).toBeGreaterThan(before);
+    controller.destroy();
+  });
+
+  it('rejects non-finite bar spacing and clears the appearance override on manual axis changes', () => {
+    const container = installDom({ '--bar-spacing': '12' });
+    const controller = createChartController();
+    controller.attach(container);
+    controller.setBars(makeBars(400, { seed: 23 }));
+    const overlay = container.children[1]!;
+    const impl = controller as typeof controller & {
+      setAppearance(next: { barSpacing?: number }): void;
+      setBarSpacing(spacing: number): void;
+      getBarSpacing(): number;
+    };
+    expect(impl.getBarSpacing()).toBe(12);
+    impl.setAppearance({ barSpacing: Number.NaN });
+    expect(impl.getBarSpacing()).toBe(12);
+    impl.setBarSpacing(Number.NaN);
+    expect(impl.getBarSpacing()).toBe(12);
+    impl.setBarSpacing(-5);
+    expect(impl.getBarSpacing()).toBe(12);
+
+    // Drag the time axis right (zoom in), then change price scale -> appearance sync must not clobber spacing.
+    fire(overlay, 'pointerdown', pointer(300, 585));
+    fire(overlay, 'pointermove', pointer(380, 585));
+    fire(overlay, 'pointerup', pointer(380, 585));
+    const dragged = impl.getBarSpacing();
+    expect(dragged).toBeGreaterThan(12);
+    controller.setPriceScale({ mode: 'regular', auto: true, invert: false });
+    expect(impl.getBarSpacing()).toBeCloseTo(dragged, 8);
+    controller.destroy();
+  });
+
+  it('clears stale crosshair on axis pointerdown and does not re-emit sync while over an axis', () => {
+    const container = installDom();
+    const controller = createChartController();
+    controller.attach(container);
+    controller.setBars(makeBars(300, { seed: 29 }));
+    const overlay = container.children[1]!;
+    const sync: Array<{ time: number | null; price: number | null }> = [];
+    controller.setCrosshairSync((time, price) => sync.push({ time, price }));
+
+    fire(overlay, 'pointermove', pointer(300, 200));
+    expect(sync[sync.length - 1]!.price).not.toBeNull();
+    const beforeAxis = sync.length;
+    fire(overlay, 'pointerdown', pointer(950, 200));
+    expect(sync.length).toBe(beforeAxis + 1);
+    expect(sync[sync.length - 1]).toEqual({ time: null, price: null });
+    fire(overlay, 'pointermove', pointer(950, 160));
+    expect(sync.length).toBe(beforeAxis + 1);
+    fire(overlay, 'pointerup', pointer(950, 160));
+    controller.destroy();
+  });
 });

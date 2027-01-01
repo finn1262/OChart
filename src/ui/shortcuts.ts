@@ -71,7 +71,10 @@ const CANONICAL_TOOL_SHORTCUTS: Partial<Record<DrawingTool, ToolShortcut>> = {
   'short-position': { action: 'tool-short', combos: ['Alt+S'] },
 };
 
-const CORE_BINDINGS: Readonly<Record<string, readonly string[]>> = {
+/** Every named action must have at least one binding. */
+type CoreShortcutAction = Exclude<ShortcutAction, `tool-${string}`> | 'tool-cursor' | 'tool-crossline';
+
+const CORE_BINDINGS: Readonly<Record<CoreShortcutAction, readonly string[]>> = {
   'symbol-search': ['Ctrl+K', 'Meta+K'],
   'save-layout': ['Ctrl+S', 'Meta+S'],
   undo: ['Ctrl+Z', 'Meta+Z'],
@@ -103,6 +106,12 @@ export const SHORTCUT_BINDINGS: Readonly<Record<ShortcutAction, readonly string[
 export const SHORTCUT_TO_TOOL: Readonly<Record<string, string>> = Object.fromEntries(
   DRAWING_TOOLS.map((tool) => [CANONICAL_TOOL_SHORTCUTS[tool]?.action ?? `tool-${tool}`, tool]),
 );
+
+/** True for an action whose resolved tool is in the canonical DRAWING_TOOLS catalogue. */
+export function isCanonicalToolAction(action: string): boolean {
+  const tool = SHORTCUT_TO_TOOL[action];
+  return tool !== undefined && (DRAWING_TOOLS as readonly string[]).includes(tool);
+}
 
 function normalizeKey(key: string): string {
   if (key.length === 1) return key.toLowerCase();

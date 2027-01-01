@@ -50,6 +50,7 @@ export class ChartControllerImpl implements ChartController {
   private showGrid = DEFAULT_APPEARANCE_VARS.showGrid;
   private crosshairMode: 'normal' | 'magnet' = DEFAULT_APPEARANCE_VARS.crosshairMode;
   private displayTimezone = DEFAULT_APPEARANCE_VARS.displayTimezone;
+  private syncCrosshairEnabled = DEFAULT_APPEARANCE_VARS.syncCrosshair;
   private magnetStrength: 'weak' | 'strong' = DEFAULT_APPEARANCE_VARS.magnetStrength;
   private appearanceOverrides: { -readonly [K in keyof ChartAppearanceVars]?: ChartAppearanceVars[K] } = {};
   private lastCssBarSpacing = DEFAULT_BAR_SPACING;
@@ -186,8 +187,12 @@ export class ChartControllerImpl implements ChartController {
   setAppearance(next: Partial<ChartAppearance>): void {
     if (next.showGrid !== undefined) this.appearanceOverrides.showGrid = next.showGrid;
     if (next.crosshairMode !== undefined) this.appearanceOverrides.crosshairMode = next.crosshairMode;
+    if (next.syncCrosshair !== undefined) this.appearanceOverrides.syncCrosshair = next.syncCrosshair;
     if (next.displayTimezone !== undefined) this.appearanceOverrides.displayTimezone = isValidDisplayTimezone(next.displayTimezone) ? next.displayTimezone : 'UTC';
-    if (next.barSpacing !== undefined) this.appearanceOverrides.barSpacing = Math.max(0.002, Math.min(40, next.barSpacing));
+    if (next.barSpacing !== undefined && Number.isFinite(next.barSpacing) && next.barSpacing > 0) {
+      this.appearanceOverrides.barSpacing = Math.max(0.002, Math.min(40, next.barSpacing));
+      this.lastCssBarSpacing = readAppearanceVars(this.container).barSpacing;
+    }
     if (next.magnetStrength !== undefined) this.appearanceOverrides.magnetStrength = next.magnetStrength;
     this.refreshAppearance();
   }
@@ -202,6 +207,11 @@ export class ChartControllerImpl implements ChartController {
     this.refreshAppearance();
   }
 
+  setSyncCrosshair(enabled: boolean): void {
+    this.appearanceOverrides.syncCrosshair = enabled;
+    this.refreshAppearance();
+  }
+
   /** View-only display time zone; UTC bar timestamps are never modified. */
   setDisplayTimezone(zone: string): void {
     this.appearanceOverrides.displayTimezone = isValidDisplayTimezone(zone) ? zone : 'UTC';
@@ -209,9 +219,11 @@ export class ChartControllerImpl implements ChartController {
   }
 
   setBarSpacing(spacing: number): void {
-    this.appearanceOverrides.barSpacing = Math.max(0.002, Math.min(40, spacing));
-    this.lastCssBarSpacing = this.appearanceOverrides.barSpacing;
-    setBarSpacing(this.viewport, this.appearanceOverrides.barSpacing, undefined, this.plots);
+    if (!Number.isFinite(spacing) || spacing <= 0) return;
+    const next = Math.max(0.002, Math.min(40, spacing));
+    this.appearanceOverrides.barSpacing = next;
+    this.lastCssBarSpacing = readAppearanceVars(this.container).barSpacing;
+    setBarSpacing(this.viewport, next, undefined, this.plots);
     this.render();
   }
 
@@ -220,13 +232,28 @@ export class ChartControllerImpl implements ChartController {
   }
 
   resetPriceScale(): void {
+    this.clearCrosshair();
     resetPriceScale(this.viewport, this.plots);
     this.render();
   }
 
   resetTimeScale(): void {
+    this.clearCrosshair();
+    this.markManualBarSpacing();
     resetTimeScale(this.viewport, this.plots);
     this.render();
+  }
+
+  /** Drops the appearance bar-spacing override after a user-driven axis/wheel change. */
+  private markManualBarSpacing(): void {
+    delete this.appearanceOverrides.barSpacing;
+    this.lastCssBarSpacing = readAppearanceVars(this.container).barSpacing;
+  }
+
+  private clearCrosshair(): void {
+    this.crosshair = null;
+    this.syncedCrosshair = null;
+    if (this.syncCrosshairEnabled) this.syncListener?.(null, null, this.id);
   }
 
   /** Reads appearance CSS vars from the container and syncs chart interaction state. */
@@ -234,6 +261,7 @@ export class ChartControllerImpl implements ChartController {
     const vars: ChartAppearanceVars = { ...readAppearanceVars(this.container), ...this.appearanceOverrides };
     this.showGrid = vars.showGrid;
     this.crosshairMode = vars.crosshairMode;
+    this.syncCrosshairEnabled = vars.syncCrosshair;
     this.displayTimezone = vars.displayTimezone;
     this.magnetStrength = vars.magnetStrength;
     if (this.magnet !== 'off') this.magnet = vars.magnetStrength;
@@ -438,7 +466,7 @@ export class ChartControllerImpl implements ChartController {
     this.crosshair = within
       ? { x: bar.x, y: view.priceMapper.map(price), barIndex: bar.index, time: bar.time, price }
       : null;
-    this.syncListener?.(bar.time, within ? price : null, this.id);
+    if (this.syncCrosshairEnabled) this.syncListener?.(bar.time, within ? price : null, this.id);
   }
 
   private hitDrawing(x: number, y: number): { readonly id: string; readonly handleIndex?: number } | null {
@@ -463,11 +491,15 @@ export class ChartControllerImpl implements ChartController {
     const axis = timeRect(this.viewport);
     // Axis drags take precedence over drawing tools so they never create a drawing.
     if (x >= plot.left + plot.width && y < axis.top) {
+      this.clearCrosshair();
       this.drag = { kind: 'price-scale', startY: y };
+      this.renderOverlay();
       return;
     }
     if (y >= axis.top) {
+      this.clearCrosshair();
       this.drag = { kind: 'time-scale', startX: x };
+      this.renderOverlay();
       return;
     }
     this.updateCrosshair(x, y, event.ctrlKey || event.metaKey);
@@ -504,7 +536,8 @@ export class ChartControllerImpl implements ChartController {
 
   private readonly onPointerMove = (event: PointerEvent): void => {
     const { x, y } = this.localPoint(event);
-    this.updateCrosshair(x, y, event.ctrlKey || event.metaKey);
+    const axisDrag = this.drag.kind === 'price-scale' || this.drag.kind === 'time-scale';
+    if (!axisDrag) this.updateCrosshair(x, y, event.ctrlKey || event.metaKey);
     const view = this.view();
     if (this.drag.kind === 'price-scale') {
       const plot = priceRect(this.viewport);
@@ -512,12 +545,14 @@ export class ChartControllerImpl implements ChartController {
       if (event.shiftKey) panPrice(this.viewport, delta, this.plots);
       else scalePrice(this.viewport, Math.exp(delta / 150), plot.top + plot.height / 2);
       this.drag = { kind: 'price-scale', startY: y };
+      this.refreshCrosshairInPlot(x, y, event);
       this.render();
       return;
     }
     if (this.drag.kind === 'time-scale') {
       const plot = priceRect(this.viewport);
       const delta = x - this.drag.startX;
+      this.markManualBarSpacing();
       if (event.shiftKey) {
         panHorizontal(this.viewport, delta);
         refitPrice(this.viewport, this.plots);
@@ -525,6 +560,7 @@ export class ChartControllerImpl implements ChartController {
         setBarSpacing(this.viewport, this.viewport.barSpacing * Math.exp(delta / 150), plot.left + plot.width, this.plots);
       }
       this.drag = { kind: 'time-scale', startX: x };
+      this.refreshCrosshairInPlot(x, y, event);
       this.render();
       return;
     }
@@ -596,10 +632,19 @@ export class ChartControllerImpl implements ChartController {
   };
 
   private readonly onPointerLeave = (): void => {
-    this.crosshair = null;
-    this.syncListener?.(null, null, this.id);
+    this.clearCrosshair();
     this.renderOverlay();
   };
+
+  /** Re-evaluates the crosshair only while the pointer is over the price plot. */
+  private refreshCrosshairInPlot(x: number, y: number, event: PointerEvent): void {
+    const plot = priceRect(this.viewport);
+    if (x >= plot.left && x <= plot.left + plot.width && y >= plot.top && y <= plot.bottom) {
+      this.updateCrosshair(x, y, event.ctrlKey || event.metaKey);
+    } else {
+      this.crosshair = null;
+    }
+  }
 
   /** Double-click a price axis to restore auto-scale, or a time axis to reset bar spacing. */
   private readonly onDoubleClick = (event: MouseEvent): void => {
@@ -625,12 +670,15 @@ export class ChartControllerImpl implements ChartController {
     const axis = timeRect(this.viewport);
     const factor = event.deltaY < 0 ? 1.15 : 1 / 1.15;
     if (x >= plot.left + plot.width && y < axis.top) {
+      this.clearCrosshair();
       this.setAutoPrice(false);
       this.viewport.priceRange = view.priceMapper.zoom(event.deltaY < 0 ? 0.9 : 1.1, y);
       this.render();
       return;
     }
     if (y >= axis.top) {
+      this.clearCrosshair();
+      this.markManualBarSpacing();
       zoomHorizontal(this.viewport, factor, x);
       refitPrice(this.viewport, this.plots);
       this.render();
@@ -643,6 +691,7 @@ export class ChartControllerImpl implements ChartController {
       panHorizontal(this.viewport, event.deltaY);
       refitPrice(this.viewport, this.plots);
     } else {
+      this.markManualBarSpacing();
       zoomHorizontal(this.viewport, factor, x);
       refitPrice(this.viewport, this.plots);
     }
@@ -664,13 +713,19 @@ export class ChartControllerImpl implements ChartController {
       return;
     }
     if (event.key === 'ArrowLeft') {
-      if (ctrl) zoomHorizontal(this.viewport, 1 / 1.15, rect.left + rect.width / 2);
+      if (ctrl) {
+        this.markManualBarSpacing();
+        zoomHorizontal(this.viewport, 1 / 1.15, rect.left + rect.width / 2);
+      }
       else panHorizontal(this.viewport, event.shiftKey ? 10 : 40);
       refitPrice(this.viewport, this.plots);
       this.render();
       event.preventDefault?.();
     } else if (event.key === 'ArrowRight') {
-      if (ctrl) zoomHorizontal(this.viewport, 1.15, rect.left + rect.width / 2);
+      if (ctrl) {
+        this.markManualBarSpacing();
+        zoomHorizontal(this.viewport, 1.15, rect.left + rect.width / 2);
+      }
       else panHorizontal(this.viewport, event.shiftKey ? -10 : -40);
       refitPrice(this.viewport, this.plots);
       this.render();

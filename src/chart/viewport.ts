@@ -89,6 +89,7 @@ export interface ViewportState {
 }
 
 export function clampBarSpacing(spacing: number): number {
+  if (!Number.isFinite(spacing) || spacing <= 0) return DEFAULT_BAR_SPACING;
   return Math.max(MIN_BAR_SPACING, Math.min(MAX_BAR_SPACING, spacing));
 }
 

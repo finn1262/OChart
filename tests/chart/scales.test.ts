@@ -3,7 +3,7 @@ import {
   fitPriceRange, fromScale, panPriceRange, PriceMapper, toScale, zoomPriceRange,
 } from '../../src/chart/scales.js';
 import {
-  DEFAULT_BAR_SPACING, makeRect, panPrice, resetPriceScale, resetTimeScale,
+  clampBarSpacing, DEFAULT_BAR_SPACING, makeRect, panPrice, resetPriceScale, resetTimeScale,
   scalePrice, setBarSpacing, TimeMapper, zoomHorizontal, panHorizontal, type ViewportState,
 } from '../../src/chart/viewport.js';
 import { makeBars } from './fixtures.js';
@@ -147,6 +147,10 @@ describe('Time scale and viewport', () => {
     expect(state.autoPrice).toBe(true);
     expect(state.priceRange.low).not.toBe(fittedLow);
 
+    expect(clampBarSpacing(Number.NaN)).toBe(DEFAULT_BAR_SPACING);
+    expect(clampBarSpacing(Number.POSITIVE_INFINITY)).toBe(DEFAULT_BAR_SPACING);
+    expect(clampBarSpacing(0)).toBe(DEFAULT_BAR_SPACING);
+    expect(clampBarSpacing(-4)).toBe(DEFAULT_BAR_SPACING);
     setBarSpacing(state, 14, 300);
     expect(state.barSpacing).toBe(14);
     resetTimeScale(state);
