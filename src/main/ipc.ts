@@ -7,6 +7,7 @@ import {
   sanitizeRelativePath, validateOutboundUrl,
 } from './security.js';
 import type { WorkspaceDocument } from '../shared/types.js';
+import { validateFetchInit, validateWorkspaceDocument } from './validation.js';
 
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 const MAX_FILE_BYTES = 32 * 1024 * 1024;
@@ -87,8 +88,7 @@ export function registerIpc(): void {
     if (typeof rawUrl !== 'string' || (initJson !== undefined && typeof initJson !== 'string')) {
       throw new Error('Invalid fetch arguments');
     }
-    const init = initJson ? (JSON.parse(initJson) as RequestInit) : {};
-    return fetchAllowed(rawUrl, init);
+    return fetchAllowed(rawUrl, validateFetchInit(initJson));
   });
 
   ipcMain.handle('net:socket:open', (event, rawUrl: string, protocols?: readonly string[]) => {
@@ -158,7 +158,7 @@ export function registerIpc(): void {
 
   ipcMain.handle('workspace:save', async (event, document: WorkspaceDocument) => {
     assertSender(event);
-    if (!document || document.version !== 1) throw new Error('Unsupported workspace version');
+    validateWorkspaceDocument(document);
     const dir = workspaceDir();
     await fs.mkdir(dir, { recursive: true });
     const payload = JSON.stringify({ version: 1, checksum: checksum(JSON.stringify(document)), document });
