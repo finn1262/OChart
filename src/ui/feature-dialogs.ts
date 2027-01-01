@@ -6,6 +6,10 @@ import { validateBar } from '../data/aggregation.js';
 import { clampSplit, isLayoutKind, paneCount } from './layout.js';
 import type { Split } from './layout.js';
 import { createDefaultWorkspace } from './workspace.js';
+import { clearChildren } from './dom.js';
+import { cursorProgress, REPLAY_SPEEDS } from '../replay/index.js';
+import type { ReplayCursor, ReplaySpeed } from '../replay/index.js';
+import type { AlertLogEntry, AlertRule } from '../alerts/types.js';
 
 /**
  * Phase 2D UI-ready feature helpers: CSV/JSON import/export, workspace migration
@@ -370,4 +374,276 @@ export function updateLayoutSplit(
     ...settings,
     splits: { ...settings.splits, [layoutId]: { ...existing, [axis]: clampSplit(value) } },
   };
+}
+/** Small DOM construction helpers for Phase 2D dialogs (user strings use textContent). */
+function node<K extends keyof HTMLElementTagNameMap>(tag: K, className = '', text?: string): HTMLElementTagNameMap[K] {
+  const element = document.createElement(tag);
+  if (className) element.className = className;
+  if (text !== undefined) element.textContent = text;
+  return element;
+}
+
+function button(label: string, onClick: () => void, className = 'ochart-btn'): HTMLButtonElement {
+  const element = node('button', className, label);
+  element.type = 'button';
+  element.addEventListener('click', onClick);
+  return element;
+}
+
+function row(...children: HTMLElement[]): HTMLDivElement {
+  const element = node('div', 'ochart-menu-custom');
+  element.append(...children);
+  return element;
+}
+
+export interface ImportExportDialogCallbacks {
+  readonly getBars: () => readonly Bar[];
+  readonly getWorkspace: () => WorkspaceDocument;
+  readonly onBarsImported: (result: ImportResult, filePath: string) => void;
+  readonly onWorkspaceImported: (result: WorkspaceImportResult, filePath: string) => void;
+}
+
+export interface FeatureDialogHandle {
+  readonly element: HTMLElement;
+  close(): void;
+}
+
+/** Modal-free import/export panel; integrator mounts its `element` in the shell. */
+export function createImportExportDialog(
+  bridge: ImportExportBridge,
+  callbacks: ImportExportDialogCallbacks,
+): FeatureDialogHandle {
+  const card = node('div', 'ochart-menu-card');
+  card.appendChild(node('div', 'ochart-menu-title', 'Import / export'));
+  const status = node('div', 'ochart-form-error');
+  const report = (message: string, error = false): void => {
+    status.textContent = message;
+    status.classList.toggle('ochart-form-error', error);
+  };
+  const run = async (task: () => Promise<void>): Promise<void> => {
+    try {
+      await task();
+    } catch (error) {
+      report(error instanceof Error ? error.message : String(error), true);
+    }
+  };
+
+  card.appendChild(button('Import CSV / JSON bars', () => void run(async () => {
+    const picked = await pickAndImportBars(bridge);
+    if (picked === null) return;
+    callbacks.onBarsImported(picked.result, picked.filePath);
+    const warnings = picked.result.warnings.length > 0 ? ` (${picked.result.warnings.length} warnings)` : '';
+    report(`Imported ${picked.result.bars.length} bars, quarantined ${picked.result.skipped}${warnings}`);
+  })));
+  card.appendChild(row(
+    button('Export bars CSV', () => void run(async () => {
+      const path = await pickAndExportBars(bridge, callbacks.getBars(), 'ochart-bars', 'csv');
+      if (path !== null) report(`Exported bars to ${path}`);
+    })),
+    button('Export bars JSON', () => void run(async () => {
+      const path = await pickAndExportBars(bridge, callbacks.getBars(), 'ochart-bars', 'json');
+      if (path !== null) report(`Exported bars to ${path}`);
+    })),
+  ));
+  card.appendChild(button('Import workspace', () => void run(async () => {
+    const picked = await pickAndImportWorkspace(bridge);
+    if (picked === null) return;
+    callbacks.onWorkspaceImported(picked.result, picked.filePath);
+    report(picked.result.document === null
+      ? `Workspace quarantined: ${picked.result.warnings.join('; ')}`
+      : `Workspace imported${picked.result.warnings.length > 0 ? `: ${picked.result.warnings.join('; ')}` : ''}`);
+  })));
+  card.appendChild(button('Export workspace', () => void run(async () => {
+    const path = await pickAndExportWorkspace(bridge, callbacks.getWorkspace());
+    if (path !== null) report(`Exported workspace to ${path}`);
+  })));
+  const warnings = node('div', 'ochart-form-error');
+  void loadWorkspaceWarnings(bridge).then((items) => { warnings.textContent = items.join(' '); });
+  card.append(status, warnings);
+  return {
+    element: card,
+    close: () => { card.remove(); },
+  };
+}
+
+/** Renderer-side alert callbacks; integrator exposes `alertInvoke` via preload. */
+export interface AlertBridge {
+  readonly alertInvoke?: (channel: string, ...args: unknown[]) => Promise<unknown>;
+}
+
+export function createBridgeAlertCallbacks(bridge: OChartBridge & AlertBridge): AlertsDialogCallbacks {
+  const invoke = async (channel: string, ...args: unknown[]): Promise<unknown> => {
+    if (bridge.alertInvoke === undefined) throw new Error('Alert IPC is not available');
+    return bridge.alertInvoke(channel, ...args);
+  };
+  return {
+    async getRules(): Promise<readonly AlertRule[]> {
+      const state = JSON.parse(await invoke('alerts:state') as string) as { rules?: readonly AlertRule[] };
+      return state.rules ?? [];
+    },
+    async getLog(): Promise<readonly AlertLogEntry[]> {
+      return await invoke('alerts:log') as readonly AlertLogEntry[];
+    },
+    async addRule(rule) { await invoke('alerts:add-rule', rule); },
+    async removeRule(id) { await invoke('alerts:remove-rule', id); },
+    async setEnabled(id, enabled) { await invoke('alerts:set-enabled', id, enabled); },
+    async rearm(id) { await invoke('alerts:rearm', id); },
+    async setSecret(id, secret) { await invoke('alerts:set-secret', id, secret); },
+  };
+}
+
+export interface AlertsDialogCallbacks {
+  readonly getRules: () => Promise<readonly AlertRule[]>;
+  readonly getLog: () => Promise<readonly AlertLogEntry[]>;
+  readonly addRule: (rule: AlertRule) => Promise<void>;
+  readonly removeRule: (id: string) => Promise<void>;
+  readonly setEnabled: (id: string, enabled: boolean) => Promise<void>;
+  readonly rearm: (id: string) => Promise<void>;
+  readonly setSecret: (id: string, secret: string) => Promise<void>;
+}
+
+/** Alert rule editor and redacted delivery log panel. */
+export function createAlertsDialog(callbacks: AlertsDialogCallbacks): FeatureDialogHandle {
+  const card = node('div', 'ochart-menu-card');
+  card.appendChild(node('div', 'ochart-menu-title', 'Alerts (bar close only)'));
+  const error = node('div', 'ochart-form-error');
+  const list = node('div', 'ochart-menu-section');
+  const log = node('div', 'ochart-menu-section');
+
+  const idInput = node('input', 'ochart-input');
+  idInput.placeholder = 'Rule id';
+  const levelInput = node('input', 'ochart-input');
+  levelInput.type = 'number';
+  levelInput.step = 'any';
+  levelInput.min = '0.00000001';
+  levelInput.placeholder = 'Price level';
+  const condition = node('select', 'ochart-input');
+  const conditions: readonly (readonly [string, string])[] = [['crossing_up', 'Crossing up'], ['crossing_down', 'Crossing down'], ['crossing_either', 'Either direction']];
+  for (const [value, label] of conditions) {
+    const option = node('option', '', label);
+    option.value = value;
+    condition.appendChild(option);
+  }
+  const frequency = node('select', 'ochart-input');
+  const frequencies: readonly (readonly [string, string])[] = [['once', 'Once'], ['every_crossing', 'Every crossing']];
+  for (const [value, label] of frequencies) {
+    const option = node('option', '', label);
+    option.value = value;
+    frequency.appendChild(option);
+  }
+  const urlInput = node('input', 'ochart-input');
+  urlInput.type = 'url';
+  urlInput.placeholder = 'Webhook URL (https://…)';
+  const secretInput = node('input', 'ochart-input');
+  secretInput.type = 'password';
+  secretInput.placeholder = 'Webhook secret (memory only)';
+  secretInput.autocomplete = 'off';
+
+  const form = node('form', 'ochart-menu-custom');
+  form.append(idInput, levelInput, condition, frequency, urlInput, secretInput);
+  const submit = button('Add alert', () => undefined, 'ochart-btn ochart-btn-primary');
+  submit.type = 'submit';
+  form.appendChild(submit);
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const level = Number(levelInput.value);
+    const id = idInput.value.trim().slice(0, 64);
+    if (!id || !Number.isFinite(level) || level <= 0) {
+      error.textContent = 'Enter a rule id and a positive price level.';
+      return;
+    }
+    const rule: AlertRule = {
+      id,
+      series: { venue: 'ACTIVE', symbol: 'ACTIVE', timeframe: '1m' },
+      level,
+      condition: condition.value as AlertRule['condition'],
+      frequency: frequency.value as AlertRule['frequency'],
+      enabled: true,
+      ...(urlInput.value.trim() !== '' ? { webhookUrl: urlInput.value.trim() } : {}),
+    };
+    void (async () => {
+      try {
+        await callbacks.addRule(rule);
+        if (secretInput.value.length > 0) await callbacks.setSecret(id, secretInput.value);
+        secretInput.value = '';
+        error.textContent = '';
+        await refresh();
+      } catch (err) {
+        error.textContent = err instanceof Error ? err.message : String(err);
+      }
+    })();
+  });
+
+  async function refresh(): Promise<void> {
+    try {
+      const rules = await callbacks.getRules();
+      clearChildren(list);
+      list.appendChild(node('div', 'ochart-menu-title', 'Rules'));
+      if (rules.length === 0) list.appendChild(node('div', 'ochart-empty', 'No alerts yet'));
+      for (const rule of rules) {
+        const item = node('div', 'ochart-menu-section');
+        item.appendChild(node('div', '', `${rule.id} · ${rule.condition} ${rule.level} (${rule.frequency})`));
+        const actions = row(
+          button(rule.enabled ? 'Disable' : 'Enable', () => void callbacks.setEnabled(rule.id, !rule.enabled).then(refresh)),
+          button('Rearm', () => void callbacks.rearm(rule.id).then(refresh)),
+          button('Remove', () => void callbacks.removeRule(rule.id).then(refresh), 'ochart-btn ochart-btn-danger'),
+        );
+        item.appendChild(actions);
+        list.appendChild(item);
+      }
+      const entries = await callbacks.getLog();
+      clearChildren(log);
+      log.appendChild(node('div', 'ochart-menu-title', 'Recent delivery log (redacted)'));
+      if (entries.length === 0) log.appendChild(node('div', 'ochart-empty', 'No alert activity'));
+      for (const entry of entries.slice(-20).reverse()) {
+        log.appendChild(node('div', '', `${entry.kind} · ${entry.ruleId} · bar ${entry.barTime ?? '-'}`));
+      }
+    } catch (err) {
+      error.textContent = err instanceof Error ? err.message : String(err);
+    }
+  }
+  card.append(form, error, list, log);
+  void refresh();
+  return { element: card, close: () => { card.remove(); } };
+}
+
+export interface ReplayDialogCallbacks {
+  readonly getCursor: () => ReplayCursor;
+  readonly onToggle: () => void;
+  readonly onStep: (delta: number) => void;
+  readonly onSpeed: (speed: ReplaySpeed) => void;
+  readonly onJumpToRealtime: () => void;
+}
+
+/** Bar-replay controls panel; cursor state is supplied by the shell's scheduler. */
+export function createReplayDialog(callbacks: ReplayDialogCallbacks): FeatureDialogHandle & { refresh(): void } {
+  const card = node('div', 'ochart-menu-card');
+  card.appendChild(node('div', 'ochart-menu-title', 'Bar replay'));
+  const status = node('div', 'ochart-form-error');
+  const toggle = button('Play', callbacks.onToggle);
+  const speedSelect = node('select', 'ochart-input');
+  for (const speed of REPLAY_SPEEDS) {
+    const option = node('option', '', `${speed}x`);
+    option.value = String(speed);
+    speedSelect.appendChild(option);
+  }
+  speedSelect.addEventListener('change', () => callbacks.onSpeed(Number(speedSelect.value) as ReplaySpeed));
+  card.append(
+    row(
+      button('◀', () => callbacks.onStep(-1)),
+      toggle,
+      button('▶', () => callbacks.onStep(1)),
+      speedSelect,
+    ),
+    button('Jump to realtime', callbacks.onJumpToRealtime),
+    status,
+  );
+  function refresh(): void {
+    const cursor = callbacks.getCursor();
+    toggle.textContent = cursor.playing ? 'Pause' : 'Play';
+    speedSelect.value = String(cursor.speed);
+    status.textContent = `${cursor.revealed} / ${cursor.total} bars · ${Math.round(cursorProgress(cursor) * 100)}%${cursor.buffering ? ' · buffering' : ''}`;
+  }
+  refresh();
+  return { element: card, refresh, close: () => { card.remove(); } };
 }
