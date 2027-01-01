@@ -10,7 +10,7 @@
   "main": "dist/main/index.js",
   "scripts": {
     "dev": "npm run build && electron .",
-    "build": "tsc -p tsconfig.json && tsc -p tsconfig.preload.json && node scripts/copy-assets.mjs",
+    "build": "tsc -p tsconfig.json && tsc -p tsconfig.preload.json && node scripts/copy-assets.mjs && node scripts/bundle-renderer.mjs",
     "lint": "eslint .",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
@@ -34,6 +34,7 @@
     "@types/node": "26.6.12",
     "electron": "45.8.3",
     "electron-builder": "26.18.0",
+    "esbuild": "^0.27.0",
     "eslint": "10.17.0",
     "playwright": "^1.66.1",
     "typescript": "5.9.3",
@@ -42,6 +43,7 @@
   },
   "allowScripts": {
     "electron@45.8.3": true,
-    "electron-winstaller@5.4.0": true
+    "electron-winstaller@5.4.0": true,
+    "esbuild@0.27.0": true
   }
 }

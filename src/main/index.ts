@@ -1,9 +1,16 @@
-import { app, BrowserWindow, session, shell } from 'electron';
+import { app, BrowserWindow, protocol, session, shell } from 'electron';
 import { fileURLToPath } from 'node:url';
+import path from 'node:path';
 import { CSP, WEB_PREFERENCES } from './security.js';
 import { bindIpcOwner, registerIpc } from './ipc.js';
 
-const htmlPath = fileURLToPath(new URL('../renderer/index.html', import.meta.url));
+protocol.registerSchemesAsPrivileged([{
+  scheme: 'ochart',
+  privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true },
+}]);
+
+const rendererDir = fileURLToPath(new URL('../renderer/', import.meta.url));
+const rendererIndex = 'ochart://renderer/index.html';
 
 function createWindow(): void {
   const win = new BrowserWindow({
@@ -27,10 +34,25 @@ function createWindow(): void {
     return { action: 'deny' };
   });
   bindIpcOwner(win);
-  void win.loadFile(htmlPath);
+  void win.loadURL(rendererIndex);
 }
 
 app.whenReady().then(() => {
+  // Serve the renderer from a dedicated scheme so CSP connect-src 'self' is
+  // scoped to bundled app assets rather than all file:// URLs on the machine.
+  protocol.registerFileProtocol('ochart', (request, callback) => {
+    let url: URL;
+    try { url = new URL(request.url); } catch { callback({ error: -6 }); return; }
+    if (url.hostname !== 'renderer') { callback({ error: -6 }); return; }
+    const rel = decodeURIComponent(url.pathname).replace(/^\/+/, '') || 'index.html';
+    if (rel.includes('\\') || rel.split('/').includes('..')) { callback({ error: -6 }); return; }
+    const target = path.resolve(rendererDir, rel);
+    if (!target.startsWith(path.resolve(rendererDir) + path.sep) && target !== path.resolve(rendererDir)) {
+      callback({ error: -6 });
+      return;
+    }
+    callback({ path: target });
+  });
   session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
     callback({ responseHeaders: { ...details.responseHeaders, 'Content-Security-Policy': [CSP] } });
   });

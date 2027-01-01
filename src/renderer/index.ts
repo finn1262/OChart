@@ -1,9 +1,16 @@
-const root = document.getElementById('app');
-if (!root) throw new Error('Missing #app root');
-if (typeof window.ochart !== 'object') throw new Error('Missing O-Chart bridge');
+import { createChartController } from '../chart/index.js';
+import { createDataEngine } from '../data/index.js';
+import { createIndicatorService } from '../indicators/index.js';
+import { mountShell } from '../ui/shell.js';
 
-root.innerHTML = `
-  <header class="ochart-topbar"><span class="ochart-brand">O-Chart</span></header>
-  <main class="ochart-main"><div class="ochart-placeholder">Loading workspace…</div></main>
-  <footer class="ochart-status">${window.ochart.platform} · v${window.ochart.version}</footer>
-`;
+const root = document.getElementById('app');
+if (!root) throw new Error('O-Chart: missing #app root element');
+if (typeof window.ochart !== 'object') throw new Error('O-Chart: missing contextBridge API');
+
+const shell = mountShell(root, {
+  createChart: createChartController,
+  data: createDataEngine(window.ochart),
+  indicators: createIndicatorService(),
+});
+
+window.addEventListener('beforeunload', () => shell.destroy());
