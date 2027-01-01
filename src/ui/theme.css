@@ -1,0 +1,26 @@
+:root {
+  color-scheme: dark;
+  --bg: #0e1117;
+  --panel: #151b24;
+  --panel-2: #1b2330;
+  --border: #283344;
+  --text: #e6edf3;
+  --muted: #8b98a9;
+  --accent: #2dd4bf;
+  --up: #22c55e;
+  --down: #f43f5e;
+  --grid: #1d2633;
+  --crosshair: #64748b;
+  --font: 'Segoe UI', system-ui, -apple-system, sans-serif;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font-family: var(--font); font-size: 13px; overflow: hidden; }
+#app { display: flex; flex-direction: column; height: 100%; }
+.ochart-topbar { height: 44px; flex: 0 0 44px; background: var(--panel); border-bottom: 1px solid var(--border); display: flex; align-items: center; padding: 0 12px; gap: 12px; }
+.ochart-brand { font-weight: 700; letter-spacing: .06em; color: var(--accent); }
+.ochart-main { flex: 1 1 auto; min-height: 0; position: relative; }
+.ochart-placeholder { padding: 24px; color: var(--muted); }
+.ochart-status { height: 26px; flex: 0 0 26px; background: var(--panel); border-top: 1px solid var(--border); color: var(--muted); display: flex; align-items: center; padding: 0 12px; gap: 16px; }
+button, input, select { font: inherit; color: var(--text); background: var(--panel-2); border: 1px solid var(--border); border-radius: 4px; padding: 4px 8px; }
+button:hover { border-color: var(--accent); }
+button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }

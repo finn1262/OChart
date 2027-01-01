@@ -1,0 +1,43 @@
+{
+  "name": "o-chart",
+  "productName": "O-Chart",
+  "version": "0.2.0",
+  "description": "Open-source, local-first cross-platform charting workstation",
+  "license": "AGPL-3.0-only",
+  "author": "O-Chart contributors <ochart@users.noreply.github.com>",
+  "private": true,
+  "type": "module",
+  "main": "dist/main/index.js",
+  "scripts": {
+    "dev": "npm run build && electron .",
+    "build": "tsc -p tsconfig.json && node scripts/copy-assets.mjs",
+    "lint": "eslint .",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "check": "npm run lint && npm run typecheck && npm run test && npm run audit:licenses && npm run scan:secrets && npm run build",
+    "audit:licenses": "node scripts/audit-licenses.mjs",
+    "scan:secrets": "node scripts/scan-secrets.mjs",
+    "package": "npm run build && electron-builder --config electron-builder.yml",
+    "package:win": "npm run build && electron-builder --config electron-builder.yml --win",
+    "package:mac": "npm run build && electron-builder --config electron-builder.yml --mac",
+    "package:linux": "npm run build && electron-builder --config electron-builder.yml --linux"
+  },
+  "dependencies": {
+    "quickjs-emscripten": "0.32.0",
+    "pyodide": "314.0.8"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@types/node": "26.6.12",
+    "electron": "45.8.3",
+    "electron-builder": "26.18.0",
+    "eslint": "10.17.0",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.79.0",
+    "vitest": "5.1.2"
+  },
+  "allowScripts": {
+    "electron@45.8.3": true,
+    "electron-winstaller@5.4.0": true
+  }
+}
