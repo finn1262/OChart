@@ -2,7 +2,7 @@ import type { Bar, FeedState, SymbolInfo, Timeframe } from '../shared/types.js';
 import type { DataAdapter, FeedStatusListener, Unsubscribe } from '../shared/contracts.js';
 import { detectGaps, mergeBackfill, type ConflictPolicy } from './gap.js';
 import { SeriesStore } from './series.js';
-import { bucketEndMs, timeframeMs } from './timeframes.js';
+import { bucketEndMs, bucketOpenMs, timeframeMs } from './timeframes.js';
 
 export interface LiveFeedOptions {
   readonly now?: () => number;
@@ -14,6 +14,11 @@ export interface LiveFeedOptions {
   readonly maxReconnects?: number;
   readonly conflictPolicy?: ConflictPolicy;
   readonly historyLimit?: number;
+}
+
+/** Optional preloaded history for `start`, avoiding a duplicate REST history fetch. */
+export interface LiveFeedStartOptions {
+  readonly history?: readonly Bar[];
 }
 
 /** Coalesces live bar updates and keeps REST history, gap backfill and feed state in sync. */
@@ -73,12 +78,18 @@ export class LiveFeed {
     return this.store.all();
   }
 
-  /** REST history -> WebSocket live handoff with reconnect, gap refetch and coalescing. */
+  /**
+   * REST history (or preloaded history) -> WebSocket live handoff with reconnect,
+   * gap refetch and coalescing. When `options.history` is supplied the WebSocket is
+   * opened immediately, in parallel with any gap backfill, without a duplicate REST
+   * history fetch.
+   */
   start(
     symbol: SymbolInfo,
     timeframe: Timeframe,
     onBar: (bar: Bar) => void,
     onState: (state: FeedState) => void,
+    options: LiveFeedStartOptions | readonly Bar[] = {},
   ): Unsubscribe {
     this.stop();
     const token = ++this.bootToken;
@@ -94,22 +105,62 @@ export class LiveFeed {
 
     this.heartbeatTimer = setInterval(() => this.checkStale(), 500);
 
-    void (async () => {
+    const preload: LiveFeedStartOptions = Array.isArray(options)
+      ? { history: options as readonly Bar[] }
+      : options as LiveFeedStartOptions;
+    if (preload.history !== undefined && preload.history.length > 0) {
       try {
-        const history = await this.loadHistory(symbol, timeframe);
-        if (this.stopped || token !== this.bootToken) return;
-        for (const bar of history) onBar(bar);
-        if (this.isDemo) {
-          this.setState('DEMO');
-        }
+        this.seedHistory(preload.history);
+        for (const bar of this.store.all()) onBar(bar);
+        if (this.isDemo) this.setState('DEMO');
+        const needsBackfill = this.shouldBackfill(timeframe);
         this.connect();
+        if (needsBackfill) void this.refetchGaps(symbol, timeframe);
       } catch {
-        if (this.stopped || token !== this.bootToken) return;
-        this.setState('ERROR');
+        if (this.stopped || token !== this.bootToken) return () => this.stop();
+        this.store.clear();
+        void this.fetchInitialHistory(token, symbol, timeframe, onBar);
       }
-    })();
+      return () => this.stop();
+    }
 
+    void this.fetchInitialHistory(token, symbol, timeframe, onBar);
     return () => this.stop();
+  }
+
+  /** Seeds the series store from preloaded closed history plus an optional forming bar. */
+  private seedHistory(history: readonly Bar[]): void {
+    const closed = history.filter((b) => !b.forming);
+    const forming = history.find((b) => b.forming) ?? null;
+    this.store.setClosedBars(closed);
+    if (forming !== null) this.store.upsertForming(forming);
+  }
+
+  /** True when cached history ends before the current bucket and needs a parallel gap fill. */
+  private shouldBackfill(timeframe: Timeframe): boolean {
+    if (this.isDemo || timeframeMs(timeframe) === null) return false;
+    const last = this.store.closed[this.store.closed.length - 1];
+    if (last === undefined) return true;
+    return bucketOpenMs(this.clock(), timeframe) > bucketEndMs(last.time, timeframe);
+  }
+
+  /** Legacy startup path: one REST history fetch followed by WebSocket connect. */
+  private async fetchInitialHistory(
+    token: number,
+    symbol: SymbolInfo,
+    timeframe: Timeframe,
+    onBar: (bar: Bar) => void,
+  ): Promise<void> {
+    try {
+      const history = await this.loadHistory(symbol, timeframe);
+      if (this.stopped || token !== this.bootToken) return;
+      for (const bar of history) onBar(bar);
+      if (this.isDemo) this.setState('DEMO');
+      this.connect();
+    } catch {
+      if (this.stopped || token !== this.bootToken) return;
+      this.setState('ERROR');
+    }
   }
 
   stop(): void {

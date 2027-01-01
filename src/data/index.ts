@@ -1,11 +1,13 @@
 import type { Bar, SymbolInfo, Timeframe } from '../shared/types.js';
-import type { DataEngine } from '../shared/controller.js';
+import type { DataEngine, StartLiveOptions } from '../shared/controller.js';
 import type { DataAdapter, OChartBridge, Unsubscribe } from '../shared/contracts.js';
 import { createAdapter, VENUE_IDS, VENUE_SPECS } from './adapters/index.js';
 import { DEMO_SYMBOLS } from './adapters/demo.js';
 import { SymbolCatalog } from './adapters/catalog.js';
 import { LiveFeed } from './LiveFeed.js';
+import { BarCache } from './cache.js';
 
+export { BarCache, barCachePath, BAR_CACHE_VERSION } from './cache.js';
 export { parseTimeframe, tryParseTimeframe, formatTimeframe, timeframeMs, bucketOpenMs, bucketEndMs, bucketOpens, TIMEFRAME_PRESETS } from './timeframes.js';
 export { aggregateTrades, aggregateBars, DataValidationError, validateBar, validateTrade } from './aggregation.js';
 export { SeriesStore, barsEqual } from './series.js';
@@ -21,6 +23,7 @@ export function createDataEngine(bridge?: OChartBridge): DataEngine {
   const adapters = new Map<string, DataAdapter>();
   let activeVenue = 'demo';
   let activeFeed: LiveFeed | null = null;
+  const cache = bridge === undefined ? new BarCache() : new BarCache({ bridge });
 
   for (const id of VENUE_IDS) {
     const adapter = createAdapter(id, bridge);
@@ -36,17 +39,32 @@ export function createDataEngine(bridge?: OChartBridge): DataEngine {
 
   return {
     async loadHistory(symbol: SymbolInfo, timeframe: Timeframe, limit = 500): Promise<readonly Bar[]> {
-      return adapterFor(symbol).fetchHistory({ symbol: symbol.symbol, timeframe, limit });
+      const adapter = adapterFor(symbol);
+      const key = { venue: adapter.id, symbol: symbol.symbol, timeframe: timeframe.id };
+      if (adapter.id !== 'demo') {
+        const cached = await cache.getEntry(key);
+        if (cached !== null && (cached.bars.length >= limit || cached.requestedLimit >= limit)) {
+          return cached.bars.length > limit ? cached.bars.slice(-limit) : cached.bars;
+        }
+      }
+      const history = await adapter.fetchHistory({ symbol: symbol.symbol, timeframe, limit });
+      if (adapter.id !== 'demo') cache.set(key, history, limit);
+      return history;
     },
     startLive(
       symbol: SymbolInfo,
       timeframe: Timeframe,
       onBar: (bar: Bar) => void,
       onState: (state: 'DEMO' | 'CONNECTING' | 'LIVE' | 'RECONNECTING' | 'STALE' | 'DELAYED' | 'OFFLINE' | 'ERROR') => void,
+      preload?: readonly Bar[] | StartLiveOptions,
     ): Unsubscribe {
       activeFeed?.stop();
-      activeFeed = new LiveFeed(adapterFor(symbol));
-      return activeFeed.start(symbol, timeframe, onBar, onState);
+      const adapter = adapterFor(symbol);
+      const history = preload === undefined ? undefined
+        : Array.isArray(preload) ? (preload as readonly Bar[])
+          : (preload as StartLiveOptions).history;
+      activeFeed = new LiveFeed(adapter);
+      return activeFeed.start(symbol, timeframe, onBar, onState, history === undefined ? {} : { history });
     },
     setVenue(venue: string): void {
       const id = venue.trim().toLowerCase();

@@ -162,4 +162,65 @@ describe('LiveFeed', () => {
     expect(states.every((s) => s === 'DEMO')).toBe(true);
     stop();
   });
+
+  it('seeds preloaded history without a duplicate REST fetch and subscribes synchronously', async () => {
+    vi.useFakeTimers();
+    const adapter = new ControllableAdapter();
+    const feed = new LiveFeed(adapter, { now: () => BASE + 3 * MIN, coalesceMs: 16 });
+    const bars: Bar[] = [];
+    const states: string[] = [];
+    const history = [mkBar(0), mkBar(1), mkBar(2)];
+    const stop = feed.start(sym, tf, (b) => bars.push(b), (s) => states.push(s), { history });
+    expect(adapter.subscribeCount).toBe(1);
+    expect(adapter.fetchCalls).toHaveLength(0);
+    expect(bars.map((b) => b.time)).toEqual(history.map((b) => b.time));
+    expect(states).toContain('CONNECTING');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(adapter.fetchCalls).toHaveLength(0);
+    expect(feed.bars).toEqual(history);
+    stop();
+  });
+
+  it('opens the WebSocket in parallel with gap backfill rather than waiting for it', async () => {
+    vi.useFakeTimers();
+    const adapter = new ControllableAdapter();
+    const pending: ((bars: Bar[]) => void)[] = [];
+    adapter.fetchHistory = (request) => {
+      adapter.fetchCalls.push(request);
+      return new Promise<Bar[]>((resolve) => pending.push(resolve));
+    };
+    const now = BASE + 10 * MIN;
+    const feed = new LiveFeed(adapter, { now: () => now, coalesceMs: 16, staleMs: 60_000 });
+    const bars: Bar[] = [];
+    const stop = feed.start(sym, tf, (b) => bars.push(b), () => undefined, { history: [mkBar(0), mkBar(1), mkBar(2)] });
+    expect(adapter.subscribeCount).toBe(1);
+    expect(pending).toHaveLength(1);
+    expect(bars).toHaveLength(3);
+
+    adapter.emitStatus('LIVE');
+    adapter.emitBar(mkBar(10, 110, true));
+    await vi.advanceTimersByTimeAsync(16);
+    expect(bars.at(-1)).toMatchObject({ time: now, close: 110, forming: true });
+    expect(pending[0]).toBeDefined();
+
+    // Backfill completes only after the WebSocket was already open and delivering bars.
+    (pending[0] as (bars: Bar[]) => void)(Array.from({ length: 7 }, (_, i) => mkBar(i + 3, 103 + i)));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(adapter.subscribeCount).toBe(1);
+    expect(feed.bars.map((b) => b.time)).toContain(BASE + 3 * MIN);
+    expect(feed.bars.at(-1)).toMatchObject({ time: now, forming: true });
+    stop();
+  });
+
+  it('recovers via REST history when preloaded history fails validation', async () => {
+    vi.useFakeTimers();
+    const adapter = new ControllableAdapter();
+    const feed = new LiveFeed(adapter, { now: () => BASE + 3 * MIN });
+    const bars: Bar[] = [];
+    const stop = feed.start(sym, tf, (b) => bars.push(b), () => undefined, { history: [{ ...mkBar(0), time: Number.NaN }] });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(adapter.fetchCalls).toHaveLength(1);
+    expect(bars.map((b) => b.time)).toEqual(adapter.history.map((b) => b.time));
+    stop();
+  });
 });

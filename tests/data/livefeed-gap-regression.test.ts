@@ -19,9 +19,11 @@ class GapJumpAdapter implements DataAdapter {
   readonly capabilities: AdapterCapabilities = { history: true, trades: false, bars: true, symbolDiscovery: false, maxHistoryBars: 100 };
   private barHandler: ((bar: Bar) => void) | null = null;
   private statusHandler: FeedStatusListener | null = null;
+  subscribeCount = 0;
   async fetchHistory(_request: HistoryRequest): Promise<Bar[]> { return []; }
   async fetchTrades(): Promise<never> { throw new Error('unsupported'); }
   subscribeBars(_symbol: string, _timeframe: Timeframe, onBar: (bar: Bar) => void, onStatus: FeedStatusListener): Unsubscribe {
+    this.subscribeCount++;
     this.barHandler = onBar;
     this.statusHandler = onStatus;
     return () => { this.barHandler = null; this.statusHandler = null; };
@@ -56,6 +58,22 @@ describe('review regressions: LiveFeed gap jump preserves forming bar', () => {
     expect(emitted.at(-2)).toMatchObject({ time: BASE + MIN, forming: false });
     expect(emitted.at(-1)).toMatchObject({ time: BASE + 3 * MIN });
     expect(emitted.at(-1)?.forming).toBeUndefined();
+    stop();
+  });
+
+  it('keeps a forming bar when preloaded cached history is backfilled in parallel', async () => {
+    vi.useFakeTimers();
+    const adapter = new GapJumpAdapter();
+    const feed = new LiveFeed(adapter, { now: () => BASE + 4 * MIN, coalesceMs: 16, staleMs: 60_000 });
+    const emitted: Bar[] = [];
+    const stop = feed.start(sym, tf, (b) => emitted.push(b), () => undefined, { history: [mkBar(0), mkBar(1)] });
+    expect(adapter.subscribeCount).toBe(1);
+
+    adapter.emitStatus('LIVE');
+    adapter.emitBar(mkBar(3, 103, false));
+    await vi.advanceTimersByTimeAsync(16);
+    expect(feed.bars.map((b) => b.time)).toEqual([BASE, BASE + MIN, BASE + 3 * MIN]);
+    expect(feed.bars.every((b) => !b.forming)).toBe(true);
     stop();
   });
 });

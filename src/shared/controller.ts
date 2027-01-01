@@ -23,10 +23,21 @@ export interface ChartController {
   destroy(): void;
 }
 
+/** Optional preloaded closed history passed to `startLive` to avoid a duplicate REST fetch. */
+export interface StartLiveOptions {
+  readonly history?: readonly Bar[];
+}
+
 /** Public API of the data engine used by the renderer shell. */
 export interface DataEngine {
   loadHistory(symbol: SymbolInfo, timeframe: Timeframe, limit?: number): Promise<readonly Bar[]>;
-  startLive(symbol: SymbolInfo, timeframe: Timeframe, onBar: (bar: Bar) => void, onState: (state: FeedState) => void): Unsubscribe;
+  startLive(
+    symbol: SymbolInfo,
+    timeframe: Timeframe,
+    onBar: (bar: Bar) => void,
+    onState: (state: FeedState) => void,
+    preload?: readonly Bar[] | StartLiveOptions,
+  ): Unsubscribe;
   setVenue(venue: string): void;
   searchSymbols(query: string, limit?: number): Promise<readonly SymbolInfo[]>;
   refreshCatalog(): Promise<void>;
