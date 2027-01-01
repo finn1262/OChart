@@ -5,15 +5,47 @@ export const DAY_MS = 86_400_000;
 /** Milliseconds in one epoch-aligned week (Thursday 00:00 UTC). */
 export const WEEK_MS = 7 * DAY_MS;
 
+/**
+ * Inclusive min/max custom interval bounds shared by the data layer and UI.
+ * Both parsers enforce these limits so a preset accepted in the menu can always
+ * be aggregated by the data engine.
+ */
+export const TIMEFRAME_BOUNDS: Readonly<Record<TimeframeUnit, { readonly min: number; readonly max: number }>> = Object.freeze({
+  ticks: { min: 1, max: 1000 },
+  seconds: { min: 1, max: 45 },
+  minutes: { min: 1, max: 45 },
+  hours: { min: 1, max: 4 },
+  days: { min: 1, max: 365 },
+  weeks: { min: 1, max: 52 },
+  months: { min: 1, max: 12 },
+});
+
 const MAX_VALUE: Record<TimeframeUnit, number> = {
-  ticks: 1000,
-  seconds: 45,
-  minutes: 45,
-  hours: 4,
-  days: 365,
-  weeks: 52,
-  months: 12,
+  ticks: TIMEFRAME_BOUNDS.ticks.max,
+  seconds: TIMEFRAME_BOUNDS.seconds.max,
+  minutes: TIMEFRAME_BOUNDS.minutes.max,
+  hours: TIMEFRAME_BOUNDS.hours.max,
+  days: TIMEFRAME_BOUNDS.days.max,
+  weeks: TIMEFRAME_BOUNDS.weeks.max,
+  months: TIMEFRAME_BOUNDS.months.max,
 };
+
+/** Inclusive bounds for range-bar size in minimum price ticks (1R..1000R). */
+export const RANGE_BOUNDS = Object.freeze({ min: 1, max: 1000 });
+
+/**
+ * Separate count-based range-bar identity (1R..1000R). Deliberately NOT a
+ * `Timeframe`: range bars have no UTC bucket and are built only from raw trades,
+ * so keeping the type distinct prevents accidental use in UTC-bucket APIs.
+ *
+ * `value` is the range threshold in minimum price ticks; the effective price
+ * distance from the bar's open is `value * minTick` (default `minTick = 1`).
+ */
+export interface RangeTimeframe {
+  readonly id: string;
+  readonly value: number;
+  readonly unit: 'ranges';
+}
 
 const FORMAT_UNIT: Record<TimeframeUnit, string> = {
   ticks: 'T',
@@ -33,6 +65,7 @@ const PARSE_SUFFIX: Readonly<Record<string, TimeframeUnit>> = {
   D: 'days',
   W: 'weeks',
   M: 'months',
+  H: 'hours',
 };
 
 /** Throws for malformed timeframe strings or values outside the supported preset ranges. */
@@ -44,11 +77,11 @@ export function parseTimeframe(input: string): Timeframe {
 
 /** Returns null instead of throwing for malformed or out-of-range timeframe strings. */
 export function tryParseTimeframe(input: string): Timeframe | null {
-  const match = /^([1-9]\d*)([TsmhDWM])$/.exec(input.trim());
+  const match = /^([1-9]\d*)([TsmhDWMH])$/.exec(input.trim());
   if (!match) return null;
   const value = Number(match[1]);
   const unit = PARSE_SUFFIX[match[2] ?? ''];
-  if (!unit || !Number.isSafeInteger(value) || value < 1 || value > MAX_VALUE[unit]) return null;
+  if (!unit || !Number.isSafeInteger(value) || value < TIMEFRAME_BOUNDS[unit].min || value > MAX_VALUE[unit]) return null;
   return Object.freeze({ id: `${value}${FORMAT_UNIT[unit]}`, value, unit });
 }
 
@@ -143,7 +176,24 @@ export function bucketOpens(startMs: number, endMs: number, timeframe: Timeframe
   return opens;
 }
 
-/** Standard timeframe presets exposed by the UI. */
+/** Parses a range-bar identifier (1R..1000R), or returns null when malformed/out of bounds. */
+export function parseRangeTimeframe(input: string): RangeTimeframe | null {
+  const match = /^([1-9]\d*)R$/.exec(input.trim());
+  if (!match) return null;
+  const value = Number(match[1]);
+  if (!Number.isSafeInteger(value) || value < RANGE_BOUNDS.min || value > RANGE_BOUNDS.max) return null;
+  return Object.freeze({ id: `${value}R`, value, unit: 'ranges' });
+}
+
+/** Canonical display identifier for a range timeframe, e.g. `10R`. */
+export function formatRangeTimeframe(timeframe: RangeTimeframe): string {
+  return `${timeframe.value}R`;
+}
+
+/** Range-bar presets exposed by the UI. */
+export const RANGE_PRESETS: readonly RangeTimeframe[] = Object.freeze(
+  [1, 2, 5, 10, 25, 50, 100, 250, 500, 1000].map((value) => parseRangeTimeframe(`${value}R`) as RangeTimeframe),
+);
 export const TIMEFRAME_PRESETS: readonly Timeframe[] = Object.freeze([
   '1T', '10T', '100T', '1000T',
   '1s', '5s', '10s', '15s', '30s', '45s',

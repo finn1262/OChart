@@ -14,6 +14,10 @@ export interface ToolbarCallbacks {
   readonly onLayoutClick: () => void;
   readonly onSaveLayout: () => void;
   readonly onSettingsClick: () => void;
+  /** Phase 2D feature hooks; omitted until the shell mounts their dialogs. */
+  readonly onImportExportClick?: () => void;
+  readonly onAlertsClick?: () => void;
+  readonly onReplayClick?: () => void;
 }
 
 export interface ToolbarState {
@@ -23,6 +27,7 @@ export interface ToolbarState {
   readonly chartType: ChartType;
   readonly volume: boolean;
   readonly layoutName: string;
+  readonly replayActive?: boolean;
 }
 
 export interface ToolbarParts {
@@ -33,6 +38,9 @@ export interface ToolbarParts {
   readonly volumeButton: HTMLButtonElement;
   readonly indicatorsButton: HTMLButtonElement;
   readonly layoutButton: HTMLButtonElement;
+  readonly importButton: HTMLButtonElement | null;
+  readonly alertsButton: HTMLButtonElement | null;
+  readonly replayButton: HTMLButtonElement | null;
 }
 
 const TYPE_LABELS: Readonly<Record<ChartType, string>> = {
@@ -79,6 +87,38 @@ export function createToolbar(callbacks: ToolbarCallbacks): ToolbarParts {
     onClick: callbacks.onIndicatorsClick,
   });
   group.append(symbolButton, timeframeButton, chartTypeButton, volumeButton, indicatorsButton);
+  let importButton: HTMLButtonElement | null = null;
+  let alertsButton: HTMLButtonElement | null = null;
+  let replayButton: HTMLButtonElement | null = null;
+  if (callbacks.onImportExportClick !== undefined) {
+    importButton = makeButton({
+      className: 'ochart-tool-btn',
+      title: 'Import / export CSV, JSON and workspace',
+      iconName: 'save',
+      onClick: callbacks.onImportExportClick,
+    });
+    group.appendChild(importButton);
+  }
+  if (callbacks.onAlertsClick !== undefined) {
+    alertsButton = makeButton({
+      className: 'ochart-tool-btn',
+      title: 'Alerts',
+      iconName: 'indicator',
+      label: 'Alerts',
+      onClick: callbacks.onAlertsClick,
+    });
+    group.appendChild(alertsButton);
+  }
+  if (callbacks.onReplayClick !== undefined) {
+    replayButton = makeButton({
+      className: 'ochart-tool-btn',
+      title: 'Bar replay',
+      iconName: 'clock',
+      label: 'Replay',
+      onClick: callbacks.onReplayClick,
+    });
+    group.appendChild(replayButton);
+  }
   element.appendChild(group);
 
   const spacer = el('div', 'ochart-topbar-spacer');
@@ -106,7 +146,7 @@ export function createToolbar(callbacks: ToolbarCallbacks): ToolbarParts {
   });
   right.append(layoutButton, saveButton, settingsButton);
   element.appendChild(right);
-  return { element, symbolButton, timeframeButton, chartTypeButton, volumeButton, indicatorsButton, layoutButton };
+  return { element, symbolButton, timeframeButton, chartTypeButton, volumeButton, indicatorsButton, layoutButton, importButton, alertsButton, replayButton };
 }
 
 export function updateToolbar(parts: ToolbarParts, state: ToolbarState): void {
@@ -129,4 +169,8 @@ export function updateToolbar(parts: ToolbarParts, state: ToolbarState): void {
 
   const layoutLabel = parts.layoutButton.querySelector('.ochart-btn-label');
   if (layoutLabel) layoutLabel.textContent = state.layoutName;
+  if (parts.replayButton !== null) {
+    parts.replayButton.classList.toggle('is-active', state.replayActive === true);
+    parts.replayButton.setAttribute('aria-pressed', String(state.replayActive === true));
+  }
 }

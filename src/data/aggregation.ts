@@ -1,5 +1,6 @@
 import type { Bar, Timeframe, Trade } from '../shared/types.js';
 import { bucketEndMs, bucketOpenMs, formatTimeframe, timeframeMs } from './timeframes.js';
+import type { RangeTimeframe } from './timeframes.js';
 
 /** Result of an aggregation, with the provisional current bucket kept separate from closed history. */
 export interface AggregationResult {
@@ -57,11 +58,11 @@ export function validateBar(bar: Bar, index = 0): void {
   if (bar.volume < 0) throw new DataValidationError(`Bar[${index}].volume must be non-negative`);
 }
 
-function assertAscending(times: readonly number[], kind: string): void {
+function assertAscending(times: readonly number[], kind: string, strict = true): void {
   for (let i = 1; i < times.length; i++) {
     const prev = times[i - 1] as number;
     const curr = times[i] as number;
-    if (curr <= prev) {
+    if (strict ? curr <= prev : curr < prev) {
       throw new DataValidationError(`${kind} timestamps must be strictly ascending and unique (${prev} -> ${curr} at ${i})`);
     }
   }
@@ -259,5 +260,122 @@ export class LiveBarAggregator {
     }
     out.push(toBar(this.current, true));
     return out;
+  }
+}
+/**
+ * Builds deterministic range bars (1R..1000R) from raw trades.
+ *
+ * A range bar opens at the first trade price (`reference`) and closes as soon as
+ * a trade reaches or crosses `timeframe.value * minTick` above or below that
+ * reference (relative tolerance 1e-9 absorbs decimal rounding). The triggering
+ * trade is included in the closing bar and becomes the open of the next bar.
+ * Range bars are never synthesized from candles.
+ *
+ * Because closed bar timestamps must be strictly ascending and unique, a bar
+ * whose first trade shares the millisecond of the previous closed bar's open
+ * time has its stored open time nudged forward by one millisecond.
+ */
+export function aggregateRangeBars(
+  trades: readonly Trade[],
+  timeframe: RangeTimeframe,
+  options: { readonly minTick?: number } = {},
+): AggregationResult {
+  for (let i = 0; i < trades.length; i++) validateTrade(trades[i] as Trade, i);
+  // Several trades can share one millisecond on a fast venue; output bar times are nudged to stay unique.
+  assertAscending(trades.map((t) => t.time), 'Trade', false);
+  if (trades.length === 0) return Object.freeze({ closed: [], forming: null });
+
+  const minTick = options.minTick ?? 1;
+  if (!Number.isFinite(minTick) || minTick <= 0) {
+    throw new DataValidationError('minTick must be finite and positive');
+  }
+  const threshold = timeframe.value * minTick;
+  if (!Number.isFinite(threshold) || threshold <= 0) {
+    throw new DataValidationError('Range threshold must be finite and positive');
+  }
+
+  const reached = (price: number, reference: number): boolean => {
+    const move = Math.max(price - reference, reference - price);
+    const tolerance = 1e-9 * Math.max(Math.abs(price), Math.abs(reference), threshold);
+    return move + tolerance >= threshold;
+  };
+
+  const closed: Bar[] = [];
+  let current: BucketAccumulator | null = null;
+  let lastClosedTime = -1;
+  for (const trade of trades) {
+    if (current === null) {
+      const time = trade.time <= lastClosedTime ? lastClosedTime + 1 : trade.time;
+      current = { time, open: trade.price, high: trade.price, low: trade.price, close: trade.price, volume: trade.size };
+    } else if (reached(trade.price, current.open)) {
+      appendToBucket(current, trade.price, trade.size);
+      if (!Number.isFinite(current.volume)) throw new DataValidationError('Range bar volume overflow');
+      const finished = toBar(current, false);
+      validateBar(finished, closed.length);
+      closed.push(finished);
+      lastClosedTime = finished.time;
+      const nextTime = trade.time <= lastClosedTime ? lastClosedTime + 1 : trade.time;
+      current = { time: nextTime, open: trade.price, high: trade.price, low: trade.price, close: trade.price, volume: trade.size };
+    } else {
+      appendToBucket(current, trade.price, trade.size);
+      if (!Number.isFinite(current.volume)) throw new DataValidationError('Range bar volume overflow');
+    }
+  }
+  if (current === null) return Object.freeze({ closed: [], forming: null });
+  const forming = toBar(current, true);
+  validateBar(forming, closed.length);
+  return { closed, forming };
+}
+
+/** Stateful tick-count aggregator for streaming trades into 1T..1000T bars. */
+export class LiveTickAggregator {
+  private current: BucketAccumulator | null = null;
+  private count = 0;
+  private lastClosedTime = -1;
+  private lastTradeTime = -1;
+
+  constructor(private readonly target: Timeframe) {
+    if (target.unit !== 'ticks') {
+      throw new DataValidationError(`LiveTickAggregator requires a tick timeframe, got ${formatTimeframe(target)}`);
+    }
+  }
+
+  /** Provisional current tick bar; never included in closed history. */
+  get forming(): Bar | null {
+    return this.current === null ? null : toBar(this.current, true);
+  }
+
+  get lastClosedBarTime(): number { return this.lastClosedTime; }
+
+  /**
+   * Consumes one trade and returns zero or one newly closed tick bar.
+   * Trades older than the last accepted trade are dropped so closed history cannot be rewritten.
+   */
+  pushTrade(trade: Trade): Bar[] {
+    validateTrade(trade, 0);
+    if (trade.time < this.lastTradeTime) return [];
+    this.lastTradeTime = trade.time;
+    if (this.current !== null && this.current.time <= this.lastClosedTime) {
+      this.current = null;
+      this.count = 0;
+    }
+    if (this.current === null) {
+      const time = trade.time <= this.lastClosedTime ? this.lastClosedTime + 1 : trade.time;
+      this.current = { time, open: trade.price, high: trade.price, low: trade.price, close: trade.price, volume: trade.size };
+      this.count = 1;
+    } else {
+      appendToBucket(this.current, trade.price, trade.size);
+      if (!Number.isFinite(this.current.volume)) throw new DataValidationError('Tick bar volume overflow');
+      this.count++;
+    }
+    if (this.count === this.target.value) {
+      const closed = toBar(this.current, false);
+      validateBar(closed, 0);
+      this.lastClosedTime = closed.time;
+      this.current = null;
+      this.count = 0;
+      return [closed];
+    }
+    return [];
   }
 }
