@@ -1,6 +1,6 @@
 import { BrowserWindow, app, dialog, ipcMain } from 'electron';
 import { createHash } from 'node:crypto';
-import { promises as fs, readdirSync } from 'node:fs';
+import { promises as fs, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import {
   MAX_SOCKET_MESSAGE_BYTES, MAX_SOCKETS_PER_WINDOW,
@@ -8,6 +8,8 @@ import {
 } from './security.js';
 import type { WorkspaceDocument } from '../shared/types.js';
 import { validateFetchInit, validateWorkspaceDocument } from './validation.js';
+import { AlertManager } from '../alerts/manager.js';
+import { bindAlertIpc } from '../alerts/ipc.js';
 
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 const MAX_FILE_BYTES = 32 * 1024 * 1024;
@@ -178,7 +180,25 @@ async function fetchAllowed(rawUrl: string, init: RequestInit): Promise<string> 
   throw new Error('Too many redirects');
 }
 
+
+function createAlertManager(): AlertManager {
+  const file = path.join(workspaceDir(), 'alerts.json');
+  let initial: string | null = null;
+  try {
+    initial = readFileSync(file, 'utf8');
+  } catch {
+    // No persisted alert state yet.
+  }
+  return new AlertManager({
+    initialStateJson: initial,
+    persist: (json) => { void atomicWrite(file, json).catch(() => undefined); },
+  });
+}
 export function registerIpc(): void {
+  const registerAlert = (channel: string, listener: (...args: unknown[]) => unknown): void => {
+    ipcMain.handle(channel, (event, ...args: unknown[]) => listener(event, ...args));
+  };
+  bindAlertIpc(registerAlert, (event) => assertSender(event as Electron.IpcMainInvokeEvent), createAlertManager());
   // Narrowly scoped deterministic mock bridge for E2E latency tests. Never registered in normal runs.
   if (process.env.OCHART_LATENCY_TEST === '1') {
     ipcMain.handle('latency:mock:open', (event, rawUrl: string) => {
