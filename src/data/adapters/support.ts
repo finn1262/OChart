@@ -4,9 +4,21 @@ import type {
 } from '../../shared/contracts.js';
 import { aggregateBars, aggregateTrades, DataValidationError, LiveBarAggregator, validateBar } from '../aggregation.js';
 import { bucketEndMs, bucketOpenMs, formatTimeframe, timeframeMs } from '../timeframes.js';
+import { FormingBarBuilder, KlineReconciler, type FormingTrade } from '../forming.js';
 
 /** Safe JSON value representation for untrusted provider payloads. */
 export type JsonValue = null | boolean | number | string | JsonValue[] | { readonly [key: string]: JsonValue };
+
+/** Venue trade optionally carrying the provider's trade id for deduplication. */
+export interface VenueTrade extends Trade {
+  readonly id?: string;
+}
+
+/** Subscription acknowledgement or error frame detected in a venue WS message. */
+export interface SubscriptionEvent {
+  readonly kind: 'ack' | 'error';
+  readonly detail?: string;
+}
 
 export function parseJson(text: string): JsonValue {
   try {
@@ -52,11 +64,14 @@ export function toBar(
   time: number, open: number, high: number, low: number, close: number, volume: number,
   forming = false,
 ): Bar {
-  const bar: Bar = forming
-    ? { time, open, high, low, close, volume, forming: true }
-    : { time, open, high, low, close, volume };
+  const bar: Bar = { time, open, high, low, close, volume, forming };
   validateBar(bar, 0);
   return bar;
+}
+
+/** Removes the provisional flag so kline reconciliation closes a bucket by succession. */
+export function unmarkedBar(bar: Bar): Bar {
+  return { time: bar.time, open: bar.open, high: bar.high, low: bar.low, close: bar.close, volume: bar.volume };
 }
 
 /** Sorts provider bars ascending and removes duplicate open times (first wins). */
@@ -188,16 +203,42 @@ export interface VenueSpec {
   readonly subscription: (symbol: string, channel: 'trades' | 'bars', native: NativeInterval | null) => VenueSubscription;
   readonly parsers: VenueParsers;
   readonly defaultSymbols: readonly SymbolInfo[];
+  /** Detects venue subscription ACK / error frames so failures are never reported as LIVE. */
+  readonly subscriptionEvent?: (json: JsonValue) => SubscriptionEvent | null;
+  /** Client keepalive payload sent periodically where the venue requires one. */
+  readonly keepalive?: () => string;
+  readonly keepaliveMs?: number;
+  /** Replies with a text `pong` when the venue sends a text `ping` frame. */
+  readonly pongOnPing?: boolean;
 }
 
 function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) throw new DataValidationError('Request aborted');
 }
 
+function sameBar(a: Bar | null, b: Bar | null): boolean {
+  if (a === null || b === null) return a === b;
+  return a.time === b.time
+    && a.open === b.open
+    && a.high === b.high
+    && a.low === b.low
+    && a.close === b.close
+    && a.volume === b.volume
+    && Boolean(a.forming) === Boolean(b.forming);
+}
+
+function shortDetail(message: string): string {
+  return message.replace(/\s+/g, ' ').trim().slice(0, 300);
+}
+
 /**
  * Reusable DataAdapter backed by the renderer IPC bridge and a venue's pure parsers.
  * REST history is always fetched from bars <= the requested timeframe; larger candles
  * are never subdivided into invented smaller bars.
+ *
+ * Live bar feeds use up to two sockets (kline + trades) per active chart, well within
+ * MAX_SOCKETS_PER_WINDOW=16 for the supported pane layouts. Venues without a public
+ * trade channel fall back to kline-only streaming.
  */
 export class BridgeVenueAdapter implements DataAdapter {
   readonly id: string;
@@ -250,27 +291,88 @@ export class BridgeVenueAdapter implements DataAdapter {
 
   subscribeTrades(symbol: string, onTrade: (trade: Trade) => void, onStatus: FeedStatusListener): Unsubscribe {
     return this.openFeed(symbol, 'trades', null, (data) => {
-      for (const trade of this.spec.parsers.tradeMessage(parseJson(data))) onTrade(trade);
+      let parsed: JsonValue;
+      try { parsed = parseJson(data); } catch { return; }
+      let trades: readonly Trade[];
+      try { trades = this.spec.parsers.tradeMessage(parsed); } catch { return; }
+      for (const trade of trades) onTrade(trade);
     }, onStatus);
   }
 
+  /**
+   * Trade-derived forming bars plus parallel native kline confirmation.
+   * Trade frames drive sub-candle forming updates; the kline channel supplies
+   * authoritative closed bars without downgrading an already emitted bucket.
+   */
   subscribeBars(symbol: string, timeframe: Timeframe, onBar: (bar: Bar) => void, onStatus: FeedStatusListener): Unsubscribe {
-    if (!this.capabilities.bars) {
-      return this.aggregateFromTrades(symbol, timeframe, onBar, onStatus);
-    }
-    const native = this.spec.nativeInterval(timeframe);
+    const native = this.capabilities.bars ? this.spec.nativeInterval(timeframe) : null;
     if (native === null) {
       return this.aggregateFromTrades(symbol, timeframe, onBar, onStatus);
     }
-    const aggregator = native.timeframe.id === timeframe.id
-      ? null
-      : new LiveBarAggregator(timeframe, native.timeframe);
-    return this.openFeed(symbol, 'bars', native, (data) => {
-      for (const bar of this.spec.parsers.candleMessage(parseJson(data))) {
-        if (aggregator === null) onBar(bar);
-        else for (const emitted of aggregator.push(bar)) onBar(emitted);
+    if (!this.capabilities.trades) {
+      // Venues without a trade channel fall back to kline-only streaming.
+      return this.subscribeKlinesOnly(symbol, timeframe, native, onBar, onStatus);
+    }
+
+    const builder = new FormingBarBuilder(timeframe);
+    const klines = new KlineReconciler(timeframe, native);
+    let closed = false;
+    let lastEmitted: Bar | null = null;
+    let lastClosedTime = -1;
+    let liveSent = false;
+
+    const emit = (bar: Bar): void => {
+      if (closed) return;
+      if (lastEmitted !== null && bar.time < lastEmitted.time) return;
+      if (lastClosedTime >= bar.time) return;
+      if (!bar.forming) lastClosedTime = bar.time;
+      if (sameBar(lastEmitted, bar)) return;
+      lastEmitted = bar;
+      onBar(bar);
+    };
+    const status: FeedStatusListener = (state, detail) => {
+      if (closed) return;
+      if (state === 'LIVE') {
+        if (liveSent) return;
+        liveSent = true;
       }
-    }, onStatus);
+      onStatus(state, detail);
+    };
+
+    const klineUnsub = this.openFeed(symbol, 'bars', native, (data) => {
+      let parsed: JsonValue;
+      try { parsed = parseJson(data); } catch { return; }
+      let bars: readonly Bar[];
+      try { bars = this.spec.parsers.candleMessage(parsed); } catch { return; }
+      let forming: Bar | null = null;
+      for (const bar of bars) {
+        const result = klines.push(bar);
+        for (const closedBar of result.closed) {
+          for (const authoritative of builder.reconcileClosed(closedBar)) emit(authoritative);
+        }
+        if (result.forming !== null) forming = result.forming;
+      }
+      if (forming !== null && !builder.hasTradeActivity(forming.time)
+        && builder.lastClosedBarTime < forming.time) {
+        emit(forming);
+      }
+    }, status);
+
+    const tradeUnsub = this.openFeed(symbol, 'trades', null, (data) => {
+      let parsed: JsonValue;
+      try { parsed = parseJson(data); } catch { return; }
+      let trades: readonly Trade[];
+      try { trades = this.spec.parsers.tradeMessage(parsed); } catch { return; }
+      for (const trade of trades) {
+        for (const bar of builder.pushTrade(trade as FormingTrade)) emit(bar);
+      }
+    }, status);
+
+    return () => {
+      closed = true;
+      klineUnsub();
+      tradeUnsub();
+    };
   }
 
   async discoverSymbols(signal?: AbortSignal): Promise<SymbolInfo[]> {
@@ -288,6 +390,39 @@ export class BridgeVenueAdapter implements DataAdapter {
     return [...this.spec.defaultSymbols];
   }
 
+  /** Kline-only fallback for venues that do not expose a public trade channel. */
+  private subscribeKlinesOnly(
+    symbol: string,
+    timeframe: Timeframe,
+    native: NativeInterval,
+    onBar: (bar: Bar) => void,
+    onStatus: FeedStatusListener,
+  ): Unsubscribe {
+    const klines = new KlineReconciler(timeframe, native);
+    let lastEmitted: Bar | null = null;
+    let lastClosedTime = -1;
+    const emit = (bar: Bar): void => {
+      if (lastClosedTime >= bar.time) return;
+      if (!bar.forming) lastClosedTime = bar.time;
+      if (sameBar(lastEmitted, bar)) return;
+      lastEmitted = bar;
+      onBar(bar);
+    };
+    return this.openFeed(symbol, 'bars', native, (data) => {
+      let parsed: JsonValue;
+      try { parsed = parseJson(data); } catch { return; }
+      let bars: readonly Bar[];
+      try { bars = this.spec.parsers.candleMessage(parsed); } catch { return; }
+      let forming: Bar | null = null;
+      for (const bar of bars) {
+        const result = klines.push(bar);
+        for (const closedBar of result.closed) emit(closedBar);
+        if (result.forming !== null) forming = result.forming;
+      }
+      if (forming !== null) emit(forming);
+    }, onStatus);
+  }
+
   private openFeed(
     symbol: string,
     channel: 'trades' | 'bars',
@@ -298,23 +433,53 @@ export class BridgeVenueAdapter implements DataAdapter {
     const socket = new BridgeSocket(this.bridge);
     const url = this.spec.socketUrl(symbol, channel, native);
     let closed = false;
+    let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
     const emitStatus = (status: string): void => {
       if (closed) return;
       if (status === 'OPEN') onStatus('LIVE');
       else if (status === 'CLOSED') onStatus('RECONNECTING');
       else if (status === 'ERROR') onStatus('ERROR');
     };
-    void socket.open(url, (data) => {
-      if (!closed) onData(data);
-    }, emitStatus).then(() => {
+    const onMessage = (data: string): void => {
+      if (closed) return;
+      if (this.spec.pongOnPing === true && data === 'ping') {
+        void socket.send('pong').catch(() => onStatus('ERROR', `${this.name} pong failed`));
+        return;
+      }
+      let parsed: JsonValue | null;
+      try { parsed = parseJson(data); } catch { parsed = null; }
+      if (parsed !== null) {
+        const event = this.spec.subscriptionEvent?.(parsed);
+        if (event !== null && event !== undefined && event.kind === 'error') {
+          onStatus('ERROR', shortDetail(event.detail ?? `${this.name} subscription error`));
+          return;
+        }
+      }
+      onData(data);
+    };
+    void socket.open(url, onMessage, emitStatus).then(() => {
       if (closed) return;
       const sub = this.spec.subscription(symbol, channel, native);
-      for (const message of sub.messages) void socket.send(message).catch(() => onStatus('ERROR'));
+      for (const message of sub.messages) {
+        void socket.send(message).catch(() => onStatus('ERROR', `${this.name} subscription send failed`));
+      }
+      const payload = this.spec.keepalive?.();
+      const interval = this.spec.keepaliveMs;
+      if (payload !== null && payload !== undefined && interval !== undefined && interval > 0) {
+        keepaliveTimer = setInterval(() => {
+          if (closed) return;
+          void socket.send(payload).catch(() => onStatus('ERROR', `${this.name} keepalive failed`));
+        }, interval);
+      }
     }).catch(() => {
-      if (!closed) onStatus('ERROR');
+      if (!closed) onStatus('ERROR', `${this.name} socket failed to open`);
     });
     return () => {
       closed = true;
+      if (keepaliveTimer !== null) {
+        clearInterval(keepaliveTimer);
+        keepaliveTimer = null;
+      }
       socket.close();
     };
   }
@@ -326,47 +491,34 @@ export class BridgeVenueAdapter implements DataAdapter {
     onBar: (bar: Bar) => void,
     onStatus: FeedStatusListener,
   ): Unsubscribe {
+    if (timeframe.unit !== 'ticks') {
+      const builder = new FormingBarBuilder(timeframe);
+      return this.subscribeTrades(symbol, (trade) => {
+        for (const bar of builder.pushTrade(trade as FormingTrade)) onBar(bar);
+      }, onStatus);
+    }
     let current: Bar | null = null;
     let count = 0;
-    const ms = timeframeMs(timeframe);
     return this.subscribeTrades(symbol, (trade) => {
-      if (ms !== null) {
-        const open = Math.floor(trade.time / ms) * ms;
-        if (current === null || current.time !== open) {
-          if (current !== null) onBar({ ...current, forming: false });
-          current = { time: open, open: trade.price, high: trade.price, low: trade.price, close: trade.price, volume: trade.size, forming: true };
-        } else {
-          current = {
-            ...current,
-            high: Math.max(current.high, trade.price),
-            low: Math.min(current.low, trade.price),
-            close: trade.price,
-            volume: current.volume + trade.size,
-            forming: true,
-          };
-        }
+      count++;
+      if (current === null) {
+        current = { time: trade.time, open: trade.price, high: trade.price, low: trade.price, close: trade.price, volume: trade.size, forming: true };
+      } else {
+        current = {
+          ...current,
+          high: Math.max(current.high, trade.price),
+          low: Math.min(current.low, trade.price),
+          close: trade.price,
+          volume: current.volume + trade.size,
+          forming: true,
+        };
+      }
+      if (count >= timeframe.value) {
+        onBar({ ...current, forming: false });
+        current = null;
+        count = 0;
+      } else {
         onBar(current);
-      } else if (timeframe.unit === 'ticks') {
-        count++;
-        if (current === null) {
-          current = { time: trade.time, open: trade.price, high: trade.price, low: trade.price, close: trade.price, volume: trade.size, forming: true };
-        } else {
-          current = {
-            ...current,
-            high: Math.max(current.high, trade.price),
-            low: Math.min(current.low, trade.price),
-            close: trade.price,
-            volume: current.volume + trade.size,
-            forming: true,
-          };
-        }
-        if (count >= timeframe.value) {
-          onBar({ ...current, forming: false });
-          current = null;
-          count = 0;
-        } else {
-          onBar(current);
-        }
       }
     }, onStatus);
   }
@@ -389,6 +541,14 @@ export function toTrade(time: number, price: number, size: number): Trade {
   return Object.freeze({ time: Math.trunc(time), price, size });
 }
 
+/** Converts raw numeric trade fields into a validated trade with an optional provider trade id. */
+export function toVenueTrade(time: number, price: number, size: number, id: string | null): VenueTrade {
+  const base = toTrade(time, price, size);
+  return id !== null && id !== ''
+    ? Object.freeze({ ...base, id })
+    : Object.freeze({ ...base });
+}
+
 /** Picks the coarsest native interval whose duration divides `targetMs` exactly. */
 export function chooseNativeInterval(
   candidates: readonly { readonly code: string; readonly timeframe: Timeframe }[],
@@ -404,4 +564,4 @@ export function chooseNativeInterval(
 }
 
 /** Re-export aggregation so venue modules can use forming-aware trade aggregation in tests. */
-export { aggregateTrades };
+export { aggregateTrades, LiveBarAggregator };

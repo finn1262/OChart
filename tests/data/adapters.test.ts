@@ -1,7 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { Bar, SymbolInfo, Trade } from '../../src/shared/types.js';
 import { parseJson } from '../../src/data/adapters/support.js';
-import { createAdapter, VENUE_IDS } from '../../src/data/adapters/index.js';
+import { createAdapter, VENUE_IDS, VENUE_SPECS } from '../../src/data/adapters/index.js';
 import { parseKlines, parseAggTrades, parseExchangeInfo, parseKlineEvent, parseTradeEvent } from '../../src/data/adapters/binance.js';
 import { parseKlineResponse, parseRecentTrades, parseInstruments as parseBybitInstruments, parseKlineTopic, parseTradeTopic } from '../../src/data/adapters/bybit.js';
 import { parseCandles, parseTrades as parseOkxTrades, parseInstruments as parseOkxInstruments, parseCandleChannel, parseTradeChannel } from '../../src/data/adapters/okx.js';
@@ -9,11 +9,12 @@ import { parseCandles as parseCbCandles, parseMarketTrades, parseProducts, parse
 import { parseOhlc, parseTrades as parseKrakenTrades, parseAssetPairs, parseV2Ohlc, parseV2Trade } from '../../src/data/adapters/kraken.js';
 import { parseCandleSnapshot, parseInfoSymbols, parseWsCandle, parseWsTrades as parseHlTrades } from '../../src/data/adapters/hyperliquid.js';
 import { parseChartData, parseInstruments as parseDeribitInstruments, parseTrades as parseDeribitTrades, parseChartTrades, parseWsTrades as parseDeribitWsTrades } from '../../src/data/adapters/deribit.js';
-import { ALLOWED_HOSTS } from '../../src/main/security.js';
+import { ALLOWED_HOSTS, MAX_SOCKETS_PER_WINDOW } from '../../src/main/security.js';
 import { parseTimeframe } from '../../src/data/timeframes.js';
 import { createMockBridge, loadFixture } from './helpers.js';
 
 const T0 = 1699999200000;
+const T1 = T0 + 60_000;
 const EXPECTED = [
   { time: T0, open: 100, high: 101, low: 99.5, close: 100.5, volume: 12.5 },
   { time: T0 + 60_000, open: 100.5, high: 102, low: 100, close: 101.5, volume: 15 },
@@ -206,5 +207,283 @@ describe('BridgeVenueAdapter over OChartBridge', () => {
       expect(() => parseJson(JSON.stringify(loadFixture(venue.id, 'history')))).not.toThrow();
     }
     expect(new Set(VENUE_IDS).size).toBe(8);
+  });
+});
+
+// --- Phase 1A: trade-derived forming candles, kline reconciliation, keepalive and ACKs ---
+
+interface LiveVenueCase {
+  readonly id: string;
+  readonly symbol: string;
+  readonly klineUrlPart: string;
+  readonly tradeUrlPart: string;
+  readonly tradeFrame: (time: number, price: number, size: number, id: number) => Record<string, unknown>;
+  readonly confirmFrame: Record<string, unknown>;
+  readonly ackFrame: Record<string, unknown>;
+  readonly errorFrame: Record<string, unknown>;
+  readonly errorDetail: string;
+  readonly pingPayload?: string;
+}
+
+const LIVE_VENUES: readonly LiveVenueCase[] = [
+  {
+    id: 'binance',
+    symbol: 'SIMBTCUSDT',
+    klineUrlPart: '@kline_1m',
+    tradeUrlPart: '@aggTrade',
+    tradeFrame: (time, price, size, id) => ({ e: 'trade', T: time, p: String(price), q: String(size), a: id }),
+    confirmFrame: {
+      e: 'kline', s: 'simbtcusdt',
+      k: { t: T0, T: T0 + 59_999, s: 'simbtcusdt', i: '1m', o: '100', h: '101', l: '99.5', c: '100.5', v: '12.5', x: true },
+    },
+    ackFrame: { result: null, id: 1 },
+    errorFrame: { result: null, id: 1, error: { code: 2, msg: 'bad stream' } },
+    errorDetail: 'bad stream',
+    pingPayload: '{"method":"PING"}',
+  },
+  {
+    id: 'bybit',
+    symbol: 'SIMBTCUSDT',
+    klineUrlPart: '/v5/public/spot',
+    tradeUrlPart: '/v5/public/spot',
+    tradeFrame: (time, price, size, id) => ({
+      topic: 'publicTrade.SIMBTCUSDT', type: 'delta', ts: time,
+      data: [{ T: String(time), p: String(price), v: String(size), S: 'Buy', i: String(id) }],
+    }),
+    confirmFrame: {
+      topic: 'kline.1.SIMBTCUSDT', type: 'delta', ts: T0 + 59_999,
+      data: [['1699999200000', '100', '101', '99.5', '100.5', '12.5', '1250', true]],
+    },
+    ackFrame: { success: true, ret_msg: '', op: 'subscribe' },
+    errorFrame: { success: false, ret_msg: 'invalid topic', op: 'subscribe' },
+    errorDetail: 'invalid topic',
+    pingPayload: '{"op":"ping"}',
+  },
+  {
+    id: 'okx',
+    symbol: 'SIMBTC-USDT',
+    klineUrlPart: '/ws/v5/business',
+    tradeUrlPart: '/ws/v5/public',
+    tradeFrame: (time, price, size, id) => ({
+      arg: { channel: 'trades', instId: 'SIMBTC-USDT' },
+      data: [{ ts: String(time), px: String(price), sz: String(size), tradeId: String(id) }],
+    }),
+    confirmFrame: {
+      arg: { channel: 'candle1m', instId: 'SIMBTC-USDT' },
+      data: [['1699999200000', '100', '101', '99.5', '100.5', '12.5', '12.5', '1250', '1']],
+    },
+    ackFrame: { event: 'subscribe', arg: { channel: 'trades' } },
+    errorFrame: { event: 'error', code: '60012', msg: 'Invalid request' },
+    errorDetail: '60012',
+    pingPayload: 'ping',
+  },
+  {
+    id: 'coinbase',
+    symbol: 'SIMBTC-USD',
+    klineUrlPart: 'advanced-trade-ws.coinbase.com',
+    tradeUrlPart: 'advanced-trade-ws.coinbase.com',
+    tradeFrame: (time, price, size, id) => ({
+      channel: 'market_trades',
+      events: [{ trades: [{ time: new Date(time).toISOString(), price: String(price), size: String(size), trade_id: String(id), product_id: 'SIMBTC-USD' }] }],
+    }),
+    // Coinbase candles have no close flag; the next bucket open confirms T0 closed.
+    confirmFrame: {
+      channel: 'candles',
+      events: [{ candles: [{ start: new Date(T0 + 60_000).toISOString(), open: '100.5', high: '102', low: '100', close: '101.5', volume: '15' }] }],
+    },
+    ackFrame: { channel: 'subscriptions', events: [] },
+    errorFrame: { channel: 'error', events: [{ error_message: 'unknown product' }] },
+    errorDetail: 'unknown product',
+  },
+  {
+    id: 'kraken',
+    symbol: 'SIMBTCUSD',
+    klineUrlPart: 'ws.kraken.com/v2',
+    tradeUrlPart: 'ws.kraken.com/v2',
+    tradeFrame: (time, price, size, id) => ({
+      channel: 'trade', type: 'update',
+      data: [{ symbol: 'SIMBTC/USD', price: String(price), qty: String(size), timestamp: new Date(time).toISOString(), trade_id: id }],
+    }),
+    // Kraken v2 ohlc has no close flag; the next bucket open confirms T0 closed.
+    confirmFrame: {
+      channel: 'ohlc', type: 'update',
+      data: [{ symbol: 'SIMBTC/USD', interval: 1, open_ts: new Date(T0 + 60_000).toISOString(), open: '100.5', high: '102', low: '100', close: '101.5', volume: '15' }],
+    },
+    ackFrame: { method: 'subscribe', status: 'subscribed', channel: 'trade' },
+    errorFrame: { method: 'subscribe', status: 'error', error: 'Subscription depth exceeded' },
+    errorDetail: 'Subscription depth exceeded',
+    pingPayload: '{"method":"ping"}',
+  },
+  {
+    id: 'hyperliquid',
+    symbol: 'SIMBTC',
+    klineUrlPart: 'api.hyperliquid.xyz/ws',
+    tradeUrlPart: 'api.hyperliquid.xyz/ws',
+    tradeFrame: (time, price, size, id) => ({
+      channel: 'trades',
+      data: [{ coin: 'SIMBTC', px: String(price), sz: String(size), time, tid: id, side: 'B' }],
+    }),
+    // Hyperliquid candle has no close flag; the next bucket open confirms T0 closed.
+    confirmFrame: {
+      channel: 'candle',
+      data: { t: T0 + 60_000, T: T0 + 119_999, s: 'SIMBTC', i: '1m', o: '100.5', h: '102', l: '100', c: '101.5', v: '15' },
+    },
+    ackFrame: { channel: 'subscriptionResponse', data: { method: 'subscribe' } },
+    errorFrame: { error: 'Invalid subscription' },
+    errorDetail: 'Invalid subscription',
+  },
+  {
+    id: 'deribit',
+    symbol: 'SIMBTC-PERPETUAL',
+    klineUrlPart: 'www.deribit.com/ws/api/v2',
+    tradeUrlPart: 'www.deribit.com/ws/api/v2',
+    tradeFrame: (time, price, size, id) => ({
+      jsonrpc: '2.0', method: 'subscription',
+      params: { channel: 'trades.SIMBTC-PERPETUAL', data: [{ trade_seq: id, timestamp: time, price, amount: size }] },
+    }),
+    // Deribit chart.trades has no close flag; the next bucket open confirms T0 closed.
+    confirmFrame: {
+      jsonrpc: '2.0', method: 'subscription',
+      params: { channel: 'chart.trades.SIMBTC-PERPETUAL.1', data: [{ t: T0 + 60_000, o: 100.5, h: 102, l: 100, c: 101.5, v: 15 }] },
+    },
+    ackFrame: { jsonrpc: '2.0', id: 1, result: ['trades.SIMBTC-PERPETUAL'] },
+    errorFrame: { jsonrpc: '2.0', id: 1, error: { code: 10001, message: 'invalid instrument' } },
+    errorDetail: 'invalid instrument',
+    pingPayload: '{"jsonrpc":"2.0","method":"public/ping"}',
+  },
+];
+
+describe('trade-derived forming candles, WS heartbeats and ACK/error handling', () => {
+  for (const venue of LIVE_VENUES) {
+    it(`${venue.id}: trade frames drive forming bars, klines confirm closes, both sockets close on unsub`, async () => {
+      const mock = createMockBridge();
+      const adapter = createAdapter(venue.id, mock.bridge);
+      const bars: Bar[] = [];
+      const statuses: { state: string; detail?: string }[] = [];
+      const unsub = adapter.subscribeBars(venue.symbol, parseTimeframe('1m'), (b) => bars.push(b), (state, detail) => statuses.push({ state, detail }));
+      for (let i = 0; i < 6; i++) await Promise.resolve();
+
+      expect(mock.sockets).toHaveLength(2);
+      expect(mock.sockets[0]?.url).toContain(venue.klineUrlPart);
+      expect(mock.sockets[1]?.url).toContain(venue.tradeUrlPart);
+      const spec = VENUE_SPECS[venue.id];
+      const tf = parseTimeframe('1m');
+      expect(mock.sockets[0]?.sent).toEqual(spec?.subscription(venue.symbol, 'bars', spec.nativeInterval(tf) ?? null).messages ?? []);
+      expect(mock.sockets[1]?.sent).toEqual(spec?.subscription(venue.symbol, 'trades', null).messages ?? []);
+      expect(mock.sockets.length).toBeLessThanOrEqual(MAX_SOCKETS_PER_WINDOW);
+      for (const socket of mock.sockets) {
+        const url = new URL(socket.url);
+        expect(ALLOWED_HOSTS.has(url.hostname)).toBe(true);
+      }
+      mock.emitStatus(0, 'OPEN');
+      mock.emitStatus(1, 'OPEN');
+      expect(statuses.filter((s) => s.state === 'LIVE')).toHaveLength(1);
+
+      // First trade in the bucket seeds the forming bar from the trade stream.
+      mock.emitMessage(1, JSON.stringify(venue.tradeFrame(T0 + 1000, 100.5, 0.25, 1)));
+      expect(bars).toHaveLength(1);
+      expect(bars[0]).toMatchObject({ time: T0, open: 100.5, high: 100.5, low: 100.5, close: 100.5, volume: 0.25, forming: true });
+
+      // Second trade updates high, close and volume without waiting for the native candle.
+      mock.emitMessage(1, JSON.stringify(venue.tradeFrame(T0 + 2000, 101.5, 0.5, 2)));
+      expect(bars).toHaveLength(2);
+      expect(bars[1]).toMatchObject({ time: T0, open: 100.5, high: 101.5, low: 100.5, close: 101.5, volume: 0.75, forming: true });
+
+      // Duplicate venue trade id and a stale out-of-order trade do not double-count volume.
+      mock.emitMessage(1, JSON.stringify(venue.tradeFrame(T0 + 2000, 101.5, 0.5, 2)));
+      mock.emitMessage(1, JSON.stringify(venue.tradeFrame(T0 - 1000, 999, 5, 0)));
+      expect(bars).toHaveLength(2);
+
+      // An out-of-order trade updates low while keeping chronological open/close.
+      mock.emitMessage(1, JSON.stringify(venue.tradeFrame(T0 + 1500, 99.5, 0.25, 3)));
+      expect(bars).toHaveLength(3);
+      expect(bars[2]).toMatchObject({ time: T0, open: 100.5, high: 101.5, low: 99.5, close: 101.5, volume: 1, forming: true });
+
+      // Native forming candle for the same bucket must not downgrade the trade-derived bar.
+      mock.emitMessage(0, JSON.stringify(loadFixture(venue.id, 'ws-candle')));
+      expect(bars).toHaveLength(3);
+
+      // Authoritative kline confirmation finalises the bucket.
+      mock.emitMessage(0, JSON.stringify(venue.confirmFrame));
+      const closed = bars.find((b) => b.time === T0 && b.forming === undefined);
+      expect(closed).toMatchObject(EXPECTED[0] as Bar);
+
+      // Stale trades for a closed bucket are ignored (closed history is never rewritten).
+      const countAfterClose = bars.length;
+      mock.emitMessage(1, JSON.stringify(venue.tradeFrame(T0 + 3000, 80, 10, 4)));
+      expect(bars.length).toBe(countAfterClose);
+
+      // Trades in the next bucket start a new forming bar.
+      mock.emitMessage(1, JSON.stringify(venue.tradeFrame(T1 + 1000, 102, 2, 5)));
+      expect(bars.some((b) => b.time === T1 && b.forming === true && b.open === 102 && b.volume === 2)).toBe(true);
+      for (let i = 1; i < bars.length; i++) {
+        expect((bars[i] as Bar).time).toBeGreaterThanOrEqual((bars[i - 1] as Bar).time);
+      }
+
+      unsub();
+      expect(mock.sockets[0]?.closed).toBe(true);
+      expect(mock.sockets[1]?.closed).toBe(true);
+    });
+
+    it(`${venue.id}: subscription ACK does not signal ERROR, error frame forwards detail`, async () => {
+      const mock = createMockBridge();
+      const adapter = createAdapter(venue.id, mock.bridge);
+      const statuses: { state: string; detail?: string }[] = [];
+      const unsub = adapter.subscribeBars(venue.symbol, parseTimeframe('1m'), () => undefined, (state, detail) => statuses.push({ state, detail }));
+      for (let i = 0; i < 6; i++) await Promise.resolve();
+      mock.emitStatus(0, 'OPEN');
+      mock.emitMessage(0, JSON.stringify(venue.ackFrame));
+      expect(statuses.some((s) => s.state === 'ERROR')).toBe(false);
+      expect(statuses.some((s) => s.state === 'LIVE')).toBe(true);
+
+      mock.emitMessage(0, JSON.stringify(venue.errorFrame));
+      const error = statuses.find((s) => s.state === 'ERROR');
+      expect(error?.detail).toContain(venue.errorDetail);
+      unsub();
+    });
+  }
+
+  it('sends venue-specific keepalive frames on schedule and stops after unsubscribe', async () => {
+    vi.useFakeTimers();
+    try {
+      let checked = 0;
+      for (const venue of LIVE_VENUES) {
+        const spec = VENUE_SPECS[venue.id];
+        if (spec?.keepaliveMs === undefined || spec.keepalive === undefined) continue;
+        checked++;
+        expect(spec.keepaliveMs).toBeGreaterThan(0);
+        expect(spec.keepalive()).toBe(venue.pingPayload);
+        const mock = createMockBridge();
+        const adapter = createAdapter(venue.id, mock.bridge);
+        const unsub = adapter.subscribeBars(venue.symbol, parseTimeframe('1m'), () => undefined, () => undefined);
+        for (let i = 0; i < 6; i++) await Promise.resolve();
+        const before = mock.sockets[0]?.sent.length ?? 0;
+        vi.advanceTimersByTime(spec.keepaliveMs);
+        expect(mock.sockets[0]?.sent.slice(before)).toContain(venue.pingPayload);
+        unsub();
+        const afterUnsub = mock.sockets[0]?.sent.length ?? 0;
+        vi.advanceTimersByTime(spec.keepaliveMs * 2);
+        expect(mock.sockets[0]?.sent.length).toBe(afterUnsub);
+      }
+      expect(checked).toBeGreaterThanOrEqual(5);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('replies to Binance text ping frames with pong', async () => {
+    const mock = createMockBridge();
+    const adapter = createAdapter('binance', mock.bridge);
+    const unsub = adapter.subscribeBars('SIMBTCUSDT', parseTimeframe('1m'), () => undefined, () => undefined);
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    mock.emitMessage(0, 'ping');
+    expect(mock.sockets[0]?.sent).toContain('pong');
+    unsub();
+  });
+
+  it('documents venues that rely on server heartbeats / message freshness instead of client pings', () => {
+    expect(VENUE_SPECS.coinbase?.keepaliveMs).toBeUndefined();
+    expect(VENUE_SPECS.hyperliquid?.keepaliveMs).toBeUndefined();
+    expect(VENUE_SPECS.hyperliquid?.capabilities.trades).toBe(true);
   });
 });

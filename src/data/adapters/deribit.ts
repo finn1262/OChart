@@ -2,8 +2,8 @@ import type { Bar, SymbolInfo, Timeframe, Trade } from '../../shared/types.js';
 import type { HistoryRequest } from '../../shared/contracts.js';
 import { parseTimeframe, timeframeMs } from '../timeframes.js';
 import {
-  asArray, asObject, field, num, str, toBar, toTrade,
-  type JsonValue, type NativeInterval, type VenueSpec,
+  asArray, asObject, field, num, str, toBar, toTrade, toVenueTrade, unmarkedBar,
+  type JsonValue, type NativeInterval, type SubscriptionEvent, type VenueSpec,
 } from './support.js';
 
 const REST = 'https://www.deribit.com';
@@ -134,9 +134,24 @@ export function parseWsTrades(json: JsonValue): readonly Trade[] {
     const price = num(field(obj, 'price'));
     const size = num(field(obj, 'amount'));
     if (time === null || price === null || size === null) continue;
-    trades.push(toTrade(time, price, size));
+    const seq = num(field(obj, 'trade_seq'));
+    trades.push(toVenueTrade(time, price, size, seq === null ? str(field(obj, 'trade_seq')) : String(seq)));
   }
   return trades;
+}
+
+/** Detects Deribit WS subscription ACK and JSON-RPC error frames. */
+export function parseSubscriptionEvent(json: JsonValue): SubscriptionEvent | null {
+  const obj = asObject(json);
+  if (obj === null) return null;
+  const error = asObject(field(obj, 'error'));
+  if (error !== null) {
+    const code = num(field(error, 'code'));
+    const message = str(field(error, 'message')) ?? 'Deribit subscription error';
+    return { kind: 'error', detail: code === null ? `Deribit: ${message}` : `Deribit ${code}: ${message}` };
+  }
+  if (field(obj, 'result') !== undefined && field(obj, 'id') !== undefined) return { kind: 'ack' };
+  return null;
 }
 
 export function deribitNativeInterval(timeframe: Timeframe): NativeInterval | null {
@@ -183,8 +198,11 @@ export const deribitSpec: VenueSpec = {
     history: parseChartData,
     trades: parseTrades,
     symbols: parseInstruments,
-    candleMessage: (json) => parseChartTrades(json).map((bar) => ({ ...bar, forming: true })),
+    candleMessage: (json) => parseChartTrades(json).map(unmarkedBar),
     tradeMessage: parseWsTrades,
   },
+  subscriptionEvent: parseSubscriptionEvent,
+  keepaliveMs: 10_000,
+  keepalive: () => JSON.stringify({ jsonrpc: '2.0', method: 'public/ping' }),
   defaultSymbols: DERIBIT_DEFAULTS,
 };

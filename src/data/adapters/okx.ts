@@ -2,8 +2,8 @@ import type { Bar, SymbolInfo, Timeframe, Trade } from '../../shared/types.js';
 import type { HistoryRequest } from '../../shared/contracts.js';
 import { parseTimeframe, timeframeMs } from '../timeframes.js';
 import {
-  asArray, asObject, chooseNativeInterval, field, normalizeBars, normalizeTrades, num, str, toBar, toTrade,
-  type JsonValue, type NativeInterval, type VenueSpec,
+  asArray, asObject, chooseNativeInterval, field, normalizeBars, normalizeTrades, num, str, toBar, toTrade, toVenueTrade,
+  type JsonValue, type NativeInterval, type SubscriptionEvent, type VenueSpec,
 } from './support.js';
 
 const REST = 'https://www.okx.com';
@@ -131,9 +131,23 @@ export function parseTradeChannel(json: JsonValue): readonly Trade[] {
     const price = num(field(obj, 'px'));
     const size = num(field(obj, 'sz'));
     if (time === null || price === null || size === null) continue;
-    trades.push(toTrade(time, price, size));
+    trades.push(toVenueTrade(time, price, size, str(field(obj, 'tradeId'))));
   }
   return trades;
+}
+
+/** Detects OKX WS subscription ACK and error frames. */
+export function parseSubscriptionEvent(json: JsonValue): SubscriptionEvent | null {
+  const obj = asObject(json);
+  if (obj === null) return null;
+  const event = str(field(obj, 'event'));
+  if (event === 'error') {
+    const code = str(field(obj, 'code')) ?? 'unknown';
+    const message = str(field(obj, 'msg')) ?? 'OKX subscription error';
+    return { kind: 'error', detail: `OKX ${code}: ${message}` };
+  }
+  if (event === 'subscribe' || event === 'unsubscribe') return { kind: 'ack' };
+  return null;
 }
 
 export function okxNativeInterval(timeframe: Timeframe): NativeInterval | null {
@@ -177,5 +191,8 @@ export const okxSpec: VenueSpec = {
     candleMessage: parseCandleChannel,
     tradeMessage: parseTradeChannel,
   },
+  subscriptionEvent: parseSubscriptionEvent,
+  keepaliveMs: 25_000,
+  keepalive: () => 'ping',
   defaultSymbols: OKX_DEFAULTS,
 };
