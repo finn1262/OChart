@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest';
+import type { SymbolInfo } from '../../src/shared/types.js';
 import {
   DEFAULT_APPEARANCE, appearanceToCssVars, validateAppearance,
 } from '../../src/ui/settings.js';
 import {
   DEFAULT_SYMBOL, WORKSPACE_VERSION, activeLayout, createDefaultWorkspace,
-  formatChange, formatOhlc, formatPrice, setLayoutKind, updatePane, validateWorkspaceDocument,
+  formatChange, formatOhlc, formatPrice, removeWatchlistEntry, setLayoutKind, symbolKey,
+  updatePane, validateWorkspaceDocument,
 } from '../../src/ui/workspace.js';
 
 describe('workspace document validation and updates', () => {
@@ -44,6 +46,21 @@ describe('workspace document validation and updates', () => {
     const backToOne = setLayoutKind(four, '1');
     expect(activeLayout(backToOne).panes).toHaveLength(1);
     expect(validateWorkspaceDocument(backToOne)).toEqual(backToOne);
+  });
+
+  it('removes a watchlist entry by venue+symbol without dropping other venues', () => {
+    const binance: SymbolInfo = { ...DEFAULT_SYMBOL, venue: 'BINANCE' };
+    const bybit: SymbolInfo = { ...DEFAULT_SYMBOL, venue: 'BYBIT' };
+    const doc = createDefaultWorkspace();
+    expect(symbolKey(binance)).toBe('BTCUSDT@BINANCE');
+    expect(symbolKey(bybit)).toBe('BTCUSDT@BYBIT');
+    const withBoth = {
+      ...doc,
+      watchlists: [{ id: 'w', name: 'W', entries: [{ symbol: binance }, { symbol: bybit }] }],
+    };
+    const removed = removeWatchlistEntry(withBoth, symbolKey(binance));
+    expect(removed.watchlists[0]?.entries).toEqual([{ symbol: bybit }]);
+    expect(validateWorkspaceDocument(removed)).toEqual(removed);
   });
 
   it('formats prices, OHLC and change safely', () => {

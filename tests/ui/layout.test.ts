@@ -62,6 +62,18 @@ describe('layout grid math', () => {
     expect(rects[2]?.y).toBe((boxes[1]?.y ?? 0) + SPLITTER_THICKNESS);
   });
 
+  it('clamps degenerate split ratios consistently in panes and splitters', () => {
+    for (const degenerate of [-3, 4, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const split = { x: degenerate, y: degenerate };
+      const boxes = splitterRects(1000, 800, '2x2', split);
+      const rects = computePaneRects(1000, 800, '2x2', split);
+      expect(boxes[0]?.x + SPLITTER_THICKNESS).toBe(rects[1]?.x);
+      expect(boxes[1]?.y + SPLITTER_THICKNESS).toBe(rects[2]?.y);
+      expect(boxes[0]?.x + SPLITTER_THICKNESS).toBeGreaterThanOrEqual(150);
+      expect(boxes[0]?.x + SPLITTER_THICKNESS).toBeLessThanOrEqual(851);
+    }
+  });
+
   it('gives the maximized pane the full area and hides other panes', () => {
     const rects = computePaneRects(900, 600, '2x2', DEFAULT_SPLIT, 2);
     expect(rects[2]).toEqual({ x: 0, y: 0, width: 900, height: 600 });

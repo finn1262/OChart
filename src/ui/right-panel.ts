@@ -1,7 +1,8 @@
 import type { Drawing, StudyInstance, SymbolInfo, Watchlist } from '../shared/types.js';
 import { clearChildren, el, makeButton } from './dom.js';
 import { drawingToolIcon, drawingToolLabel } from './drawing-rail.js';
-import { formatChange, formatPrice } from './workspace.js';
+import { formatChange, formatPrice, symbolKey } from './workspace.js';
+import type { PriceQuote } from './live-bars.js';
 
 /** Right dock: watchlist and drawing/indicator object tree. */
 
@@ -20,7 +21,7 @@ export interface RightPanelCallbacks {
   readonly onTab: (tab: RightPanelTab) => void;
   readonly onSelectSymbol: (symbol: SymbolInfo) => void;
   readonly onAddWatchlist: () => void;
-  readonly onRemoveWatchlist: (symbol: string) => void;
+  readonly onRemoveWatchlist: (key: string) => void;
   readonly onSelectDrawing: (id: string) => void;
   readonly onPropertiesDrawing: (id: string) => void;
   readonly onDeleteDrawing: (id: string) => void;
@@ -29,10 +30,7 @@ export interface RightPanelCallbacks {
 export interface RightPanelController {
   readonly element: HTMLElement;
   update(state: RightPanelState): void;
-}
-
-function priceKey(symbol: SymbolInfo): string {
-  return `${symbol.symbol.toUpperCase()}@${symbol.venue.toUpperCase()}`;
+  updatePrices(prices: ReadonlyMap<string, PriceQuote>): void;
 }
 
 export function createRightPanel(callbacks: RightPanelCallbacks): RightPanelController {
@@ -56,10 +54,12 @@ export function createRightPanel(callbacks: RightPanelCallbacks): RightPanelCont
   }
   const content = el('div', 'ochart-panel-content');
   element.append(tabs, content);
+  let currentTab: RightPanelTab = 'watchlist';
 
   return {
     element,
     update(state) {
+      currentTab = state.activeTab;
       for (const [tab, button] of tabButtons) button.classList.toggle('is-active', state.activeTab === tab);
       clearChildren(content);
       if (state.activeTab === 'watchlist') {
@@ -74,13 +74,14 @@ export function createRightPanel(callbacks: RightPanelCallbacks): RightPanelCont
         const list = el('div', 'ochart-list');
         for (const entry of state.watchlist.entries) {
           const row = el('div', 'ochart-watch-row');
+          row.dataset.symbolKey = symbolKey(entry.symbol);
           const select = makeButton({
             className: 'ochart-watch-main',
             label: entry.symbol.symbol,
             title: `${entry.symbol.description} · ${entry.symbol.venue}`,
             onClick: () => callbacks.onSelectSymbol(entry.symbol),
           });
-          const quote = state.prices.get(priceKey(entry.symbol)) ?? {
+          const quote = state.prices.get(symbolKey(entry.symbol)) ?? {
             lastPrice: entry.lastPrice,
             changePercent: entry.changePercent,
           };
@@ -94,8 +95,8 @@ export function createRightPanel(callbacks: RightPanelCallbacks): RightPanelCont
           row.append(select, priceBox, makeButton({
             className: 'ochart-icon-btn',
             iconName: 'close',
-            title: `Remove ${entry.symbol.symbol}`,
-            onClick: () => callbacks.onRemoveWatchlist(entry.symbol.symbol),
+            title: `Remove ${entry.symbol.symbol} (${entry.symbol.venue})`,
+            onClick: () => callbacks.onRemoveWatchlist(symbolKey(entry.symbol)),
           }));
           list.appendChild(row);
         }
@@ -150,6 +151,24 @@ export function createRightPanel(callbacks: RightPanelCallbacks): RightPanelCont
         list.appendChild(row);
       }
       content.appendChild(list);
+    },
+    updatePrices(prices) {
+      if (currentTab !== 'watchlist') return;
+      for (const row of content.querySelectorAll<HTMLElement>('.ochart-watch-row')) {
+        const key = row.dataset.symbolKey;
+        if (!key) continue;
+        const quote = prices.get(key);
+        const priceEl = row.querySelector<HTMLElement>('.ochart-watch-price');
+        const changeEl = row.querySelector<HTMLElement>('.ochart-watch-change');
+        if (priceEl) priceEl.textContent = quote ? formatPrice(quote.lastPrice) : '—';
+        if (changeEl) {
+          const percent = quote?.changePercent;
+          const finitePercent = percent !== undefined && Number.isFinite(percent) ? percent : null;
+          changeEl.textContent = formatChange(finitePercent ?? undefined);
+          changeEl.classList.toggle('is-up', finitePercent !== null && finitePercent >= 0);
+          changeEl.classList.toggle('is-down', finitePercent !== null && finitePercent < 0);
+        }
+      }
     },
   };
 }

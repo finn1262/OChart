@@ -121,13 +121,15 @@ export function splitterRects(
 ): readonly (Rect & { axis: SplitterAxis })[] {
   const w = nonNegative(width);
   const h = nonNegative(height);
+  const x = clampSplit(split.x);
+  const y = clampSplit(split.y);
   const result: (Rect & { axis: SplitterAxis })[] = [];
   if (kind === '2-v' || kind === '2x2') {
-    const leftW = Math.round((w - SPLITTER_THICKNESS) * split.x);
+    const leftW = Math.round((w - SPLITTER_THICKNESS) * x);
     result.push({ axis: 'x', x: leftW, y: 0, width: SPLITTER_THICKNESS, height: h });
   }
   if (kind === '2-h' || kind === '2x2') {
-    const topH = Math.round((h - SPLITTER_THICKNESS) * split.y);
+    const topH = Math.round((h - SPLITTER_THICKNESS) * y);
     result.push({ axis: 'y', x: 0, y: topH, width: w, height: SPLITTER_THICKNESS });
   }
   return result;

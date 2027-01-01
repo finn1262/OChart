@@ -316,6 +316,22 @@ export function validateWorkspaceDocument(raw: unknown): WorkspaceDocument | nul
   };
 }
 
+/** Stable key for a watchlist entry: venue + symbol, never symbol alone. */
+export function symbolKey(symbol: SymbolInfo): string {
+  return `${symbol.symbol.toUpperCase()}@${symbol.venue.toUpperCase()}`;
+}
+
+/** Remove exactly one watchlist entry by venue+symbol key, leaving other venues intact. */
+export function removeWatchlistEntry(doc: WorkspaceDocument, key: string): WorkspaceDocument {
+  return {
+    ...doc,
+    watchlists: doc.watchlists.map((list) => ({
+      ...list,
+      entries: list.entries.filter((entry) => symbolKey(entry.symbol) !== key),
+    })),
+  };
+}
+
 export function activeLayout(doc: WorkspaceDocument): ChartLayout {
   return doc.layouts.find((layout) => layout.id === doc.activeLayoutId) ?? doc.layouts[0] ?? createDefaultWorkspace().layouts[0]!;
 }

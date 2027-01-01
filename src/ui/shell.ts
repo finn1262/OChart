@@ -11,13 +11,20 @@ import {
   type Split, type SplitterAxis,
 } from './layout.js';
 import { mergeCatalog } from './symbol-search.js';
+import {
+  applyLiveBar, quoteFromBars, MAX_BARS,
+} from './live-bars.js';
+import {
+  canRedo, canUndo, createDrawingHistory, recordDrawingChange, sameDrawings,
+  stepRedo, stepUndo, type DrawingHistory,
+} from './history.js';
 import { formatTimeframe } from './timeframes.js';
 import {
   SHORTCUT_TO_TOOL, resolveAction, type ShortcutAction,
 } from './shortcuts.js';
 import {
   DEFAULT_CATALOG, DEFAULT_DRAWING_STYLE, DEFAULT_SYMBOL, activeLayout, createDefaultWorkspace,
-  formatOhlc, setLayoutKind, updatePane, validateWorkspaceDocument,
+  formatOhlc, removeWatchlistEntry, setLayoutKind, symbolKey, updatePane, validateWorkspaceDocument,
 } from './workspace.js';
 import { DEFAULT_APPEARANCE, appearanceToCssVars, validateAppearance, type ChartAppearance } from './settings.js';
 import { createToolbar, updateToolbar, type ToolbarParts } from './toolbar.js';
@@ -48,19 +55,17 @@ interface PaneRuntime {
   readonly element: HTMLElement;
   readonly controller: ChartController;
   bars: Bar[];
+  history: DrawingHistory;
+  historyAction: 'undo' | 'redo' | null;
+  pendingCommit: number | null;
   stopLive: Unsubscribe | null;
   stopDrawings: Unsubscribe | null;
 }
 
-const MAX_BARS = 200000;
 const DEFAULT_EMPTY_WATCHLIST = { id: 'watchlist-empty', name: 'Watchlist', entries: [] };
 
 function utcClock(): string {
   return `${new Date().toISOString().slice(11, 19)} UTC`;
-}
-
-function priceKey(symbol: SymbolInfo): string {
-  return `${symbol.symbol.toUpperCase()}@${symbol.venue.toUpperCase()}`;
 }
 
 function scriptExtension(language: ScriptLanguage): string {
@@ -88,7 +93,6 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
   let selectedDrawingId: string | null = null;
   let rightTab: RightPanelTab = 'watchlist';
   let magnet = false;
-  let redoAvailable = false;
   let appearance: ChartAppearance = DEFAULT_APPEARANCE;
   let defaultDrawingStyle = DEFAULT_DRAWING_STYLE;
   let feed: FeedState = 'DEMO';
@@ -146,14 +150,8 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     onTab: (tab) => { rightTab = tab; refreshUI(); },
     onSelectSymbol: (symbol) => changeSymbol(activePane, symbol),
     onAddWatchlist: () => openSearch('watchlist'),
-    onRemoveWatchlist: (symbol) => {
-      doc = {
-        ...doc,
-        watchlists: doc.watchlists.map((list) => ({
-          ...list,
-          entries: list.entries.filter((entry) => entry.symbol.symbol !== symbol),
-        })),
-      };
+    onRemoveWatchlist: (key) => {
+      doc = removeWatchlistEntry(doc, key);
       refreshUI();
       scheduleSave();
     },
@@ -213,13 +211,14 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       });
     }
     const drawings = state?.drawings ?? [];
+    const runtime = panes[activePane];
     rail.update({
       activeTool,
       magnet,
       locked: drawings.length > 0 && drawings.every((item) => item.locked === true),
       hidden: drawings.length > 0 && drawings.every((item) => item.hidden === true),
-      canUndo: drawings.length > 0,
-      canRedo: redoAvailable,
+      canUndo: runtime ? canUndo(runtime.history) : false,
+      canRedo: runtime ? canRedo(runtime.history) : false,
     });
     rightPanel.update({
       activeTab: rightTab,
@@ -255,16 +254,9 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     const state = paneState(index);
     const runtime = panes[index];
     if (!state || !runtime) return;
-    const last = runtime.bars[runtime.bars.length - 1];
-    if (!last) return;
-    const previous = runtime.bars[runtime.bars.length - 2];
-    const changePercent = previous && previous.close > 0
-      ? ((last.close - previous.close) / previous.close) * 100
-      : undefined;
-    const entry = changePercent === undefined
-      ? { lastPrice: last.close }
-      : { lastPrice: last.close, changePercent };
-    prices.set(priceKey(state.symbol), entry);
+    const quote = quoteFromBars(runtime.bars);
+    if (!quote) return;
+    prices.set(symbolKey(state.symbol), quote);
   }
 
   async function applyStudies(index: number, generation: number): Promise<void> {
@@ -292,6 +284,10 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     if (!runtime || !state) return;
     const generation = (loadGeneration.get(index) ?? 0) + 1;
     loadGeneration.set(index, generation);
+    if (runtime.pendingCommit !== null) {
+      window.cancelAnimationFrame(runtime.pendingCommit);
+      runtime.pendingCommit = null;
+    }
     runtime.stopLive?.();
     runtime.stopLive = null;
     try {
@@ -313,16 +309,9 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       state.timeframe,
       (bar) => {
         if (destroyed || loadGeneration.get(index) !== generation) return;
-        const next = [...runtime.bars];
-        const last = next[next.length - 1];
-        if (last && last.time === bar.time) next[next.length - 1] = bar;
-        else next.push(bar);
-        if (next.length > MAX_BARS) next.splice(0, next.length - MAX_BARS);
-        runtime.bars = next;
-        runtime.controller.setBars(next);
-        updatePricesFromBars(index);
-        if (index === activePane) statusOhlc = formatOhlc(next[next.length - 1]);
-        refreshUI();
+        const update = applyLiveBar(runtime.bars, bar, MAX_BARS);
+        if (!update.changed || runtime.pendingCommit !== null) return;
+        runtime.pendingCommit = window.requestAnimationFrame(() => commitLive(index));
       },
       (nextFeed) => {
         if (destroyed) return;
@@ -330,6 +319,18 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
         refreshStatus();
       },
     );
+  }
+
+  /** Coalesced live commit: one setBars + in-place watchlist price refresh per frame. */
+  function commitLive(index: number): void {
+    const runtime = panes[index];
+    if (!runtime || destroyed) return;
+    runtime.pendingCommit = null;
+    runtime.controller.setBars(runtime.bars);
+    updatePricesFromBars(index);
+    if (index === activePane) statusOhlc = formatOhlc(runtime.bars[runtime.bars.length - 1]);
+    rightPanel.updatePrices(prices);
+    refreshStatus();
   }
 
   function updateStatusFromCrosshair(index: number, time: number | null): void {
@@ -350,6 +351,10 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
 
   function destroyPanes(): void {
     for (const runtime of panes) {
+      if (runtime.pendingCommit !== null) {
+        window.cancelAnimationFrame(runtime.pendingCommit);
+        runtime.pendingCommit = null;
+      }
       runtime.stopLive?.();
       runtime.stopDrawings?.();
       runtime.controller.destroy();
@@ -470,23 +475,34 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
         }
         updateStatusFromCrosshair(index, time);
       });
+      const runtime: PaneRuntime = {
+        index, element, controller, bars: [],
+        history: createDrawingHistory(state.drawings),
+        historyAction: null,
+        pendingCommit: null,
+        stopLive: null,
+        stopDrawings: null,
+      };
       const stopDrawings = controller.onDrawingsChanged((drawings) => {
         if (destroyed) return;
         doc = updatePane(doc, index, (pane) => ({ ...pane, drawings: [...drawings] }));
-        redoAvailable = false;
+        if (runtime.historyAction === null) {
+          runtime.history = recordDrawingChange(runtime.history, drawings);
+        }
         if (index === activePane && selectedDrawingId && !drawings.some((item) => item.id === selectedDrawingId)) {
           selectedDrawingId = null;
         }
         refreshUI();
         scheduleSave();
       });
+      runtime.stopDrawings = stopDrawings;
       canvas.addEventListener('pointerdown', () => {
         if (activePane !== index) {
           activePane = index;
           refreshUI();
         }
       });
-      panes.push({ index, element, controller, bars: [], stopLive: null, stopDrawings });
+      panes.push(runtime);
       void loadPaneData(index);
     });
     rebuildPaneHeaders();
@@ -590,17 +606,45 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
   }
 
   function undo(): void {
-    panes[activePane]?.controller.undo();
-    redoAvailable = true;
-    refreshUI();
-    scheduleSave();
+    const runtime = panes[activePane];
+    if (!runtime || !canUndo(runtime.history)) return;
+    const before = [...runtime.controller.getDrawings()];
+    runtime.historyAction = 'undo';
+    try {
+      runtime.controller.undo();
+    } finally {
+      runtime.historyAction = null;
+    }
+    const after = [...runtime.controller.getDrawings()];
+    if (!sameDrawings(before, after)) {
+      const stepped = stepUndo(runtime.history);
+      runtime.history = sameDrawings(stepped.present, after)
+        ? stepped
+        : createDrawingHistory(after);
+      refreshUI();
+      scheduleSave();
+    }
   }
 
   function redo(): void {
-    panes[activePane]?.controller.redo();
-    redoAvailable = false;
-    refreshUI();
-    scheduleSave();
+    const runtime = panes[activePane];
+    if (!runtime || !canRedo(runtime.history)) return;
+    const before = [...runtime.controller.getDrawings()];
+    runtime.historyAction = 'redo';
+    try {
+      runtime.controller.redo();
+    } finally {
+      runtime.historyAction = null;
+    }
+    const after = [...runtime.controller.getDrawings()];
+    if (!sameDrawings(before, after)) {
+      const stepped = stepRedo(runtime.history);
+      runtime.history = sameDrawings(stepped.present, after)
+        ? stepped
+        : createDrawingHistory(after);
+      refreshUI();
+      scheduleSave();
+    }
   }
 
   function deleteSelectedDrawing(): void {
@@ -670,9 +714,9 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
   }
 
   function addToWatchlist(symbol: SymbolInfo): void {
-    const key = priceKey(symbol);
+    const key = symbolKey(symbol);
     const existing = doc.watchlists[0];
-    if (existing?.entries.some((entry) => priceKey(entry.symbol) === key)) {
+    if (existing?.entries.some((entry) => symbolKey(entry.symbol) === key)) {
       toast(`${symbol.symbol} is already in the watchlist`);
       return;
     }
