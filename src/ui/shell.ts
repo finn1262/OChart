@@ -11,8 +11,9 @@ import {
   type Split, type SplitterAxis,
 } from './layout.js';
 import { mergeCatalog } from './symbol-search.js';
+import { timeframeMs } from '../data/timeframes.js';
 import {
-  applyLiveBar, quoteFromBars, MAX_BARS,
+  applyLiveBar, createFrameCoalescer, quoteFromBars, MAX_BARS, type FrameCoalescer,
 } from './live-bars.js';
 import {
   canRedo, canUndo, createDrawingHistory, recordDrawingChange, sameDrawings,
@@ -57,7 +58,7 @@ interface PaneRuntime {
   bars: Bar[];
   history: DrawingHistory;
   historyAction: 'undo' | 'redo' | null;
-  pendingCommit: number | null;
+  pendingCommit: FrameCoalescer | null;
   stopLive: Unsubscribe | null;
   stopDrawings: Unsubscribe | null;
 }
@@ -296,16 +297,15 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     if (!runtime || !state) return;
     const generation = (loadGeneration.get(index) ?? 0) + 1;
     loadGeneration.set(index, generation);
-    if (runtime.pendingCommit !== null) {
-      window.cancelAnimationFrame(runtime.pendingCommit);
-      runtime.pendingCommit = null;
-    }
+    runtime.pendingCommit?.cancel();
+    runtime.pendingCommit = null;
     latestReceivedAt = null;
     pendingReceivedAt = null;
     runtime.stopLive?.();
     runtime.stopLive = null;
+    let bars: readonly Bar[] = [];
     try {
-      const bars = await deps.data.loadHistory(state.symbol, state.timeframe);
+      bars = await deps.data.loadHistory(state.symbol, state.timeframe);
       if (destroyed || loadGeneration.get(index) !== generation || panes[index] !== runtime) return;
       runtime.bars = [...bars];
       runtime.controller.setBars(runtime.bars);
@@ -321,36 +321,73 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     // Initial history emitted by startLive is REST data, not a socket message; drop any stale receipt.
     latestReceivedAt = null;
     pendingReceivedAt = null;
-    runtime.stopLive = deps.data.startLive(
-      state.symbol,
-      state.timeframe,
-      (bar) => {
-        if (destroyed || loadGeneration.get(index) !== generation) return;
-        const update = applyLiveBar(runtime.bars, bar, MAX_BARS);
-        if (!update.changed) return;
-        // Keep the freshest main-process receipt timestamp covered by this coalesced frame.
-        if (latestReceivedAt !== null) {
-          pendingReceivedAt = pendingReceivedAt === null
-            ? latestReceivedAt
-            : Math.max(pendingReceivedAt, latestReceivedAt);
-        }
-        if (runtime.pendingCommit !== null) return;
-        runtime.pendingCommit = window.requestAnimationFrame(() => commitLive(index));
+    const stepMs = timeframeMs(state.timeframe);
+    const typicalStepMs = bars.length >= 2
+      ? Math.max(1, (bars[bars.length - 1] as Bar).time - (bars[bars.length - 2] as Bar).time)
+      : null;
+    let structural = false;
+    let appendedBuckets = 0;
+    let latestBar: Bar | null = null;
+    const coalescer = createFrameCoalescer(
+      () => {
+        const full = structural;
+        const bar = latestBar;
+        structural = false;
+        appendedBuckets = 0;
+        latestBar = null;
+        commitLive(index, full, bar);
       },
-      (nextFeed) => {
-        if (destroyed) return;
-        feed = nextFeed;
-        refreshStatus();
-      },
+      (callback) => window.requestAnimationFrame(callback),
+      (handle) => window.cancelAnimationFrame(handle),
     );
+    runtime.pendingCommit = coalescer;
+    // Preloaded history is replayed synchronously by startLive; runtime.bars already
+    // holds it and the controller was seeded above, so ignore that initial replay.
+    let seeding = true;
+    try {
+      runtime.stopLive = deps.data.startLive(
+        state.symbol,
+        state.timeframe,
+        (bar) => {
+          if (destroyed || loadGeneration.get(index) !== generation || panes[index] !== runtime) return;
+          if (seeding) return;
+          const previousLast = runtime.bars[runtime.bars.length - 1];
+          if (previousLast !== undefined && Number.isFinite(bar.time)) {
+            const expectedStep = stepMs ?? (typicalStepMs !== null ? typicalStepMs * 1.5 : null);
+            if (expectedStep !== null && bar.time > previousLast.time + expectedStep) structural = true;
+          }
+          const update = applyLiveBar(runtime.bars, bar, MAX_BARS);
+          if (!update.changed) return;
+          if (update.applied === 'appended') appendedBuckets++;
+          if (update.trimmed > 0 || appendedBuckets > 1) structural = true;
+          latestBar = bar;
+          // Keep the freshest main-process receipt timestamp covered by this coalesced frame.
+          if (latestReceivedAt !== null) {
+            pendingReceivedAt = pendingReceivedAt === null
+              ? latestReceivedAt
+              : Math.max(pendingReceivedAt, latestReceivedAt);
+          }
+          coalescer.schedule();
+        },
+        (nextFeed) => {
+          if (destroyed) return;
+          feed = nextFeed;
+          refreshStatus();
+        },
+        bars,
+      );
+    } finally {
+      seeding = false;
+    }
   }
 
-  /** Coalesced live commit: one setBars + in-place watchlist price refresh per frame. */
-  function commitLive(index: number): void {
+  /** Coalesced live commit: incremental tail update with full setBars fallback, plus one UI refresh per frame. */
+  function commitLive(index: number, full: boolean, bar: Bar | null): void {
     const runtime = panes[index];
     if (!runtime || destroyed) return;
-    runtime.pendingCommit = null;
-    runtime.controller.setBars(runtime.bars);
+    if (full) runtime.controller.setBars(runtime.bars);
+    else if (bar) runtime.controller.updateFormingBar(bar);
+    else return;
     updatePricesFromBars(index);
     if (index === activePane) statusOhlc = formatOhlc(runtime.bars[runtime.bars.length - 1]);
     rightPanel.updatePrices(prices);
@@ -384,10 +421,8 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     latestReceivedAt = null;
     pendingReceivedAt = null;
     for (const runtime of panes) {
-      if (runtime.pendingCommit !== null) {
-        window.cancelAnimationFrame(runtime.pendingCommit);
-        runtime.pendingCommit = null;
-      }
+      runtime.pendingCommit?.cancel();
+      runtime.pendingCommit = null;
       runtime.stopLive?.();
       runtime.stopDrawings?.();
       runtime.controller.destroy();
