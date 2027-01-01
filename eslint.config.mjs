@@ -3,6 +3,12 @@ import tseslint from 'typescript-eslint';
 
 export default tseslint.config(
   { ignores: ['dist/**', 'release/**', 'node_modules/**', 'docs/**', '*.md'] },
+  {
+    files: ['bench/**/*.mjs'],
+    languageOptions: {
+      globals: { setTimeout: 'readonly', clearTimeout: 'readonly', setImmediate: 'readonly', clearImmediate: 'readonly', structuredClone: 'readonly', Buffer: 'readonly' },
+    },
+  },
   js.configs.recommended,
   ...tseslint.configs.recommended,
   {

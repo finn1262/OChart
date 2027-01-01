@@ -1,0 +1,2832 @@
+{
+  "generatedUtc": "2027-01-01T18:20:20.508Z",
+  "finishedUtc": "2027-01-01T18:20:25.962Z",
+  "hardware": {
+    "cpu": "AMD Ryzen 5 2600 Six-Core Processor",
+    "logicalCores": 12,
+    "ramGiB": 11.93,
+    "os": "Microsoft Windows 10 Pro",
+    "osRelease": "10.0.19045",
+    "arch": "x64",
+    "node": "v26.4.0"
+  },
+  "commands": [
+    "npx esbuild tests/chart/mock-canvas.ts --bundle --format=esm --platform=neutral --outfile=bench/latency/mock-canvas.mjs",
+    "node bench/latency/baseline.mjs"
+  ],
+  "sourceModules": [
+    "dist/data/adapters/index.js",
+    "dist/data/adapters/support.js",
+    "dist/data/LiveFeed.js",
+    "dist/data/series.js",
+    "dist/ui/live-bars.js",
+    "dist/chart/renderer.js",
+    "dist/chart/viewport.js",
+    "bench/latency/mock-canvas.mjs (bundle of tests/chart/mock-canvas.ts)"
+  ],
+  "measuredPath": "WebSocket message delivered to renderer onSocketMessage -> BridgeVenueAdapter parsers (+ LiveBarAggregator) -> LiveFeed queueBar/coalesce/SeriesStore forming commit -> applyLiveBar -> controller viewport refresh (envelope clear + refitPrice) -> ChartRenderer.render (static + overlay) on MockDrawContext",
+  "excludedFromInProcess": [
+    "Electron main-process WebSocket receive and net:socket:message IPC",
+    "requestAnimationFrame scheduling and DOM/Canvas2D pixel rasterization/compositor",
+    "UI shell status bar / watchlist / right panel DOM updates",
+    "Indicator computation (no studies configured in baseline)"
+  ],
+  "timeframes": [
+    "1s",
+    "1m",
+    "5m",
+    "1h",
+    "1D",
+    "1W",
+    "1M",
+    "1T"
+  ],
+  "unsupportedTimeframesNote": "1R is not a valid OChart timeframe id (src/data/timeframes.ts accepts T,s,m,h,D,W,M). 1W and 1M are included as range-like higher timeframes.",
+  "harnessNotes": [
+    "For coalesceMs=0 (pure-work matrix), only setTimeout(fn,0) is substituted with setImmediate inside runCase to avoid Windows ~15.98ms timer-tick padding; real coalesceMs=16 uses native setTimeout.",
+    "For timeframes with no venue-native REST history (1T on all 7 venues; 1s on bybit, coinbase, kraken, hyperliquid, deribit), a harness-side shim delegates LiveFeed.loadHistory to 1m REST history while streaming the real adapter trade-aggregation path.",
+    "renderFrameMs measures ChartRenderer.render draw-call submission to MockDrawContext (58 ops/frame typical), not DOM Canvas2D rasterization or GPU/compositor presentation."
+  ],
+  "iterationsPerCase": 1000,
+  "warmupIterations": 25,
+  "historyBars": 500,
+  "cases": [
+    {
+      "venue": "binance",
+      "timeframe": "1s",
+      "mode": "bars",
+      "nativeInterval": "1s",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 501,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.008,
+        "p50": 0.0077,
+        "p95": 0.0148,
+        "p99": 0.0241,
+        "max": 0.0662
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.0226,
+        "p50": 0.0181,
+        "p95": 0.0343,
+        "p99": 0.3108,
+        "max": 0.5972
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0232,
+        "p50": 0.0209,
+        "p95": 0.0367,
+        "p99": 0.0492,
+        "max": 0.2684
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0538,
+        "p50": 0.048,
+        "p95": 0.0854,
+        "p99": 0.3418,
+        "max": 0.6426
+      }
+    },
+    {
+      "venue": "binance",
+      "timeframe": "1m",
+      "mode": "bars",
+      "nativeInterval": "1m",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 501,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0061,
+        "p50": 0.0056,
+        "p95": 0.008,
+        "p99": 0.0111,
+        "max": 0.0492
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.0159,
+        "p50": 0.011,
+        "p95": 0.0166,
+        "p99": 0.0563,
+        "max": 0.6394
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0214,
+        "p50": 0.0194,
+        "p95": 0.0274,
+        "p99": 0.0382,
+        "max": 0.1047
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0434,
+        "p50": 0.0362,
+        "p95": 0.0536,
+        "p99": 0.12,
+        "max": 0.6743
+      }
+    },
+    {
+      "venue": "binance",
+      "timeframe": "5m",
+      "mode": "bars",
+      "nativeInterval": "5m",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 501,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0058,
+        "p50": 0.0054,
+        "p95": 0.008,
+        "p99": 0.0134,
+        "max": 0.0358
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.0153,
+        "p50": 0.0108,
+        "p95": 0.0184,
+        "p99": 0.041,
+        "max": 1.4108
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0221,
+        "p50": 0.0197,
+        "p95": 0.0323,
+        "p99": 0.0554,
+        "max": 0.1803
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0432,
+        "p50": 0.0363,
+        "p95": 0.0627,
+        "p99": 0.0908,
+        "max": 1.4675
+      }
+    },
+    {
+      "venue": "binance",
+      "timeframe": "1h",
+      "mode": "bars",
+      "nativeInterval": "1h",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 501,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0055,
+        "p50": 0.005,
+        "p95": 0.008,
+        "p99": 0.0117,
+        "max": 0.0535
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.0137,
+        "p50": 0.01,
+        "p95": 0.0163,
+        "p99": 0.0265,
+        "max": 1.0431
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0202,
+        "p50": 0.019,
+        "p95": 0.0258,
+        "p99": 0.0362,
+        "max": 0.1354
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0394,
+        "p50": 0.0341,
+        "p95": 0.0552,
+        "p99": 0.0904,
+        "max": 1.0844
+      }
+    },
+    {
+      "venue": "binance",
+      "timeframe": "1D",
+      "mode": "bars",
+      "nativeInterval": "1d",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 501,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.005,
+        "p50": 0.0048,
+        "p95": 0.0063,
+        "p99": 0.0085,
+        "max": 0.0384
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.0126,
+        "p50": 0.0094,
+        "p95": 0.0117,
+        "p99": 0.019,
+        "max": 1.0001
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0197,
+        "p50": 0.0193,
+        "p95": 0.0214,
+        "p99": 0.0298,
+        "max": 0.1484
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0373,
+        "p50": 0.0336,
+        "p95": 0.0392,
+        "p99": 0.0544,
+        "max": 1.0293
+      }
+    },
+    {
+      "venue": "binance",
+      "timeframe": "1W",
+      "mode": "bars",
+      "nativeInterval": "1d",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 501,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0083,
+        "p50": 0.0075,
+        "p95": 0.0119,
+        "p99": 0.0212,
+        "max": 0.0493
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.016,
+        "p50": 0.0118,
+        "p95": 0.0275,
+        "p99": 0.0492,
+        "max": 0.997
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0233,
+        "p50": 0.0212,
+        "p95": 0.0356,
+        "p99": 0.0494,
+        "max": 0.1739
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0476,
+        "p50": 0.042,
+        "p95": 0.0646,
+        "p99": 0.0969,
+        "max": 1.0383
+      }
+    },
+    {
+      "venue": "binance",
+      "timeframe": "1M",
+      "mode": "bars",
+      "nativeInterval": "1d",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 19,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0074,
+        "p50": 0.0067,
+        "p95": 0.0099,
+        "p99": 0.0251,
+        "max": 0.1165
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.0097,
+        "p50": 0.0081,
+        "p95": 0.0143,
+        "p99": 0.0223,
+        "max": 0.6227
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.009,
+        "p50": 0.007,
+        "p95": 0.0166,
+        "p99": 0.037,
+        "max": 0.116
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0261,
+        "p50": 0.0217,
+        "p95": 0.0439,
+        "p99": 0.0768,
+        "max": 0.6507
+      }
+    },
+    {
+      "venue": "binance",
+      "timeframe": "1T",
+      "mode": "trades",
+      "nativeInterval": null,
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 1525,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0049,
+        "p50": 0.0044,
+        "p95": 0.0069,
+        "p99": 0.0125,
+        "max": 0.1943
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.0963,
+        "p50": 0.0912,
+        "p95": 0.1271,
+        "p99": 0.1831,
+        "max": 1.2886
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0186,
+        "p50": 0.0173,
+        "p95": 0.0225,
+        "p99": 0.0422,
+        "max": 0.2021
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.1198,
+        "p50": 0.1127,
+        "p95": 0.1537,
+        "p99": 0.2251,
+        "max": 1.3387
+      }
+    },
+    {
+      "venue": "bybit",
+      "timeframe": "1s",
+      "mode": "trades",
+      "nativeInterval": null,
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 502,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0055,
+        "p50": 0.0049,
+        "p95": 0.0075,
+        "p99": 0.0123,
+        "max": 0.0672
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.0166,
+        "p50": 0.0124,
+        "p95": 0.018,
+        "p99": 0.0334,
+        "max": 1.3767
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0206,
+        "p50": 0.0199,
+        "p95": 0.0273,
+        "p99": 0.0452,
+        "max": 0.1654
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0427,
+        "p50": 0.0374,
+        "p95": 0.0541,
+        "p99": 0.1028,
+        "max": 1.4047
+      }
+    },
+    {
+      "venue": "bybit",
+      "timeframe": "1m",
+      "mode": "bars",
+      "nativeInterval": "1",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 501,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0075,
+        "p50": 0.0068,
+        "p95": 0.011,
+        "p99": 0.0179,
+        "max": 0.0878
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.0143,
+        "p50": 0.0108,
+        "p95": 0.0166,
+        "p99": 0.0263,
+        "max": 1.5401
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0188,
+        "p50": 0.0179,
+        "p95": 0.0253,
+        "p99": 0.0349,
+        "max": 0.114
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0407,
+        "p50": 0.0355,
+        "p95": 0.0556,
+        "p99": 0.0837,
+        "max": 1.5723
+      }
+    },
+    {
+      "venue": "bybit",
+      "timeframe": "5m",
+      "mode": "bars",
+      "nativeInterval": "5",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 501,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0057,
+        "p50": 0.0053,
+        "p95": 0.008,
+        "p99": 0.0121,
+        "max": 0.0326
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.0158,
+        "p50": 0.0098,
+        "p95": 0.019,
+        "p99": 0.0737,
+        "max": 1.3309
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0193,
+        "p50": 0.0178,
+        "p95": 0.0258,
+        "p99": 0.0421,
+        "max": 0.2144
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0408,
+        "p50": 0.0329,
+        "p95": 0.0552,
+        "p99": 0.1516,
+        "max": 1.3626
+      }
+    },
+    {
+      "venue": "bybit",
+      "timeframe": "1h",
+      "mode": "bars",
+      "nativeInterval": "60",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 501,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0051,
+        "p50": 0.0049,
+        "p95": 0.0065,
+        "p99": 0.0091,
+        "max": 0.0173
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.0127,
+        "p50": 0.0098,
+        "p95": 0.0119,
+        "p99": 0.0152,
+        "max": 1.6811
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0187,
+        "p50": 0.0176,
+        "p95": 0.0255,
+        "p99": 0.0307,
+        "max": 0.2314
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0365,
+        "p50": 0.0324,
+        "p95": 0.0419,
+        "p99": 0.0529,
+        "max": 1.7222
+      }
+    },
+    {
+      "venue": "bybit",
+      "timeframe": "1D",
+      "mode": "bars",
+      "nativeInterval": "D",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 501,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0046,
+        "p50": 0.0045,
+        "p95": 0.0052,
+        "p99": 0.0064,
+        "max": 0.016
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.0106,
+        "p50": 0.0089,
+        "p95": 0.0099,
+        "p99": 0.0134,
+        "max": 0.8621
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0183,
+        "p50": 0.0183,
+        "p95": 0.0201,
+        "p99": 0.0244,
+        "max": 0.1205
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0335,
+        "p50": 0.0323,
+        "p95": 0.0344,
+        "p99": 0.0412,
+        "max": 0.8982
+      }
+    },
+    {
+      "venue": "bybit",
+      "timeframe": "1W",
+      "mode": "bars",
+      "nativeInterval": "D",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 501,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0058,
+        "p50": 0.0056,
+        "p95": 0.0073,
+        "p99": 0.0108,
+        "max": 0.0328
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.0105,
+        "p50": 0.0089,
+        "p95": 0.0104,
+        "p99": 0.0153,
+        "max": 0.741
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0184,
+        "p50": 0.0181,
+        "p95": 0.0203,
+        "p99": 0.0267,
+        "max": 0.1168
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0347,
+        "p50": 0.0327,
+        "p95": 0.0377,
+        "p99": 0.0521,
+        "max": 0.768
+      }
+    },
+    {
+      "venue": "bybit",
+      "timeframe": "1M",
+      "mode": "bars",
+      "nativeInterval": "D",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 19,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0059,
+        "p50": 0.0056,
+        "p95": 0.0079,
+        "p99": 0.011,
+        "max": 0.0221
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.0077,
+        "p50": 0.0061,
+        "p95": 0.0089,
+        "p99": 0.0114,
+        "max": 1.2563
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0059,
+        "p50": 0.0056,
+        "p95": 0.0077,
+        "p99": 0.0098,
+        "max": 0.0278
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0196,
+        "p50": 0.0174,
+        "p95": 0.0238,
+        "p99": 0.0318,
+        "max": 1.2863
+      }
+    },
+    {
+      "venue": "bybit",
+      "timeframe": "1T",
+      "mode": "trades",
+      "nativeInterval": null,
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 1525,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0065,
+        "p50": 0.0056,
+        "p95": 0.0103,
+        "p99": 0.0191,
+        "max": 0.0755
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.0878,
+        "p50": 0.0815,
+        "p95": 0.1311,
+        "p99": 0.1816,
+        "max": 2.0815
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.023,
+        "p50": 0.0193,
+        "p95": 0.0385,
+        "p99": 0.0604,
+        "max": 0.1341
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.1173,
+        "p50": 0.1097,
+        "p95": 0.1717,
+        "p99": 0.2276,
+        "max": 2.1373
+      }
+    },
+    {
+      "venue": "okx",
+      "timeframe": "1s",
+      "mode": "bars",
+      "nativeInterval": "1s",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 501,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0054,
+        "p50": 0.005,
+        "p95": 0.0071,
+        "p99": 0.0111,
+        "max": 0.0629
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.01,
+        "p50": 0.0084,
+        "p95": 0.0117,
+        "p99": 0.0195,
+        "max": 0.8752
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0172,
+        "p50": 0.0163,
+        "p95": 0.0191,
+        "p99": 0.0305,
+        "max": 0.1897
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0325,
+        "p50": 0.0301,
+        "p95": 0.0383,
+        "p99": 0.065,
+        "max": 0.9125
+      }
+    },
+    {
+      "venue": "okx",
+      "timeframe": "1m",
+      "mode": "bars",
+      "nativeInterval": "1m",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 501,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0053,
+        "p50": 0.0048,
+        "p95": 0.007,
+        "p99": 0.0143,
+        "max": 0.0439
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.0118,
+        "p50": 0.0087,
+        "p95": 0.0133,
+        "p99": 0.0221,
+        "max": 2.3963
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0188,
+        "p50": 0.0176,
+        "p95": 0.0224,
+        "p99": 0.0367,
+        "max": 0.1945
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0359,
+        "p50": 0.0314,
+        "p95": 0.0408,
+        "p99": 0.071,
+        "max": 2.4564
+      }
+    },
+    {
+      "venue": "okx",
+      "timeframe": "5m",
+      "mode": "bars",
+      "nativeInterval": "5m",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 501,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0056,
+        "p50": 0.0048,
+        "p95": 0.0088,
+        "p99": 0.0152,
+        "max": 0.0821
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.0104,
+        "p50": 0.0079,
+        "p95": 0.0149,
+        "p99": 0.0229,
+        "max": 1.2747
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0184,
+        "p50": 0.0163,
+        "p95": 0.028,
+        "p99": 0.0387,
+        "max": 0.2317
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0344,
+        "p50": 0.0293,
+        "p95": 0.0513,
+        "p99": 0.0728,
+        "max": 1.3031
+      }
+    },
+    {
+      "venue": "okx",
+      "timeframe": "1h",
+      "mode": "bars",
+      "nativeInterval": "1H",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 501,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0053,
+        "p50": 0.005,
+        "p95": 0.0074,
+        "p99": 0.0111,
+        "max": 0.0313
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.011,
+        "p50": 0.0081,
+        "p95": 0.0123,
+        "p99": 0.0178,
+        "max": 2.0884
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.02,
+        "p50": 0.0176,
+        "p95": 0.0253,
+        "p99": 0.0415,
+        "max": 0.2365
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0364,
+        "p50": 0.0305,
+        "p95": 0.0456,
+        "p99": 0.0714,
+        "max": 2.1401
+      }
+    },
+    {
+      "venue": "okx",
+      "timeframe": "1D",
+      "mode": "bars",
+      "nativeInterval": "1D",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 501,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0046,
+        "p50": 0.0043,
+        "p95": 0.0051,
+        "p99": 0.0085,
+        "max": 0.1306
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.0091,
+        "p50": 0.0076,
+        "p95": 0.0094,
+        "p99": 0.0137,
+        "max": 1.2168
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0174,
+        "p50": 0.0166,
+        "p95": 0.0188,
+        "p99": 0.0257,
+        "max": 0.1141
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.031,
+        "p50": 0.0286,
+        "p95": 0.0332,
+        "p99": 0.0465,
+        "max": 1.2444
+      }
+    },
+    {
+      "venue": "okx",
+      "timeframe": "1W",
+      "mode": "bars",
+      "nativeInterval": "1D",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 501,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0062,
+        "p50": 0.0055,
+        "p95": 0.0087,
+        "p99": 0.0143,
+        "max": 0.0371
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.01,
+        "p50": 0.0078,
+        "p95": 0.012,
+        "p99": 0.0175,
+        "max": 1.4593
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0196,
+        "p50": 0.017,
+        "p95": 0.0252,
+        "p99": 0.0324,
+        "max": 0.1562
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0358,
+        "p50": 0.0306,
+        "p95": 0.0457,
+        "p99": 0.0669,
+        "max": 1.4886
+      }
+    },
+    {
+      "venue": "okx",
+      "timeframe": "1M",
+      "mode": "bars",
+      "nativeInterval": "1D",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 19,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0073,
+        "p50": 0.0064,
+        "p95": 0.0111,
+        "p99": 0.0162,
+        "max": 0.0479
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.0095,
+        "p50": 0.0059,
+        "p95": 0.0108,
+        "p99": 0.0172,
+        "max": 2.6965
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0074,
+        "p50": 0.0063,
+        "p95": 0.011,
+        "p99": 0.0191,
+        "max": 0.0944
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0242,
+        "p50": 0.0187,
+        "p95": 0.0325,
+        "p99": 0.0507,
+        "max": 2.771
+      }
+    },
+    {
+      "venue": "okx",
+      "timeframe": "1T",
+      "mode": "trades",
+      "nativeInterval": null,
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 1525,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0064,
+        "p50": 0.0059,
+        "p95": 0.0086,
+        "p99": 0.0152,
+        "max": 0.0403
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.076,
+        "p50": 0.0719,
+        "p95": 0.1139,
+        "p99": 0.1217,
+        "max": 1.2354
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.019,
+        "p50": 0.0184,
+        "p95": 0.0222,
+        "p99": 0.031,
+        "max": 0.1244
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.1013,
+        "p50": 0.0959,
+        "p95": 0.1406,
+        "p99": 0.1549,
+        "max": 1.2743
+      }
+    },
+    {
+      "venue": "coinbase",
+      "timeframe": "1s",
+      "mode": "trades",
+      "nativeInterval": null,
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 502,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0072,
+        "p50": 0.0068,
+        "p95": 0.0102,
+        "p99": 0.0138,
+        "max": 0.0492
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.0116,
+        "p50": 0.0085,
+        "p95": 0.0133,
+        "p99": 0.0179,
+        "max": 2.3898
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0187,
+        "p50": 0.0168,
+        "p95": 0.0249,
+        "p99": 0.0301,
+        "max": 0.1747
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0375,
+        "p50": 0.0321,
+        "p95": 0.0472,
+        "p99": 0.073,
+        "max": 2.427
+      }
+    },
+    {
+      "venue": "coinbase",
+      "timeframe": "1m",
+      "mode": "bars",
+      "nativeInterval": "ONE_MINUTE",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 501,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0083,
+        "p50": 0.0072,
+        "p95": 0.0125,
+        "p99": 0.0188,
+        "max": 0.0731
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.014,
+        "p50": 0.011,
+        "p95": 0.0166,
+        "p99": 0.0285,
+        "max": 2.2537
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0183,
+        "p50": 0.0171,
+        "p95": 0.0257,
+        "p99": 0.0292,
+        "max": 0.1239
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0406,
+        "p50": 0.0355,
+        "p95": 0.0531,
+        "p99": 0.0792,
+        "max": 2.323
+      }
+    },
+    {
+      "venue": "coinbase",
+      "timeframe": "5m",
+      "mode": "bars",
+      "nativeInterval": "FIVE_MINUTE",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 501,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.007,
+        "p50": 0.0061,
+        "p95": 0.0107,
+        "p99": 0.0137,
+        "max": 0.0283
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.013,
+        "p50": 0.0088,
+        "p95": 0.0152,
+        "p99": 0.0191,
+        "max": 2.9269
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.019,
+        "p50": 0.0166,
+        "p95": 0.0289,
+        "p99": 0.0412,
+        "max": 0.1111
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0389,
+        "p50": 0.0318,
+        "p95": 0.0547,
+        "p99": 0.0728,
+        "max": 2.9789
+      }
+    },
+    {
+      "venue": "coinbase",
+      "timeframe": "1h",
+      "mode": "bars",
+      "nativeInterval": "ONE_HOUR",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 501,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0065,
+        "p50": 0.006,
+        "p95": 0.0091,
+        "p99": 0.0137,
+        "max": 0.0381
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.0111,
+        "p50": 0.0085,
+        "p95": 0.0122,
+        "p99": 0.0184,
+        "max": 1.9958
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0177,
+        "p50": 0.0165,
+        "p95": 0.0209,
+        "p99": 0.0304,
+        "max": 0.2395
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0354,
+        "p50": 0.0311,
+        "p95": 0.0421,
+        "p99": 0.0625,
+        "max": 2.0412
+      }
+    },
+    {
+      "venue": "coinbase",
+      "timeframe": "1D",
+      "mode": "bars",
+      "nativeInterval": "ONE_DAY",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 501,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0063,
+        "p50": 0.0059,
+        "p95": 0.0077,
+        "p99": 0.0115,
+        "max": 0.0608
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.0118,
+        "p50": 0.0086,
+        "p95": 0.0108,
+        "p99": 0.0147,
+        "max": 2.8382
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0176,
+        "p50": 0.0169,
+        "p95": 0.0196,
+        "p99": 0.028,
+        "max": 0.1166
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0357,
+        "p50": 0.0316,
+        "p95": 0.0374,
+        "p99": 0.0533,
+        "max": 2.9001
+      }
+    },
+    {
+      "venue": "coinbase",
+      "timeframe": "1W",
+      "mode": "bars",
+      "nativeInterval": "ONE_DAY",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 501,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0075,
+        "p50": 0.0071,
+        "p95": 0.0093,
+        "p99": 0.0164,
+        "max": 0.0217
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.011,
+        "p50": 0.0087,
+        "p95": 0.0108,
+        "p99": 0.0163,
+        "max": 1.9026
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0178,
+        "p50": 0.0171,
+        "p95": 0.0188,
+        "p99": 0.0304,
+        "max": 0.0964
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0362,
+        "p50": 0.0333,
+        "p95": 0.0389,
+        "p99": 0.0606,
+        "max": 1.9373
+      }
+    },
+    {
+      "venue": "coinbase",
+      "timeframe": "1M",
+      "mode": "bars",
+      "nativeInterval": "ONE_DAY",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 19,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0076,
+        "p50": 0.007,
+        "p95": 0.01,
+        "p99": 0.0174,
+        "max": 0.081
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.008,
+        "p50": 0.0064,
+        "p95": 0.0085,
+        "p99": 0.0128,
+        "max": 1.2591
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0065,
+        "p50": 0.0061,
+        "p95": 0.008,
+        "p99": 0.0129,
+        "max": 0.0404
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.022,
+        "p50": 0.0197,
+        "p95": 0.0272,
+        "p99": 0.0429,
+        "max": 1.2769
+      }
+    },
+    {
+      "venue": "coinbase",
+      "timeframe": "1T",
+      "mode": "trades",
+      "nativeInterval": null,
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 1525,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0082,
+        "p50": 0.0071,
+        "p95": 0.0135,
+        "p99": 0.0191,
+        "max": 0.124
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.1011,
+        "p50": 0.096,
+        "p95": 0.1532,
+        "p99": 0.2135,
+        "max": 3.8063
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0211,
+        "p50": 0.019,
+        "p95": 0.0318,
+        "p99": 0.0626,
+        "max": 0.2543
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.1303,
+        "p50": 0.1229,
+        "p95": 0.1985,
+        "p99": 0.2665,
+        "max": 3.9191
+      }
+    },
+    {
+      "venue": "kraken",
+      "timeframe": "1s",
+      "mode": "trades",
+      "nativeInterval": null,
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 502,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0074,
+        "p50": 0.0061,
+        "p95": 0.0119,
+        "p99": 0.0207,
+        "max": 0.0538
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.0128,
+        "p50": 0.0088,
+        "p95": 0.0128,
+        "p99": 0.0194,
+        "max": 3.2088
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0177,
+        "p50": 0.0166,
+        "p95": 0.0208,
+        "p99": 0.037,
+        "max": 0.194
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0378,
+        "p50": 0.0326,
+        "p95": 0.0454,
+        "p99": 0.0749,
+        "max": 3.2604
+      }
+    },
+    {
+      "venue": "kraken",
+      "timeframe": "1m",
+      "mode": "bars",
+      "nativeInterval": "1",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 501,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0073,
+        "p50": 0.0069,
+        "p95": 0.0094,
+        "p99": 0.0149,
+        "max": 0.0499
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.012,
+        "p50": 0.0094,
+        "p95": 0.0125,
+        "p99": 0.0206,
+        "max": 2.078
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0183,
+        "p50": 0.0174,
+        "p95": 0.0207,
+        "p99": 0.0312,
+        "max": 0.1006
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0376,
+        "p50": 0.034,
+        "p95": 0.0456,
+        "p99": 0.0672,
+        "max": 2.1205
+      }
+    },
+    {
+      "venue": "kraken",
+      "timeframe": "5m",
+      "mode": "bars",
+      "nativeInterval": "5",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 501,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0061,
+        "p50": 0.0059,
+        "p95": 0.0074,
+        "p99": 0.0095,
+        "max": 0.0488
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.0121,
+        "p50": 0.0088,
+        "p95": 0.0109,
+        "p99": 0.0143,
+        "max": 3.005
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0174,
+        "p50": 0.0165,
+        "p95": 0.0187,
+        "p99": 0.0296,
+        "max": 0.2802
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0356,
+        "p50": 0.0314,
+        "p95": 0.0364,
+        "p99": 0.0516,
+        "max": 3.0904
+      }
+    },
+    {
+      "venue": "kraken",
+      "timeframe": "1h",
+      "mode": "bars",
+      "nativeInterval": "60",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 501,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0065,
+        "p50": 0.006,
+        "p95": 0.009,
+        "p99": 0.0157,
+        "max": 0.0353
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.0111,
+        "p50": 0.0086,
+        "p95": 0.0124,
+        "p99": 0.0242,
+        "max": 1.124
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0177,
+        "p50": 0.0166,
+        "p95": 0.0213,
+        "p99": 0.0369,
+        "max": 0.1087
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0353,
+        "p50": 0.0314,
+        "p95": 0.0438,
+        "p99": 0.0796,
+        "max": 1.161
+      }
+    },
+    {
+      "venue": "kraken",
+      "timeframe": "1D",
+      "mode": "bars",
+      "nativeInterval": "1440",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 501,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0069,
+        "p50": 0.006,
+        "p95": 0.0102,
+        "p99": 0.0125,
+        "max": 0.3094
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.011,
+        "p50": 0.0082,
+        "p95": 0.0137,
+        "p99": 0.0185,
+        "max": 1.9548
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0184,
+        "p50": 0.0168,
+        "p95": 0.0276,
+        "p99": 0.0334,
+        "max": 0.1045
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0363,
+        "p50": 0.0313,
+        "p95": 0.0512,
+        "p99": 0.0631,
+        "max": 1.9977
+      }
+    },
+    {
+      "venue": "kraken",
+      "timeframe": "1W",
+      "mode": "bars",
+      "nativeInterval": "1440",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 501,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0074,
+        "p50": 0.0068,
+        "p95": 0.0103,
+        "p99": 0.0145,
+        "max": 0.0731
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.0108,
+        "p50": 0.0078,
+        "p95": 0.0117,
+        "p99": 0.0161,
+        "max": 2.1319
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0178,
+        "p50": 0.0167,
+        "p95": 0.0213,
+        "p99": 0.0336,
+        "max": 0.1604
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.036,
+        "p50": 0.0316,
+        "p95": 0.0435,
+        "p99": 0.0625,
+        "max": 2.2014
+      }
+    },
+    {
+      "venue": "kraken",
+      "timeframe": "1M",
+      "mode": "bars",
+      "nativeInterval": "1440",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 19,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0078,
+        "p50": 0.007,
+        "p95": 0.0124,
+        "p99": 0.0157,
+        "max": 0.0335
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.0079,
+        "p50": 0.0058,
+        "p95": 0.0095,
+        "p99": 0.0124,
+        "max": 1.6411
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0066,
+        "p50": 0.006,
+        "p95": 0.0101,
+        "p99": 0.0149,
+        "max": 0.029
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0223,
+        "p50": 0.0188,
+        "p95": 0.0322,
+        "p99": 0.0396,
+        "max": 1.6599
+      }
+    },
+    {
+      "venue": "kraken",
+      "timeframe": "1T",
+      "mode": "trades",
+      "nativeInterval": null,
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 1525,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0066,
+        "p50": 0.0061,
+        "p95": 0.0084,
+        "p99": 0.0137,
+        "max": 0.1024
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.0839,
+        "p50": 0.0829,
+        "p95": 0.1142,
+        "p99": 0.1578,
+        "max": 1.5668
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0191,
+        "p50": 0.0182,
+        "p95": 0.0214,
+        "p99": 0.0379,
+        "max": 0.1128
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.1096,
+        "p50": 0.1087,
+        "p95": 0.1418,
+        "p99": 0.1996,
+        "max": 1.6059
+      }
+    },
+    {
+      "venue": "hyperliquid",
+      "timeframe": "1s",
+      "mode": "trades",
+      "nativeInterval": null,
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 2,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0057,
+        "p50": 0.0048,
+        "p95": 0.0074,
+        "p99": 0.0128,
+        "max": 0.0439
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.0099,
+        "p50": 0.0076,
+        "p95": 0.0116,
+        "p99": 0.0247,
+        "max": 1.4659
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0043,
+        "p50": 0.0042,
+        "p95": 0.0055,
+        "p99": 0.0103,
+        "max": 0.0409
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0199,
+        "p50": 0.0169,
+        "p95": 0.0259,
+        "p99": 0.0487,
+        "max": 1.4908
+      }
+    },
+    {
+      "venue": "hyperliquid",
+      "timeframe": "1m",
+      "mode": "bars",
+      "nativeInterval": "1m",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 1,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0052,
+        "p50": 0.0042,
+        "p95": 0.0075,
+        "p99": 0.0115,
+        "max": 0.0607
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.007,
+        "p50": 0.0064,
+        "p95": 0.0109,
+        "p99": 0.0169,
+        "max": 0.069
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0033,
+        "p50": 0.0029,
+        "p95": 0.0048,
+        "p99": 0.0078,
+        "max": 0.0837
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0154,
+        "p50": 0.0137,
+        "p95": 0.0243,
+        "p99": 0.0357,
+        "max": 0.0967
+      }
+    },
+    {
+      "venue": "hyperliquid",
+      "timeframe": "5m",
+      "mode": "bars",
+      "nativeInterval": "5m",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 1,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0039,
+        "p50": 0.0037,
+        "p95": 0.0043,
+        "p99": 0.0069,
+        "max": 0.0521
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.0061,
+        "p50": 0.0059,
+        "p95": 0.0069,
+        "p99": 0.0097,
+        "max": 0.0242
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0028,
+        "p50": 0.0027,
+        "p95": 0.0032,
+        "p99": 0.0048,
+        "max": 0.0205
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0128,
+        "p50": 0.0124,
+        "p95": 0.0143,
+        "p99": 0.0208,
+        "max": 0.0646
+      }
+    },
+    {
+      "venue": "hyperliquid",
+      "timeframe": "1h",
+      "mode": "bars",
+      "nativeInterval": "1h",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 1,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0039,
+        "p50": 0.0036,
+        "p95": 0.006,
+        "p99": 0.0074,
+        "max": 0.014
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.0086,
+        "p50": 0.0057,
+        "p95": 0.0095,
+        "p99": 0.0136,
+        "max": 2.404
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.003,
+        "p50": 0.0027,
+        "p95": 0.0048,
+        "p99": 0.0058,
+        "max": 0.0313
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0155,
+        "p50": 0.012,
+        "p95": 0.0203,
+        "p99": 0.0258,
+        "max": 2.4184
+      }
+    },
+    {
+      "venue": "hyperliquid",
+      "timeframe": "1D",
+      "mode": "bars",
+      "nativeInterval": "1d",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 1,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0037,
+        "p50": 0.0036,
+        "p95": 0.0043,
+        "p99": 0.0059,
+        "max": 0.0388
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.0056,
+        "p50": 0.0054,
+        "p95": 0.0065,
+        "p99": 0.0102,
+        "max": 0.0151
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0029,
+        "p50": 0.0028,
+        "p95": 0.0034,
+        "p99": 0.0046,
+        "max": 0.0583
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0122,
+        "p50": 0.0118,
+        "p95": 0.0138,
+        "p99": 0.0216,
+        "max": 0.0692
+      }
+    },
+    {
+      "venue": "hyperliquid",
+      "timeframe": "1W",
+      "mode": "bars",
+      "nativeInterval": "1d",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 1,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0045,
+        "p50": 0.0044,
+        "p95": 0.0051,
+        "p99": 0.0084,
+        "max": 0.0198
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.0062,
+        "p50": 0.0056,
+        "p95": 0.0075,
+        "p99": 0.011,
+        "max": 0.0291
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0029,
+        "p50": 0.0028,
+        "p95": 0.0035,
+        "p99": 0.0043,
+        "max": 0.0264
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0136,
+        "p50": 0.0131,
+        "p95": 0.0156,
+        "p99": 0.0226,
+        "max": 0.0428
+      }
+    },
+    {
+      "venue": "hyperliquid",
+      "timeframe": "1M",
+      "mode": "bars",
+      "nativeInterval": "1d",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 1,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0055,
+        "p50": 0.0048,
+        "p95": 0.0081,
+        "p99": 0.0118,
+        "max": 0.1515
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.0101,
+        "p50": 0.0055,
+        "p95": 0.0144,
+        "p99": 0.0271,
+        "max": 1.4173
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0033,
+        "p50": 0.0028,
+        "p95": 0.0047,
+        "p99": 0.0073,
+        "max": 0.1178
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0189,
+        "p50": 0.0133,
+        "p95": 0.0261,
+        "p99": 0.0571,
+        "max": 1.4319
+      }
+    },
+    {
+      "venue": "hyperliquid",
+      "timeframe": "1T",
+      "mode": "trades",
+      "nativeInterval": null,
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 1025,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0053,
+        "p50": 0.0048,
+        "p95": 0.0071,
+        "p99": 0.0107,
+        "max": 0.0695
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.0504,
+        "p50": 0.05,
+        "p95": 0.0817,
+        "p99": 0.1332,
+        "max": 1.0634
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.018,
+        "p50": 0.0153,
+        "p95": 0.0269,
+        "p99": 0.0459,
+        "max": 0.2305
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0737,
+        "p50": 0.0703,
+        "p95": 0.1116,
+        "p99": 0.1747,
+        "max": 1.0967
+      }
+    },
+    {
+      "venue": "deribit",
+      "timeframe": "1s",
+      "mode": "trades",
+      "nativeInterval": null,
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 502,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0057,
+        "p50": 0.0051,
+        "p95": 0.0072,
+        "p99": 0.0101,
+        "max": 0.0295
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.011,
+        "p50": 0.0088,
+        "p95": 0.0106,
+        "p99": 0.0159,
+        "max": 1.8106
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.017,
+        "p50": 0.0164,
+        "p95": 0.0184,
+        "p99": 0.0249,
+        "max": 0.1773
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0337,
+        "p50": 0.0312,
+        "p95": 0.0359,
+        "p99": 0.0499,
+        "max": 1.8415
+      }
+    },
+    {
+      "venue": "deribit",
+      "timeframe": "1m",
+      "mode": "bars",
+      "nativeInterval": "1",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 501,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0053,
+        "p50": 0.0046,
+        "p95": 0.0089,
+        "p99": 0.0132,
+        "max": 0.0761
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.0101,
+        "p50": 0.008,
+        "p95": 0.013,
+        "p99": 0.0186,
+        "max": 1.4091
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0175,
+        "p50": 0.0162,
+        "p95": 0.0275,
+        "p99": 0.0321,
+        "max": 0.1182
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0329,
+        "p50": 0.0292,
+        "p95": 0.0489,
+        "p99": 0.0676,
+        "max": 1.4543
+      }
+    },
+    {
+      "venue": "deribit",
+      "timeframe": "5m",
+      "mode": "bars",
+      "nativeInterval": "5",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 501,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0044,
+        "p50": 0.0042,
+        "p95": 0.0054,
+        "p99": 0.0088,
+        "max": 0.0127
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.0109,
+        "p50": 0.0078,
+        "p95": 0.0101,
+        "p99": 0.0161,
+        "max": 1.5259
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0168,
+        "p50": 0.0161,
+        "p95": 0.0189,
+        "p99": 0.0267,
+        "max": 0.1655
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.032,
+        "p50": 0.0282,
+        "p95": 0.0347,
+        "p99": 0.0525,
+        "max": 1.5548
+      }
+    },
+    {
+      "venue": "deribit",
+      "timeframe": "1h",
+      "mode": "bars",
+      "nativeInterval": "60",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 501,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0048,
+        "p50": 0.0049,
+        "p95": 0.006,
+        "p99": 0.0089,
+        "max": 0.0185
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.0109,
+        "p50": 0.0091,
+        "p95": 0.0114,
+        "p99": 0.015,
+        "max": 2.0517
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0187,
+        "p50": 0.0196,
+        "p95": 0.0227,
+        "p99": 0.0282,
+        "max": 0.2131
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0345,
+        "p50": 0.0339,
+        "p95": 0.0398,
+        "p99": 0.0452,
+        "max": 2.1088
+      }
+    },
+    {
+      "venue": "deribit",
+      "timeframe": "1D",
+      "mode": "bars",
+      "nativeInterval": "1D",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 501,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0043,
+        "p50": 0.0041,
+        "p95": 0.005,
+        "p99": 0.0075,
+        "max": 0.0176
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.0091,
+        "p50": 0.0077,
+        "p95": 0.0095,
+        "p99": 0.0127,
+        "max": 1.0991
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0169,
+        "p50": 0.0163,
+        "p95": 0.0184,
+        "p99": 0.026,
+        "max": 0.14
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0303,
+        "p50": 0.0282,
+        "p95": 0.0327,
+        "p99": 0.0448,
+        "max": 1.1346
+      }
+    },
+    {
+      "venue": "deribit",
+      "timeframe": "1W",
+      "mode": "bars",
+      "nativeInterval": "1D",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 501,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0059,
+        "p50": 0.0052,
+        "p95": 0.0096,
+        "p99": 0.015,
+        "max": 0.0573
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.0117,
+        "p50": 0.0084,
+        "p95": 0.0144,
+        "p99": 0.0191,
+        "max": 2.5585
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0182,
+        "p50": 0.0167,
+        "p95": 0.0285,
+        "p99": 0.0357,
+        "max": 0.1226
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0359,
+        "p50": 0.0306,
+        "p95": 0.0511,
+        "p99": 0.0602,
+        "max": 2.6084
+      }
+    },
+    {
+      "venue": "deribit",
+      "timeframe": "1M",
+      "mode": "bars",
+      "nativeInterval": "1D",
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 19,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0054,
+        "p50": 0.0053,
+        "p95": 0.0064,
+        "p99": 0.0083,
+        "max": 0.0143
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.0056,
+        "p50": 0.0055,
+        "p95": 0.0067,
+        "p99": 0.0084,
+        "max": 0.0124
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.006,
+        "p50": 0.0058,
+        "p95": 0.0068,
+        "p99": 0.0123,
+        "max": 0.0238
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.017,
+        "p50": 0.0167,
+        "p95": 0.0198,
+        "p99": 0.0273,
+        "max": 0.0371
+      }
+    },
+    {
+      "venue": "deribit",
+      "timeframe": "1T",
+      "mode": "trades",
+      "nativeInterval": null,
+      "coalesceMs": 0,
+      "iterations": 1000,
+      "historyBars": 1525,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0053,
+        "p50": 0.005,
+        "p95": 0.0062,
+        "p99": 0.0098,
+        "max": 0.0342
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 0.0751,
+        "p50": 0.0732,
+        "p95": 0.1005,
+        "p99": 0.1094,
+        "max": 2.3047
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0179,
+        "p50": 0.0177,
+        "p95": 0.0197,
+        "p99": 0.0285,
+        "max": 0.1033
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 0.0983,
+        "p50": 0.0963,
+        "p95": 0.1253,
+        "p99": 0.1426,
+        "max": 2.3468
+      }
+    }
+  ],
+  "defaultCoalesceCases": [
+    {
+      "venue": "binance",
+      "timeframe": "1m",
+      "mode": "bars",
+      "nativeInterval": "1m",
+      "coalesceMs": 16,
+      "iterations": 1000,
+      "historyBars": 501,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.021,
+        "p50": 0.0198,
+        "p95": 0.0291,
+        "p99": 0.037,
+        "max": 0.0806
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 25.1176,
+        "p50": 30.7169,
+        "p95": 31.8006,
+        "p99": 31.9136,
+        "max": 32.0266
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0615,
+        "p50": 0.0425,
+        "p95": 0.133,
+        "p99": 0.2097,
+        "max": 0.2554
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 25.2001,
+        "p50": 30.8096,
+        "p95": 31.8945,
+        "p99": 31.9986,
+        "max": 32.2007
+      }
+    },
+    {
+      "venue": "bybit",
+      "timeframe": "1m",
+      "mode": "bars",
+      "nativeInterval": "1",
+      "coalesceMs": 16,
+      "iterations": 1000,
+      "historyBars": 501,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0201,
+        "p50": 0.0189,
+        "p95": 0.0297,
+        "p99": 0.0391,
+        "max": 0.0907
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 25.2898,
+        "p50": 30.7489,
+        "p95": 31.799,
+        "p99": 31.9369,
+        "max": 32.0317
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0465,
+        "p50": 0.0414,
+        "p95": 0.0746,
+        "p99": 0.1149,
+        "max": 0.2656
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 25.3564,
+        "p50": 30.8164,
+        "p95": 31.8693,
+        "p99": 32.0016,
+        "max": 32.1316
+      }
+    },
+    {
+      "venue": "okx",
+      "timeframe": "1m",
+      "mode": "bars",
+      "nativeInterval": "1m",
+      "coalesceMs": 16,
+      "iterations": 1000,
+      "historyBars": 501,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0212,
+        "p50": 0.0196,
+        "p95": 0.03,
+        "p99": 0.0396,
+        "max": 0.0624
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 25.7644,
+        "p50": 30.7551,
+        "p95": 31.7711,
+        "p99": 31.894,
+        "max": 31.9805
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.048,
+        "p50": 0.0425,
+        "p95": 0.073,
+        "p99": 0.1064,
+        "max": 0.2479
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 25.8335,
+        "p50": 30.8266,
+        "p95": 31.8412,
+        "p99": 31.9802,
+        "max": 32.0637
+      }
+    },
+    {
+      "venue": "coinbase",
+      "timeframe": "1m",
+      "mode": "bars",
+      "nativeInterval": "ONE_MINUTE",
+      "coalesceMs": 16,
+      "iterations": 1000,
+      "historyBars": 501,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0276,
+        "p50": 0.026,
+        "p95": 0.0384,
+        "p99": 0.0453,
+        "max": 0.1496
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 24.9999,
+        "p50": 30.7022,
+        "p95": 31.4379,
+        "p99": 31.8726,
+        "max": 31.99
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0454,
+        "p50": 0.0405,
+        "p95": 0.071,
+        "p99": 0.0967,
+        "max": 0.1629
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 25.073,
+        "p50": 30.7748,
+        "p95": 31.5093,
+        "p99": 31.9383,
+        "max": 32.0528
+      }
+    },
+    {
+      "venue": "kraken",
+      "timeframe": "1m",
+      "mode": "bars",
+      "nativeInterval": "1",
+      "coalesceMs": 16,
+      "iterations": 1000,
+      "historyBars": 501,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0257,
+        "p50": 0.0246,
+        "p95": 0.0354,
+        "p99": 0.0412,
+        "max": 0.1055
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 25.1049,
+        "p50": 30.7324,
+        "p95": 31.7297,
+        "p99": 31.8862,
+        "max": 32.1504
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0445,
+        "p50": 0.0398,
+        "p95": 0.0681,
+        "p99": 0.0899,
+        "max": 0.1732
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 25.1752,
+        "p50": 30.8091,
+        "p95": 31.805,
+        "p99": 31.9702,
+        "max": 32.2275
+      }
+    },
+    {
+      "venue": "hyperliquid",
+      "timeframe": "1m",
+      "mode": "bars",
+      "nativeInterval": "1m",
+      "coalesceMs": 16,
+      "iterations": 1000,
+      "historyBars": 1,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0206,
+        "p50": 0.0193,
+        "p95": 0.0301,
+        "p99": 0.0411,
+        "max": 0.0539
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 25.0579,
+        "p50": 30.72,
+        "p95": 31.5518,
+        "p99": 31.9141,
+        "max": 32.0267
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0163,
+        "p50": 0.0149,
+        "p95": 0.0263,
+        "p99": 0.0374,
+        "max": 0.08
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 25.0948,
+        "p50": 30.758,
+        "p95": 31.5827,
+        "p99": 31.9474,
+        "max": 32.0637
+      }
+    },
+    {
+      "venue": "deribit",
+      "timeframe": "1m",
+      "mode": "bars",
+      "nativeInterval": "1",
+      "coalesceMs": 16,
+      "iterations": 1000,
+      "historyBars": 501,
+      "drawOpsPerFrame": 58,
+      "parseMs": {
+        "n": 1000,
+        "mean": 0.0216,
+        "p50": 0.0203,
+        "p95": 0.0306,
+        "p99": 0.0391,
+        "max": 0.0624
+      },
+      "coalesceAndCommitMs": {
+        "n": 1000,
+        "mean": 24.7675,
+        "p50": 30.6578,
+        "p95": 31.8018,
+        "p99": 31.8858,
+        "max": 32.009
+      },
+      "renderFrameMs": {
+        "n": 1000,
+        "mean": 0.0472,
+        "p50": 0.0421,
+        "p95": 0.0727,
+        "p99": 0.0963,
+        "max": 0.2269
+      },
+      "totalMs": {
+        "n": 1000,
+        "mean": 24.8363,
+        "p50": 30.7201,
+        "p95": 31.8644,
+        "p99": 31.9582,
+        "max": 32.0896
+      }
+    }
+  ],
+  "liveProbes": [
+    {
+      "venue": "binance",
+      "symbol": "BTCUSDT",
+      "restUrl": "https://data-api.binance.vision/api/v3/klines?symbol=BTCUSDT&interval=1m&limit=10",
+      "wsUrl": "wss://data-stream.binance.vision/ws/btcusdt@kline_1m",
+      "rest": {
+        "ok": true,
+        "status": 200,
+        "ms": 333.3884,
+        "bytes": 1685,
+        "parsedBars": 10
+      },
+      "ws": {
+        "ok": true,
+        "openMs": 476.7644,
+        "firstDataMs": 1472.0726,
+        "postOpenMs": 995.3082
+      }
+    },
+    {
+      "venue": "bybit",
+      "symbol": "BTCUSDT",
+      "restUrl": "https://api.bybit.com/v5/market/kline?category=spot&symbol=BTCUSDT&interval=1&limit=10",
+      "wsUrl": "wss://stream.bybit.com/v5/public/spot",
+      "rest": {
+        "ok": true,
+        "status": 200,
+        "ms": 199.2581,
+        "bytes": 973,
+        "parsedBars": 10
+      },
+      "ws": {
+        "ok": true,
+        "openMs": 440.478,
+        "firstDataMs": 542.6328,
+        "postOpenMs": 102.1548
+      }
+    },
+    {
+      "venue": "okx",
+      "symbol": "BTC-USDT",
+      "restUrl": "https://www.okx.com/api/v5/market/candles?instId=BTC-USDT&bar=1m&limit=10",
+      "wsUrl": "wss://ws.okx.com/ws/v5/business",
+      "rest": {
+        "ok": true,
+        "status": 200,
+        "ms": 304.9531,
+        "bytes": 1125,
+        "parsedBars": 10
+      },
+      "ws": {
+        "ok": true,
+        "openMs": 631.8587,
+        "firstDataMs": 761.4719,
+        "postOpenMs": 129.6132
+      }
+    },
+    {
+      "venue": "coinbase",
+      "symbol": "BTC-USD",
+      "restUrl": "https://api.coinbase.com/api/v3/brokerage/market/products/BTC-USD/candles?granularity=ONE_MINUTE&limit=10",
+      "wsUrl": "wss://advanced-trade-ws.coinbase.com",
+      "rest": {
+        "ok": true,
+        "status": 200,
+        "ms": 574.5904,
+        "bytes": 1168,
+        "parsedBars": 10
+      },
+      "ws": {
+        "ok": true,
+        "openMs": 1332.1654,
+        "firstDataMs": 1612.2164,
+        "postOpenMs": 280.051
+      }
+    },
+    {
+      "venue": "kraken",
+      "symbol": "XBTUSD",
+      "restUrl": "https://api.kraken.com/0/public/OHLC?pair=XBTUSD&interval=1",
+      "wsUrl": "wss://ws.kraken.com/v2",
+      "rest": {
+        "ok": true,
+        "status": 200,
+        "ms": 270.296,
+        "bytes": 57198,
+        "parsedBars": 721
+      },
+      "ws": {
+        "ok": false,
+        "ms": 4516.0791,
+        "error": "timeout 4500ms waiting for first candle message"
+      }
+    },
+    {
+      "venue": "hyperliquid",
+      "symbol": "BTC",
+      "restUrl": "https://api.hyperliquid.xyz/info",
+      "wsUrl": "wss://api.hyperliquid.xyz/ws",
+      "rest": {
+        "ok": false,
+        "ms": 284.0202,
+        "error": "HTTP 422: Failed to deserialize the JSON body into the target type"
+      },
+      "ws": {
+        "ok": true,
+        "openMs": 204.3315,
+        "firstDataMs": 939.2656,
+        "postOpenMs": 734.9341
+      }
+    },
+    {
+      "venue": "deribit",
+      "symbol": "BTC-PERPETUAL",
+      "restUrl": "https://www.deribit.com/api/v2/public/get_tradingview_chart_data?instrument_name=BTC-PERPETUAL&resolution=1",
+      "wsUrl": "wss://www.deribit.com/ws/api/v2",
+      "rest": {
+        "ok": false,
+        "ms": 411.08,
+        "error": "HTTP 400: {\"usOut\":1798827624607219,\"usIn\":1798827624607214,\"usDiff\":5,\"testnet\":false,\"jsonrpc\":\"2.0\",\"error\":{\"message\":\"Invalid params\",\"data\":{\"reason\":\"value require"
+      },
+      "ws": {
+        "ok": false,
+        "ms": 4509.1536,
+        "error": "timeout 4500ms waiting for first candle message"
+      }
+    }
+  ]
+}

@@ -23,12 +23,16 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the process model and module boundari
   history and a separate forming bar, coalesces updates in `LiveFeed.queueBar` (16 ms timer), commits
   through `applyLiveBar` -> `requestAnimationFrame(commitLive)` -> `ChartControllerImpl.setBars` ->
   `ChartRenderer.render` (static history + overlay canvases).
-- **Important correction to current docs:** `docs/ARCHITECTURE.md:42` claims heavy parsing and aggregation
-  run off the UI thread. In this build they run **synchronously on the renderer UI thread**
-  (`src/data/adapters/support.ts:225-273`, `src/data/LiveFeed.ts:278-305`); only script execution has
-  Web Workers (`src/indicators/quickjs-worker.ts`, `python-worker.ts`), and `src/renderer/index.ts:13`
-  calls `createIndicatorService()` with no worker wiring. Likewise `docs/PLAN.md:8` mentions a 24 h local
-  bar cache, which is not implemented.
+- **Important corrections to current docs:** `docs/ARCHITECTURE.md:41-42` and `docs/PLAN.md:36,81`
+  claim heavy parsing/aggregation and script execution run off the UI thread and that forming-bar
+  updates avoid copying the full series. In this build JSON parsing, normalization, aggregation and
+  gap backfill run **synchronously on the renderer UI thread**
+  (`src/data/adapters/support.ts:225-273`, `src/data/LiveFeed.ts:278-305`), `ChartControllerImpl.setBars`
+  copies the full bar array (`src/chart/controller.ts:110-124`), and worker entry points exist
+  (`src/indicators/quickjs-worker.ts`, `python-worker.ts`) but `src/renderer/index.ts:13` calls
+  `createIndicatorService()` with no worker wiring (so QuickJS WASM runs on the UI thread and the
+  Python runtime is not registered at all, `src/indicators/index.ts:50-51`). The 24 h local bar cache
+  described in the legacy audit at `docs/PLAN.md:8` is also not implemented.
 
 ## 2. Current data path for each source
 
@@ -43,15 +47,15 @@ refetch on reconnect/stale/delayed, and backs off 250->500->1000->2000->4000->50
 
 | Source | REST history | WS live subscription | Forming candle built from | Local cache |
 |---|---|---|---|---|
-| Binance (`binance.ts:9-144`) | `GET data-api.binance.vision/api/v3/klines`, positional rows, limit<=1000 | `wss://data-stream.binance.vision/ws/<sym>@kline_<native>` / `@aggTrade` | kline `k.x` close flag; `LiveBarAggregator` if target>native | none |
-| Bybit (`bybit.ts:9-181`) | `GET api.bybit.com/v5/market/kline?category=spot`, newest-first | `wss://stream.bybit.com/v5/public/spot`, `kline.<native>.<sym>` / `publicTrade.<sym>` | kline `confirm` flag | none |
-| OKX (`okx.ts:9-172`) | `GET www.okx.com/api/v5/market/candles` or `history-candles` | `wss://ws.okx.com/ws/v5/business`, `candle<code>` / trades on `/ws/v5/public` | `confirm === '1'` | none |
-| Coinbase (`coinbase.ts:9-181`) | `GET api.coinbase.com/api/v3/brokerage/market/products/<sym>/candles` | `wss://advanced-trade-ws.coinbase.com`, `candles` / `market_trades` | every WS candle forced `forming: true` (`:124`) | none |
-| Kraken (`kraken.ts:9-203`) | `GET api.kraken.com/0/public/OHLC`, seconds interval | `wss://ws.kraken.com/v2`, `ohlc` / `trade` | every WS candle forced `forming: true` (`:203`) | none |
-| Hyperliquid (`hyperliquid.ts:9-143`) | `POST api.hyperliquid.xyz/info`, `candleSnapshot` | `wss://api.hyperliquid.xyz/ws`, `candle` / `trades` | every WS candle forced `forming: true` (`:90`); `capabilities.trades = false` | none |
-| Deribit (`deribit.ts:9-186`) | `GET www.deribit.com/api/v2/public/get_tradingview_chart_data` | `wss://www.deribit.com/ws/api/v2`, `chart.trades.<sym>.<native>` (candle channel) / `trades.<sym>` | every WS candle forced `forming: true` (`:186`) | none |
-| DEMO (`demo.ts:9-154`) | deterministic `generateDemoBars` | none; renderer `setInterval` 250 ms forming bar + 1 s synthetic trades | synthetic timer | in-memory |
-| CSV/JSON import (`catalog.ts:43-189`) | pure `parseCsvImport`/`parseJsonImport` -> `buildBars` (32 MiB, 200k rows) | none | n/a | no UI/IPC entry point |
+| Binance (`src/data/adapters/binance.ts:9-144`) | `GET data-api.binance.vision/api/v3/klines`, positional rows, limit<=1000 | `wss://data-stream.binance.vision/ws/<sym>@kline_<native>` / `@aggTrade` | kline `k.x` close flag; `LiveBarAggregator` if target>native | none |
+| Bybit (`src/data/adapters/bybit.ts:9-181`) | `GET api.bybit.com/v5/market/kline?category=spot`, newest-first | `wss://stream.bybit.com/v5/public/spot`, `kline.<native>.<sym>` / `publicTrade.<sym>` | kline `confirm` flag | none |
+| OKX (`src/data/adapters/okx.ts:9-172`) | `GET www.okx.com/api/v5/market/candles` or `history-candles` | `wss://ws.okx.com/ws/v5/business`, `candle<code>` / trades on `/ws/v5/public` | `confirm === '1'` | none |
+| Coinbase (`src/data/adapters/coinbase.ts:9-181`) | `GET api.coinbase.com/api/v3/brokerage/market/products/<sym>/candles` | `wss://advanced-trade-ws.coinbase.com`, `candles` / `market_trades` | every WS candle forced `forming: true` (`:124`) | none |
+| Kraken (`src/data/adapters/kraken.ts:9-203`) | `GET api.kraken.com/0/public/OHLC`, seconds interval | `wss://ws.kraken.com/v2`, `ohlc` / `trade` | every WS candle forced `forming: true` (`:203`) | none |
+| Hyperliquid (`src/data/adapters/hyperliquid.ts:9-143`) | `POST api.hyperliquid.xyz/info`, `candleSnapshot` | `wss://api.hyperliquid.xyz/ws`, `candle` / `trades` | every WS candle forced `forming: true` (`:90`); `capabilities.trades = false` | none |
+| Deribit (`src/data/adapters/deribit.ts:9-186`) | `GET www.deribit.com/api/v2/public/get_tradingview_chart_data` | `wss://www.deribit.com/ws/api/v2`, `chart.trades.<sym>.<native>` (candle channel) / `trades.<sym>` | every WS candle forced `forming: true` (`:186`) | none |
+| DEMO (`src/data/adapters/demo.ts:9-154`) | deterministic `generateDemoBars` | none; renderer `setInterval` 250 ms forming bar + 1 s synthetic trades | synthetic timer | in-memory |
+| CSV/JSON import (`src/data/adapters/catalog.ts:43-189`) | pure `parseCsvImport`/`parseJsonImport` -> `buildBars` (32 MiB, 200k rows) | none | n/a | no UI/IPC entry point |
 
 **Critical finding for Phase 1:** `BridgeVenueAdapter.subscribeBars` (`support.ts:257-274`) always chooses
 the **kline/candle channel** when `capabilities.bars` is true and `nativeInterval(timeframe) !== null`.
@@ -69,7 +73,7 @@ of fixed latency on this Windows host.
 
 ## 3. Baseline latency measurements
 
-Reproducible harness: `bench/latency/baseline.mjs` + `bench/latency/report.md` / `report.json`
+Reproducible harness (committed in this PR): `bench/latency/baseline.mjs` + `bench/latency/report.md` / `report.json`
 (`npx esbuild tests/chart/mock-canvas.ts --bundle --format=esm --platform=neutral --outfile=bench/latency/mock-canvas.mjs`
 then `node bench/latency/baseline.mjs`). 25 warmup + 1000 measured iterations per cell, 56 venue x
 timeframe cells using synthetic `fixtures/providers/<venue>/*` payloads and 500 fixture-derived history bars.
@@ -173,7 +177,7 @@ strategies, Pine Script v5/v6 cloud runtime, multi-chart layouts, alerts and bar
 |---|---|---|
 | Top toolbar, dropdown menus, right watchlist/object tree, symbol search | done | `src/ui/toolbar.ts:42-132`, `popovers.ts:69-324`, `right-panel.ts:36-174` |
 | Left drawing rail | partial | `ui/drawing-rail.ts:15-29` exposes 13 IDs, 7 rejected by `chart/controller.ts:158-160` |
-| Chart settings dialog | partial | `ui/dialogs.ts:77-169`; `showGrid` and `crosshairMode:'magnet'` unused (`ui/settings.ts:79`) |
+| Chart settings dialog | partial | `ui/dialogs.ts:77-169`; `showGrid` emits `--grid-visible` which is never consumed (`ui/settings.ts:79`, `ui/theme.css:17`); `crosshairMode:'magnet'` unused (`ui/dialogs.ts:152`) |
 | Context menus (chart, axis, drawing, study, watchlist) | missing | no `contextmenu` handler in `src/` |
 
 ### 4.4 Core interactions
@@ -203,7 +207,7 @@ strategies, Pine Script v5/v6 cloud runtime, multi-chart layouts, alerts and bar
 | 9 built-ins (SMA, EMA, VWAP, Bollinger, RSI, MACD, ATR, Stochastic, Volume) | done | `src/indicators/builtins.ts:219-477` |
 | Editable inputs and styles | partial | UI hardcodes `{period,source,color}` for every plugin (`ui/dialogs.ts:215-258`); `style.<key>` not passed; MACD/Bollinger/Stochastic inputs and colours unreachable; no post-add edit |
 | Separate oscillator panes | missing | `addStudy` forces `'overlay'` (`ui/shell.ts:764`); renderer draws all plots on main price rect |
-| Custom API + WASM sandbox (JS/TS, Pine v5 subset, Python) | done | `docs/INDICATORS.md`, `src/indicators/SUPPORTED.md`, `quickjs-core.ts`, `python-guard.ts` |
+| Custom API + WASM sandbox (JS/TS, Pine v5 subset, Python) | partial | Documented contract and runtime cores exist (`docs/INDICATORS.md`, `src/indicators/SUPPORTED.md`, `quickjs-core.ts`, `python-guard.ts`), but `src/renderer/index.ts:13` does not wire the Web Workers and no Python runtime is registered (`src/indicators/index.ts:50-51`) |
 | Script editor + active list | done | `ui/dialogs.ts:284-356`, `ui/shell.ts:803-816` |
 | Script persistence / reload / edit / error surfacing | missing | sources written to `scripts/` but never read at startup (`ui/shell.ts:877-898`); compute errors swallowed (`:269-275`) |
 
