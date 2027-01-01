@@ -1,0 +1,552 @@
+import type { Bar, ChartType, Drawing, DrawingAnchor, Plot, PriceScale } from '../shared/types.js';
+import type { ChartController } from '../shared/controller.js';
+import type { Unsubscribe } from '../shared/contracts.js';
+import { DomRenderSurface } from './canvas.js';
+import { EnvelopeCache } from './envelope.js';
+import {
+  createDrawing, defaultStyleFor, DrawingStore, DRAWING_TOOLS, hitTestDrawing,
+  requiredAnchors, snapAnchor, type DrawingView, type MagnetMode,
+} from './drawings.js';
+import { ChartRenderer, type CrosshairState, type RenderState } from './renderer.js';
+import { PriceMapper } from './scales.js';
+import {
+  nearestBarIndex, panHorizontal, priceRect, refitPrice, TimeMapper,
+  zoomHorizontal, type ViewportState,
+} from './viewport.js';
+
+type DragMode =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'pan'; readonly startX: number }
+  | { readonly kind: 'draw' }
+  | { readonly kind: 'brush' }
+  | { readonly kind: 'move-handle'; readonly drawingId: string; readonly handleIndex: number; readonly startAnchor: DrawingAnchor }
+  | { readonly kind: 'move-drawing'; readonly drawingId: string; readonly startAnchors: readonly DrawingAnchor[]; readonly startX: number; readonly startY: number };
+
+let nextControllerId = 1;
+
+function clamp(value: number, low: number, high: number): number {
+  return Math.max(low, Math.min(high, value));
+}
+
+/** Canvas2D implementation of the shared {@link ChartController} contract. */
+export class ChartControllerImpl implements ChartController {
+  readonly id = `chart-${nextControllerId++}`;
+  private readonly viewport: ViewportState;
+  private readonly drawingListeners = new Set<(drawings: readonly Drawing[]) => void>();
+  private readonly store: DrawingStore;
+  private plots: readonly Plot[] = [];
+  private activeTool: string | null = null;
+  private magnet: MagnetMode = 'weak';
+  private syncListener: ((time: number | null, price: number | null, sourceId: string) => void) | null = null;
+  private crosshair: CrosshairState | null = null;
+  private syncedCrosshair: CrosshairState | null = null;
+  private selectedDrawingId: string | null = null;
+  private draftAnchors: DrawingAnchor[] = [];
+  private draftTool: string | null = null;
+  private drag: DragMode = { kind: 'none' };
+  private container: HTMLElement | null = null;
+  private historyCanvas: HTMLCanvasElement | null = null;
+  private overlayCanvas: HTMLCanvasElement | null = null;
+  private renderer: ChartRenderer | null = null;
+  private unsubscribeStore: Unsubscribe | null = null;
+
+  constructor() {
+    this.store = new DrawingStore();
+    this.unsubscribeStore = this.store.onChange((drawings) => {
+      for (const listener of this.drawingListeners) listener(drawings);
+    });
+    this.viewport = {
+      bars: [],
+      chartType: 'candles',
+      volume: false,
+      priceScale: { mode: 'regular', auto: true, invert: false },
+      firstVisibleIndex: 0,
+      barSpacing: 8,
+      priceRange: { low: 0, high: 100, reference: 100 },
+      autoPrice: true,
+      barsVersion: 0,
+      envelopeCache: new EnvelopeCache(),
+      width: 800,
+      height: 600,
+    };
+  }
+
+  attach(container: HTMLElement): void {
+    if (this.container === container) return;
+    this.detachDom();
+    this.container = container;
+    if (getComputedStyleSafe(container).position === 'static') container.style.position = 'relative';
+    if (container.tabIndex < 0) container.tabIndex = 0;
+
+    const history = document.createElement('canvas');
+    const overlay = document.createElement('canvas');
+    for (const [canvas, pointerEvents] of [[history, 'none'], [overlay, 'auto']] as const) {
+      canvas.style.position = 'absolute';
+      canvas.style.left = '0';
+      canvas.style.top = '0';
+      canvas.style.pointerEvents = pointerEvents;
+      container.appendChild(canvas);
+    }
+    this.historyCanvas = history;
+    this.overlayCanvas = overlay;
+    this.renderer = new ChartRenderer(new DomRenderSurface(history), new DomRenderSurface(overlay));
+    overlay.addEventListener('pointerdown', this.onPointerDown);
+    overlay.addEventListener('pointermove', this.onPointerMove);
+    overlay.addEventListener('pointerup', this.onPointerUp);
+    overlay.addEventListener('pointercancel', this.onPointerUp);
+    overlay.addEventListener('pointerleave', this.onPointerLeave);
+    overlay.addEventListener('wheel', this.onWheel);
+    container.addEventListener('keydown', this.onKeyDown);
+    this.resize(container.clientWidth || this.viewport.width, container.clientHeight || this.viewport.height);
+  }
+
+  setBars(bars: readonly Bar[]): void {
+    const previousCount = this.viewport.bars.length;
+    this.viewport.bars = [...bars];
+    this.viewport.barsVersion++;
+    this.viewport.envelopeCache?.clear();
+    if (previousCount === 0 && bars.length > 0) {
+      const plot = priceRect(this.viewport);
+      this.viewport.firstVisibleIndex = Math.max(0, bars.length - Math.max(20, Math.floor(plot.width / this.viewport.barSpacing)));
+    } else if (previousCount > 0) {
+      this.viewport.firstVisibleIndex = Math.max(-20, this.viewport.firstVisibleIndex + (bars.length - previousCount));
+    }
+    this.renderer?.invalidateCache();
+    refitPrice(this.viewport, this.plots);
+    this.render();
+  }
+
+  setChartType(type: ChartType): void {
+    this.viewport.chartType = type;
+    this.renderer?.invalidateCache();
+    refitPrice(this.viewport, this.plots);
+    this.render();
+  }
+
+  setVolume(enabled: boolean): void {
+    this.viewport.volume = enabled;
+    refitPrice(this.viewport, this.plots);
+    this.render();
+  }
+
+  setPriceScale(scale: PriceScale): void {
+    this.viewport.priceScale = { ...scale };
+    this.viewport.autoPrice = scale.auto;
+    refitPrice(this.viewport, this.plots);
+    this.render();
+  }
+
+  setDrawings(drawings: readonly Drawing[]): void {
+    this.store.setAll(drawings);
+    this.selectedDrawingId = null;
+    this.render();
+  }
+
+  setPlots(plots: readonly Plot[]): void {
+    this.plots = [...plots];
+    refitPrice(this.viewport, this.plots);
+    this.render();
+  }
+
+  setActiveTool(tool: string | null): void {
+    this.activeTool = tool && (DRAWING_TOOLS as readonly string[]).includes(tool) ? tool : null;
+    this.draftAnchors = [];
+    this.draftTool = null;
+    this.drag = { kind: 'none' };
+    this.render();
+  }
+
+  /** Sets magnet snapping strength for new drawing anchors (engine-local default: weak). */
+  setMagnet(mode: MagnetMode): void {
+    this.magnet = mode;
+  }
+
+  setCrosshairSync(listener: (time: number | null, price: number | null, sourceId: string) => void): void {
+    this.syncListener = listener;
+  }
+
+  syncCrosshair(time: number | null, price: number | null): void {
+    if (time === null || price === null) {
+      this.syncedCrosshair = null;
+    } else {
+      const view = this.view();
+      const barIndex = nearestBarIndex(this.viewport.bars, time);
+      const x = barIndex >= 0 ? view.timeMapper.xOfIndex(barIndex) : view.timeMapper.xOfTime(time);
+      this.syncedCrosshair = { x, y: view.priceMapper.map(price), barIndex, time, price };
+    }
+    this.renderOverlay();
+  }
+
+  onDrawingsChanged(listener: (drawings: readonly Drawing[]) => void): Unsubscribe {
+    this.drawingListeners.add(listener);
+    return () => { this.drawingListeners.delete(listener); };
+  }
+
+  getDrawings(): readonly Drawing[] {
+    return this.store.all;
+  }
+
+  undo(): void {
+    this.store.undo();
+  }
+
+  redo(): void {
+    this.store.redo();
+  }
+
+  resize(width: number, height: number): void {
+    this.viewport.width = Math.max(1, Math.floor(width));
+    this.viewport.height = Math.max(1, Math.floor(height));
+    const dpr = typeof window !== 'undefined' && Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
+      ? window.devicePixelRatio
+      : 1;
+    this.renderer?.invalidateCache();
+    if (this.container && this.historyCanvas && this.overlayCanvas) {
+      getSurface(this.historyCanvas).resize(this.viewport.width, this.viewport.height, dpr);
+      getSurface(this.overlayCanvas).resize(this.viewport.width, this.viewport.height, dpr);
+    }
+    refitPrice(this.viewport, this.plots);
+    this.render();
+  }
+
+  destroy(): void {
+    this.detachDom();
+    this.drawingListeners.clear();
+    this.syncListener = null;
+    this.unsubscribeStore?.();
+    this.unsubscribeStore = null;
+  }
+
+  private detachDom(): void {
+    if (this.overlayCanvas) {
+      this.overlayCanvas.removeEventListener('pointerdown', this.onPointerDown);
+      this.overlayCanvas.removeEventListener('pointermove', this.onPointerMove);
+      this.overlayCanvas.removeEventListener('pointerup', this.onPointerUp);
+      this.overlayCanvas.removeEventListener('pointercancel', this.onPointerUp);
+      this.overlayCanvas.removeEventListener('pointerleave', this.onPointerLeave);
+      this.overlayCanvas.removeEventListener('wheel', this.onWheel);
+      this.overlayCanvas.remove();
+    }
+    this.historyCanvas?.remove();
+    if (this.container) this.container.removeEventListener('keydown', this.onKeyDown);
+    this.container = null;
+    this.historyCanvas = null;
+    this.overlayCanvas = null;
+    this.renderer = null;
+  }
+
+  private view(): { readonly priceMapper: PriceMapper; readonly timeMapper: TimeMapper; readonly drawingView: DrawingView } {
+    const rect = priceRect(this.viewport);
+    const priceMapper = new PriceMapper(rect, this.viewport.priceRange, this.viewport.priceScale);
+    const timeMapper = new TimeMapper(this.viewport.firstVisibleIndex, this.viewport.barSpacing, rect.left, this.viewport.bars);
+    return {
+      priceMapper,
+      timeMapper,
+      drawingView: { timeMapper, priceMapper, bounds: rect, bars: this.viewport.bars },
+    };
+  }
+
+  private renderState(): RenderState {
+    return {
+      viewport: this.viewport,
+      plots: this.plots,
+      drawings: this.store.all,
+      crosshair: this.crosshair,
+      syncedCrosshair: this.syncedCrosshair,
+      selectedDrawingId: this.selectedDrawingId,
+      previewDrawing: this.draftTool !== null && this.draftAnchors.length > 0
+        ? createDrawing(this.draftTool, this.draftAnchors)
+        : null,
+    };
+  }
+
+  private render(): void {
+    this.renderer?.render(this.renderState());
+  }
+
+  private renderOverlay(): void {
+    this.renderer?.renderOverlay(this.renderState());
+  }
+
+  private localPoint(event: PointerEvent | WheelEvent): { readonly x: number; readonly y: number } {
+    const box = this.overlayCanvas?.getBoundingClientRect();
+    return {
+      x: event.clientX - (box?.left ?? 0),
+      y: event.clientY - (box?.top ?? 0),
+    };
+  }
+
+  /** Continuous UTC ms time at a pixel X (interpolated between bar open times). */
+  private timeAtX(x: number, timeMapper: TimeMapper): number {
+    const bars = this.viewport.bars;
+    if (bars.length === 0) return 0;
+    const fractional = timeMapper.indexAtX(x);
+    const i0 = clamp(Math.floor(fractional), 0, bars.length - 1);
+    const i1 = clamp(i0 + 1, 0, bars.length - 1);
+    const b0 = bars[i0];
+    const b1 = bars[i1];
+    if (!b0) return 0;
+    if (!b1 || i0 === i1) return b0.time;
+    const t = clamp(fractional - i0, 0, 1);
+    return b0.time + (b1.time - b0.time) * t;
+  }
+
+  private anchorAt(x: number, y: number): DrawingAnchor {
+    const view = this.view();
+    return snapAnchor(
+      { time: this.timeAtX(x, view.timeMapper), price: view.priceMapper.unmap(y) },
+      view.drawingView,
+      this.magnet,
+    );
+  }
+
+  private updateCrosshair(x: number, y: number, ctrlKey: boolean): void {
+    const view = this.view();
+    const rect = priceRect(this.viewport);
+    const bar = view.timeMapper.barAtX(x);
+    let price = view.priceMapper.unmap(y);
+    if (ctrlKey && bar.index >= 0) {
+      const source = this.viewport.bars[bar.index];
+      if (source) {
+        const candidates = [source.open, source.high, source.low, source.close];
+        let best = price;
+        let bestDist = Infinity;
+        for (const candidate of candidates) {
+          const dist = Math.abs(view.priceMapper.map(candidate) - y);
+          if (dist < bestDist) { bestDist = dist; best = candidate; }
+        }
+        price = best;
+      }
+    }
+    const within = x >= rect.left && x <= rect.left + rect.width && y >= rect.top && y <= rect.bottom;
+    this.crosshair = within
+      ? { x: bar.x, y: view.priceMapper.map(price), barIndex: bar.index, time: bar.time, price }
+      : null;
+    this.syncListener?.(bar.time, within ? price : null, this.id);
+  }
+
+  private hitDrawing(x: number, y: number): { readonly id: string; readonly handleIndex?: number } | null {
+    const view = this.view().drawingView;
+    const ordered = [...this.store.all].sort((a, b) => (b.zIndex ?? 0) - (a.zIndex ?? 0));
+    for (const drawing of ordered) {
+      const hit = hitTestDrawing(drawing, x, y, view);
+      if (hit.hit) {
+        return hit.handleIndex !== undefined
+          ? { id: drawing.id, handleIndex: hit.handleIndex }
+          : { id: drawing.id };
+      }
+    }
+    return null;
+  }
+
+  private readonly onPointerDown = (event: PointerEvent): void => {
+    if (event.button !== 0) return;
+    const { x, y } = this.localPoint(event);
+    this.overlayCanvas?.setPointerCapture?.(event.pointerId);
+    this.updateCrosshair(x, y, event.ctrlKey || event.metaKey);
+
+    if (this.activeTool && (DRAWING_TOOLS as readonly string[]).includes(this.activeTool)) {
+      this.draftTool = this.activeTool;
+      this.draftAnchors = [this.anchorAt(x, y)];
+      this.drag = { kind: this.activeTool === 'brush' ? 'brush' : 'draw' };
+      this.renderOverlay();
+      return;
+    }
+
+    const hit = this.hitDrawing(x, y);
+    if (hit) {
+      this.selectedDrawingId = hit.id;
+      if (hit.handleIndex !== undefined) {
+        const drawing = this.store.all.find((d) => d.id === hit.id);
+        const startAnchor = drawing?.anchors[hit.handleIndex];
+        if (drawing && startAnchor && drawing.locked !== true) {
+          this.drag = { kind: 'move-handle', drawingId: hit.id, handleIndex: hit.handleIndex, startAnchor };
+        }
+      } else {
+        const drawing = this.store.all.find((d) => d.id === hit.id);
+        if (drawing && drawing.locked !== true) {
+          this.drag = { kind: 'move-drawing', drawingId: hit.id, startAnchors: drawing.anchors, startX: x, startY: y };
+        }
+      }
+    } else {
+      this.selectedDrawingId = null;
+      this.drag = { kind: 'pan', startX: x };
+    }
+    this.renderOverlay();
+  };
+
+  private readonly onPointerMove = (event: PointerEvent): void => {
+    const { x, y } = this.localPoint(event);
+    this.updateCrosshair(x, y, event.ctrlKey || event.metaKey);
+    const view = this.view();
+    if (this.drag.kind === 'pan') {
+      panHorizontal(this.viewport, x - this.drag.startX);
+      this.drag = { kind: 'pan', startX: x };
+      refitPrice(this.viewport, this.plots);
+      this.render();
+      return;
+    }
+    if (this.drag.kind === 'draw') {
+      if (this.draftAnchors.length < 2) this.draftAnchors = [this.draftAnchors[0]!, this.anchorAt(x, y)];
+      else this.draftAnchors[1] = this.anchorAt(x, y);
+      this.renderOverlay();
+      return;
+    }
+    if (this.drag.kind === 'brush') {
+      const last = this.draftAnchors[this.draftAnchors.length - 1];
+      const px = last ? view.timeMapper.xOfTime(last.time) : -Infinity;
+      const py = last ? view.priceMapper.map(last.price) : -Infinity;
+      if (Math.hypot(x - px, y - py) >= 3) this.draftAnchors.push(this.anchorAt(x, y));
+      this.renderOverlay();
+      return;
+    }
+    if (this.drag.kind === 'move-handle') {
+      const anchor = this.anchorAt(x, y);
+      this.store.update(this.drag.drawingId, {
+        anchors: this.draftedAnchors(this.drag.drawingId, this.drag.handleIndex, anchor),
+      });
+      this.renderOverlay();
+      return;
+    }
+    if (this.drag.kind === 'move-drawing') {
+      const { startAnchors, startX, startY } = this.drag;
+      const dxBars = (x - startX) / Math.max(0.01, this.viewport.barSpacing);
+      const dt = dxBars * this.averageBarIntervalMs();
+      const dyPrice = view.priceMapper.unmap(y) - view.priceMapper.unmap(startY);
+      this.store.update(this.drag.drawingId, {
+        anchors: startAnchors.map((a) => ({ time: a.time + dt, price: a.price + dyPrice })),
+      });
+      this.renderOverlay();
+      return;
+    }
+    this.renderOverlay();
+  };
+
+  private readonly onPointerUp = (event: PointerEvent): void => {
+    if (this.overlayCanvas?.hasPointerCapture?.(event.pointerId)) {
+      this.overlayCanvas.releasePointerCapture?.(event.pointerId);
+    }
+    if ((this.drag.kind === 'draw' || this.drag.kind === 'brush') && this.draftTool) {
+      const { x, y } = this.localPoint(event);
+      if (this.drag.kind === 'draw' && this.draftAnchors.length < 2) {
+        this.draftAnchors.push(this.anchorAt(x, y));
+      }
+      const needed = this.draftTool === 'brush' ? 2 : requiredAnchors(this.draftTool);
+      if (this.draftAnchors.length >= needed) {
+        const drawing = createDrawing(this.draftTool, this.draftAnchors, {
+          style: defaultStyleFor(this.draftTool),
+        });
+        this.store.add(drawing);
+        this.selectedDrawingId = drawing.id;
+      }
+      this.draftAnchors = [];
+      this.draftTool = null;
+    }
+    this.drag = { kind: 'none' };
+    this.render();
+  };
+
+  private readonly onPointerLeave = (): void => {
+    this.crosshair = null;
+    this.syncListener?.(null, null, this.id);
+    this.renderOverlay();
+  };
+
+  private readonly onWheel = (event: WheelEvent): void => {
+    event.preventDefault?.();
+    const { x, y } = this.localPoint(event);
+    const view = this.view();
+    const factor = event.deltaY < 0 ? 1.15 : 1 / 1.15;
+    if (event.ctrlKey || event.metaKey) {
+      this.viewport.autoPrice = false;
+      this.viewport.priceRange = view.priceMapper.zoom(event.deltaY < 0 ? 0.9 : 1.1, y);
+    } else if (event.shiftKey) {
+      panHorizontal(this.viewport, event.deltaY);
+      refitPrice(this.viewport, this.plots);
+    } else {
+      zoomHorizontal(this.viewport, factor, x);
+      refitPrice(this.viewport, this.plots);
+    }
+    this.render();
+  };
+
+  private readonly onKeyDown = (event: KeyboardEvent): void => {
+    const view = this.view();
+    const rect = priceRect(this.viewport);
+    const ctrl = event.ctrlKey || event.metaKey;
+    if (ctrl && (event.key === 'z' || event.key === 'Z')) {
+      if (event.shiftKey) this.redo();
+      else this.undo();
+      event.preventDefault?.();
+      return;
+    }
+    if (ctrl && (event.key === 'y' || event.key === 'Y')) {
+      this.redo();
+      event.preventDefault?.();
+      return;
+    }
+    if (event.key === 'Escape') {
+      this.draftAnchors = [];
+      this.draftTool = null;
+      this.selectedDrawingId = null;
+      this.activeTool = null;
+      this.drag = { kind: 'none' };
+      this.render();
+      return;
+    }
+    if (event.key === 'ArrowLeft') {
+      if (ctrl) zoomHorizontal(this.viewport, 1 / 1.15, rect.left + rect.width / 2);
+      else panHorizontal(this.viewport, event.shiftKey ? 10 : 40);
+      refitPrice(this.viewport, this.plots);
+      this.render();
+      event.preventDefault?.();
+    } else if (event.key === 'ArrowRight') {
+      if (ctrl) zoomHorizontal(this.viewport, 1.15, rect.left + rect.width / 2);
+      else panHorizontal(this.viewport, event.shiftKey ? -10 : -40);
+      refitPrice(this.viewport, this.plots);
+      this.render();
+      event.preventDefault?.();
+    } else if (event.key === 'ArrowUp') {
+      this.viewport.autoPrice = false;
+      this.viewport.priceRange = ctrl
+        ? view.priceMapper.zoom(0.85, rect.top + rect.height / 2)
+        : view.priceMapper.pan(30);
+      this.render();
+      event.preventDefault?.();
+    } else if (event.key === 'ArrowDown') {
+      this.viewport.autoPrice = false;
+      this.viewport.priceRange = ctrl
+        ? view.priceMapper.zoom(1.18, rect.top + rect.height / 2)
+        : view.priceMapper.pan(-30);
+      this.render();
+      event.preventDefault?.();
+    }
+  };
+
+  private draftedAnchors(drawingId: string, handleIndex: number, anchor: DrawingAnchor): readonly DrawingAnchor[] {
+    const drawing = this.store.all.find((d) => d.id === drawingId);
+    if (!drawing) return [anchor];
+    return drawing.anchors.map((a, i) => (i === handleIndex ? anchor : a));
+  }
+
+  private averageBarIntervalMs(): number {
+    const bars = this.viewport.bars;
+    if (bars.length < 2) return 60_000;
+    const first = bars[0];
+    const last = bars[bars.length - 1];
+    if (!first || !last) return 60_000;
+    const step = (last.time - first.time) / (bars.length - 1);
+    return step > 0 ? step : 60_000;
+  }
+}
+
+function getComputedStyleSafe(element: HTMLElement): { readonly position: string } {
+  return typeof getComputedStyle === 'function' ? getComputedStyle(element) : { position: 'static' };
+}
+
+function getSurface(canvas: HTMLCanvasElement): { resize(width: number, height: number, dpr: number): void } {
+  if (!cachedSurfaces.has(canvas)) cachedSurfaces.set(canvas, new DomRenderSurface(canvas));
+  return cachedSurfaces.get(canvas)!;
+}
+
+const cachedSurfaces = new WeakMap<HTMLCanvasElement, DomRenderSurface>();

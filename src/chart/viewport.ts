@@ -1,0 +1,174 @@
+import type { Bar, ChartType, Plot, PriceScale } from '../shared/types.js';
+import { EnvelopeCache, fitPriceRangeFromEnvelope } from './envelope.js';
+import { fitPriceRange, makeRect, scaleReference, type PriceRange, type Rect } from './scales.js';
+import { toHeikinAshi } from './heikin-ashi.js';
+
+export const RIGHT_AXIS_WIDTH = 68;
+export const TIME_AXIS_HEIGHT = 26;
+export const VOLUME_LANE_RATIO = 0.2;
+export const MIN_BAR_SPACING = 0.002;
+export const MAX_BAR_SPACING = 40;
+
+/** Complete mutable view state for one chart pane. */
+export interface ViewportState {
+  bars: readonly Bar[];
+  chartType: ChartType;
+  volume: boolean;
+  priceScale: PriceScale;
+  firstVisibleIndex: number;
+  barSpacing: number;
+  priceRange: PriceRange;
+  autoPrice: boolean;
+  /** Incremented when the bar array is replaced, to invalidate envelope caches. */
+  barsVersion: number;
+  /** Shared pan-invariant envelope cache, used when >1 bar maps to a pixel. */
+  readonly envelopeCache?: EnvelopeCache;
+  width: number;
+  height: number;
+}
+
+export function clampBarSpacing(spacing: number): number {
+  return Math.max(MIN_BAR_SPACING, Math.min(MAX_BAR_SPACING, spacing));
+}
+
+export function priceRect(state: ViewportState): Rect {
+  const height = Math.max(1, state.height - TIME_AXIS_HEIGHT);
+  const volumeHeight = state.volume ? Math.max(36, Math.floor(height * VOLUME_LANE_RATIO)) : 0;
+  return makeRect(0, 0, Math.max(1, state.width - RIGHT_AXIS_WIDTH), Math.max(1, height - volumeHeight));
+}
+
+export function volumeRect(state: ViewportState): Rect {
+  const height = Math.max(1, state.height - TIME_AXIS_HEIGHT);
+  const volumeHeight = state.volume ? Math.max(36, Math.floor(height * VOLUME_LANE_RATIO)) : 0;
+  return makeRect(0, height - volumeHeight, Math.max(1, state.width - RIGHT_AXIS_WIDTH), volumeHeight);
+}
+
+export function timeRect(state: ViewportState): Rect {
+  return makeRect(0, Math.max(1, state.height - TIME_AXIS_HEIGHT), Math.max(1, state.width - RIGHT_AXIS_WIDTH), TIME_AXIS_HEIGHT);
+}
+
+/** Visible bar index interval, extended by one bar on each side for edge strokes. */
+export function visibleBarRange(state: ViewportState): { start: number; end: number } {
+  const plot = priceRect(state);
+  const first = state.firstVisibleIndex;
+  const last = first + plot.width / state.barSpacing;
+  return {
+    start: Math.max(0, Math.floor(first) - 1),
+    end: Math.min(state.bars.length - 1, Math.ceil(last) + 1),
+  };
+}
+
+/** Effective bars used for drawing (Heikin Ashi transforms source bars on demand). */
+export function displayBars(state: ViewportState): readonly Bar[] {
+  return state.chartType === 'heikin-ashi' ? toHeikinAshi(state.bars) : state.bars;
+}
+
+export function refitPrice(state: ViewportState, plots: readonly Plot[] = []): void {
+  if (!state.autoPrice) return;
+  if (state.barSpacing < 1 && state.chartType !== 'heikin-ashi' && state.bars.length > 0 && state.envelopeCache) {
+    const env = state.envelopeCache.getVirtual(state.bars, state.barSpacing, state.barsVersion);
+    const rect = priceRect(state);
+    const offset = rect.left - state.firstVisibleIndex * state.barSpacing;
+    state.priceRange = fitPriceRangeFromEnvelope(
+      env, offset, state.firstVisibleIndex, rect.width,
+      scaleReference(state.bars, state.firstVisibleIndex), state.priceScale.mode, plots,
+    );
+    return;
+  }
+  const { start, end } = visibleBarRange(state);
+  state.priceRange = fitPriceRange(displayBars(state), start, end, state.priceScale, plots);
+}
+
+/** Horizontal pan by pixel delta, keeping at most a small blank margin past the last bar. */
+export function panHorizontal(state: ViewportState, deltaPx: number): void {
+  const plot = priceRect(state);
+  const maxFirst = Math.max(0, state.bars.length - plot.width / state.barSpacing + 20);
+  state.firstVisibleIndex = Math.max(-20, Math.min(maxFirst, state.firstVisibleIndex - deltaPx / state.barSpacing));
+}
+
+/** Zoom around a pixel anchor, keeping the bar under the cursor stationary. */
+export function zoomHorizontal(state: ViewportState, factor: number, anchorX: number): void {
+  const plot = priceRect(state);
+  const anchorIndex = state.firstVisibleIndex + (anchorX - plot.left) / state.barSpacing;
+  state.barSpacing = clampBarSpacing(state.barSpacing * factor);
+  state.firstVisibleIndex = anchorIndex - (anchorX - plot.left) / state.barSpacing;
+  const maxFirst = Math.max(0, state.bars.length - plot.width / state.barSpacing + 20);
+  state.firstVisibleIndex = Math.max(-20, Math.min(maxFirst, state.firstVisibleIndex));
+}
+
+/** Binary search for the bar index closest in time to the requested UTC ms value. */
+export function nearestBarIndex(bars: readonly Bar[], time: number): number {
+  if (bars.length === 0) return -1;
+  let lo = 0;
+  let hi = bars.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if ((bars[mid]?.time ?? 0) < time) lo = mid + 1;
+    else hi = mid;
+  }
+  const candidate = lo > 0 && Math.abs((bars[lo - 1]?.time ?? 0) - time) < Math.abs((bars[lo]?.time ?? 0) - time)
+    ? lo - 1
+    : lo;
+  return candidate;
+}
+
+/** Maps bar indices to X pixels and back. */
+export class TimeMapper {
+  constructor(
+    readonly firstVisibleIndex: number,
+    readonly barSpacing: number,
+    readonly plotLeft: number,
+    readonly bars: readonly Bar[],
+  ) {}
+
+  xOfIndex(index: number): number {
+    return (index - this.firstVisibleIndex) * this.barSpacing + this.plotLeft;
+  }
+
+  indexAtX(x: number): number {
+    return this.firstVisibleIndex + (x - this.plotLeft) / this.barSpacing;
+  }
+
+  /** Bar-stepped X and the bar index under a pixel. */
+  barAtX(x: number): { index: number; x: number; time: number | null } {
+    const index = Math.max(0, Math.min(this.bars.length - 1, Math.round(this.indexAtX(x))));
+    const bar = this.bars[index];
+    return { index, x: this.xOfIndex(index), time: bar ? bar.time : null };
+  }
+
+  /** X pixel for a UTC millisecond timestamp, using nearest bar or inferred interval. */
+  xOfTime(time: number): number {
+    if (this.bars.length === 0) return this.plotLeft;
+    const index = nearestBarIndex(this.bars, time);
+    if (index >= 0 && index < this.bars.length) {
+      const bar = this.bars[index];
+      if (bar && bar.time === time) return this.xOfIndex(index);
+    }
+    const first = this.bars[0];
+    const last = this.bars[this.bars.length - 1];
+    if (!first || !last || this.bars.length < 2) return this.plotLeft;
+    const stepMs = (last.time - first.time) / (this.bars.length - 1);
+    if (stepMs <= 0) return this.plotLeft;
+    return this.xOfIndex((time - first.time) / stepMs);
+  }
+
+  /** UTC label step in bar count so labels stay roughly 110 px apart. */
+  labelStep(targetPx = 110): number {
+    return Math.max(1, Math.round(targetPx / Math.max(0.1, this.barSpacing)));
+  }
+
+  /** Formats a bar timestamp as a UTC axis label. */
+  static formatUtc(time: number, includeDate: boolean): string {
+    const d = new Date(time);
+    const hh = String(d.getUTCHours()).padStart(2, '0');
+    const mm = String(d.getUTCMinutes()).padStart(2, '0');
+    if (!includeDate) return `${hh}:${mm}`;
+    const month = String(d.getUTCMonth() + 1).padStart(2, '0');
+    const day = String(d.getUTCDate()).padStart(2, '0');
+    if (d.getUTCFullYear() !== new Date().getUTCFullYear()) {
+      return `${d.getUTCFullYear()}-${month}-${day}`;
+    }
+    return `${month}-${day}`;
+  }
+}
+export { makeRect } from './scales.js';
