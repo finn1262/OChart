@@ -163,6 +163,10 @@ export interface WorkspacePreferences {
   readonly feedStateVisible: boolean;
   readonly showWatchlist: boolean;
   readonly showDrawingToolbar: boolean;
+  /** View-only IANA time zone for axis labels; never mutates stored UTC bar times. */
+  readonly displayTimezone?: string;
+  /** Visible bar width in pixels, shared across panes. */
+  readonly barSpacing?: number;
 }
 
 export interface WorkspaceDocument {

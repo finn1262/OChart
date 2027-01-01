@@ -1,4 +1,5 @@
 import type { PriceScaleMode } from '../shared/types.js';
+import { clampBarSpacing, DEFAULT_BAR_SPACING, isValidDisplayTimezone } from '../chart/viewport.js';
 
 /** Pure chart appearance settings and CSS variable mapping. */
 
@@ -15,6 +16,14 @@ export interface ChartAppearance {
   readonly scaleMode: PriceScaleMode;
   readonly autoScale: boolean;
   readonly invertScale: boolean;
+  /** Propagate the crosshair to sibling panes; default true. */
+  readonly syncCrosshair?: boolean;
+  /** OHLC anchor strength for new drawing anchors; default weak. */
+  readonly magnetStrength?: 'weak' | 'strong';
+  /** View-only IANA zone used for axis labels; default UTC. */
+  readonly displayTimezone?: string;
+  /** Visible bar width in pixels; default 8. */
+  readonly barSpacing?: number;
 }
 
 export const DEFAULT_APPEARANCE: ChartAppearance = {
@@ -30,6 +39,10 @@ export const DEFAULT_APPEARANCE: ChartAppearance = {
   scaleMode: 'regular',
   autoScale: true,
   invertScale: false,
+  syncCrosshair: true,
+  magnetStrength: 'weak',
+  displayTimezone: 'UTC',
+  barSpacing: DEFAULT_BAR_SPACING,
 };
 
 const HEX = /^#[0-9a-fA-F]{6}$/;
@@ -51,6 +64,10 @@ export function validateAppearance(raw: unknown): ChartAppearance | null {
   if (typeof raw.showGrid !== 'boolean' || typeof raw.autoScale !== 'boolean' || typeof raw.invertScale !== 'boolean') return null;
   if (raw.crosshairMode !== 'normal' && raw.crosshairMode !== 'magnet') return null;
   if (typeof raw.scaleMode !== 'string' || !SCALES.includes(raw.scaleMode)) return null;
+  if (raw.syncCrosshair !== undefined && typeof raw.syncCrosshair !== 'boolean') return null;
+  if (raw.magnetStrength !== undefined && raw.magnetStrength !== 'weak' && raw.magnetStrength !== 'strong') return null;
+  if (raw.displayTimezone !== undefined && !isValidDisplayTimezone(raw.displayTimezone)) return null;
+  if (raw.barSpacing !== undefined && (typeof raw.barSpacing !== 'number' || !Number.isFinite(raw.barSpacing) || raw.barSpacing <= 0)) return null;
   return {
     background: result.background as string,
     panel: result.panel as string,
@@ -64,6 +81,11 @@ export function validateAppearance(raw: unknown): ChartAppearance | null {
     scaleMode: raw.scaleMode as PriceScaleMode,
     autoScale: raw.autoScale,
     invertScale: raw.invertScale,
+    ...(raw.syncCrosshair !== undefined ? { syncCrosshair: raw.syncCrosshair } : {}),
+    ...(raw.magnetStrength === 'weak' || raw.magnetStrength === 'strong' ? { magnetStrength: raw.magnetStrength } : {}),
+    ...(isValidDisplayTimezone(raw.displayTimezone) ? { displayTimezone: raw.displayTimezone } : {}),
+    ...(typeof raw.barSpacing === 'number' && Number.isFinite(raw.barSpacing)
+      ? { barSpacing: clampBarSpacing(raw.barSpacing) } : {}),
   };
 }
 
@@ -77,5 +99,56 @@ export function appearanceToCssVars(appearance: ChartAppearance): Record<string,
     '--crosshair': appearance.crosshair,
     '--text': appearance.text,
     '--grid-visible': appearance.showGrid ? '1' : '0',
+    '--crosshair-magnet': appearance.crosshairMode === 'magnet' ? '1' : '0',
+    '--sync-crosshair': (appearance.syncCrosshair ?? true) ? '1' : '0',
+    '--magnet-strength': appearance.magnetStrength === 'strong' ? 'strong' : 'weak',
+    '--display-timezone': isValidDisplayTimezone(appearance.displayTimezone) ? appearance.displayTimezone : 'UTC',
+    '--bar-spacing': String(clampBarSpacing(appearance.barSpacing ?? DEFAULT_BAR_SPACING)),
+  };
+}
+
+/** Chart behaviour read back from CSS custom properties set by appearanceToCssVars. */
+export interface ChartAppearanceVars {
+  readonly showGrid: boolean;
+  readonly crosshairMode: 'normal' | 'magnet';
+  readonly syncCrosshair: boolean;
+  readonly magnetStrength: 'weak' | 'strong';
+  readonly displayTimezone: string;
+  readonly barSpacing: number;
+}
+
+export const DEFAULT_APPEARANCE_VARS: ChartAppearanceVars = {
+  showGrid: true,
+  crosshairMode: 'normal',
+  syncCrosshair: true,
+  magnetStrength: 'weak',
+  displayTimezone: 'UTC',
+  barSpacing: DEFAULT_BAR_SPACING,
+};
+
+/** Reads appearance CSS variables from an element (computed styles inherit from the shell). */
+export function readAppearanceVars(element: HTMLElement | null): ChartAppearanceVars {
+  if (!element || typeof getComputedStyle !== 'function') return DEFAULT_APPEARANCE_VARS;
+  let vars: CSSStyleDeclaration;
+  try {
+    vars = getComputedStyle(element);
+  } catch {
+    return DEFAULT_APPEARANCE_VARS;
+  }
+  const read = (name: string): string => {
+    try {
+      return vars.getPropertyValue(name).trim();
+    } catch {
+      return '';
+    }
+  };
+  const spacing = Number(read('--bar-spacing'));
+  return {
+    showGrid: read('--grid-visible') !== '0',
+    crosshairMode: read('--crosshair-magnet') === '1' ? 'magnet' : 'normal',
+    syncCrosshair: read('--sync-crosshair') !== '0',
+    magnetStrength: read('--magnet-strength') === 'strong' ? 'strong' : 'weak',
+    displayTimezone: isValidDisplayTimezone(read('--display-timezone')) ? read('--display-timezone') : 'UTC',
+    barSpacing: Number.isFinite(spacing) && spacing > 0 ? clampBarSpacing(spacing) : DEFAULT_BAR_SPACING,
   };
 }

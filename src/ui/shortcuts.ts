@@ -1,4 +1,5 @@
 /** Pure keyboard shortcut parsing and resolution. No DOM globals. */
+import { DRAWING_TOOLS, type DrawingTool } from '../chart/drawings.js';
 
 export interface ShortcutSpec {
   readonly ctrl: boolean;
@@ -29,12 +30,16 @@ export type ShortcutAction =
   | 'magnet'
   | 'lock-drawings'
   | 'hide-drawings'
+  | 'reset-scales'
+  | 'toggle-grid'
+  | 'toggle-sync'
+  | 'crosshair-magnet'
   | 'tool-cursor'
+  | 'tool-crossline'
   | 'tool-trendline'
   | 'tool-ray'
   | 'tool-hline'
   | 'tool-vline'
-  | 'tool-crossline'
   | 'tool-rectangle'
   | 'tool-fib'
   | 'tool-text'
@@ -43,7 +48,33 @@ export type ShortcutAction =
   | 'tool-long'
   | 'tool-short';
 
-export const SHORTCUT_BINDINGS: Readonly<Record<ShortcutAction, readonly string[]>> = {
+interface ToolShortcut {
+  readonly action: string;
+  readonly combos: readonly string[];
+}
+
+/**
+ * Canonical tool IDs come from src/chart/drawings.ts; adding a tool there automatically
+ * produces a default `tool-<id>` action and mapping without duplicating ID lists here.
+ */
+const CANONICAL_TOOL_SHORTCUTS: Partial<Record<DrawingTool, ToolShortcut>> = {
+  trendline: { action: 'tool-trendline', combos: ['Alt+T'] },
+  ray: { action: 'tool-ray', combos: ['Alt+J'] },
+  'horizontal-line': { action: 'tool-hline', combos: ['Alt+H'] },
+  'vertical-line': { action: 'tool-vline', combos: ['Alt+V'] },
+  rectangle: { action: 'tool-rectangle', combos: ['Alt+Shift+R'] },
+  'fib-retracement': { action: 'tool-fib', combos: ['Alt+F'] },
+  text: { action: 'tool-text', combos: ['Alt+E'] },
+  measure: { action: 'tool-measure', combos: ['Alt+M'] },
+  brush: { action: 'tool-brush', combos: ['Alt+B'] },
+  'long-position': { action: 'tool-long', combos: ['Alt+L'] },
+  'short-position': { action: 'tool-short', combos: ['Alt+S'] },
+};
+
+/** Every named action must have at least one binding. */
+type CoreShortcutAction = Exclude<ShortcutAction, `tool-${string}`> | 'tool-cursor' | 'tool-crossline';
+
+const CORE_BINDINGS: Readonly<Record<CoreShortcutAction, readonly string[]>> = {
   'symbol-search': ['Ctrl+K', 'Meta+K'],
   'save-layout': ['Ctrl+S', 'Meta+S'],
   undo: ['Ctrl+Z', 'Meta+Z'],
@@ -56,36 +87,31 @@ export const SHORTCUT_BINDINGS: Readonly<Record<ShortcutAction, readonly string[
   magnet: ['Ctrl+Alt+M'],
   'lock-drawings': ['Ctrl+Alt+L'],
   'hide-drawings': ['Ctrl+Alt+H'],
+  'reset-scales': ['Alt+0'],
+  'toggle-grid': ['Ctrl+Alt+G'],
+  'toggle-sync': ['Ctrl+Alt+Y'],
+  'crosshair-magnet': ['Ctrl+Alt+X'],
   'tool-cursor': ['Alt+Q'],
-  'tool-trendline': ['Alt+T'],
-  'tool-ray': ['Alt+J'],
-  'tool-hline': ['Alt+H'],
-  'tool-vline': ['Alt+V'],
   'tool-crossline': ['Alt+C'],
-  'tool-rectangle': ['Alt+Shift+R'],
-  'tool-fib': ['Alt+F'],
-  'tool-text': ['Alt+E'],
-  'tool-measure': ['Alt+M'],
-  'tool-brush': ['Alt+B'],
-  'tool-long': ['Alt+L'],
-  'tool-short': ['Alt+S'],
 };
 
-export const SHORTCUT_TO_TOOL: Readonly<Record<string, string>> = {
-  'tool-cursor': 'cursor',
-  'tool-trendline': 'trendline',
-  'tool-ray': 'ray',
-  'tool-hline': 'hline',
-  'tool-vline': 'vline',
-  'tool-crossline': 'crossline',
-  'tool-rectangle': 'rectangle',
-  'tool-fib': 'fib',
-  'tool-text': 'text',
-  'tool-measure': 'measure',
-  'tool-brush': 'brush',
-  'tool-long': 'long',
-  'tool-short': 'short',
-};
+export const SHORTCUT_BINDINGS: Readonly<Record<ShortcutAction, readonly string[]>> = {
+  ...CORE_BINDINGS,
+  ...Object.fromEntries(DRAWING_TOOLS.flatMap((tool) => {
+    const spec = CANONICAL_TOOL_SHORTCUTS[tool];
+    return spec ? [[spec.action, spec.combos]] : [];
+  })),
+} as Readonly<Record<ShortcutAction, readonly string[]>>;
+
+export const SHORTCUT_TO_TOOL: Readonly<Record<string, string>> = Object.fromEntries(
+  DRAWING_TOOLS.map((tool) => [CANONICAL_TOOL_SHORTCUTS[tool]?.action ?? `tool-${tool}`, tool]),
+);
+
+/** True for an action whose resolved tool is in the canonical DRAWING_TOOLS catalogue. */
+export function isCanonicalToolAction(action: string): boolean {
+  const tool = SHORTCUT_TO_TOOL[action];
+  return tool !== undefined && (DRAWING_TOOLS as readonly string[]).includes(tool);
+}
 
 function normalizeKey(key: string): string {
   if (key.length === 1) return key.toLowerCase();
@@ -135,8 +161,8 @@ export function matchesShortcut(event: KeyEventLike, combo: string): boolean {
 
 /** First matching action in binding order, or null when unbound. */
 export function resolveAction(event: KeyEventLike): ShortcutAction | null {
-  for (const [action, combos] of Object.entries(SHORTCUT_BINDINGS) as [ShortcutAction, readonly string[]][]) {
-    if (combos.some((combo) => matchesShortcut(event, combo))) return action;
+  for (const [action, combos] of Object.entries(SHORTCUT_BINDINGS)) {
+    if (combos.some((combo) => matchesShortcut(event, combo))) return action as ShortcutAction;
   }
   return null;
 }

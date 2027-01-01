@@ -1,4 +1,8 @@
-import type { ChartType, LayoutKind, SymbolInfo, Timeframe, WorkspaceDocument } from '../shared/types.js';
+import type { LayoutKind, SymbolInfo, Timeframe, WorkspaceDocument } from '../shared/types.js';
+import {
+  clampBarSpacing, DISPLAY_TIMEZONES, isValidDisplayTimezone, RIGHT_AXIS_WIDTH, TIME_AXIS_HEIGHT,
+  type ExtendedChartType,
+} from '../chart/viewport.js';
 import type { IconName } from './icon-names.js';
 import { icon } from './icons.js';
 import { clearChildren, el, makeButton } from './dom.js';
@@ -11,6 +15,12 @@ import { TIMEFRAME_PRESETS, parseTimeframe } from './timeframes.js';
 export interface PopoverHandle {
   readonly element: HTMLElement;
   close(): void;
+}
+
+/** Layer-relative coordinates for positioning a popover after a parent menu detaches. */
+export interface PopoverOrigin {
+  readonly x: number;
+  readonly y: number;
 }
 
 export class PopoverLayer {
@@ -50,6 +60,19 @@ export class PopoverLayer {
       },
     };
     this.handles.add(handle);
+    return handle;
+  }
+
+  /** Opens at explicit layer-relative coordinates; safe when the parent menu has already detached. */
+  openAt(content: HTMLElement, x: number, y: number): PopoverHandle {
+    const handle = this.open(content);
+    const rootRect = this.element.getBoundingClientRect();
+    const width = handle.element.offsetWidth || 250;
+    const height = handle.element.offsetHeight || 300;
+    const left = rootRect.width > 0 ? Math.min(x, Math.max(8, rootRect.width - width - 8)) : x;
+    const top = rootRect.height > 0 ? Math.min(y, Math.max(8, rootRect.height - height - 8)) : y;
+    handle.element.style.left = `${Math.max(8, left)}px`;
+    handle.element.style.top = `${Math.max(8, top)}px`;
     return handle;
   }
 
@@ -220,19 +243,20 @@ export function openTimeframeMenu(
   return handle;
 }
 
-const CHART_TYPES: readonly { id: ChartType; label: string; iconName: IconName }[] = [
+const CHART_TYPES: readonly { id: ExtendedChartType; label: string; iconName: IconName }[] = [
   { id: 'candles', label: 'Candles', iconName: 'candles' },
+  { id: 'hollow-candles', label: 'Hollow candles', iconName: 'candles' },
   { id: 'bars', label: 'OHLC bars', iconName: 'bars' },
   { id: 'line', label: 'Line', iconName: 'line' },
   { id: 'area', label: 'Area', iconName: 'area' },
   { id: 'heikin-ashi', label: 'Heikin Ashi', iconName: 'heikin' },
 ];
 
-export function openChartTypeMenu(
+export function openChartTypeMenu<T extends ExtendedChartType>(
   layer: PopoverLayer,
   anchor: HTMLElement | null,
-  current: ChartType,
-  onSelect: (type: ChartType) => void,
+  current: T,
+  onSelect: (type: T) => void,
 ): PopoverHandle {
   const card = el('div', 'ochart-menu-card');
   for (const option of CHART_TYPES) {
@@ -242,7 +266,7 @@ export function openChartTypeMenu(
       label: option.label,
       title: option.label,
       onClick: () => {
-        onSelect(option.id);
+        onSelect(option.id as T);
         layer.closeAll();
       },
     });
@@ -323,3 +347,413 @@ export function openLayoutMenu(
   return handle;
 }
 
+
+
+/** View-only display time zone menu; UTC bar timestamps are never modified. */
+export function openDisplayTimezoneMenu(
+  layer: PopoverLayer,
+  anchor: HTMLElement | null,
+  current: string,
+  onSelect: (zone: string) => void,
+  origin?: PopoverOrigin,
+): PopoverHandle {
+  const card = el('div', 'ochart-menu-card');
+  card.appendChild(el('div', 'ochart-menu-title', 'Display time zone (view only)'));
+  const validCurrent = isValidDisplayTimezone(current) ? current : 'UTC';
+  for (const zone of DISPLAY_TIMEZONES) {
+    const active = zone.id === validCurrent;
+    const row = makeButton({
+      className: active ? 'ochart-menu-row is-active' : 'ochart-menu-row',
+      label: zone.label,
+      title: `Display axis labels in ${zone.label}`,
+      onClick: () => {
+        onSelect(zone.id);
+        layer.closeAll();
+      },
+    });
+    row.append(active ? el('span', 'ochart-menu-check', '✓') : el('span'));
+    card.appendChild(row);
+  }
+  return origin ? layer.openAt(card, origin.x, origin.y) : layer.open(card, anchor);
+}
+
+/** Bar spacing menu with presets and a fine-grained pixel slider. */
+export function openBarSpacingMenu(
+  layer: PopoverLayer,
+  anchor: HTMLElement | null,
+  current: number,
+  onSelect: (spacing: number) => void,
+  origin?: PopoverOrigin,
+): PopoverHandle {
+  const card = el('div', 'ochart-menu-card');
+  card.appendChild(el('div', 'ochart-menu-title', 'Bar spacing'));
+  const chips = el('div', 'ochart-menu-chips');
+  const spacing = clampBarSpacing(current);
+  for (const preset of [2, 4, 6, 8, 10, 14, 20, 30]) {
+    const active = Math.abs(spacing - preset) < 0.01;
+    chips.appendChild(makeButton({
+      className: active ? 'ochart-chip is-active' : 'ochart-chip',
+      label: `${preset}px`,
+      title: `Set bar spacing to ${preset}px`,
+      onClick: () => {
+        onSelect(preset);
+        layer.closeAll();
+      },
+    }));
+  }
+  card.appendChild(chips);
+  const row = el('label', 'ochart-field');
+  row.appendChild(el('span', 'ochart-field-label', 'Custom'));
+  const slider = el('input');
+  slider.type = 'range';
+  slider.min = '1';
+  slider.max = '40';
+  slider.step = '1';
+  slider.value = String(Math.max(1, Math.min(40, Math.round(spacing))));
+  slider.setAttribute('aria-label', 'Bar spacing in pixels');
+  const readout = el('span', 'ochart-menu-check', `${slider.value}px`);
+  slider.addEventListener('input', () => {
+    readout.textContent = `${slider.value}px`;
+    onSelect(Number(slider.value));
+  });
+  row.append(slider, readout);
+  card.appendChild(row);
+  return origin ? layer.openAt(card, origin.x, origin.y) : layer.open(card, anchor);
+}
+
+export type ContextMenuTarget = 'chart' | 'price-axis' | 'time-axis' | 'drawing' | 'study';
+
+export type ContextMenuAction =
+  | 'candles' | 'hollow-candles' | 'bars' | 'line' | 'area' | 'heikin-ashi'
+  | 'toggle-grid' | 'toggle-crosshair-magnet' | 'magnet-weak' | 'magnet-strong'
+  | 'toggle-sync-crosshair' | 'toggle-volume'
+  | 'auto-scale' | 'reset-price-scale' | 'reset-time-scale'
+  | 'bar-spacing' | 'display-timezone'
+  | 'add-drawing' | 'drawing-properties' | 'duplicate-drawing'
+  | 'toggle-drawing-lock' | 'toggle-drawing-hidden' | 'delete-drawing'
+  | 'add-study' | 'edit-study' | 'toggle-study' | 'remove-study';
+
+export interface ContextMenuItem {
+  readonly id: string;
+  readonly label: string;
+  readonly action: ContextMenuAction;
+  readonly section?: string;
+  readonly checked?: boolean;
+  readonly targetId?: string;
+  readonly value?: number | string;
+}
+
+export interface ChartContextMenuState {
+  readonly chartType: ExtendedChartType;
+  readonly showGrid: boolean;
+  readonly crosshairMode: 'normal' | 'magnet';
+  readonly syncCrosshair: boolean;
+  readonly displayTimezone: string;
+  readonly barSpacing: number;
+  readonly magnetStrength?: 'weak' | 'strong';
+  readonly volume?: boolean;
+  readonly drawingId?: string | null;
+  readonly drawingLocked?: boolean;
+  readonly drawingHidden?: boolean;
+  readonly studyId?: string | null;
+  readonly studyVisible?: boolean;
+}
+
+export interface ChartContextMenuCallbacks {
+  readonly getState: () => ChartContextMenuState;
+  readonly hitTest?: (x: number, y: number) => { readonly kind: 'drawing' | 'study'; readonly id: string } | null;
+  readonly onChartType: (type: ExtendedChartType) => void;
+  readonly onToggleGrid: () => void;
+  readonly onToggleCrosshairMagnet: () => void;
+  readonly onMagnetStrength?: (mode: 'weak' | 'strong') => void;
+  readonly onToggleSyncCrosshair: () => void;
+  readonly onToggleVolume?: () => void;
+  readonly onDisplayTimezone: (zone: string) => void;
+  readonly onBarSpacing: (spacing: number) => void;
+  readonly onAutoScale: () => void;
+  readonly onResetPriceScale: () => void;
+  readonly onResetTimeScale: () => void;
+  readonly onAddDrawing?: () => void;
+  readonly onDrawingProperties?: (id: string) => void;
+  readonly onDuplicateDrawing?: (id: string) => void;
+  readonly onToggleDrawingLock?: (id: string) => void;
+  readonly onToggleDrawingHidden?: (id: string) => void;
+  readonly onDeleteDrawing?: (id: string) => void;
+  readonly onAddStudy?: () => void;
+  readonly onEditStudy?: (id: string) => void;
+  readonly onToggleStudy?: (id: string) => void;
+  readonly onRemoveStudy?: (id: string) => void;
+}
+
+export interface ContextMenuEventLike {
+  readonly clientX: number;
+  readonly clientY: number;
+  preventDefault?(): void;
+  stopPropagation?(): void;
+}
+
+export interface ChartContextMenu {
+  open(event: ContextMenuEventLike): boolean;
+  close(): void;
+  destroy(): void;
+}
+
+/** Maps a canvas-local point to a chart/axis/drawing/study context menu target. */
+export function contextMenuTargetAt(
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  hitTest?: (x: number, y: number) => { readonly kind: 'drawing' | 'study'; readonly id: string } | null,
+): { readonly target: ContextMenuTarget; readonly id: string | null } {
+  const plotWidth = Math.max(1, width - RIGHT_AXIS_WIDTH);
+  const plotHeight = Math.max(1, height - TIME_AXIS_HEIGHT);
+  if (x >= plotWidth && y < plotHeight) return { target: 'price-axis', id: null };
+  if (y >= plotHeight) return { target: 'time-axis', id: null };
+  const hit = hitTest?.(x, y);
+  if (hit) return { target: hit.kind, id: hit.id };
+  return { target: 'chart', id: null };
+}
+
+/** Pure menu contents for a given target; shared by the DOM helper and tests. */
+export function buildContextMenu(
+  state: ChartContextMenuState,
+  target: ContextMenuTarget,
+  targetId?: string | null,
+): readonly ContextMenuItem[] {
+  const items: ContextMenuItem[] = [];
+  const add = (
+    id: string, label: string, action: ContextMenuAction,
+    section?: string, checked = false, value?: number | string, itemTargetId?: string,
+  ): void => {
+    items.push({
+      id, label, action,
+      ...(section ? { section } : {}),
+      ...(checked ? { checked: true } : {}),
+      ...(value !== undefined ? { value } : {}),
+      ...(itemTargetId !== undefined ? { targetId: itemTargetId } : {}),
+    });
+  };
+
+  if (target === 'drawing') {
+    const itemId = targetId ?? state.drawingId ?? '';
+    add('drawing-properties', 'Properties…', 'drawing-properties', 'Drawing', false, undefined, itemId);
+    add('duplicate-drawing', 'Duplicate', 'duplicate-drawing', undefined, false, undefined, itemId);
+    add('toggle-drawing-lock', state.drawingLocked ? 'Unlock' : 'Lock', 'toggle-drawing-lock', undefined, state.drawingLocked === true, undefined, itemId);
+    add('toggle-drawing-hidden', state.drawingHidden ? 'Show' : 'Hide', 'toggle-drawing-hidden', undefined, state.drawingHidden === true, undefined, itemId);
+    add('delete-drawing', 'Delete', 'delete-drawing', undefined, false, undefined, itemId);
+    return items;
+  }
+
+  if (target === 'study') {
+    const itemId = targetId ?? state.studyId ?? '';
+    add('edit-study', 'Edit indicator…', 'edit-study', 'Indicator', false, undefined, itemId);
+    add('toggle-study', state.studyVisible === false ? 'Show indicator' : 'Hide indicator', 'toggle-study', undefined, state.studyVisible === false, undefined, itemId);
+    add('remove-study', 'Remove indicator', 'remove-study', undefined, false, undefined, itemId);
+    add('add-study', 'Add indicator…', 'add-study', undefined);
+    return items;
+  }
+
+  if (target === 'price-axis') {
+    add('auto-scale', 'Auto scale', 'auto-scale', 'Price scale');
+    add('reset-price-scale', 'Reset price scale', 'reset-price-scale');
+    add('toggle-grid', 'Show grid', 'toggle-grid', 'Appearance', state.showGrid);
+    add('magnet-weak', 'Weak magnet', 'magnet-weak', 'Magnet strength', state.magnetStrength !== 'strong');
+    add('magnet-strong', 'Strong magnet', 'magnet-strong', undefined, state.magnetStrength === 'strong');
+    return items;
+  }
+
+  if (target === 'time-axis') {
+    add('reset-time-scale', 'Reset time scale', 'reset-time-scale', 'Time scale');
+    add('toggle-sync-crosshair', 'Sync crosshair', 'toggle-sync-crosshair', 'Appearance', state.syncCrosshair);
+    add('toggle-grid', 'Show grid', 'toggle-grid', undefined, state.showGrid);
+    for (const preset of [4, 8, 12, 20]) {
+      add(`spacing-${preset}`, `${preset}px bars`, 'bar-spacing', 'Bar spacing', Math.abs(state.barSpacing - preset) < 0.01, preset);
+    }
+    add('display-timezone', `Time zone: ${isValidDisplayTimezone(state.displayTimezone) ? state.displayTimezone : 'UTC'}`, 'display-timezone', 'Display time zone');
+    for (const zone of DISPLAY_TIMEZONES.slice(0, 4)) {
+      add(`tz-${zone.id}`, zone.label, 'display-timezone', undefined, zone.id === state.displayTimezone, zone.id);
+    }
+    return items;
+  }
+
+  for (const option of CHART_TYPES) {
+    add(option.id, option.label, option.id as ContextMenuAction, 'Chart style', option.id === state.chartType);
+  }
+  add('toggle-grid', 'Show grid', 'toggle-grid', 'Appearance', state.showGrid);
+  add('toggle-crosshair-magnet', 'Magnet crosshair', 'toggle-crosshair-magnet', undefined, state.crosshairMode === 'magnet');
+  add('toggle-sync-crosshair', 'Sync crosshair', 'toggle-sync-crosshair', undefined, state.syncCrosshair);
+  if (state.volume !== undefined) add('toggle-volume', 'Volume', 'toggle-volume', undefined, state.volume);
+  add('add-drawing', 'Add drawing', 'add-drawing', 'Tools');
+  add('add-study', 'Add indicator…', 'add-study');
+  add('auto-scale', 'Auto scale', 'auto-scale', 'Scales');
+  add('reset-time-scale', 'Reset bar spacing', 'reset-time-scale');
+  add('display-timezone', `Time zone: ${isValidDisplayTimezone(state.displayTimezone) ? state.displayTimezone : 'UTC'}`, 'display-timezone', 'Display time zone');
+  return items;
+}
+
+/** Dispatches a menu item to its callback; returns true when an action was handled. */
+export function dispatchContextMenuAction(
+  item: ContextMenuItem,
+  callbacks: ChartContextMenuCallbacks,
+  state: ChartContextMenuState,
+  anchor: HTMLElement | null = null,
+  layer?: PopoverLayer,
+  origin?: PopoverOrigin,
+): boolean {
+  const targetId = item.targetId ?? '';
+  switch (item.action) {
+    case 'candles': case 'hollow-candles': case 'bars': case 'line': case 'area': case 'heikin-ashi':
+      callbacks.onChartType(item.action); return true;
+    case 'toggle-grid': callbacks.onToggleGrid(); return true;
+    case 'toggle-crosshair-magnet': callbacks.onToggleCrosshairMagnet(); return true;
+    case 'magnet-weak': callbacks.onMagnetStrength?.('weak'); return callbacks.onMagnetStrength !== undefined;
+    case 'magnet-strong': callbacks.onMagnetStrength?.('strong'); return callbacks.onMagnetStrength !== undefined;
+    case 'toggle-sync-crosshair': callbacks.onToggleSyncCrosshair(); return true;
+    case 'toggle-volume': callbacks.onToggleVolume?.(); return callbacks.onToggleVolume !== undefined;
+    case 'auto-scale': callbacks.onAutoScale(); return true;
+    case 'reset-price-scale': callbacks.onResetPriceScale(); return true;
+    case 'reset-time-scale': callbacks.onResetTimeScale(); return true;
+    case 'bar-spacing':
+      if (typeof item.value === 'number') callbacks.onBarSpacing(item.value);
+      else if (layer) openBarSpacingMenu(layer, anchor, state.barSpacing, callbacks.onBarSpacing, origin);
+      else callbacks.onBarSpacing(state.barSpacing);
+      return true;
+    case 'display-timezone':
+      if (typeof item.value === 'string') callbacks.onDisplayTimezone(item.value);
+      else if (layer) openDisplayTimezoneMenu(layer, anchor, state.displayTimezone, callbacks.onDisplayTimezone, origin);
+      else callbacks.onDisplayTimezone(state.displayTimezone);
+      return true;
+    case 'add-drawing': callbacks.onAddDrawing?.(); return callbacks.onAddDrawing !== undefined;
+    case 'drawing-properties': callbacks.onDrawingProperties?.(targetId); return callbacks.onDrawingProperties !== undefined;
+    case 'duplicate-drawing': callbacks.onDuplicateDrawing?.(targetId); return callbacks.onDuplicateDrawing !== undefined;
+    case 'toggle-drawing-lock': callbacks.onToggleDrawingLock?.(targetId); return callbacks.onToggleDrawingLock !== undefined;
+    case 'toggle-drawing-hidden': callbacks.onToggleDrawingHidden?.(targetId); return callbacks.onToggleDrawingHidden !== undefined;
+    case 'delete-drawing': callbacks.onDeleteDrawing?.(targetId); return callbacks.onDeleteDrawing !== undefined;
+    case 'add-study': callbacks.onAddStudy?.(); return callbacks.onAddStudy !== undefined;
+    case 'edit-study': callbacks.onEditStudy?.(targetId); return callbacks.onEditStudy !== undefined;
+    case 'toggle-study': callbacks.onToggleStudy?.(targetId); return callbacks.onToggleStudy !== undefined;
+    case 'remove-study': callbacks.onRemoveStudy?.(targetId); return callbacks.onRemoveStudy !== undefined;
+  }
+}
+
+function isSubmenuAction(item: ContextMenuItem): boolean {
+  return (item.action === 'bar-spacing' && typeof item.value !== 'number') ||
+    (item.action === 'display-timezone' && typeof item.value !== 'string');
+}
+
+/**
+ * Reusable right-click context menu for a chart canvas. The shell mounts this once per
+ * pane and supplies state/actions through callbacks. Supports mouse and keyboard navigation.
+ */
+export function createChartContextMenu(
+  layer: PopoverLayer,
+  target: HTMLElement,
+  callbacks: ChartContextMenuCallbacks,
+): ChartContextMenu {
+  let rows: HTMLButtonElement[] = [];
+  let activeIndex = -1;
+
+  function close(): void {
+    layer.closeAll();
+    rows = [];
+    activeIndex = -1;
+  }
+
+  function open(event: ContextMenuEventLike): boolean {
+    event.preventDefault?.();
+    event.stopPropagation?.();
+    const rect = typeof target.getBoundingClientRect === 'function' ? target.getBoundingClientRect() : null;
+    const x = event.clientX - (rect?.left ?? 0);
+    const y = event.clientY - (rect?.top ?? 0);
+    const width = rect && rect.width > 0 ? rect.width : target.clientWidth || 800;
+    const height = rect && rect.height > 0 ? rect.height : target.clientHeight || 600;
+    const layerRect = typeof layer.element.getBoundingClientRect === 'function'
+      ? layer.element.getBoundingClientRect()
+      : null;
+    // Capture the right-click origin before any closeAll() detaches a parent menu.
+    const origin: PopoverOrigin = {
+      x: event.clientX - (layerRect?.left ?? 0),
+      y: event.clientY - (layerRect?.top ?? 0),
+    };
+    const state = callbacks.getState();
+    const hit = contextMenuTargetAt(x, y, width, height, callbacks.hitTest);
+    const items = buildContextMenu(state, hit.target, hit.id);
+    const card = el('div', 'ochart-menu-card ochart-context-menu');
+    card.setAttribute('role', 'menu');
+    card.setAttribute('aria-label', `${hit.target} context menu`);
+
+    rows = [];
+    let lastSection = '';
+    for (const item of items) {
+      if (item.section && item.section !== lastSection) {
+        card.appendChild(el('div', 'ochart-menu-title', item.section));
+        lastSection = item.section;
+      }
+      const row = makeButton({
+        className: item.checked ? 'ochart-menu-row is-active' : 'ochart-menu-row',
+        label: item.label,
+        title: item.label,
+        onClick: () => runItem(item, origin),
+      });
+      row.setAttribute('role', 'menuitem');
+      if (item.checked !== undefined) row.setAttribute('aria-checked', String(item.checked));
+      if (item.id) row.dataset.action = item.id;
+      card.appendChild(row);
+      rows.push(row);
+    }
+
+    layer.openAt(card, origin.x, origin.y);
+    const runItem = (item: ContextMenuItem, at: PopoverOrigin): void => {
+      if (isSubmenuAction(item)) {
+        // layer.openAt replaces the parent menu with the submenu; closing afterwards would hide it.
+        dispatchContextMenuAction(item, callbacks, state, card, layer, at);
+        rows = [];
+        activeIndex = -1;
+        return;
+      }
+      close();
+      dispatchContextMenuAction(item, callbacks, state, card, layer, at);
+    };
+
+    const onKeyDown = (keyEvent: KeyboardEvent): void => {
+      if (keyEvent.key === 'Escape') {
+        keyEvent.preventDefault?.();
+        keyEvent.stopPropagation?.();
+        close();
+        return;
+      }
+      if (keyEvent.key === 'ArrowDown' || keyEvent.key === 'ArrowUp' || keyEvent.key === 'Home' || keyEvent.key === 'End') {
+        keyEvent.preventDefault?.();
+        if (rows.length === 0) return;
+        const cursor = Math.max(0, activeIndex);
+        activeIndex = keyEvent.key === 'Home' ? 0
+          : keyEvent.key === 'End' ? rows.length - 1
+          : keyEvent.key === 'ArrowDown' ? (cursor + 1) % rows.length
+          : (cursor - 1 + rows.length) % rows.length;
+        rows[activeIndex]?.focus?.();
+      } else if (keyEvent.key === 'Enter' && activeIndex >= 0) {
+        const item = items[activeIndex];
+        if (item) {
+          keyEvent.preventDefault?.();
+          runItem(item, origin);
+        }
+      }
+    };
+    card.addEventListener('keydown', onKeyDown);
+    activeIndex = 0;
+    rows[0]?.focus?.();
+    return true;
+  }
+
+  const onContextMenu = (event: Event): void => { open(event as MouseEvent); };
+  target.addEventListener('contextmenu', onContextMenu);
+  return {
+    open,
+    close,
+    destroy() {
+      target.removeEventListener('contextmenu', onContextMenu);
+      close();
+    },
+  };
+}
