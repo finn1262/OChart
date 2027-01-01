@@ -255,29 +255,43 @@ describe('ChartController interaction contract', () => {
     controller.destroy();
   });
 
-  it('gates crosshair sync propagation on syncCrosshair', () => {
+  it('gates cross-pane sync while keeping local hover readout and clearing siblings on disable', () => {
     const container = installDom({ '--sync-crosshair': '1' });
     const controller = createChartController();
     controller.attach(container);
     controller.setBars(makeBars(100, { seed: 21 }));
     const overlay = container.children[1]!;
     const sync: Array<{ time: number | null; price: number | null }> = [];
+    const local: Array<{ time: number | null; price: number | null }> = [];
+    const impl = controller as typeof controller & {
+      setSyncCrosshair(enabled: boolean): void;
+      setLocalHoverListener(listener: (time: number | null, price: number | null, sourceId: string) => void): void;
+    };
     controller.setCrosshairSync((time, price) => sync.push({ time, price }));
+    impl.setLocalHoverListener((time, price) => local.push({ time, price }));
 
     fire(overlay, 'pointermove', pointer(300, 200));
-    const before = sync.length;
-    expect(before).toBeGreaterThan(0);
-    expect(sync[before - 1]!.price).not.toBeNull();
+    expect(sync.length).toBeGreaterThan(0);
+    expect(sync[sync.length - 1]!.price).not.toBeNull();
+    expect(local.length).toBe(sync.length);
 
-    (controller as typeof controller & { setSyncCrosshair(enabled: boolean): void }).setSyncCrosshair(false);
+    impl.setSyncCrosshair(false);
+    expect(sync[sync.length - 1]).toEqual({ time: null, price: null });
+    const afterDisable = sync.length;
+    const localBefore = local.length;
     fire(overlay, 'pointermove', pointer(360, 240));
+    expect(local.length).toBe(localBefore + 1); // status-bar hover readout keeps updating
+    expect(local[local.length - 1]!.price).not.toBeNull();
+    expect(sync.length).toBe(afterDisable); // cross-pane propagation suppressed
     fire(overlay, 'pointerleave', pointer(360, 240));
-    expect(sync.length).toBe(before);
+    expect(local[local.length - 1]).toEqual({ time: null, price: null });
+    expect(sync.length).toBe(afterDisable);
 
     (controller as typeof controller & { setAppearance(next: { syncCrosshair?: boolean }): void })
       .setAppearance({ syncCrosshair: true });
     fire(overlay, 'pointermove', pointer(360, 240));
-    expect(sync.length).toBeGreaterThan(before);
+    expect(sync.length).toBeGreaterThan(afterDisable);
+    expect(sync[sync.length - 1]!.price).not.toBeNull();
     controller.destroy();
   });
 

@@ -38,6 +38,7 @@ class FakeElement {
   offsetWidth = 250;
   offsetHeight = 300;
   focused = false;
+  detached = false;
 
   constructor(tag: string) {
     this.tagName = tag.toUpperCase();
@@ -49,12 +50,16 @@ class FakeElement {
   get firstChild(): FakeElement | null { return this.children[0] ?? null; }
   appendChild(child: FakeElement): FakeElement {
     this.children.push(child);
+    child.parent = this;
+    child.detached = false;
     return child;
   }
-  append(...nodes: FakeElement[]): void { this.children.push(...nodes); }
+  append(...nodes: FakeElement[]): void { for (const node of nodes) this.appendChild(node); }
   removeChild(child: FakeElement): void {
     const index = this.children.indexOf(child);
     if (index >= 0) this.children.splice(index, 1);
+    child.parent = null;
+    child.detached = true;
   }
   remove(): void { this.parent?.removeChild(this); }
   parent: FakeElement | null = null;
@@ -77,6 +82,8 @@ class FakeElement {
   }
   focus(): void { this.focused = true; }
   getBoundingClientRect(): { left: number; top: number; width: number; height: number } {
+    // Real browsers report an all-zero rect once an element is detached from the DOM.
+    if (this.detached) return { left: 0, top: 0, width: 0, height: 0 };
     return { left: 0, top: 0, width: this.clientWidth, height: this.clientHeight };
   }
   descendants(): FakeElement[] {
@@ -242,7 +249,7 @@ describe('chart context menus', () => {
     menu.destroy();
   });
 
-  it('keeps the timezone submenu rendered when opened from the context menu', () => {
+  it('keeps the timezone submenu rendered at the right-click origin after parent detach', () => {
     installDom();
     const root = new FakeElement('div');
     const layer = new PopoverLayer(root as unknown as HTMLElement);
@@ -250,12 +257,23 @@ describe('chart context menus', () => {
     const callbacks = makeCallbacks();
     const menu = createChartContextMenu(layer, target as unknown as HTMLElement, callbacks);
 
-    target.dispatch('contextmenu', { clientX: 300, clientY: 585 });
+    const clickX = 420;
+    const clickY = 250;
+    target.dispatch('contextmenu', { clientX: clickX, clientY: clickY });
+    const parentWrapper = layer.element.children[0]!;
+    expect(parentWrapper.style.left).toBe(`${clickX}px`);
+    expect(parentWrapper.style.top).toBe(`${clickY}px`);
     const tzRow = layer.element.descendants().find((node) => node.dataset.action === 'display-timezone');
     expect(tzRow).toBeDefined();
     tzRow!.dispatch('click');
+    // The parent menu is detached so its getBoundingClientRect() is all zeros.
+    expect(parentWrapper.detached).toBe(true);
+    expect(parentWrapper.getBoundingClientRect().width).toBe(0);
     expect(layer.hasOpen).toBe(true);
-    const submenu = layer.element.descendants().find((node) => node.textContent.includes('Display time zone (view only)'));
+    const submenuWrapper = layer.element.children[0]!;
+    expect(submenuWrapper.style.left).toBe(`${clickX}px`);
+    expect(submenuWrapper.style.top).toBe(`${clickY}px`);
+    const submenu = submenuWrapper.descendants().find((node) => node.textContent.includes('Display time zone (view only)'));
     expect(submenu).toBeDefined();
     expect(submenu!.descendants().some((node) => node.textContent === 'Asia/Tokyo')).toBe(true);
     submenu!.descendants().find((node) => node.textContent === 'Asia/Tokyo')?.dispatch('click');

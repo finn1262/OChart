@@ -17,6 +17,12 @@ export interface PopoverHandle {
   close(): void;
 }
 
+/** Layer-relative coordinates for positioning a popover after a parent menu detaches. */
+export interface PopoverOrigin {
+  readonly x: number;
+  readonly y: number;
+}
+
 export class PopoverLayer {
   readonly element: HTMLElement;
   private readonly handles = new Set<PopoverHandle>();
@@ -54,6 +60,19 @@ export class PopoverLayer {
       },
     };
     this.handles.add(handle);
+    return handle;
+  }
+
+  /** Opens at explicit layer-relative coordinates; safe when the parent menu has already detached. */
+  openAt(content: HTMLElement, x: number, y: number): PopoverHandle {
+    const handle = this.open(content);
+    const rootRect = this.element.getBoundingClientRect();
+    const width = handle.element.offsetWidth || 250;
+    const height = handle.element.offsetHeight || 300;
+    const left = rootRect.width > 0 ? Math.min(x, Math.max(8, rootRect.width - width - 8)) : x;
+    const top = rootRect.height > 0 ? Math.min(y, Math.max(8, rootRect.height - height - 8)) : y;
+    handle.element.style.left = `${Math.max(8, left)}px`;
+    handle.element.style.top = `${Math.max(8, top)}px`;
     return handle;
   }
 
@@ -336,6 +355,7 @@ export function openDisplayTimezoneMenu(
   anchor: HTMLElement | null,
   current: string,
   onSelect: (zone: string) => void,
+  origin?: PopoverOrigin,
 ): PopoverHandle {
   const card = el('div', 'ochart-menu-card');
   card.appendChild(el('div', 'ochart-menu-title', 'Display time zone (view only)'));
@@ -354,7 +374,7 @@ export function openDisplayTimezoneMenu(
     row.append(active ? el('span', 'ochart-menu-check', '✓') : el('span'));
     card.appendChild(row);
   }
-  return layer.open(card, anchor);
+  return origin ? layer.openAt(card, origin.x, origin.y) : layer.open(card, anchor);
 }
 
 /** Bar spacing menu with presets and a fine-grained pixel slider. */
@@ -363,6 +383,7 @@ export function openBarSpacingMenu(
   anchor: HTMLElement | null,
   current: number,
   onSelect: (spacing: number) => void,
+  origin?: PopoverOrigin,
 ): PopoverHandle {
   const card = el('div', 'ochart-menu-card');
   card.appendChild(el('div', 'ochart-menu-title', 'Bar spacing'));
@@ -397,7 +418,7 @@ export function openBarSpacingMenu(
   });
   row.append(slider, readout);
   card.appendChild(row);
-  return layer.open(card, anchor);
+  return origin ? layer.openAt(card, origin.x, origin.y) : layer.open(card, anchor);
 }
 
 export type ContextMenuTarget = 'chart' | 'price-axis' | 'time-axis' | 'drawing' | 'study';
@@ -578,6 +599,7 @@ export function dispatchContextMenuAction(
   state: ChartContextMenuState,
   anchor: HTMLElement | null = null,
   layer?: PopoverLayer,
+  origin?: PopoverOrigin,
 ): boolean {
   const targetId = item.targetId ?? '';
   switch (item.action) {
@@ -594,12 +616,12 @@ export function dispatchContextMenuAction(
     case 'reset-time-scale': callbacks.onResetTimeScale(); return true;
     case 'bar-spacing':
       if (typeof item.value === 'number') callbacks.onBarSpacing(item.value);
-      else if (layer) openBarSpacingMenu(layer, anchor, state.barSpacing, callbacks.onBarSpacing);
+      else if (layer) openBarSpacingMenu(layer, anchor, state.barSpacing, callbacks.onBarSpacing, origin);
       else callbacks.onBarSpacing(state.barSpacing);
       return true;
     case 'display-timezone':
       if (typeof item.value === 'string') callbacks.onDisplayTimezone(item.value);
-      else if (layer) openDisplayTimezoneMenu(layer, anchor, state.displayTimezone, callbacks.onDisplayTimezone);
+      else if (layer) openDisplayTimezoneMenu(layer, anchor, state.displayTimezone, callbacks.onDisplayTimezone, origin);
       else callbacks.onDisplayTimezone(state.displayTimezone);
       return true;
     case 'add-drawing': callbacks.onAddDrawing?.(); return callbacks.onAddDrawing !== undefined;
@@ -646,6 +668,14 @@ export function createChartContextMenu(
     const y = event.clientY - (rect?.top ?? 0);
     const width = rect && rect.width > 0 ? rect.width : target.clientWidth || 800;
     const height = rect && rect.height > 0 ? rect.height : target.clientHeight || 600;
+    const layerRect = typeof layer.element.getBoundingClientRect === 'function'
+      ? layer.element.getBoundingClientRect()
+      : null;
+    // Capture the right-click origin before any closeAll() detaches a parent menu.
+    const origin: PopoverOrigin = {
+      x: event.clientX - (layerRect?.left ?? 0),
+      y: event.clientY - (layerRect?.top ?? 0),
+    };
     const state = callbacks.getState();
     const hit = contextMenuTargetAt(x, y, width, height, callbacks.hitTest);
     const items = buildContextMenu(state, hit.target, hit.id);
@@ -664,7 +694,7 @@ export function createChartContextMenu(
         className: item.checked ? 'ochart-menu-row is-active' : 'ochart-menu-row',
         label: item.label,
         title: item.label,
-        onClick: () => runItem(item),
+        onClick: () => runItem(item, origin),
       });
       row.setAttribute('role', 'menuitem');
       if (item.checked !== undefined) row.setAttribute('aria-checked', String(item.checked));
@@ -673,27 +703,18 @@ export function createChartContextMenu(
       rows.push(row);
     }
 
-    const handle = layer.open(card);
-    const runItem = (item: ContextMenuItem): void => {
+    layer.openAt(card, origin.x, origin.y);
+    const runItem = (item: ContextMenuItem, at: PopoverOrigin): void => {
       if (isSubmenuAction(item)) {
-        // layer.open replaces the parent menu with the submenu; closing afterwards would hide it.
-        dispatchContextMenuAction(item, callbacks, state, card, layer);
+        // layer.openAt replaces the parent menu with the submenu; closing afterwards would hide it.
+        dispatchContextMenuAction(item, callbacks, state, card, layer, at);
         rows = [];
         activeIndex = -1;
         return;
       }
       close();
-      dispatchContextMenuAction(item, callbacks, state, card, layer);
+      dispatchContextMenuAction(item, callbacks, state, card, layer, at);
     };
-    const layerRect = typeof layer.element.getBoundingClientRect === 'function'
-      ? layer.element.getBoundingClientRect()
-      : null;
-    const left = event.clientX - (layerRect?.left ?? 0);
-    const top = event.clientY - (layerRect?.top ?? 0);
-    const maxLeft = layerRect && layerRect.width > 0 ? Math.max(8, layerRect.width - (handle.element.offsetWidth || 250) - 8) : left;
-    const maxTop = layerRect && layerRect.height > 0 ? Math.max(8, layerRect.height - (handle.element.offsetHeight || 300) - 8) : top;
-    handle.element.style.left = `${Math.max(8, Math.min(left, maxLeft))}px`;
-    handle.element.style.top = `${Math.max(8, Math.min(top, maxTop))}px`;
 
     const onKeyDown = (keyEvent: KeyboardEvent): void => {
       if (keyEvent.key === 'Escape') {
@@ -715,7 +736,7 @@ export function createChartContextMenu(
         const item = items[activeIndex];
         if (item) {
           keyEvent.preventDefault?.();
-          runItem(item);
+          runItem(item, origin);
         }
       }
     };

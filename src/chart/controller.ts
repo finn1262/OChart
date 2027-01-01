@@ -55,6 +55,7 @@ export class ChartControllerImpl implements ChartController {
   private appearanceOverrides: { -readonly [K in keyof ChartAppearanceVars]?: ChartAppearanceVars[K] } = {};
   private lastCssBarSpacing = DEFAULT_BAR_SPACING;
   private syncListener: ((time: number | null, price: number | null, sourceId: string) => void) | null = null;
+  private localHoverListener: ((time: number | null, price: number | null, sourceId: string) => void) | null = null;
   private crosshair: CrosshairState | null = null;
   private syncedCrosshair: CrosshairState | null = null;
   private selectedDrawingId: string | null = null;
@@ -253,15 +254,18 @@ export class ChartControllerImpl implements ChartController {
   private clearCrosshair(): void {
     this.crosshair = null;
     this.syncedCrosshair = null;
+    this.localHoverListener?.(null, null, this.id);
     if (this.syncCrosshairEnabled) this.syncListener?.(null, null, this.id);
   }
 
   /** Reads appearance CSS vars from the container and syncs chart interaction state. */
   syncAppearance(): void {
     const vars: ChartAppearanceVars = { ...readAppearanceVars(this.container), ...this.appearanceOverrides };
+    const previousSync = this.syncCrosshairEnabled;
     this.showGrid = vars.showGrid;
     this.crosshairMode = vars.crosshairMode;
     this.syncCrosshairEnabled = vars.syncCrosshair;
+    if (previousSync && !this.syncCrosshairEnabled) this.syncListener?.(null, null, this.id);
     this.displayTimezone = vars.displayTimezone;
     this.magnetStrength = vars.magnetStrength;
     if (this.magnet !== 'off') this.magnet = vars.magnetStrength;
@@ -304,6 +308,14 @@ export class ChartControllerImpl implements ChartController {
 
   setCrosshairSync(listener: (time: number | null, price: number | null, sourceId: string) => void): void {
     this.syncListener = listener;
+  }
+
+  /**
+   * Local hover listener independent of cross-pane sync; drives status-bar OHLC readout
+   * even when syncCrosshair is disabled.
+   */
+  setLocalHoverListener(listener: (time: number | null, price: number | null, sourceId: string) => void): void {
+    this.localHoverListener = listener;
   }
 
   syncCrosshair(time: number | null, price: number | null): void {
@@ -354,6 +366,7 @@ export class ChartControllerImpl implements ChartController {
     this.detachDom();
     this.drawingListeners.clear();
     this.syncListener = null;
+    this.localHoverListener = null;
     this.unsubscribeStore?.();
     this.unsubscribeStore = null;
   }
@@ -466,6 +479,7 @@ export class ChartControllerImpl implements ChartController {
     this.crosshair = within
       ? { x: bar.x, y: view.priceMapper.map(price), barIndex: bar.index, time: bar.time, price }
       : null;
+    this.localHoverListener?.(bar.time, within ? price : null, this.id);
     if (this.syncCrosshairEnabled) this.syncListener?.(bar.time, within ? price : null, this.id);
   }
 
