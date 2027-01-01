@@ -24,6 +24,10 @@ export interface RenderState {
   readonly syncedCrosshair: CrosshairState | null;
   readonly selectedDrawingId: string | null;
   readonly previewDrawing: Drawing | null;
+  /** False hides horizontal and vertical grid lines (from --grid-visible). */
+  readonly showGrid?: boolean;
+  /** View-only IANA zone used for time axis and crosshair labels. */
+  readonly displayTimezone?: string;
 }
 
 /** Own Canvas2D renderer: static history layer + interactive overlay layer. */
@@ -85,7 +89,7 @@ export class ChartRenderer {
       ctx.fillRect(vol.left, vol.top, vol.width, 1);
     }
 
-    this.drawGrid(ctx, rect, mapper, time, timeMapper, bars, viewport, clipLeft);
+    if (state.showGrid !== false) this.drawGrid(ctx, rect, mapper, time, timeMapper, bars, viewport, clipLeft);
 
     ctx.beginPath();
     ctx.rect(rect.left, rect.top, rect.width, rect.height);
@@ -108,7 +112,7 @@ export class ChartRenderer {
       ctx.restore();
     }
 
-    this.drawAxes(ctx, rect, time, mapper, timeMapper, bars, viewport, clipLeft);
+    this.drawAxes(ctx, rect, time, mapper, timeMapper, bars, viewport, clipLeft, state.displayTimezone);
   }
 
   /** Draws crosshairs, synced crosshair and all drawing objects. */
@@ -123,10 +127,10 @@ export class ChartRenderer {
 
     ctx.clearRect(0, 0, viewport.width, viewport.height);
     if (state.syncedCrosshair) {
-      this.drawCrosshair(ctx, state.syncedCrosshair, rect, time, mapper, THEME.crosshairSync, true);
+      this.drawCrosshair(ctx, state.syncedCrosshair, rect, time, mapper, THEME.crosshairSync, true, state.displayTimezone);
     }
     if (state.crosshair) {
-      this.drawCrosshair(ctx, state.crosshair, rect, time, mapper, THEME.crosshair, false);
+      this.drawCrosshair(ctx, state.crosshair, rect, time, mapper, THEME.crosshair, false, state.displayTimezone);
     }
     const view: DrawingView = { timeMapper, priceMapper: mapper, bounds: rect, bars };
     renderDrawings(ctx, state.drawings, view, {
@@ -180,6 +184,7 @@ export class ChartRenderer {
     bars: readonly Bar[],
     viewport: ViewportState,
     clipLeft: number,
+    displayTimezone?: string,
   ): void {
     ctx.globalAlpha = 1;
     ctx.fillStyle = THEME.muted;
@@ -210,7 +215,7 @@ export class ChartRenderer {
       const x = timeMapper.xOfIndex(i);
       if (x < Math.max(rect.left + 28, clipLeft - 28) || x > rect.left + rect.width - 28) continue;
       const bar = bars[i];
-      if (bar) ctx.fillText(TimeMapper.formatUtc(bar.time, showDate), x, time.top + time.height / 2);
+      if (bar) ctx.fillText(TimeMapper.formatInZone(bar.time, showDate, displayTimezone), x, time.top + time.height / 2);
     }
   }
 
@@ -297,7 +302,11 @@ export class ChartRenderer {
         ctx.stroke();
         const top = Math.min(yOpen, yClose);
         const height = Math.max(1, Math.abs(yClose - yOpen));
-        ctx.fillRect(x - bodyWidth / 2, top, bodyWidth, height);
+        if (type === 'hollow-candles' && up) {
+          ctx.strokeRect(x - bodyWidth / 2, top, bodyWidth, height);
+        } else {
+          ctx.fillRect(x - bodyWidth / 2, top, bodyWidth, height);
+        }
       }
     }
   }
@@ -366,7 +375,10 @@ export class ChartRenderer {
       ctx.stroke();
       const y1 = mapper.map(env.open[v] ?? 0);
       const y2 = mapper.map(env.close[v] ?? 0);
-      ctx.fillRect(x - 0.5, Math.min(y1, y2), 1, Math.max(1, Math.abs(y2 - y1)));
+      const top = Math.min(y1, y2);
+      const height = Math.max(1, Math.abs(y2 - y1));
+      if (viewport.chartType === 'hollow-candles' && up) ctx.strokeRect(x - 0.5, top, 1, height);
+      else ctx.fillRect(x - 0.5, top, 1, height);
     }
   }
 
@@ -512,6 +524,7 @@ export class ChartRenderer {
     mapper: PriceMapper,
     color: string,
     dashed: boolean,
+    displayTimezone?: string,
   ): void {
     ctx.save();
     ctx.globalAlpha = 1;
@@ -527,7 +540,7 @@ export class ChartRenderer {
       ctx.lineTo(x, time.top);
       ctx.stroke();
       if (crosshair.time !== null && !dashed) {
-        const label = TimeMapper.formatUtc(crosshair.time, true);
+        const label = TimeMapper.formatInZone(crosshair.time, true, displayTimezone);
         const w = Math.max(56, label.length * 7 + 12);
         ctx.setLineDash([]);
         ctx.fillRect(x - w / 2, time.top + 2, w, time.height - 4);

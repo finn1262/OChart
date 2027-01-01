@@ -113,6 +113,28 @@ export function fitPriceRange(
   return { low: min - pad, high: max + pad, reference };
 }
 
+/** Pans a price range by a pixel delta, honouring an inverted price axis. */
+export function panPriceRange(range: PriceRange, deltaY: number, rect: Rect, invert: boolean): PriceRange {
+  const span = range.high - range.low;
+  const delta = (deltaY / Math.max(1, rect.height)) * span * (invert ? -1 : 1);
+  return { low: range.low + delta, high: range.high + delta, reference: range.reference };
+}
+
+/** Scales a price range around the pixel Y anchor, honouring an inverted price axis. */
+export function zoomPriceRange(
+  range: PriceRange,
+  factor: number,
+  anchorY: number,
+  rect: Rect,
+  invert: boolean,
+): PriceRange {
+  const clamped = Math.max(0.2, Math.min(5, factor));
+  const t = (invert ? anchorY - rect.top : rect.bottom - anchorY) / Math.max(1, rect.height);
+  const anchor = range.low + t * (range.high - range.low);
+  const span = Math.max(1e-9, range.high - range.low) * clamped;
+  return { low: anchor - t * span, high: anchor + (1 - t) * span, reference: range.reference };
+}
+
 /** Maps between price values and canvas Y pixels for a given scale range and rect. */
 export class PriceMapper {
   readonly low: number;
@@ -168,20 +190,18 @@ export class PriceMapper {
 
   /** Zooms the visible price range around the scale value under anchorY. */
   zoom(factor: number, anchorY: number): PriceRange {
-    const clamped = Math.max(0.2, Math.min(5, factor));
-    const anchor = this.scaleAt(anchorY);
-    const span = Math.max(1e-9, this.high - this.low) * clamped;
-    const t = this.invert
-      ? (anchorY - this.rect.top) / Math.max(1, this.rect.height)
-      : (this.rect.bottom - anchorY) / Math.max(1, this.rect.height);
-    return { low: anchor - t * span, high: anchor + (1 - t) * span, reference: this.reference };
+    return zoomPriceRange(
+      { low: this.low, high: this.high, reference: this.reference },
+      factor, anchorY, this.rect, this.invert,
+    );
   }
 
   /** Pans the visible price range by deltaY pixels. */
   pan(deltaY: number): PriceRange {
-    const span = this.high - this.low;
-    const delta = (deltaY / Math.max(1, this.rect.height)) * span * (this.invert ? -1 : 1);
-    return { low: this.low + delta, high: this.high + delta, reference: this.reference };
+    return panPriceRange(
+      { low: this.low, high: this.high, reference: this.reference },
+      deltaY, this.rect, this.invert,
+    );
   }
 
   /** Formats a scale-space tick for the price axis. */

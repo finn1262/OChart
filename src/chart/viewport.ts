@@ -1,6 +1,9 @@
 import type { Bar, ChartType, Plot, PriceScale } from '../shared/types.js';
 import { EnvelopeCache, fitPriceRangeFromEnvelope } from './envelope.js';
-import { fitPriceRange, makeRect, scaleReference, type PriceRange, type Rect } from './scales.js';
+import {
+  fitPriceRange, makeRect, panPriceRange, scaleReference, zoomPriceRange,
+  type PriceRange, type Rect,
+} from './scales.js';
 import { toHeikinAshi, updateHeikinAshiTail } from './heikin-ashi.js';
 
 export const RIGHT_AXIS_WIDTH = 68;
@@ -8,11 +11,66 @@ export const TIME_AXIS_HEIGHT = 26;
 export const VOLUME_LANE_RATIO = 0.2;
 export const MIN_BAR_SPACING = 0.002;
 export const MAX_BAR_SPACING = 40;
+export const DEFAULT_BAR_SPACING = 8;
+
+/** Chart type including the hollow-candles style (promote into shared ChartType once toolbar/workspace allow it). */
+export type ExtendedChartType = ChartType | 'hollow-candles';
+
+/** Built-in display time zones for view-only axis labels (no bundled tz database required). */
+export const DISPLAY_TIMEZONES: readonly { readonly id: string; readonly label: string }[] = [
+  { id: 'UTC', label: 'UTC' },
+  { id: 'America/New_York', label: 'America/New_York (ET)' },
+  { id: 'America/Chicago', label: 'America/Chicago (CT)' },
+  { id: 'Europe/London', label: 'Europe/London' },
+  { id: 'Europe/Berlin', label: 'Europe/Berlin' },
+  { id: 'Asia/Tokyo', label: 'Asia/Tokyo' },
+  { id: 'Asia/Singapore', label: 'Asia/Singapore' },
+  { id: 'Australia/Sydney', label: 'Australia/Sydney' },
+];
+
+const timezoneFormatters = new Map<string, Intl.DateTimeFormat>();
+
+/** Validates an IANA time zone name using the runtime's built-in Intl data. */
+export function isValidDisplayTimezone(zone: unknown): zone is string {
+  if (typeof zone !== 'string' || zone.length === 0 || zone.length > 64) return false;
+  try {
+    new Intl.DateTimeFormat('en-GB', { timeZone: zone });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Formats a UTC millisecond timestamp for view-only axis labels in the selected zone.
+ * Display time zone never mutates the underlying UTC bar timestamps.
+ */
+export function formatDisplayTime(time: number, timezone: string | undefined, includeDate: boolean): string {
+  const zone = isValidDisplayTimezone(timezone) ? timezone : 'UTC';
+  const key = `${zone}|${includeDate ? 'date' : 'time'}`;
+  let formatter = timezoneFormatters.get(key);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat('en-GB', {
+      timeZone: zone, hour: '2-digit', minute: '2-digit', hour12: false,
+      year: 'numeric', month: '2-digit', day: '2-digit',
+    });
+    timezoneFormatters.set(key, formatter);
+  }
+  const parts = formatter.formatToParts(new Date(time));
+  const part = (type: Intl.DateTimeFormatPartTypes): string =>
+    parts.find((item) => item.type === type)?.value ?? '';
+  const hour = part('hour') === '24' ? '00' : part('hour');
+  const minute = part('minute');
+  if (!includeDate) return `${hour}:${minute}`;
+  const date = `${part('month')}-${part('day')}`;
+  const year = part('year');
+  return year !== String(new Date().getUTCFullYear()) ? `${year}-${date} ${hour}:${minute}` : `${date} ${hour}:${minute}`;
+}
 
 /** Complete mutable view state for one chart pane. */
 export interface ViewportState {
   bars: readonly Bar[];
-  chartType: ChartType;
+  chartType: ExtendedChartType;
   volume: boolean;
   priceScale: PriceScale;
   firstVisibleIndex: number;
@@ -160,6 +218,59 @@ export function zoomHorizontal(state: ViewportState, factor: number, anchorX: nu
   state.firstVisibleIndex = Math.max(-20, Math.min(maxFirst, state.firstVisibleIndex));
 }
 
+/** Sets auto price scaling on or off, optionally refitting immediately. */
+export function setAutoPriceScale(state: ViewportState, enabled: boolean, plots: readonly Plot[] = []): void {
+  state.autoPrice = enabled;
+  state.priceScale = { ...state.priceScale, auto: enabled };
+  if (enabled) refitPrice(state, plots);
+}
+
+/** Manual vertical pan on the price axis; disables auto-scaling. */
+export function panPrice(state: ViewportState, deltaY: number, plots: readonly Plot[] = []): void {
+  setAutoPriceScale(state, false);
+  state.priceRange = panPriceRange(
+    state.priceRange, deltaY, priceRect(state), state.priceScale.invert,
+  );
+  void plots;
+}
+
+/** Manual vertical scale (zoom) on the price axis; disables auto-scaling. */
+export function scalePrice(state: ViewportState, factor: number, anchorY: number): void {
+  setAutoPriceScale(state, false);
+  state.priceRange = zoomPriceRange(
+    state.priceRange, factor, anchorY, priceRect(state), state.priceScale.invert,
+  );
+}
+
+/** Double-click price axis: restore auto-scaling and refit visible bars. */
+export function resetPriceScale(state: ViewportState, plots: readonly Plot[] = []): void {
+  setAutoPriceScale(state, true, plots);
+}
+
+/** Explicit bar spacing with optional pixel anchor that stays stationary. */
+export function setBarSpacing(state: ViewportState, spacing: number, anchorX?: number, plots: readonly Plot[] = []): void {
+  const plot = priceRect(state);
+  const anchorIndex = anchorX === undefined
+    ? state.firstVisibleIndex
+    : state.firstVisibleIndex + (anchorX - plot.left) / state.barSpacing;
+  state.barSpacing = clampBarSpacing(spacing);
+  state.firstVisibleIndex = anchorX === undefined
+    ? state.firstVisibleIndex
+    : anchorIndex - (anchorX - plot.left) / state.barSpacing;
+  const maxFirst = Math.max(0, state.bars.length - plot.width / state.barSpacing + 20);
+  state.firstVisibleIndex = Math.max(-20, Math.min(maxFirst, state.firstVisibleIndex));
+  refitPrice(state, plots);
+}
+
+/** Double-click time axis: restore default bar spacing and show the latest bars. */
+export function resetTimeScale(state: ViewportState, plots: readonly Plot[] = []): void {
+  const plot = priceRect(state);
+  state.barSpacing = DEFAULT_BAR_SPACING;
+  const count = Math.max(20, Math.floor(plot.width / state.barSpacing));
+  state.firstVisibleIndex = Math.max(0, state.bars.length - count);
+  refitPrice(state, plots);
+}
+
 /** Binary search for the bar index closest in time to the requested UTC ms value. */
 export function nearestBarIndex(bars: readonly Bar[], time: number): number {
   if (bars.length === 0) return -1;
@@ -219,6 +330,11 @@ export class TimeMapper {
   /** UTC label step in bar count so labels stay roughly 110 px apart. */
   labelStep(targetPx = 110): number {
     return Math.max(1, Math.round(targetPx / Math.max(0.1, this.barSpacing)));
+  }
+
+  /** Formats a bar timestamp for the selected display time zone (UTC by default). */
+  static formatInZone(time: number, includeDate: boolean, timezone?: string): string {
+    return formatDisplayTime(time, timezone, includeDate);
   }
 
   /** Formats a bar timestamp as a UTC axis label. */
