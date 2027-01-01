@@ -20,6 +20,24 @@ export const DEFAULT_MEMORY_LIMIT_BYTES = 32 * 1024 * 1024;
 export const MAX_MEMORY_LIMIT_BYTES = 128 * 1024 * 1024;
 export const MAX_PLOTS = 16;
 export const MAX_SCRIPT_CHARS = 64_000;
+export const MAX_METADATA_CHARS = 4_096;
+export const METADATA_TIMEOUT_MS = 500;
+
+/** Removes eval/Function and prototype constructor chains that lead back to Function. */
+export const SANDBOX_BOOTSTRAP = `(() => {
+  delete globalThis.eval;
+  delete globalThis.Function;
+  const fnPrototype = Object.getPrototypeOf(function () {});
+  const roots = [globalThis, Object, Array, Number, String, Boolean, Error, Map, Set, RegExp, JSON, Math, fnPrototype];
+  for (const root of roots) {
+    if (root && Object.getOwnPropertyDescriptor(root, 'constructor')) delete root.constructor;
+  }
+  const samples = [{}, [], 0, '', true, /a/, new Map(), new Set(), new Error(), function () {}];
+  for (const sample of samples) {
+    const proto = Object.getPrototypeOf(sample);
+    if (proto && Object.getOwnPropertyDescriptor(proto, 'constructor')) delete proto.constructor;
+  }
+})();`;
 
 export interface ScriptExecutionOptions {
   readonly source: string;
@@ -136,24 +154,35 @@ export async function compileScript(
   if ('error' in extracted) return { error: extracted.error };
   let meta: unknown = {};
   if (typeof extracted.meta === 'string') {
-    const runtime = quickjs.newRuntime();
-    runtime.setMemoryLimit(4 * 1024 * 1024);
-    const context = runtime.newContext({ intrinsics: { ...DefaultIntrinsics, Promise: false, Proxy: false, Date: false } });
+    if (extracted.meta.length > MAX_METADATA_CHARS) {
+      return { error: { message: `defineStudy metadata exceeds ${MAX_METADATA_CHARS} characters`, line: 1, unsupported: 'metadata-size-limit' } };
+    }
+    const { runtime, expired } = newBoundedRuntime(quickjs, METADATA_TIMEOUT_MS, 4 * 1024 * 1024);
+    const context = runtime.newContext({ intrinsics: { ...DefaultIntrinsics, Promise: false, Proxy: false, Date: false, BigInt: false, BigFloat: false, BigDecimal: false } });
+    const bootstrap = context.evalCode(SANDBOX_BOOTSTRAP, 'bootstrap.js');
+    if (bootstrap.error) bootstrap.error.dispose();
+    bootstrap.dispose();
     const fn = context.newFunction('defineStudy', (arg: QuickJSHandle) => arg);
     context.setProp(context.global, 'defineStudy', fn);
     fn.dispose();
     const result = context.evalCode(`JSON.stringify(defineStudy(${extracted.meta}))`, 'meta.js');
+    let error: ScriptErrorDetail | undefined;
+    let text: unknown;
     if (result.error) {
-      const error = parseError(readJson(result.error, context), 1);
-      result.dispose();
-      context.dispose();
-      runtime.dispose();
-      return { error: { message: `Invalid defineStudy metadata: ${error.message}`, ...optionalLine(error.line), unsupported: 'defineStudy' } };
+      error = parseError(readJson(result.error, context), 1);
+    } else if (expired()) {
+      error = { message: 'defineStudy metadata evaluation exceeded CPU limit' };
+    } else {
+      text = context.dump(result.value);
     }
-    const text: unknown = context.dump(result.value);
     result.dispose();
     context.dispose();
     runtime.dispose();
+    if (error) {
+      return error.message.includes('CPU limit') || error.message.includes('interrupted')
+        ? { error: { message: 'defineStudy metadata evaluation exceeded CPU limit', line: 1, unsupported: 'defineStudy-timeout' } }
+        : { error: { message: `Invalid defineStudy metadata: ${error.message}`, ...optionalLine(error.line), unsupported: 'defineStudy' } };
+    }
     if (typeof text === 'string') {
       try {
         meta = JSON.parse(text) as unknown;
@@ -315,7 +344,7 @@ function runQuickJS(module: QuickJSWASMModule, options: ScriptExecutionOptions):
     },
   });
 
-  const bootstrap = context.evalCode('delete globalThis.eval; delete globalThis.Function;', 'bootstrap.js');
+  const bootstrap = context.evalCode(SANDBOX_BOOTSTRAP, 'bootstrap.js');
   if (bootstrap.error) bootstrap.error.dispose();
   bootstrap.dispose();
 

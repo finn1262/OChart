@@ -154,7 +154,7 @@ export function validatePythonSource(source: string): PythonGuardResult {
 export const PYTHON_SANDBOX_BOOTSTRAP = `
 import sys as _ochart_sys, builtins as _ochart_builtins
 _OCHART_BLOCKED = frozenset([
-    'js', 'pyodide', 'os', 'posix', 'subprocess', 'socket', 'urllib', 'http',
+    'js', 'pyodide', 'os', 'posix', 'subprocess', 'socket', 'urllib', 'http', 'sys',
     'ctypes', 'importlib', 'micropip', 'pathlib', 'shutil', 'ssl', 'ftplib',
     'requests', 'tempfile', 'webbrowser',
 ])
@@ -165,11 +165,36 @@ class _OChartImportBlocker:
         return None
 _ochart_sys.meta_path.insert(0, _OChartImportBlocker())
 for _name in list(_ochart_sys.modules):
-    if _name.split('.')[0] in _OCHART_BLOCKED:
+    if _name.split('.')[0] in _OCHART_BLOCKED and _name != 'sys':
         del _ochart_sys.modules[_name]
 def _ochart_denied(*args, **kwargs):
     raise PermissionError('operation not permitted in O-Chart Python sandbox')
-_ochart_builtins.open = _ochart_denied
-_ochart_builtins.breakpoint = _ochart_denied
-del _ochart_sys, _ochart_builtins, _name, _OChartImportBlocker, _ochart_denied
+def _ochart_install_guards():
+    getframe = _ochart_sys._getframe
+    def trusted(frame):
+        return frame.f_code.co_filename.startswith('/lib/python')
+    real_import = _ochart_builtins.__import__
+    real_compile = _ochart_builtins.compile
+    real_eval = _ochart_builtins.eval
+    def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
+        root = str(name).split('.')[0]
+        if root in _OCHART_BLOCKED:
+            raise ImportError('blocked module in O-Chart sandbox: ' + str(name))
+        return real_import(name, globals, locals, fromlist, level)
+    def guarded_compile(source, filename, mode, *args, **kwargs):
+        if trusted(getframe(1)):
+            return real_compile(source, filename, mode, *args, **kwargs)
+        raise PermissionError('operation not permitted in O-Chart Python sandbox')
+    def guarded_eval(source, globals=None, locals=None):
+        if trusted(getframe(1)):
+            return real_eval(source, globals, locals)
+        raise PermissionError('operation not permitted in O-Chart Python sandbox')
+    _ochart_builtins.__import__ = guarded_import
+    _ochart_builtins.open = _ochart_denied
+    _ochart_builtins.breakpoint = _ochart_denied
+    _ochart_builtins.exec = _ochart_denied
+    _ochart_builtins.eval = guarded_eval
+    _ochart_builtins.compile = guarded_compile
+_ochart_install_guards()
+del _ochart_sys, _ochart_builtins, _name, _OChartImportBlocker, _ochart_denied, _ochart_install_guards
 `;

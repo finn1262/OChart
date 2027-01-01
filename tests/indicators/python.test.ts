@@ -3,7 +3,7 @@ import { Worker } from 'node:worker_threads';
 import { describe, expect, it } from 'vitest';
 import type { Bar } from '../../src/shared/types.js';
 import { BLOCKED_PYTHON_MODULES, PYTHON_SANDBOX_BOOTSTRAP, validatePythonSource } from '../../src/indicators/python-guard.js';
-import { compilePythonScript, createPythonRuntime, executePythonScript, loadSandboxPyodide } from '../../src/indicators/python-worker.js';
+import { compilePythonScript, createPythonRuntime, enforceMemFsOnly, executePythonScript, loadSandboxPyodide } from '../../src/indicators/python-worker.js';
 
 const pyodideIndexURL = fileURLToPath(new URL('../../node_modules/pyodide/', import.meta.url));
 const bars: Bar[] = [1, 2, 3, 4, 5, 6].map((close, i) => ({
@@ -146,4 +146,41 @@ describe('Pyodide WASM sandbox runtime', () => {
     expect(result.plots[0]?.values).toEqual(new Array(6).fill(6));
     runtime.dispose();
   }, 60_000);
+});
+
+describe('Python runtime stubs and MEMFS hardening', () => {
+  it('stubs __import__, exec, eval and compile at runtime, including obfuscated builtins access', async () => {
+    for (const code of [
+      "__builtins__['__imp' + 'ort__']('os')",
+      "__builtins__['__imp' + 'ort__']('sys')",
+      "__builtins__['eval']('2 + 2')",
+      "__builtins__['exec']('x = 1')",
+      "__builtins__['compile']('1', 'x', 'eval')",
+    ]) {
+      const result = await executePythonScript({ source: code, bars, indexURL: pyodideIndexURL, cpuTimeoutMs: 5_000 });
+      expect(result.plots, code).toEqual([]);
+      expect(result.error?.message, code).toMatch(/blocked|not permitted|Error/i);
+    }
+    const ok = await executePythonScript({
+      source: "ochart_plot('sqrt', [__builtins__['__imp' + 'ort__']('math').sqrt(9)])",
+      bars,
+      indexURL: pyodideIndexURL,
+    });
+    expect(ok.error).toBeUndefined();
+    expect(ok.plots[0]?.values[0]).toBe(3);
+  }, 60_000);
+
+  it('unmounts every non-MEMFS mount, including root', () => {
+    const unmounted: string[] = [];
+    const fakeFs = {
+      mounts: [
+        { type: 'NODEFS', mountpoint: '/' },
+        { type: 'WORKERFS', mountpoint: '/host' },
+        { type: 'MEMFS', mountpoint: '/tmp' },
+      ],
+      unmount(point: string) { unmounted.push(point); },
+    };
+    enforceMemFsOnly(fakeFs);
+    expect(unmounted).toEqual(['/', '/host']);
+  });
 });

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { Bar } from '../../src/shared/types.js';
 import { compileScript, createScriptExecutor, executeScript } from '../../src/indicators/quickjs-core.js';
 import { handleQuickJSMessage } from '../../src/indicators/quickjs-worker.js';
+import { createIndicatorService } from '../../src/indicators/index.js';
 import { stripTypeScript } from '../../src/indicators/ts-strip.js';
 
 const bars: Bar[] = [1, 2, 3, 4, 5, 6].map((close, i) => ({
@@ -145,5 +146,38 @@ describe('QuickJS WASM sandbox', () => {
     if (executed.ok) expect(executed.plots?.[0]?.values).toEqual([1, 2, 3, 4, 5, 6]);
     const disposed = await handleQuickJSMessage({ id: 3, type: 'dispose' });
     expect(disposed.ok).toBe(true);
+  });
+});
+
+describe('metadata and constructor-chain sandbox hardening', () => {
+  it('interrupts infinite loops in defineStudy metadata evaluation promptly', async () => {
+    const source = 'defineStudy((() => { while (true) {} })());';
+    const started = Date.now();
+    const compiled = await compileScript(source, 'javascript');
+    expect(Date.now() - started).toBeLessThan(3_000);
+    expect(compiled.error?.message).toMatch(/limit|interrupted|CPU/i);
+
+    const service = createIndicatorService();
+    const registered = await service.registerScript(source, 'javascript');
+    expect(registered.id).toBeUndefined();
+    expect(registered.error).toMatch(/limit|interrupted|CPU/i);
+  }, 10_000);
+
+  it('neutralises the constructor chain so Function cannot be reached from objects', async () => {
+    const result = await executeScript({
+      source: `
+        let escaped = false;
+        try { ({}).constructor.constructor('return 7')(); escaped = true; } catch {}
+        let arrayEscaped = false;
+        try { [].constructor.constructor('return 7')(); arrayEscaped = true; } catch {}
+        let fnEscaped = false;
+        try { (() => {}).constructor('return 7')(); fnEscaped = true; } catch {}
+        plot('escape', [escaped ? 1 : 0, arrayEscaped ? 1 : 0, fnEscaped ? 1 : 0]);
+      `,
+      language: 'javascript',
+      bars,
+    });
+    expect(result.error).toBeUndefined();
+    expect(result.plots[0]?.values.slice(0, 3)).toEqual([0, 0, 0]);
   });
 });

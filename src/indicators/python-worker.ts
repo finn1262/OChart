@@ -39,6 +39,17 @@ function defaultIndexURL(): string {
   return new URL('pyodide/', import.meta.url).href;
 }
 
+/** Unmounts every non-MEMFS filesystem, including any host mount at '/'. */
+export function enforceMemFsOnly(FS: unknown): void {
+  const fs = FS as {
+    readonly mounts: readonly { readonly type: string; readonly mountpoint: string }[];
+    unmount(mountpoint: string): void;
+  };
+  for (const mount of [...fs.mounts]) {
+    if (mount.type !== 'MEMFS') fs.unmount(mount.mountpoint);
+  }
+}
+
 /** MEMFS-only Pyodide with empty jsglobals, no host filesystem mounts and import guards. */
 export function loadSandboxPyodide(indexURL = defaultIndexURL()): Promise<PyodideInterface> {
   const existing = pyodideCache.get(indexURL);
@@ -49,15 +60,7 @@ export function loadSandboxPyodide(indexURL = defaultIndexURL()): Promise<Pyodid
     stdout: () => undefined,
     stderr: () => undefined,
     fsInit: async (FS) => {
-      const fs = FS as unknown as {
-        readonly mounts: readonly { readonly type: string; readonly mountpoint: string }[];
-        unmount(mountpoint: string): void;
-      };
-      for (const mount of [...fs.mounts]) {
-        if (mount.type !== 'MEMFS' && mount.mountpoint !== '/') {
-          fs.unmount(mount.mountpoint);
-        }
-      }
+      enforceMemFsOnly(FS);
     },
   }).then((pyodide) => {
     pyodide.runPython(PYTHON_SANDBOX_BOOTSTRAP);
