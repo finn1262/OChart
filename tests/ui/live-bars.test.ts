@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import type { Bar } from '../../src/shared/types.js';
 import {
-  LIVE_TRIM_CHUNK, applyLiveBar, applyLiveBarIncremental, commitLiveBarIncremental,
-  createFrameCoalescer, isFiniteBar, quoteFromBars,
+  LIVE_TRIM_CHUNK, MAX_BARS, applyLiveBar, applyLiveBarIncremental, commitLiveBarIncremental,
+  createFrameCoalescer, createIncrementalLiveCommitter, isFiniteBar, quoteFromBars,
 } from '../../src/ui/live-bars.js';
 
 function bar(time: number, close: number, forming = false): Bar {
@@ -40,6 +40,13 @@ describe('live bar updates', () => {
     expect(bars.length).toBeGreaterThan(maxBars);
     expect(bars.length).toBeLessThanOrEqual(maxBars + LIVE_TRIM_CHUNK);
     expect(bars[bars.length - 1]?.time).toBe(bar((101 + LIVE_TRIM_CHUNK) * 1000, 111).time);
+  });
+
+  it('finalizes the previous forming bar when a new bucket is appended', () => {
+    const bars = [bar(1000, 10), bar(2000, 11, true)];
+    expect(applyLiveBar(bars, bar(3000, 12, true)).applied).toBe('appended');
+    expect(bars[1]?.forming).toBeUndefined();
+    expect(bars[2]?.forming).toBe(true);
   });
 
   it('computes a price quote from the last two bars', () => {
@@ -104,5 +111,90 @@ describe('live bar updates', () => {
     expect(commits).toBe(1);
     expect(coalescer.pending).toBe(false);
     expect(bars[bars.length - 1]?.close).toBe(41);
+  });
+
+  it('commits one forming tick per frame via the coalesced live committer', () => {
+    const queue: Array<() => void> = [];
+    let handle = 1;
+    let incremental = 0;
+    let full = 0;
+    const bars = [bar(1000, 10), bar(2000, 11, true)];
+    const target = {
+      updateFormingBar: () => incremental++,
+      setBars: () => full++,
+    };
+    const committer = createIncrementalLiveCommitter(
+      target,
+      (callback) => { const id = handle++; queue.push(callback); return id; },
+      (id) => { const index = queue.findIndex((_, i) => i + 1 === id); if (index >= 0) queue.splice(index, 1); },
+      MAX_BARS,
+      bars,
+    );
+    for (let i = 0; i < 30; i++) {
+      const next = bar(2000, 12 + i, true);
+      committer.apply(next);
+      expect(committer.bars[committer.bars.length - 1]).toEqual(next);
+    }
+    expect(queue.length).toBe(1);
+    expect(incremental).toBe(0);
+    queue.shift()!();
+    expect(incremental).toBe(1);
+    expect(full).toBe(0);
+  });
+
+  it('does not drop intermediate closed bars on a burst spanning multiple buckets', () => {
+    const queue: Array<() => void> = [];
+    let handle = 1;
+    let incremental = 0;
+    let committed: readonly Bar[] | null = null;
+    const initial = [bar(1000, 10), bar(2000, 11, true)];
+    const target = {
+      updateFormingBar: () => incremental++,
+      setBars: (next: readonly Bar[]) => { committed = next; },
+    };
+    const committer = createIncrementalLiveCommitter(
+      target,
+      (callback) => { const id = handle++; queue.push(callback); return id; },
+      (id) => { const index = queue.findIndex((_, i) => i + 1 === id); if (index >= 0) queue.splice(index, 1); },
+      MAX_BARS,
+      initial,
+    );
+    // One frame receives two forming revisions plus three new bucket opens.
+    committer.apply(bar(2000, 12, true));
+    committer.apply(bar(3000, 13, true));
+    committer.apply(bar(4000, 14, true));
+    committer.apply(bar(5000, 15, true));
+    expect(queue.length).toBe(1);
+    queue.shift()!();
+    expect(incremental).toBe(0);
+    expect(committed).not.toBeNull();
+    expect(committed!.map((b) => b.time)).toEqual([1000, 2000, 3000, 4000, 5000]);
+    expect(committed!.slice(0, -1).every((b) => !b.forming)).toBe(true);
+    expect(committed![committed!.length - 1]?.forming).toBe(true);
+  });
+
+  it('falls back to setBars when a coalesced burst trims old bars', () => {
+    const queue: Array<() => void> = [];
+    let handle = 1;
+    let incremental = 0;
+    let full = 0;
+    const initial = Array.from({ length: 1026 }, (_, i) => bar((i + 1) * 1000, 10 + i));
+    const target = {
+      updateFormingBar: () => incremental++,
+      setBars: () => full++,
+    };
+    const committer = createIncrementalLiveCommitter(
+      target,
+      (callback) => { const id = handle++; queue.push(callback); return id; },
+      (id) => { const index = queue.findIndex((_, i) => i + 1 === id); if (index >= 0) queue.splice(index, 1); },
+      2,
+      initial,
+    );
+    const result = committer.apply(bar(1027_000, 1100));
+    expect(result.trimmed).toBeGreaterThan(0);
+    queue.shift()!();
+    expect(full).toBe(1);
+    expect(incremental).toBe(0);
+    expect(committer.bars.length).toBeLessThanOrEqual(2 + LIVE_TRIM_CHUNK);
   });
 });

@@ -139,7 +139,9 @@ export class ChartControllerImpl implements ChartController {
     if (change === 'ignored') return;
     const previous = this.viewport.priceRange;
     refitPrice(this.viewport, this.plots);
-    if (previous.low !== this.viewport.priceRange.low || previous.high !== this.viewport.priceRange.high) {
+    if (previous.low !== this.viewport.priceRange.low ||
+        previous.high !== this.viewport.priceRange.high ||
+        previous.reference !== this.viewport.priceRange.reference) {
       this.render();
       return;
     }

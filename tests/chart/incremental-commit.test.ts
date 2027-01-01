@@ -3,12 +3,22 @@ import type { Bar, Plot } from '../../src/shared/types.js';
 import { ChartControllerImpl, createChartController, toHeikinAshi } from '../../src/chart/index.js';
 import { EnvelopeCache } from '../../src/chart/envelope.js';
 import { ChartRenderer, type RenderState } from '../../src/chart/renderer.js';
-import { applyFormingBarToViewport, displayBars, formingTailDirtyX, refitPrice, type ViewportState } from '../../src/chart/viewport.js';
+import { applyFormingBarToViewport, displayBars, formingTailDirtyX, priceRect, refitPrice, type ViewportState } from '../../src/chart/viewport.js';
 import { createDrawing } from '../../src/chart/drawings.js';
 import { MockDrawContext, MockRenderSurface } from './mock-canvas.js';
 import { makeBars } from './fixtures.js';
 
 type Handler = (event: unknown) => void;
+
+/** Records arc geometry so indicator dot plots can be compared between full and dirty renders. */
+class ArcRecordingContext extends MockDrawContext {
+  readonly arcs: Array<{ readonly x: number; readonly y: number }> = [];
+
+  override arc(x: number, y: number, radius: number, a0: number, a1: number): void {
+    super.arc(x, y, radius, a0, a1);
+    this.arcs.push({ x, y });
+  }
+}
 
 class FakeCanvas {
   readonly style: Record<string, string> = {};
@@ -327,6 +337,91 @@ describe('Incremental forming-bar commit', () => {
     controller.destroy();
   });
 
+  it('falls back to a full repaint when the price scale reference changes', () => {
+    const container = installDom();
+    const controller = createChartController();
+    controller.attach(container);
+    const bars = makeBars(30, { seed: 182100 });
+    controller.setBars(bars);
+    const vp = viewportOf(controller);
+    vp.firstVisibleIndex = bars.length; // visible range starts at the last (forming) bar
+    controller.setPriceScale({ mode: 'percent', auto: true, invert: false });
+    const beforeReference = vp.priceRange.reference;
+    const last = vp.bars[vp.bars.length - 1]!;
+    const fullRender = vi.spyOn(ChartRenderer.prototype, 'render');
+    const tailRender = vi.spyOn(ChartRenderer.prototype, 'renderFormingTail');
+
+    controller.updateFormingBar({ ...last, close: last.close * 1.05, high: last.high * 1.05, forming: true });
+
+    expect(vp.priceRange.reference).toBeCloseTo(beforeReference * 1.05, 10);
+    expect(vp.priceRange.reference).not.toBe(beforeReference);
+    expect(fullRender).toHaveBeenCalledTimes(1);
+    expect(tailRender).not.toHaveBeenCalled();
+    controller.destroy();
+  });
+
+  it('keeps indicator plot phase aligned with full render when barSpacing < 1', () => {
+    const bars = makeBars(100_000, { seed: 182101 });
+    const vp: ViewportState = {
+      bars: [...bars], chartType: 'candles', volume: true,
+      priceScale: { mode: 'regular', auto: true, invert: false },
+      firstVisibleIndex: 0,
+      barSpacing: 0.011, // step = ceil(1 / 0.011) = 91
+      priceRange: { low: 0, high: 100, reference: 100 },
+      autoPrice: true, barsVersion: 0, envelopeCache: new EnvelopeCache(),
+      haBars: null, haBarsVersion: -1, width: 1200, height: 800,
+    };
+    vp.firstVisibleIndex = bars.length - priceRect(vp).width / vp.barSpacing;
+    refitPrice(vp);
+    const step = Math.ceil(1 / vp.barSpacing);
+    const lastIndex = vp.bars.length - 1;
+    const plot: Plot = {
+      id: 'dots', name: 'dots', kind: 'dots', color: '#2962ff',
+      values: vp.bars.map((_, i) => i >= lastIndex - 1000 ? i : null),
+    };
+    const state: RenderState = {
+      viewport: vp, plots: [plot], drawings: [],
+      crosshair: null, syncedCrosshair: null, selectedDrawingId: null, previewDrawing: null,
+    };
+    const fullCtx = new ArcRecordingContext();
+    // Render with recording contexts via the renderer's RenderSurface contract.
+    const surfaceOf = (ctx: ArcRecordingContext) => ({
+      context: ctx, cssWidth: 1200, cssHeight: 800, resize: () => {},
+    });
+    new ChartRenderer(surfaceOf(fullCtx), surfaceOf(new ArcRecordingContext())).render(state);
+    const rangeEnd = Math.min(lastIndex, plot.values.length - 1);
+    const rangeStart = Math.max(0, Math.floor(vp.firstVisibleIndex) - 1);
+    const expectedIndices: number[] = [];
+    for (let i = rangeStart; i <= rangeEnd; i += step) {
+      if (plot.values[i] !== null) expectedIndices.push(i);
+    }
+    expect(fullCtx.arcs.map((a) => Math.round(a.x / vp.barSpacing + vp.firstVisibleIndex)))
+      .toEqual(expectedIndices);
+
+    const dirtyCtx = new ArcRecordingContext();
+    const dirtyX = formingTailDirtyX(vp);
+    new ChartRenderer(surfaceOf(dirtyCtx), surfaceOf(new ArcRecordingContext())).renderFormingTail(state, dirtyX);
+    const dirtyIndices = dirtyCtx.arcs.map((a) => Math.round(a.x / vp.barSpacing + vp.firstVisibleIndex));
+    const expectedInBand = expectedIndices.filter((i) => vp.barSpacing * (i - vp.firstVisibleIndex) >= dirtyX);
+    expect(dirtyIndices.length).toBeGreaterThan(0);
+    expect(dirtyIndices).toEqual(expectedIndices.slice(expectedIndices.length - dirtyIndices.length));
+    expect(expectedInBand.every((i) => dirtyIndices.includes(i))).toBe(true);
+  });
+
+  it('ignores non-finite forming bars in the exported viewport helper', () => {
+    const container = installDom();
+    const controller = createChartController();
+    controller.attach(container);
+    const bars = makeBars(100, { seed: 182102 });
+    controller.setBars(bars);
+    const vp = viewportOf(controller);
+    const before = [...vp.bars];
+    expect(applyFormingBarToViewport(vp, { ...bars[99]!, close: Number.NaN })).toBe('ignored');
+    expect(applyFormingBarToViewport(vp, { ...bars[99]!, high: Number.POSITIVE_INFINITY })).toBe('ignored');
+    expect(vp.bars).toEqual(before);
+    controller.destroy();
+  });
+
   it('benchmarks 100k-bar forming-tick commit: full setBars (before) vs updateFormingBar (after)', () => {
     const bars = makeBars(100_000, { seed: 100182 });
     const container = installDom();
@@ -338,14 +433,17 @@ describe('Incremental forming-bar commit', () => {
     const vp = viewportOf(controller);
     // Pre-warm cached envelope and HA paths so both measurements use warm caches.
     controller.updateFormingBar(formingBar(vp.bars, 0.01));
-    const fullBars = [...vp.bars];
+    // A single shell buffer mutated in place: the only per-iteration copy in the
+    // baseline is setBars' own full-array copy, matching the real pre-fix commit path.
+    const shellBars: Bar[] = [...vp.bars];
     const samplesBefore: number[] = [];
     const samplesAfter: number[] = [];
     const iterations = 40;
     for (let i = 0; i < iterations; i++) {
-      const next = formingBar(vp.bars, (i % 2 === 0 ? 1 : -1) * (0.01 + i * 0.001));
+      const next = formingBar(shellBars, (i % 2 === 0 ? 1 : -1) * (0.01 + i * 0.001));
+      shellBars[shellBars.length - 1] = next;
       const startBefore = performance.now();
-      controller.setBars([...fullBars.slice(0, -1), next]);
+      controller.setBars(shellBars);
       samplesBefore.push(performance.now() - startBefore);
 
       const startAfter = performance.now();

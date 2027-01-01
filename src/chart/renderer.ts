@@ -445,7 +445,12 @@ export class ChartRenderer {
   ): void {
     const step = barSpacing < 1 ? Math.max(1, Math.ceil(1 / barSpacing)) : 1;
     const firstPlot = clippedBarStart(range, timeMapper.firstVisibleIndex, barSpacing, timeMapper.plotLeft, clipLeft);
-    const start = Math.floor(firstPlot / step) * step;
+    // Full renders sample range.start + k*step; keep that phase so dirty repaints never
+    // seam or drop the tail forming value, and include one earlier sample for line joins.
+    const start = Math.max(
+      range.start,
+      range.start + (Math.floor((firstPlot - range.start) / step) - 1) * step,
+    );
     ctx.setLineDash([]);
     for (const plot of plots) {
       ctx.strokeStyle = plot.color;

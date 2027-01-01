@@ -79,6 +79,10 @@ export type FormingBarChange = 'ignored' | 'replaced' | 'appended';
  * barsVersion is deliberately unchanged so the 100k-bar pyramid and HA caches stay warm.
  */
 export function applyFormingBarToViewport(state: ViewportState, bar: Bar): FormingBarChange {
+  if (!Number.isFinite(bar.time) || !Number.isFinite(bar.open) || !Number.isFinite(bar.high) ||
+      !Number.isFinite(bar.low) || !Number.isFinite(bar.close) || !Number.isFinite(bar.volume)) {
+    return 'ignored';
+  }
   const bars = state.bars as Bar[];
   const lastIndex = bars.length - 1;
   if (lastIndex < 0) return 'ignored';
@@ -105,15 +109,21 @@ export function applyFormingBarToViewport(state: ViewportState, bar: Bar): Formi
   return bar.time > last.time ? 'appended' : 'replaced';
 }
 
-/** Left edge of the static-canvas dirty band covering the forming bar and adjacent axis labels. */
+/**
+ * Left edge of the static-canvas dirty band covering the forming bar and adjacent axis labels.
+ * The fixed 44 px minimum covers a half-candle body (max 10 px), the ~28 px time-axis label
+ * half-width and grid-line margin; any larger barSpacing also uses its body half-width.
+ */
 export function formingTailDirtyX(state: ViewportState): number {
+  if (!Number.isFinite(state.barSpacing) || state.barSpacing <= 0) return 0;
   const rect = priceRect(state);
   const display = displayBars(state);
   if (display.length === 0) return 0;
   const x = new TimeMapper(state.firstVisibleIndex, state.barSpacing, rect.left, display)
     .xOfIndex(display.length - 1);
-  const margin = Math.max(44, state.barSpacing < 1 ? 4 : Math.min(20, state.barSpacing * 0.7) + 4);
-  return Math.max(0, Math.floor(Math.min(rect.left + rect.width, x - margin)));
+  if (!Number.isFinite(x)) return 0;
+  // 44 px = max half candle body (10) + time label half-width (28) + 6 px margin.
+  return Math.max(0, Math.floor(Math.min(rect.left + rect.width, x - 44)));
 }
 
 export function refitPrice(state: ViewportState, plots: readonly Plot[] = []): void {
