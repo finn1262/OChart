@@ -79,6 +79,7 @@ export function workspaceQuarantineWarnings(dir = workspaceDir()): readonly stri
     return [];
   }
 }
+
 /** Epoch-aligned monotonic timestamp: comparable with `performance.timeOrigin + performance.now()` in the renderer. */
 function monotonicEpochMs(): number {
   return performance.timeOrigin + performance.now();
@@ -180,7 +181,6 @@ async function fetchAllowed(rawUrl: string, init: RequestInit): Promise<string> 
   throw new Error('Too many redirects');
 }
 
-
 function createAlertManager(): AlertManager {
   const file = path.join(workspaceDir(), 'alerts.json');
   let initial: string | null = null;
@@ -194,6 +194,7 @@ function createAlertManager(): AlertManager {
     persist: (json) => { void atomicWrite(file, json).catch(() => undefined); },
   });
 }
+
 export function registerIpc(): void {
   const registerAlert = (channel: string, listener: (...args: unknown[]) => unknown): void => {
     ipcMain.handle(channel, (event, ...args: unknown[]) => listener(event, ...args));

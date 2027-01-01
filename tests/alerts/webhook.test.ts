@@ -8,7 +8,7 @@ import { sanitizeDetail } from '../../src/alerts/redact.js';
 import { DEFAULT_WEBHOOK_CONFIG } from '../../src/alerts/types.js';
 import type { AlertRule, Bar } from '../../src/alerts/types.js';
 
-const SECRET = 'whsec-test-secret-do-not-log';
+const SECRET = 'fixture-secret-1';
 const RESOLVER = async (host: string): Promise<readonly string[]> =>
   host === 'public.example' ? ['93.184.216.34'] : ['127.0.0.1'];
 
