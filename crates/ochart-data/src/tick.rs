@@ -196,10 +196,16 @@ impl TradeDedupe {
             IdNamespace::Opaque => return,
         };
         let fingerprint = TradeFingerprint::of(trade);
-        self.seen_fingerprints
-            .push_back((fingerprint, namespace.clone()));
-        self.seen_fingerprint_namespace
-            .insert(fingerprint, namespace);
+        // Keep exactly one eviction entry per fingerprint: accepted trades in the same
+        // namespace never change the recorded namespace, so duplicate queue entries would
+        // evict the map while a newer copy is still live in the window.
+        if self
+            .seen_fingerprint_namespace
+            .insert(fingerprint, namespace.clone())
+            .is_none()
+        {
+            self.seen_fingerprints.push_back((fingerprint, namespace));
+        }
         if self.seen_fingerprints.len() > TICK_DEDUPE_MEMORY
             && let Some((oldest, old_namespace)) = self.seen_fingerprints.pop_front()
             && self.seen_fingerprint_namespace.get(&oldest) == Some(&old_namespace)
@@ -370,14 +376,15 @@ impl TickBarBuilder {
     /// Applies a batch of trades (in any order; the batch is sorted ascending by time and id)
     /// and returns the closed bars completed plus the current forming bar snapshot.
     ///
-    /// Duplicate trades are skipped when their venue id was already seen **or** their canonical
-    /// `(time, price, quantity, side)` fingerprint matches an already-seen trade; the
-    /// fingerprint check always runs in addition to the id check so overlaps between feeds with
-    /// different id namespaces (for example Binance aggregate-trade ids vs live trade ids) are
-    /// still removed. Two genuine fills with identical time, price, quantity and side are
-    /// therefore treated as one trade. A trade older than the open forming bar, or older than
-    /// the last closed bar when no forming bar is open, is counted as late and dropped so
-    /// closed history is never rewritten.
+    /// Duplicate trades are skipped when their venue id was already seen, or when their
+    /// canonical `(time, price, quantity, side)` fingerprint matches a trade from a different
+    /// id namespace or without an id (so overlaps between feeds with different id namespaces,
+    /// for example Binance aggregate-trade ids vs live trade ids, are still removed). Distinct
+    /// fills with unique ids in the same namespace or opaque venue ids are never collapsed by
+    /// fingerprint, even when they share one millisecond and identical price/quantity/side.
+    /// A trade older than the open forming bar, or older than the last closed bar from an
+    /// earlier batch when no forming bar is open, is counted as late and dropped so closed
+    /// history is never rewritten.
     ///
     /// # Errors
     ///
@@ -945,5 +952,23 @@ mod tests {
             trade_no_id(1_000, 100.0, 1.0),
         ];
         assert_eq!(sorted_unique_trades(&no_id).len(), 1);
+    }
+
+    #[test]
+    fn bounded_fingerprint_eviction_keeps_cross_namespace_dedupe() {
+        // More accepted same-namespace fills than TICK_DEDUPE_MEMORY with one shared
+        // fingerprint must not evict the namespace entry while same-ms fills stay valid.
+        let trades: Vec<Trade> = (1..=TICK_DEDUPE_MEMORY + 8)
+            .map(|id| trade(1_000, 100.0, 1.0, &format!("a:{id}")))
+            .collect();
+        let (mut builder, history) =
+            TickBarBuilder::from_history(10, &trades).expect("large same-ms history");
+        assert_eq!(history.trades, trades.len());
+        assert_eq!(history.duplicates, 0);
+        let cross = builder
+            .apply_trades(&[trade(1_000, 100.0, 1.0, "t:1")])
+            .expect("cross namespace");
+        assert_eq!(cross.accepted, 0);
+        assert_eq!(cross.duplicates, 1);
     }
 }

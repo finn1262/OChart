@@ -8,8 +8,9 @@
 //! built from raw trades only - never synthesized or interpolated from candles.
 //!
 //! Trades are sorted ascending by time and deterministic id tie-break within each batch, then
-//! deduplicated by venue id or canonical `(time, price, quantity, side)` fingerprint using the
-//! same bounded memory as [`crate::tick::TickBarBuilder`]. Trades older than the open forming
+//! deduplicated by venue id, or by canonical `(time, price, quantity, side)` fingerprint
+//! across different id namespaces / id-less trades, using the same bounded memory as
+//! [`crate::tick::TickBarBuilder`]. Trades older than the open forming
 //! bar (or older than the last closed bar when no forming bar is open) are counted as late and
 //! dropped so closed history is never rewritten. Because [`ClosedBar`] timestamps must be
 //! strictly ascending and unique, a bar whose first trade shares the exact millisecond of the
