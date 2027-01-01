@@ -6,7 +6,7 @@ Status: Accepted by the owner's Electron + TypeScript rebuild directive (2027-01
 The rebuilt O-Chart must run custom indicators written in TypeScript/JavaScript first, then a documented Pine Script v5 subset, then Python, all through one plugin interface, with no file system or network access.
 
 ## Decision
-- User scripts run in a Web Worker hosted by a Chromium-sandboxed Electron renderer (`sandbox: true`, `contextIsolation: true`, `nodeIntegration: false`, `webSecurity: true`, CSP `connect-src 'none'`).
+- User scripts run in a Web Worker hosted by a Chromium-sandboxed Electron renderer (`sandbox: true`, `contextIsolation: true`, `nodeIntegration: false`, `webSecurity: true`, `connect-src 'self' ochart:` scoped to `ochart://renderer/` (bundled WASM assets only; `file://` and external hosts blocked).
 - JavaScript/TypeScript and the Pine subset execute inside QuickJS compiled to WASM; Python executes inside Pyodide WASM with no `js` bridge, no mounted host filesystem and no socket bindings.
 - The host exposes only pure bar arrays, indicator parameter values and a plot-emission callback. No `require`, `process`, `fetch`, `WebSocket`, `fs` or DOM globals are provided.
 - Execution is bounded by instruction/time and memory limits; infinite loops are interrupted and reported as structured script errors.

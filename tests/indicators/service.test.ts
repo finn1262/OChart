@@ -1,3 +1,4 @@
+import type { ScriptRuntime } from '../src/shared/contracts.js';
 import { describe, expect, it } from 'vitest';
 import type { Bar } from '../../src/shared/types.js';
 import { createIndicatorService, IndicatorRegistry } from '../../src/indicators/index.js';
@@ -66,4 +67,30 @@ describe('IndicatorService contract', () => {
     expect(registry.listPlugins().some((p) => p.id === 'custom')).toBe(true);
     registry.dispose();
   });
+});
+
+it('registered Python script uses runtime.compile so execution has its source', async () => {
+  const compiledSources = new Map<string, string>();
+  const pythonRuntime: ScriptRuntime = {
+    language: 'python',
+    async compile(source, name) {
+      const id = 'python-test';
+      compiledSources.set(id, source);
+      return { module: { id, language: 'python', name: name ?? 'Test', inputs: [], styles: [], pane: 'overlay' } };
+    },
+    async execute(_module, bars) {
+      const source = compiledSources.get('python-test');
+      if (!source) return { plots: [], error: { message: 'Python script has not been compiled' } };
+      return { plots: [{ id: 'p', name: 'Test', kind: 'line', color: '#2dd4bf', values: bars.map((b) => b.close) }] };
+    },
+    dispose() { compiledSources.clear(); },
+  };
+  const service = createIndicatorService({ pythonRuntime });
+  const registered = await service.registerScript('ochart_plot("Test", [1, 2])', 'python', 'Test');
+  expect(registered.error).toBeUndefined();
+  const plots = await service.compute(registered.id!, [
+    { time: 60_000, open: 1, high: 2, low: 1, close: 1.5, volume: 10 },
+    { time: 120_000, open: 1.5, high: 3, low: 1.5, close: 2.5, volume: 10 },
+  ], {});
+  expect(plots[0]?.values).toEqual([1.5, 2.5]);
 });

@@ -10,13 +10,13 @@ export const WEB_PREFERENCES: BrowserWindowConstructorOptions['webPreferences'] 
 });
 
 export const CSP = [
-  "default-src 'self'",
-  "script-src 'self' 'wasm-unsafe-eval'",
-  "worker-src 'self'",
-  "connect-src 'none'",
-  "img-src 'self' data:",
-  "style-src 'self'",
-  "font-src 'self'",
+  "default-src 'self' ochart:",
+  "script-src 'self' ochart: 'wasm-unsafe-eval'",
+  "worker-src 'self' ochart:",
+  "connect-src 'self' ochart:",
+  "img-src 'self' ochart: data:",
+  "style-src 'self' ochart:",
+  "font-src 'self' ochart:",
   "object-src 'none'",
   "base-uri 'none'",
   "form-action 'none'",

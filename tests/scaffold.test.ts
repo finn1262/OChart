@@ -10,7 +10,7 @@ describe('Electron security baseline', () => {
   });
 
   it('blocks renderer network access via CSP', () => {
-    expect(CSP).toContain("connect-src 'none'");
+    expect(CSP).toContain("connect-src 'self' ochart:");
     expect(CSP).toContain("worker-src 'self'");
   });
 
