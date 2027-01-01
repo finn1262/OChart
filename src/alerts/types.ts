@@ -45,6 +45,7 @@ export interface RuleStatus {
 export interface DedupeKey {
   readonly barTime: number;
   readonly ruleId: string;
+  readonly series: AlertSeriesKey;
   readonly condition: AlertCondition;
 }
 

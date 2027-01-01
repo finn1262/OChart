@@ -6,6 +6,7 @@ import { signWebhookBody, verifyWebhookSignature, WEBHOOK_SIGNATURE_HEADER, WEBH
 import { isBlockedIp, validateWebhookUrl } from '../../src/alerts/ssrf.js';
 import { sanitizeDetail } from '../../src/alerts/redact.js';
 import { DEFAULT_WEBHOOK_CONFIG } from '../../src/alerts/types.js';
+import { WebhookSender } from '../../src/alerts/webhook.js';
 import type { AlertRule, Bar } from '../../src/alerts/types.js';
 
 const SECRET = 'fixture-secret-1';
@@ -22,20 +23,28 @@ const BAR1: Bar = { time: 1000, open: 99, high: 99, low: 99, close: 99, volume: 
 const BAR2: Bar = { time: 60_000, open: 101, high: 101, low: 101, close: 101, volume: 1 };
 
 describe('SSRF, signing and redaction', () => {
-  it('blocks private, loopback, link-local and IPv6-mapped addresses', () => {
+  it('blocks private, loopback, link-local and IPv6 tunnel/embedded addresses', () => {
     for (const ip of ['127.0.0.1', '10.1.2.3', '192.168.1.1', '172.16.0.1', '169.254.169.254',
-      '100.64.0.1', '0.0.0.0', '224.0.0.1', '::1', '::', 'fc00::1', 'fd12::1', 'fe80::1', 'ff02::1', '::ffff:127.0.0.1']) {
+      '100.64.0.1', '0.0.0.0', '224.0.0.1', '::1', '::', '::127.0.0.1', 'fc00::1', 'fd12::1',
+      'fe80::1', 'ff02::1', '::ffff:127.0.0.1', '::ffff:10.0.0.1', '64:ff9b::127.0.0.1',
+      '64:ff9b::a00:1', '::ffff:0:127.0.0.1', '2002:7f00:0001::1', '2002:0a00:0001::1']) {
       expect(isBlockedIp(ip), ip).toBe(true);
     }
     expect(isBlockedIp('93.184.216.34')).toBe(false);
     expect(isBlockedIp('2606:2800:220:1:248:1893:25c8:1946')).toBe(false);
+    expect(isBlockedIp('2002:5db8:d822::1')).toBe(false);
   });
 
-  it('validates URL scheme, credentials and resolved addresses', async () => {
-    await expect(validateWebhookUrl('http://public.example/hook', false, RESOLVER)).resolves.toBeInstanceOf(URL);
+  it('validates URL scheme, credentials, resolved addresses and returns a pinned address', async () => {
+    const valid = await validateWebhookUrl('http://public.example/hook', false, RESOLVER);
+    expect(valid.url).toBeInstanceOf(URL);
+    expect(valid.address).toBe('93.184.216.34');
     await expect(validateWebhookUrl('http://private.example/hook', false, RESOLVER)).rejects.toThrow(/blocked/);
     await expect(validateWebhookUrl('http://127.0.0.1/hook', false, RESOLVER)).rejects.toThrow(/blocked/);
-    await expect(validateWebhookUrl('http://private.example/hook', true, RESOLVER)).resolves.toBeInstanceOf(URL);
+    const local = await validateWebhookUrl('http://private.example/hook', true, RESOLVER);
+    expect(local.address).toBeNull();
+    const localLiteral = await validateWebhookUrl('http://127.0.0.1/hook', true, RESOLVER);
+    expect(localLiteral.address).toBe('127.0.0.1');
     await expect(validateWebhookUrl('ftp://public.example/hook', false, RESOLVER)).rejects.toThrow(/http/);
     await expect(validateWebhookUrl('https://user:pass@public.example/hook', false, RESOLVER)).rejects.toThrow(/Credentials/);
     await expect(validateWebhookUrl(`https://public.example/${'a'.repeat(2100)}`, false, RESOLVER)).rejects.toThrow(/length/);
@@ -83,13 +92,13 @@ describe('signed webhook delivery against a local mock HTTP server', () => {
     const manager = new AlertManager({
       persist: (json) => saved.push(json),
       config: { ...DEFAULT_WEBHOOK_CONFIG, allowLocal: true },
-      sender: new (await import('../../src/alerts/webhook.js')).WebhookSender({ sleep: async () => undefined }),
+      sender: new WebhookSender({ sleep: async () => undefined }),
     });
     manager.addRule({ ...RULE, webhookUrl: server.url });
     manager.setSecret('r1', SECRET);
-    const results = await manager.evaluateClosed(BAR1);
+    const results = await manager.evaluateClosed(BAR1, RULE.series);
     expect(results).toEqual([]);
-    const delivered = await manager.evaluateClosed(BAR2);
+    const delivered = await manager.evaluateClosed(BAR2, RULE.series);
     expect(delivered).toHaveLength(1);
     expect(delivered[0]?.deliveries).toEqual([{ attempt: 1, outcome: { kind: 'success', status: 200 } }]);
     expect(server.hits()).toBe(1);
@@ -109,7 +118,6 @@ describe('signed webhook delivery against a local mock HTTP server', () => {
   it('retries 5xx with bounded backoff, refuses redirects, and never retries 4xx or blocked URLs', async () => {
     const server = await startServer([503, 200]);
     const sleeps: number[] = [];
-    const { WebhookSender } = await import('../../src/alerts/webhook.js');
     const sender = new WebhookSender({ sleep: async (ms) => { sleeps.push(ms); } });
     const manager = new AlertManager({
       persist: () => undefined,
@@ -118,8 +126,8 @@ describe('signed webhook delivery against a local mock HTTP server', () => {
     });
     manager.addRule({ ...RULE, webhookUrl: server.url });
     manager.setSecret('r1', SECRET);
-    await manager.evaluateClosed(BAR1);
-    const delivered = await manager.evaluateClosed(BAR2);
+    await manager.evaluateClosed(BAR1, RULE.series);
+    const delivered = await manager.evaluateClosed(BAR2, RULE.series);
     expect(delivered[0]?.deliveries).toEqual([
       { attempt: 1, outcome: { kind: 'http_status', status: 503 } },
       { attempt: 2, outcome: { kind: 'success', status: 200 } },
@@ -127,8 +135,6 @@ describe('signed webhook delivery against a local mock HTTP server', () => {
     expect(sleeps).toEqual([500]);
 
     const redirect = await startServer([302]);
-    manager.addRule({ ...RULE, id: 'r2', webhookUrl: redirect.url });
-    manager.setSecret('r2', SECRET);
     const blocked = await sender.deliver(delivered[0]?.event as never, { ...RULE, id: 'r2', webhookUrl: redirect.url }, SECRET,
       { ...DEFAULT_WEBHOOK_CONFIG, allowLocal: true });
     expect(blocked).toEqual([{ attempt: 1, outcome: { kind: 'blocked', detail: 'Webhook redirects are refused' } }]);
@@ -138,5 +144,22 @@ describe('signed webhook delivery against a local mock HTTP server', () => {
       DEFAULT_WEBHOOK_CONFIG);
     expect(ssrfBlocked[0]?.outcome.kind).toBe('blocked');
     expect(ssrfBlocked[0]?.outcome.kind === 'blocked' && ssrfBlocked[0].outcome.detail).not.toContain(SECRET);
+  });
+
+  it('pins the connection to the validated IP so a second DNS lookup cannot rebind to loopback', async () => {
+    const server = await startServer([200]);
+    const port = new URL(server.url).port;
+    // First lookup (validation) reports a public address; a hostile resolver could
+    // return 127.0.0.1 on the second lookup performed by http.request. The pinned
+    // lookup must prevent the connection from ever reaching the loopback listener.
+    const publicFirstLookup = async (): Promise<readonly string[]> => ['93.184.216.34'];
+    const sender = new WebhookSender({ resolver: publicFirstLookup });
+    const deliveries = await sender.deliver({
+      ruleId: 'r1', series: RULE.series, condition: 'crossing_up', barTime: 60_000,
+      close: 101, previousClose: 99, triggeredAt: 1000,
+    }, { ...RULE, webhookUrl: `http://localhost:${port}/hook` }, SECRET,
+    { ...DEFAULT_WEBHOOK_CONFIG, timeoutMs: 500, maxAttempts: 1 });
+    expect(server.hits()).toBe(0);
+    expect(deliveries.some((d) => d.outcome.kind === 'success')).toBe(false);
   });
 });

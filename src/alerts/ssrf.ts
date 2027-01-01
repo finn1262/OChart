@@ -4,6 +4,15 @@ export const MAX_WEBHOOK_URL_LEN = 2048;
 
 export type AddressResolver = (hostname: string) => Promise<readonly string[]>;
 
+export interface ValidatedWebhook {
+  readonly url: URL;
+  /**
+   * Connection-pinned IP address returned by validation. `null` only when
+   * `allowLocal` is true and the host is a hostname (explicit opt-in).
+   */
+  readonly address: string | null;
+}
+
 /** Default resolve-then-check resolver (all A/AAAA records). */
 export const defaultAddressResolver: AddressResolver = async (hostname) => {
   const results = await lookup(hostname, { all: true, verbatim: true });
@@ -79,9 +88,26 @@ export function isBlockedIp(ip: string): boolean {
   if (ipv4 !== null) return isBlockedIpv4(ipv4);
   const ipv6 = expandIpv6(trimmed);
   if (ipv6 === null) return true; // unparseable literals fail closed
-  // IPv4-mapped ::ffff:a.b.c.d uses the IPv4 classification.
-  if ((ipv6 >> 32n) === 0xffffn) {
-    return isBlockedIpv4(Number(ipv6 & 0xffffffffn) >>> 0);
+  const group = (index: number): number => Number((ipv6 >> BigInt((7 - index) * 16)) & 0xffffn);
+  const g = [0, 1, 2, 3, 4, 5, 6, 7].map(group) as number[];
+  const embeddedInLow32 = (): number => ((g[6] as number) << 16) | (g[7] as number);
+
+  // IPv4-mapped ::ffff:a.b.c.d and IPv4-translated ::ffff:0:0:0/96.
+  if (g.slice(0, 5).every((v) => v === 0) && g[5] === 0xffff) {
+    return isBlockedIpv4(embeddedInLow32());
+  }
+  if (g.slice(0, 4).every((v) => v === 0) && g[4] === 0xffff && g[5] === 0) {
+    return isBlockedIpv4(embeddedInLow32());
+  }
+  // Deprecated IPv4-compatible ::/96 (includes :: and ::1).
+  if (g.slice(0, 6).every((v) => v === 0)) return true;
+  // NAT64 well-known prefix 64:ff9b::/96.
+  if (g[0] === 0x64 && g[1] === 0xff9b && g.slice(2, 6).every((v) => v === 0)) {
+    return isBlockedIpv4(embeddedInLow32());
+  }
+  // 6to4 2002::/16 embeds the IPv4 endpoint in groups 1..2.
+  if (g[0] === 0x2002) {
+    return isBlockedIpv4(((g[1] as number) << 16) | (g[2] as number));
   }
   if (ipv6 === 0n) return true;                                    // ::
   if (ipv6 === 1n) return true;                                    // ::1 loopback
@@ -98,13 +124,14 @@ export function isBlockedIp(ip: string): boolean {
  *
  * Only http/https are allowed, userinfo and credentials in URLs are rejected,
  * and unless `allowLocal` is explicitly enabled, every resolved address must be
- * public unicast (resolve-then-check). Redirects are refused by the sender.
+ * public unicast (resolve-then-check). The returned `address` is pinned by the
+ * sender's custom `lookup` callback so `fetch` cannot re-resolve to a private IP.
  */
 export async function validateWebhookUrl(
   raw: string,
   allowLocal: boolean,
   resolver: AddressResolver = defaultAddressResolver,
-): Promise<URL> {
+): Promise<ValidatedWebhook> {
   if (typeof raw !== 'string' || raw.trim() === '') throw new Error('Empty webhook URL');
   if (raw.length > MAX_WEBHOOK_URL_LEN) throw new Error('Webhook URL exceeds length limit');
   let url: URL;
@@ -120,9 +147,11 @@ export async function validateWebhookUrl(
     throw new Error('Credentials in webhook URL are forbidden');
   }
   if (url.hostname === '') throw new Error('Webhook URL has no host');
-  if (allowLocal) return url;
 
   const host = url.hostname.replace(/^\[|\]$/g, '');
+  if (allowLocal) {
+    return { url, address: isIpLiteral(host) ? host : null };
+  }
   let addresses: readonly string[];
   try {
     addresses = isIpLiteral(host) ? [host] : await resolver(host);
@@ -133,5 +162,5 @@ export async function validateWebhookUrl(
   for (const address of addresses) {
     if (isBlockedIp(address)) throw new Error('Webhook host resolves to a blocked private or local address');
   }
-  return url;
+  return { url, address: addresses[0] as string };
 }

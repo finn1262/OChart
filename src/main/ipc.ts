@@ -1,6 +1,6 @@
 import { BrowserWindow, app, dialog, ipcMain } from 'electron';
 import { createHash } from 'node:crypto';
-import { promises as fs, readdirSync, readFileSync } from 'node:fs';
+import { promises as fs, readdirSync } from 'node:fs';
 import path from 'node:path';
 import {
   MAX_SOCKET_MESSAGE_BYTES, MAX_SOCKETS_PER_WINDOW,
@@ -8,8 +8,11 @@ import {
 } from './security.js';
 import type { WorkspaceDocument } from '../shared/types.js';
 import { validateFetchInit, validateWorkspaceDocument } from './validation.js';
-import { AlertManager } from '../alerts/manager.js';
+import { alertRuntimeWarnings, createAlertManager } from '../alerts/manager.js';
 import { bindAlertIpc } from '../alerts/ipc.js';
+import { sanitizeDetail } from '../alerts/redact.js';
+import { TIMEFRAME_BOUNDS } from '../data/timeframes.js';
+import type { TimeframeUnit } from '../shared/types.js';
 
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 const MAX_FILE_BYTES = 32 * 1024 * 1024;
@@ -28,7 +31,8 @@ let socketSequence = 0;
 
 const IMPORT_EXTENSIONS: ReadonlySet<string> = new Set(['.csv', '.json', '.txt']);
 const EXPORT_EXTENSIONS: ReadonlySet<string> = new Set(['.csv', '.json']);
-const QUARANTINE_PREFIX = 'workspace.corrupt.';
+const QUARANTINE_PREFIXES: readonly string[] = ['workspace.corrupt.', 'alerts.corrupt.'];
+const runtimeWorkspaceWarnings: string[] = [];
 
 /** Validates an absolute file path chosen through the OS file dialog. */
 export function validateExternalFile(filePath: unknown, extensions: ReadonlySet<string>): string {
@@ -40,9 +44,29 @@ export function validateExternalFile(filePath: unknown, extensions: ReadonlySet<
   return filePath;
 }
 
+
+function pushWorkspaceWarning(warning: string): void {
+  runtimeWorkspaceWarnings.push(sanitizeDetail(warning));
+  while (runtimeWorkspaceWarnings.length > 16) runtimeWorkspaceWarnings.shift();
+}
+
+function validateWorkspaceDocumentAndTimeframes(document: WorkspaceDocument): void {
+  validateWorkspaceDocument(document);
+  for (const layout of document.layouts) {
+    for (const pane of layout.panes) {
+      const tf = pane.timeframe;
+      const bounds = TIMEFRAME_BOUNDS[tf.unit as TimeframeUnit];
+      if (!bounds || !Number.isInteger(tf.value) || tf.value < bounds.min || tf.value > bounds.max) {
+        throw new Error(`Workspace timeframe ${tf.id} is outside supported bounds`);
+      }
+    }
+  }
+}
+
 /**
  * Forward migration hook for legacy workspace records (version 0 -> version 1).
- * Rejects unknown versions and structurally invalid documents so they can be quarantined.
+ * Validates the resulting v1 document against the workspace and timeframe schemas;
+ * invalid documents are rejected so `workspace:load` can quarantine them.
  */
 export function migrateWorkspaceDocument(raw: unknown): { document: WorkspaceDocument | null; warnings: readonly string[] } {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -50,36 +74,56 @@ export function migrateWorkspaceDocument(raw: unknown): { document: WorkspaceDoc
   }
   const d = raw as Record<string, unknown>;
   const version = d.version === undefined ? 0 : d.version;
+  let candidate: WorkspaceDocument;
+  let warnings: string[];
   if (version === 0) {
-    return {
-      document: {
-        version: 1,
-        activeLayoutId: typeof d.activeLayoutId === 'string' && d.activeLayoutId.length > 0 ? d.activeLayoutId : 'layout-imported',
-        layouts: Array.isArray(d.layouts) ? d.layouts as WorkspaceDocument['layouts'] : [],
-        watchlists: Array.isArray(d.watchlists) ? d.watchlists as WorkspaceDocument['watchlists'] : [],
-        preferences: (d.preferences && typeof d.preferences === 'object'
-          ? d.preferences : { theme: 'dark', feedStateVisible: true, showWatchlist: true, showDrawingToolbar: true }) as WorkspaceDocument['preferences'],
+    if (!Array.isArray(d.layouts) || d.layouts.length === 0) {
+      return { document: null, warnings: ['Legacy workspace has no layouts'] };
+    }
+    const prefs = d.preferences && typeof d.preferences === 'object' && !Array.isArray(d.preferences)
+      ? d.preferences as Record<string, unknown> : {};
+    candidate = {
+      version: 1,
+      activeLayoutId: typeof d.activeLayoutId === 'string' && d.activeLayoutId.length > 0
+        ? d.activeLayoutId : 'layout-imported',
+      layouts: d.layouts as WorkspaceDocument['layouts'],
+      watchlists: Array.isArray(d.watchlists) ? d.watchlists as WorkspaceDocument['watchlists'] : [],
+      preferences: {
+        theme: 'dark',
+        feedStateVisible: prefs.feedStateVisible !== false,
+        showWatchlist: prefs.showWatchlist !== false,
+        showDrawingToolbar: prefs.showDrawingToolbar !== false,
       },
-      warnings: ['Migrated workspace from version 0 to version 1'],
     };
+    warnings = ['Migrated workspace from version 0 to version 1'];
+  } else if (version === 1) {
+    candidate = raw as WorkspaceDocument;
+    warnings = [];
+  } else {
+    return { document: null, warnings: [`Unsupported workspace version ${String(version)}`] };
   }
-  if (version !== 1) return { document: null, warnings: [`Unsupported workspace version ${String(version)}`] };
-  return { document: raw as WorkspaceDocument, warnings: [] };
+  try {
+    validateWorkspaceDocumentAndTimeframes(candidate);
+  } catch (error) {
+    return { document: null, warnings: [`Invalid workspace: ${String(error)}`] };
+  }
+  return { document: candidate, warnings };
 }
 
-/** Lists quarantined corrupt workspace snapshots for a visible UI warning. */
+/** Lists quarantined corrupt workspace/alert snapshots and runtime failures for a visible UI warning. */
 export function workspaceQuarantineWarnings(dir = workspaceDir()): readonly string[] {
+  const files: string[] = [];
   try {
-    return readdirSync(dir)
-      .filter((name) => name.startsWith(QUARANTINE_PREFIX) && name.endsWith('.json'))
+    files.push(...readdirSync(dir)
+      .filter((name) => QUARANTINE_PREFIXES.some((prefix) => name.startsWith(prefix)) && name.endsWith('.json'))
       .sort()
       .slice(-8)
-      .map((name) => `A corrupt workspace snapshot was quarantined as ${name}; the last valid workspace was loaded instead.`);
+      .map((name) => `A corrupt local file was quarantined as ${name}; the last valid state was loaded instead.`));
   } catch {
-    return [];
+    // Directory may not exist yet.
   }
+  return [...files, ...runtimeWorkspaceWarnings, ...alertRuntimeWarnings()].slice(-16);
 }
-
 /** Epoch-aligned monotonic timestamp: comparable with `performance.timeOrigin + performance.now()` in the renderer. */
 function monotonicEpochMs(): number {
   return performance.timeOrigin + performance.now();
@@ -181,25 +225,11 @@ async function fetchAllowed(rawUrl: string, init: RequestInit): Promise<string> 
   throw new Error('Too many redirects');
 }
 
-function createAlertManager(): AlertManager {
-  const file = path.join(workspaceDir(), 'alerts.json');
-  let initial: string | null = null;
-  try {
-    initial = readFileSync(file, 'utf8');
-  } catch {
-    // No persisted alert state yet.
-  }
-  return new AlertManager({
-    initialStateJson: initial,
-    persist: (json) => { void atomicWrite(file, json).catch(() => undefined); },
-  });
-}
-
 export function registerIpc(): void {
   const registerAlert = (channel: string, listener: (...args: unknown[]) => unknown): void => {
     ipcMain.handle(channel, (event, ...args: unknown[]) => listener(event, ...args));
   };
-  bindAlertIpc(registerAlert, (event) => assertSender(event as Electron.IpcMainInvokeEvent), createAlertManager());
+  bindAlertIpc(registerAlert, (event) => assertSender(event as Electron.IpcMainInvokeEvent), createAlertManager(workspaceDir()));
   // Narrowly scoped deterministic mock bridge for E2E latency tests. Never registered in normal runs.
   if (process.env.OCHART_LATENCY_TEST === '1') {
     ipcMain.handle('latency:mock:open', (event, rawUrl: string) => {
@@ -304,29 +334,38 @@ export function registerIpc(): void {
 
   ipcMain.handle('workspace:load', async (event) => {
     assertSender(event);
-    const file = path.join(workspaceDir(), 'workspace.json');
+    const dir = workspaceDir();
+    const file = path.join(dir, 'workspace.json');
+    let raw: string | null = null;
     try {
-      const raw = await fs.readFile(file, 'utf8');
-      const parsed = JSON.parse(raw) as { checksum?: string; document?: WorkspaceDocument };
-      if (!parsed.document || parsed.checksum !== checksum(JSON.stringify(parsed.document))) {
-        await fs.mkdir(workspaceDir(), { recursive: true });
-        await fs.writeFile(path.join(workspaceDir(), `workspace.corrupt.${Date.now()}.json`), raw);
-        return null;
+      raw = await fs.readFile(file, 'utf8');
+      const parsed: unknown = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('Invalid workspace envelope');
       }
-      const migrated = migrateWorkspaceDocument(parsed.document);
-      if (migrated.document !== null && migrated.warnings.length > 0) {
-        const updated = JSON.stringify({ version: 1, checksum: checksum(JSON.stringify(migrated.document)), document: migrated.document });
-        validateWorkspaceDocument(migrated.document);
+      const envelope = parsed as { checksum?: unknown; document?: unknown };
+      if (typeof envelope.checksum !== 'string' || envelope.document === undefined
+        || envelope.checksum !== checksum(JSON.stringify(envelope.document))) {
+        throw new Error('Workspace checksum mismatch');
+      }
+      const migrated = migrateWorkspaceDocument(envelope.document);
+      if (migrated.document === null) throw new Error(migrated.warnings.join('; '));
+      if (migrated.warnings.length > 0) {
+        const updated = JSON.stringify({
+          version: 1, checksum: checksum(JSON.stringify(migrated.document)), document: migrated.document,
+        });
         await atomicWrite(file, updated);
-        return migrated.document;
       }
-      return parsed.document;
-    } catch {
+      return migrated.document;
+    } catch (error) {
+      if (raw !== null) {
+        await fs.mkdir(dir, { recursive: true });
+        await fs.writeFile(path.join(dir, `workspace.corrupt.${Date.now()}.json`), raw);
+        pushWorkspaceWarning(`Corrupt workspace quarantined: ${String(error)}`);
+      }
       return null;
     }
-  });
-
-  ipcMain.handle('workspace:status', async (event) => {
+  });  ipcMain.handle('workspace:status', async (event) => {
     assertSender(event);
     return { warnings: workspaceQuarantineWarnings() };
   });
@@ -349,7 +388,7 @@ export function registerIpc(): void {
 
   ipcMain.handle('workspace:save', async (event, document: WorkspaceDocument) => {
     assertSender(event);
-    validateWorkspaceDocument(document);
+    validateWorkspaceDocumentAndTimeframes(document);
     const dir = workspaceDir();
     await fs.mkdir(dir, { recursive: true });
     const payload = JSON.stringify({ version: 1, checksum: checksum(JSON.stringify(document)), document });
