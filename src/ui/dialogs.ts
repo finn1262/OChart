@@ -1,6 +1,7 @@
 import type {
-  DrawingStyle, PriceScaleMode, ScriptLanguage, StudyInstance,
+  DrawingAnchor, DrawingStyle, PriceScaleMode, ScriptLanguage, StudyInstance,
 } from '../shared/types.js';
+import type { ZOrderDirection } from '../chart/drawings.js';
 import type { ChartAppearance } from './settings.js';
 import { validateAppearance } from './settings.js';
 import { clearChildren, el, makeButton } from './dom.js';
@@ -363,24 +364,49 @@ export function openIndicatorDialog(layer: DialogLayer, options: IndicatorDialog
   return handle;
 }
 
+export interface DrawingPropertiesPatch {
+  readonly style: DrawingStyle;
+  readonly anchors?: readonly DrawingAnchor[];
+  readonly locked?: boolean;
+  readonly hidden?: boolean;
+  readonly zIndex?: number;
+}
+
+/** Optional store-aware extensions to the drawing properties editor. */
+export interface DrawingPropertiesOptions {
+  readonly anchors?: readonly DrawingAnchor[];
+  readonly locked?: boolean;
+  readonly hidden?: boolean;
+  readonly zIndex?: number;
+  readonly onApplyPatch?: (patch: DrawingPropertiesPatch) => void;
+  readonly onToggleLock?: () => void;
+  readonly onToggleHidden?: () => void;
+  readonly onClone?: () => void;
+  readonly onReorder?: (direction: ZOrderDirection) => void;
+}
+
 export function openDrawingPropertiesDialog(
   layer: DialogLayer,
   tool: string,
   style: DrawingStyle,
   onApply: (style: DrawingStyle) => void,
   onDelete: () => void,
+  options?: DrawingPropertiesOptions,
 ): DialogHandle {
   const body = el('div', 'ochart-dialog-body');
   body.appendChild(el('div', 'ochart-muted', `Object: ${tool}`));
   const color = el('input');
   color.type = 'color';
   color.value = style.color;
+  color.setAttribute('aria-label', 'Colour');
   const width = el('input', 'ochart-input');
   width.type = 'number';
   width.min = '1';
   width.max = '16';
   width.value = String(style.lineWidth);
+  width.setAttribute('aria-label', 'Line width');
   const lineStyle = el('select', 'ochart-input');
+  lineStyle.setAttribute('aria-label', 'Line style');
   for (const [value, label] of [['solid', 'Solid'], ['dashed', 'Dashed'], ['dotted', 'Dotted']] as const) {
     const option = el('option', '', label);
     option.value = value;
@@ -393,46 +419,136 @@ export function openDrawingPropertiesDialog(
   opacity.max = '1';
   opacity.step = '0.1';
   opacity.value = String(style.opacity);
+  opacity.setAttribute('aria-label', 'Opacity');
+  const fontSize = el('input', 'ochart-input');
+  fontSize.type = 'number';
+  fontSize.min = '8';
+  fontSize.max = '72';
+  fontSize.value = String(style.fontSize ?? 12);
+  fontSize.setAttribute('aria-label', 'Font size');
   const text = el('input', 'ochart-input');
   text.value = style.text ?? '';
   text.placeholder = 'Optional label';
+  text.setAttribute('aria-label', 'Label text');
   const error = el('div', 'ochart-form-error');
   let handle: DialogHandle | null = null;
+
+  const anchorInputs: { readonly time: HTMLInputElement; readonly price: HTMLInputElement }[] = [];
+  if (options?.anchors && options.anchors.length > 0) {
+    body.appendChild(el('div', 'ochart-muted', 'Data-space coordinates (UTC ms / price)'));
+    options.anchors.forEach((anchor, index) => {
+      const timeInput = el('input', 'ochart-input');
+      timeInput.type = 'number';
+      timeInput.step = 'any';
+      timeInput.value = String(anchor.time);
+      timeInput.setAttribute('aria-label', `Anchor ${index + 1} time`);
+      const priceInput = el('input', 'ochart-input');
+      priceInput.type = 'number';
+      priceInput.step = 'any';
+      priceInput.value = String(anchor.price);
+      priceInput.setAttribute('aria-label', `Anchor ${index + 1} price`);
+      anchorInputs.push({ time: timeInput, price: priceInput });
+      body.append(field(`Anchor ${index + 1} time (UTC ms)`, timeInput), field(`Anchor ${index + 1} price`, priceInput));
+    });
+  }
+
+  const locked = el('input');
+  locked.type = 'checkbox';
+  locked.checked = options?.locked === true;
+  locked.setAttribute('aria-label', 'Locked');
+  const hidden = el('input');
+  hidden.type = 'checkbox';
+  hidden.checked = options?.hidden === true;
+  hidden.setAttribute('aria-label', 'Hidden');
+  if (options?.onApplyPatch) {
+    body.append(field('Locked', locked), field('Hidden', hidden));
+  }
+
+  const actions: HTMLElement[] = [];
+  if (options?.onToggleLock) {
+    actions.push(makeButton({
+      label: options.locked === true ? 'Unlock' : 'Lock',
+      title: options.locked === true ? 'Unlock drawing' : 'Lock drawing',
+      onClick: () => { options.onToggleLock?.(); handle?.close(); },
+    }));
+  }
+  if (options?.onToggleHidden) {
+    actions.push(makeButton({
+      label: options.hidden === true ? 'Show' : 'Hide',
+      title: options.hidden === true ? 'Show drawing' : 'Hide drawing',
+      onClick: () => { options.onToggleHidden?.(); handle?.close(); },
+    }));
+  }
+  if (options?.onReorder) {
+    actions.push(makeButton({ label: 'Bring forward', title: 'Bring drawing forward', onClick: () => { options.onReorder?.('forward'); handle?.close(); } }));
+    actions.push(makeButton({ label: 'Send backward', title: 'Send drawing backward', onClick: () => { options.onReorder?.('backward'); handle?.close(); } }));
+  }
+  if (options?.onClone) {
+    actions.push(makeButton({ label: 'Duplicate', title: 'Duplicate drawing', onClick: () => { options.onClone?.(); handle?.close(); } }));
+  }
+  actions.push(
+    makeButton({ className: 'ochart-btn ochart-btn-danger', iconName: 'trash', label: 'Delete', title: 'Delete drawing', onClick: () => { onDelete(); handle?.close(); } }),
+    makeButton({ label: 'Cancel', title: 'Cancel', onClick: () => handle?.close() }),
+    makeButton({
+      className: 'ochart-btn ochart-btn-primary',
+      label: 'Apply',
+      title: 'Apply drawing style',
+      onClick: () => {
+        const lineWidth = Number(width.value);
+        const alpha = Number(opacity.value);
+        const size = Number(fontSize.value);
+        if (!Number.isFinite(lineWidth) || lineWidth < 1 || lineWidth > 16 ||
+            !Number.isFinite(alpha) || alpha < 0.1 || alpha > 1 ||
+            !Number.isFinite(size) || size < 8 || size > 72) {
+          error.textContent = 'Width must be 1–16, opacity 0.1–1 and font size 8–72.';
+          return;
+        }
+        const label = text.value.trim().slice(0, 2000);
+        const next: DrawingStyle = {
+          color: color.value,
+          lineWidth: Math.floor(lineWidth),
+          lineStyle: lineStyle.value === 'dashed' || lineStyle.value === 'dotted' ? lineStyle.value : 'solid',
+          opacity: alpha,
+          fontSize: Math.floor(size),
+          ...(label.length > 0 ? { text: label } : {}),
+        };
+        let anchors: DrawingAnchor[] | undefined;
+        if (anchorInputs.length > 0) {
+          anchors = [];
+          for (const input of anchorInputs) {
+            const t = Number(input.time.value);
+            const p = Number(input.price.value);
+            if (!Number.isFinite(t) || !Number.isFinite(p)) {
+              error.textContent = 'Anchor time and price must be finite numbers.';
+              return;
+            }
+            anchors.push({ time: t, price: p });
+          }
+        }
+        if (options?.onApplyPatch) {
+          const patch: DrawingPropertiesPatch = {
+            style: next,
+            ...(anchors !== undefined ? { anchors } : {}),
+            locked: locked.checked,
+            hidden: hidden.checked,
+          };
+          options.onApplyPatch(patch);
+        } else {
+          onApply(next);
+        }
+        handle?.close();
+      },
+    }),
+  );
   body.append(
     field('Colour', color),
     field('Line width', width),
     field('Line style', lineStyle),
     field('Opacity', opacity),
+    field('Font size', fontSize),
     field('Label text', text),
     error,
-    footer([
-      makeButton({ className: 'ochart-btn ochart-btn-danger', iconName: 'trash', label: 'Delete', title: 'Delete drawing', onClick: () => { onDelete(); handle?.close(); } }),
-      makeButton({ label: 'Cancel', title: 'Cancel', onClick: () => handle?.close() }),
-      makeButton({
-        className: 'ochart-btn ochart-btn-primary',
-        label: 'Apply',
-        title: 'Apply drawing style',
-        onClick: () => {
-          const lineWidth = Number(width.value);
-          const alpha = Number(opacity.value);
-          if (!Number.isFinite(lineWidth) || lineWidth < 1 || lineWidth > 16 ||
-              !Number.isFinite(alpha) || alpha < 0.1 || alpha > 1) {
-            error.textContent = 'Width must be 1–16 and opacity 0.1–1.';
-            return;
-          }
-          const label = text.value.trim().slice(0, 2000);
-          const next: DrawingStyle = {
-            color: color.value,
-            lineWidth: Math.floor(lineWidth),
-            lineStyle: lineStyle.value === 'dashed' || lineStyle.value === 'dotted' ? lineStyle.value : 'solid',
-            opacity: alpha,
-            ...(label.length > 0 ? { text: label } : {}),
-          };
-          onApply(next);
-          handle?.close();
-        },
-      }),
-    ]),
+    footer(actions),
   );
   handle = layer.open('Drawing properties', body);
   return handle;
