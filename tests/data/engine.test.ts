@@ -67,7 +67,11 @@ describe('createDataEngine', () => {
     const emitted: number[] = [];
     const stop = second.startLive(binance, tf, (bar) => emitted.push(bar.time), () => undefined, cached);
     expect(emitted).toEqual(cached.map((b) => b.time));
-    expect(mock.sockets).toHaveLength(1);
+    // Two sockets per live feed: native kline confirmation + trade stream for forming bars.
+    expect(mock.sockets).toHaveLength(2);
+    // Preloaded cached history must not trigger a duplicate initial REST fetch
+    // (a gap backfill with endTime is expected for this 2023 fixture).
+    expect(mock.requests.filter((r) => r.url.includes('klines') && !r.url.includes('endTime'))).toHaveLength(1);
     stop();
   });
 
