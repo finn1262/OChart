@@ -11,5 +11,6 @@ test-results/
 *.key
 *.p12
 .DS_Store
-Thumbs.dbplaywright.config.js
+Thumbs.db
+playwright.config.js
 playwright.config.js.map
