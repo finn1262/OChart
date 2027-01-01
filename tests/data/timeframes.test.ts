@@ -5,7 +5,7 @@ import {
 } from '../../src/data/timeframes.js';
 import type { TimeframeUnit } from '../../src/shared/types.js';
 import type { Bar } from '../../src/shared/types.js';
-import { aggregateRangeBars, DataValidationError, LiveTickAggregator } from '../../src/data/aggregation.js';
+import { aggregateRangeBars, DataValidationError, LiveBarAggregator, LiveTickAggregator } from '../../src/data/aggregation.js';
 import {
   FAVOURITES_STORAGE_KEY, loadFavouriteTimeframes, parseTimeframe as parseUiTimeframe,
   saveFavouriteTimeframes, TIMEFRAME_PRESETS as UI_PRESETS, toDataTimeframe, toggleFavouriteTimeframe,
@@ -180,5 +180,13 @@ describe('favourite interval storage helpers', () => {
     };
     expect(loadFavouriteTimeframes(broken)).toEqual(['1m', '5m', '15m', '1H', '1D']);
     expect(saveFavouriteTimeframes(['1m'], broken)).toEqual(['1m']);
+  });
+});
+describe('closed-input guard for LiveBarAggregator', () => {
+  it('rejects forming bars just like aggregateBars', () => {
+    const agg = new LiveBarAggregator(parseTimeframe('5m'), parseTimeframe('1m'));
+    const forming: Bar = { time: 0, open: 100, high: 101, low: 99, close: 100, volume: 1, forming: true };
+    expect(() => agg.push(forming)).toThrow(DataValidationError);
+    expect(agg.push({ ...forming, forming: false })).toHaveLength(1);
   });
 });

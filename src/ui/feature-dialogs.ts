@@ -3,6 +3,8 @@ import type { OChartBridge } from '../shared/contracts.js';
 import { parseCsvImport, parseJsonImport } from '../data/adapters/catalog.js';
 import type { ImportOptions, ImportResult } from '../data/adapters/catalog.js';
 import { validateBar } from '../data/aggregation.js';
+import { formatTimeframe, TIMEFRAME_BOUNDS, tryParseTimeframe } from '../data/timeframes.js';
+import type { TimeframeUnit } from '../shared/types.js';
 import { clampSplit, isLayoutKind, paneCount } from './layout.js';
 import type { Split } from './layout.js';
 import { createDefaultWorkspace } from './workspace.js';
@@ -48,6 +50,7 @@ export const DEFAULT_LAYOUT_LINKS: LayoutLinkSettings = Object.freeze({
   splits: Object.freeze({}),
 });
 
+const TIMEFRAME_UNITS: ReadonlySet<string> = new Set(Object.keys(TIMEFRAME_BOUNDS));
 const IMPORT_EXTENSIONS: ReadonlySet<string> = new Set(['.csv', '.json', '.txt']);
 
 /** Validates an absolute file path chosen through the OS file dialog. */
@@ -88,7 +91,11 @@ function escapeCsvCell(value: string): string {
 
 /** Serializes validated closed bars to CSV or JSON (no forming bars in exports). */
 export function serializeBars(bars: readonly Bar[], format: ImportExportFormat): string {
-  for (let i = 0; i < bars.length; i++) validateBar(bars[i] as Bar, i);
+  for (let i = 0; i < bars.length; i++) {
+    const bar = bars[i] as Bar;
+    validateBar(bar, i);
+    if (bar.forming === true) throw new Error(`Forming bar at index ${i} cannot be exported`);
+  }
   if (format === 'json') return JSON.stringify({ version: 1, bars }, null, 2);
   const lines = ['time,open,high,low,close,volume'];
   for (const bar of bars) {
@@ -99,10 +106,6 @@ export function serializeBars(bars: readonly Bar[], format: ImportExportFormat):
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function finite(value: unknown): value is number {
-  return typeof value === 'number' && Number.isFinite(value);
 }
 
 function cloneDefaultWorkspace(): WorkspaceDocument {
@@ -133,10 +136,28 @@ export function normalizeWorkspaceDocument(raw: unknown): WorkspaceImportResult 
     const panes: ChartPaneState[] = [];
     for (const pane of item.panes) {
       if (!isRecord(pane) || !isRecord(pane.symbol) || !isRecord(pane.timeframe)
-        || typeof pane.symbol.symbol !== 'string' || typeof pane.symbol.venue !== 'string'
-        || !finite(pane.timeframe.value) || typeof pane.timeframe.unit !== 'string') {
+        || typeof pane.symbol.symbol !== 'string' || pane.symbol.symbol.length === 0
+        || typeof pane.symbol.venue !== 'string' || pane.symbol.venue.length === 0) {
         warnings.push('Dropped an invalid pane in layout');
         continue;
+      }
+      const tf = pane.timeframe;
+      const unit = tf.unit;
+      const value = tf.value;
+      if (typeof unit !== 'string' || !TIMEFRAME_UNITS.has(unit as TimeframeUnit)
+        || !Number.isInteger(value)) {
+        return { document: null, warnings: ['Workspace contains an invalid timeframe unit or value; quarantined'] };
+      }
+      const bounds = TIMEFRAME_BOUNDS[unit as TimeframeUnit];
+      if ((value as number) < bounds.min || (value as number) > bounds.max) {
+        return { document: null, warnings: ['Workspace timeframe is outside supported bounds; quarantined'] };
+      }
+      const canonicalId = formatTimeframe({ id: '', value: value as number, unit: unit as TimeframeUnit });
+      if (typeof tf.id === 'string' && tf.id.length > 0) {
+        const parsedId = tryParseTimeframe(tf.id);
+        if (parsedId === null || parsedId.value !== value || parsedId.unit !== unit) {
+          return { document: null, warnings: ['Workspace timeframe id conflicts with its value and unit; quarantined'] };
+        }
       }
       const base = defaults.layouts[0]?.panes[0];
       if (base === undefined) break;
@@ -144,11 +165,7 @@ export function normalizeWorkspaceDocument(raw: unknown): WorkspaceImportResult 
         ...base,
         id: typeof pane.id === 'string' ? pane.id.slice(0, 64) : `pane-${panes.length + 1}`,
         symbol: { ...base.symbol, symbol: pane.symbol.symbol.slice(0, 64), venue: pane.symbol.venue.slice(0, 40) },
-        timeframe: {
-          id: typeof pane.timeframe.id === 'string' ? pane.timeframe.id.slice(0, 16) : '1m',
-          value: Math.floor(pane.timeframe.value),
-          unit: pane.timeframe.unit as Timeframe['unit'],
-        },
+        timeframe: { id: canonicalId, value: value as number, unit: unit as TimeframeUnit },
       });
     }
     if (panes.length === 0) {
@@ -187,7 +204,9 @@ export function migrateWorkspaceV0(raw: Record<string, unknown>): WorkspaceImpor
 
 /** Parses exported workspace JSON, migrating v0 or quarantining malformed input. */
 export function parseWorkspaceImport(text: string): WorkspaceImportResult {
-  if (text.length > MAX_EXPORT_BYTES) return { document: null, warnings: ['Workspace file exceeds 32 MiB limit'] };
+  if (new TextEncoder().encode(text).byteLength > MAX_EXPORT_BYTES) {
+    return { document: null, warnings: ['Workspace file exceeds 32 MiB limit'] };
+  }
   let raw: unknown;
   try {
     raw = JSON.parse(text);

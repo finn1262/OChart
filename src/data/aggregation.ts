@@ -244,6 +244,7 @@ export class LiveBarAggregator {
   /** Returns the closed previous bucket and/or the updated forming target bucket. */
   push(bar: Bar): Bar[] {
     validateBar(bar, 0);
+    if (bar.forming === true) throw new DataValidationError('Forming bar cannot be aggregated as closed input');
     const open = bucketOpenMs(bar.time, this.target);
     if (bucketOpenMs(bar.time + this.sourceMs - 1, this.target) !== open) {
       throw new DataValidationError(`Native bar at ${bar.time} crosses ${formatTimeframe(this.target)} bucket boundaries`);

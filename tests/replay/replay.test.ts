@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  createReplayCursor, cursorIndex, cursorProgress, ReplayScheduler, ReplayView,
+  createReplayCursor, cursorIndex, cursorProgress, ReplayScheduler, ReplayView, setAvailability,
   REPLAY_SPEEDS,
 } from '../../src/replay/index.js';
 import type { Bar } from '../../src/shared/types.js';
@@ -117,5 +117,19 @@ describe('elapsed-time replay scheduler', () => {
     scheduler.jumpToRealtime();
     expect(scheduler.cursorSnapshot).toMatchObject({ revealed: 8, playing: false, buffering: false });
     expect(() => scheduler.setSpeed(7 as never)).toThrow(/Unsupported replay speed/);
+  });
+});
+describe('setAvailability buffering with clamped revealed', () => {
+  it('keeps buffering consistent when availability drops below revealed', () => {
+    const cursor = { ...createReplayCursor(10), revealed: 4, available: 10, playing: true, buffering: false };
+    expect(setAvailability(cursor, 8).buffering).toBe(false); // bars ahead are loaded
+    const reduced = setAvailability(cursor, 2);
+    expect(reduced.revealed).toBe(2);
+    expect(reduced.buffering).toBe(true); // caught up with available, more bars exist
+    const truncated = setAvailability({ ...cursor, revealed: 7 }, 4);
+    expect(truncated.revealed).toBe(4);
+    expect(truncated.buffering).toBe(true);
+    const completed = setAvailability({ ...cursor, total: 4, available: 4, revealed: 4 }, 4);
+    expect(completed.buffering).toBe(false);
   });
 });

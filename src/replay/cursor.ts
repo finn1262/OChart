@@ -21,7 +21,8 @@ export function clampRevealed(cursor: ReplayCursor, revealed: number): number {
 
 export function setAvailability(cursor: ReplayCursor, available: number): ReplayCursor {
   const next = Math.max(0, Math.min(cursor.total, Math.floor(Number.isFinite(available) ? available : cursor.total)));
-  return { ...cursor, available: next, revealed: Math.min(cursor.revealed, next), buffering: cursor.playing && cursor.buffering && next >= cursor.revealed };
+  const revealed = Math.min(cursor.revealed, next);
+  return { ...cursor, available: next, revealed, buffering: cursor.playing && revealed >= next && revealed < cursor.total };
 }
 
 export function setSpeed(cursor: ReplayCursor, speed: ReplaySpeed): ReplayCursor {

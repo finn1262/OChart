@@ -141,3 +141,42 @@ describe('import/export helpers, workspace migration and layout linking', () => 
     expect((await loadLayoutLinkSettings(bridge)).splits[layout.id]?.x).toBe(MAX_SPLIT);
   });
 });
+describe('hardened import/export validation', () => {
+  it('quarantines workspaces with invalid timeframe units or out-of-bounds values', () => {
+    const valid = createDefaultWorkspace();
+    const clone = (): Record<string, unknown> => JSON.parse(JSON.stringify(valid)) as Record<string, unknown>;
+    const paneOf = (doc: Record<string, unknown>): Record<string, unknown> =>
+      ((doc.layouts as Record<string, unknown>[])[0]?.panes as Record<string, unknown>[])[0] as Record<string, unknown>;
+
+    const badUnit = clone();
+    (paneOf(badUnit).timeframe as Record<string, unknown>).unit = 'fortnights';
+    expect(parseWorkspaceImport(JSON.stringify(badUnit))).toMatchObject({ document: null });
+
+    const tooLarge = clone();
+    (paneOf(tooLarge).timeframe as Record<string, unknown>).value = 46; // minutes cap is 45
+    expect(parseWorkspaceImport(JSON.stringify(tooLarge))).toMatchObject({ document: null });
+
+    const negative = clone();
+    (paneOf(negative).timeframe as Record<string, unknown>).value = -1;
+    expect(parseWorkspaceImport(JSON.stringify(negative))).toMatchObject({ document: null });
+
+    const conflictingId = clone();
+    (paneOf(conflictingId).timeframe as Record<string, unknown>).id = '99D';
+    expect(parseWorkspaceImport(JSON.stringify(conflictingId))).toMatchObject({ document: null });
+
+    expect(parseWorkspaceImport(JSON.stringify(valid)).document?.version).toBe(1);
+  });
+
+  it('rejects forming bars in exports', () => {
+    const bars: Bar[] = [{ time: Date.UTC(2023, 0, 1), open: 100, high: 102, low: 99, close: 101, volume: 10 }];
+    expect(() => serializeBars([...bars, { ...bars[0] as Bar, forming: true }], 'csv')).toThrow(/Forming bar/);
+    expect(() => serializeBars([...bars, { ...bars[0] as Bar, forming: true }], 'json')).toThrow(/Forming bar/);
+  });
+
+  it('enforces the UTF-8 byte limit on workspace imports', () => {
+    // UTF-16 length stays under 32 MiB while UTF-8 exceeds it.
+    const large = 'é'.repeat(17 * 1024 * 1024);
+    expect(large.length).toBeLessThan(32 * 1024 * 1024);
+    expect(parseWorkspaceImport(large)).toMatchObject({ document: null });
+  });
+});
