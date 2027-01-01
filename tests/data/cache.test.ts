@@ -204,6 +204,42 @@ describe('BarCache', () => {
     expect(path).not.toContain('\\');
   });
 
+  it('does not collide between minute and month timeframes (1m/1M, 3m/3M)', async () => {
+    const disk = createMemoryDisk();
+    const cache = new BarCache({ bridge: disk.bridge, now: () => BASE });
+    const pairs = [
+      [{ ...KEY, timeframe: '1m' }, { ...KEY, timeframe: '1M' }, 0],
+      [{ ...KEY, timeframe: '3m' }, { ...KEY, timeframe: '3M' }, 1],
+    ] as const;
+    for (const [minuteKey, monthKey, offset] of pairs) {
+      const minuteBars = bars(2, BASE + offset * 60 * MIN);
+      const monthBars = bars(3, BASE + (10 + offset) * 60 * MIN);
+      expect(barCachePath(minuteKey)).not.toBe(barCachePath(monthKey));
+      cache.set(minuteKey, minuteBars);
+      cache.set(monthKey, monthBars);
+      await cache.flush();
+      expect(await cache.get(minuteKey)).toEqual(minuteBars);
+      expect(await cache.get(monthKey)).toEqual(monthBars);
+    }
+  });
+
+  it('rejects a cached record whose timeframe field differs in case from the key', async () => {
+    const disk = createMemoryDisk();
+    const monthKey = { ...KEY, timeframe: '1M' };
+    const path = barCachePath(monthKey);
+    await writeRecord(disk, path, JSON.stringify({
+      version: BAR_CACHE_VERSION,
+      symbol: KEY.symbol,
+      venue: KEY.venue,
+      timeframe: '1m',
+      savedAt: BASE,
+      bars: bars(2),
+      checksum: 'placeholder',
+    }));
+    const cache = new BarCache({ bridge: disk.bridge, now: () => BASE });
+    await expect(cache.get(monthKey)).resolves.toBeNull();
+  });
+
   it('keeps quarantine bounded', async () => {
     let clock = BASE;
     const disk = createMemoryDisk();

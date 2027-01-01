@@ -39,7 +39,13 @@ interface CacheRecord {
   readonly timeframe: string;
   readonly savedAt: number;
   readonly bars: Bar[];
+  readonly requestedLimit?: number;
   readonly checksum: string;
+}
+
+export interface BarCacheEntry {
+  readonly bars: readonly Bar[];
+  readonly requestedLimit: number;
 }
 
 interface CacheIndexEntry {
@@ -82,9 +88,13 @@ function checksum(payload: string): string {
   return h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0');
 }
 
-/** Encodes one path segment so it cannot contain separators, dot segments or empty text. */
-function encodeSegment(raw: string): string {
-  const trimmed = raw.trim().toLowerCase();
+/**
+ * Encodes one path segment so it cannot contain separators, dot segments or empty text.
+ * Uppercase and any other non-allowed character is escaped as `~<hex>~`, making the
+ * mapping case-safe when `caseSensitive` is true (e.g. `1m` vs `1M`, `3m` vs `3M`).
+ */
+function encodeSegment(raw: string, caseSensitive = false): string {
+  const trimmed = caseSensitive ? raw.trim() : raw.trim().toLowerCase();
   let out = '';
   for (let i = 0; i < trimmed.length; i++) {
     const ch = trimmed[i] as string;
@@ -103,7 +113,8 @@ function encodeSegment(raw: string): string {
 
 /** Returns the sanitized relative workspace file path for one venue/symbol/timeframe triple. */
 export function barCachePath(key: CacheKey): string {
-  return 'cache/' + encodeSegment(key.venue) + '/' + encodeSegment(key.symbol) + '/' + encodeSegment(key.timeframe) + '.json';
+  return 'cache/' + encodeSegment(key.venue) + '/' + encodeSegment(key.symbol)
+    + '/' + encodeSegment(key.timeframe, true) + '.json';
 }
 
 function canonicalPayload(data: Omit<CacheRecord, 'checksum'>): string {
@@ -114,6 +125,7 @@ function canonicalPayload(data: Omit<CacheRecord, 'checksum'>): string {
     timeframe: data.timeframe,
     savedAt: data.savedAt,
     bars: data.bars,
+    ...(data.requestedLimit !== undefined ? { requestedLimit: data.requestedLimit } : {}),
   });
 }
 
@@ -154,9 +166,11 @@ function parseRecord(raw: string, key: CacheKey): CacheRecord | null {
   if (typeof record.symbol !== 'string' || typeof record.venue !== 'string' || typeof record.timeframe !== 'string') return null;
   if (record.symbol.toLowerCase() !== key.symbol.toLowerCase()
     || record.venue.toLowerCase() !== key.venue.toLowerCase()
-    || record.timeframe.toLowerCase() !== key.timeframe.toLowerCase()) return null;
+    || record.timeframe !== key.timeframe) return null;
   if (typeof record.savedAt !== 'number' || !Number.isFinite(record.savedAt) || record.savedAt < 0) return null;
   if (typeof record.checksum !== 'string' || !Array.isArray(record.bars)) return null;
+  if (record.requestedLimit !== undefined
+    && (typeof record.requestedLimit !== 'number' || !Number.isSafeInteger(record.requestedLimit) || record.requestedLimit < 0)) return null;
   const expected = checksum(canonicalPayload({
     version: record.version,
     symbol: record.symbol,
@@ -164,6 +178,7 @@ function parseRecord(raw: string, key: CacheKey): CacheRecord | null {
     timeframe: record.timeframe,
     savedAt: record.savedAt,
     bars: record.bars as Bar[],
+    ...(record.requestedLimit !== undefined ? { requestedLimit: record.requestedLimit } : {}),
   }));
   if (record.checksum !== expected) return null;
   const bars = normalizeClosedBars(record.bars as Bar[]);
@@ -175,6 +190,7 @@ function parseRecord(raw: string, key: CacheKey): CacheRecord | null {
     timeframe: record.timeframe,
     savedAt: record.savedAt,
     bars,
+    ...(record.requestedLimit !== undefined ? { requestedLimit: record.requestedLimit } : {}),
     checksum: record.checksum,
   };
 }
@@ -248,6 +264,11 @@ export class BarCache {
 
   /** Returns validated closed bars on a fresh hit, or null on miss/expiry/corruption. */
   async get(key: CacheKey): Promise<readonly Bar[] | null> {
+    return (await this.getEntry(key))?.bars ?? null;
+  }
+
+  /** Returns bars plus the limit used to fetch them so small fetches cannot starve larger ones. */
+  async getEntry(key: CacheKey): Promise<BarCacheEntry | null> {
     if (this.bridge === undefined) return null;
     const path = barCachePath(key);
     if (this.pending.has(path)) await this.flush();
@@ -272,11 +293,11 @@ export class BarCache {
       void this.expire(path);
       return null;
     }
-    return record.bars;
+    return { bars: record.bars, requestedLimit: record.requestedLimit ?? record.bars.length };
   }
 
   /** Coalesces and schedules a background write of closed bars only. Never throws. */
-  set(key: CacheKey, bars: readonly Bar[]): void {
+  set(key: CacheKey, bars: readonly Bar[], requestedLimit?: number): void {
     if (this.bridge === undefined) return;
     const closed = normalizeClosedBars(bars.filter((bar) => !bar.forming));
     if (closed === null || closed.length === 0) return;
@@ -289,6 +310,7 @@ export class BarCache {
       timeframe: key.timeframe,
       savedAt,
       bars: closed,
+      ...(requestedLimit !== undefined ? { requestedLimit } : {}),
     });
     if (utf8Bytes(payload) > this.maxBytes) return;
     this.pending.set(path, JSON.stringify({
@@ -298,6 +320,7 @@ export class BarCache {
       timeframe: key.timeframe,
       savedAt,
       bars: closed,
+      ...(requestedLimit !== undefined ? { requestedLimit } : {}),
       checksum: checksum(payload),
     }));
     if (this.drainTimer === null) {
@@ -328,8 +351,6 @@ export class BarCache {
       const index = await this.readIndex();
       const now = this.clock();
       for (const [path, content] of batch) {
-        const existing = index.entries.find((e) => e.path === path);
-        if (existing !== undefined) existing.bytes = 0;
         index.entries = index.entries.filter((e) => e.path !== path);
         index.entries.push({ path, savedAt: now, bytes: utf8Bytes(content) });
       }

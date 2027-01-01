@@ -42,11 +42,13 @@ export function createDataEngine(bridge?: OChartBridge): DataEngine {
       const adapter = adapterFor(symbol);
       const key = { venue: adapter.id, symbol: symbol.symbol, timeframe: timeframe.id };
       if (adapter.id !== 'demo') {
-        const cached = await cache.get(key);
-        if (cached !== null) return cached.length > limit ? cached.slice(-limit) : cached;
+        const cached = await cache.getEntry(key);
+        if (cached !== null && (cached.bars.length >= limit || cached.requestedLimit >= limit)) {
+          return cached.bars.length > limit ? cached.bars.slice(-limit) : cached.bars;
+        }
       }
       const history = await adapter.fetchHistory({ symbol: symbol.symbol, timeframe, limit });
-      if (adapter.id !== 'demo') cache.set(key, history);
+      if (adapter.id !== 'demo') cache.set(key, history, limit);
       return history;
     },
     startLive(
