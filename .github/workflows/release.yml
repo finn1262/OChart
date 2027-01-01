@@ -1,0 +1,76 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build-win:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: npm }
+      - run: npm ci
+      - run: npm run check
+      - run: npm run test:e2e
+      - run: npm run package:win
+      - name: Packaged app running QA
+        shell: pwsh
+        env:
+          OCHART_E2E_EXE: ${{ github.workspace }}/release/win-unpacked/O-Chart.exe
+        run: npm run test:e2e
+      - uses: actions/upload-artifact@v4
+        with: { name: dist-win, path: release/O-Chart-*.exe }
+
+  build-mac:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: npm }
+      - run: npm ci
+      - run: npm run package:mac
+      - uses: actions/upload-artifact@v4
+        with: { name: dist-mac, path: release/O-Chart-*.dmg }
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: npm }
+      - run: npm ci
+      - run: npm run package:linux
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux
+          path: |
+            release/O-Chart-*.AppImage
+            release/O-Chart-*.deb
+
+  publish:
+    needs: [build-win, build-mac, build-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { path: artifacts, merge-multiple: true }
+      - name: Generate SHA-256 checksums
+        run: |
+          cd artifacts
+          sha256sum O-Chart-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" artifacts/* \
+            --title "O-Chart $TAG" \
+            --notes-file RELEASE_NOTES.md
