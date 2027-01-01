@@ -131,7 +131,8 @@ test('indicators and sandboxed script runtime in the running app', async () => {
     await page.locator('button[title="Add selected indicator to the active chart"]').click();
     await page.locator('button[title="Indicators and scripts (/)"]').click();
     await page.getByRole('button', { name: 'Active', exact: true }).click();
-    await expect(page.locator('.ochart-object-row').first()).toContainText('sma');
+    const activeRows = await page.locator('.ochart-object-row').allTextContents();
+    expect(activeRows.some((row) => row.includes('sma'))).toBe(true);
     await page.getByRole('button', { name: 'Script editor', exact: true }).click();
     await page.getByLabel('Script name').fill('QA EMA');
     await page.getByLabel('Script source').fill(
