@@ -1,6 +1,5 @@
 appId: io.ochart.desktop
 productName: O-Chart
-version: 0.2.0
 directories:
   output: release
   buildResources: packaging

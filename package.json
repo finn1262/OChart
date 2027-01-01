@@ -4,6 +4,7 @@
   "version": "0.2.0",
   "description": "Open-source, local-first cross-platform charting workstation",
   "license": "AGPL-3.0-only",
+  "author": "O-Chart contributors",
   "private": true,
   "type": "module",
   "main": "dist/main/index.js",
