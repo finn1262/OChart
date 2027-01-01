@@ -1,4 +1,4 @@
-import type { Bar, ChartType, Drawing, DrawingAnchor, Plot, PriceScale } from '../shared/types.js';
+import type { Bar, Drawing, DrawingAnchor, Plot, PriceScale } from '../shared/types.js';
 import type { ChartController } from '../shared/controller.js';
 import type { Unsubscribe } from '../shared/contracts.js';
 import { DomRenderSurface } from './canvas.js';
@@ -8,15 +8,20 @@ import {
   requiredAnchors, snapAnchor, type DrawingView, type MagnetMode,
 } from './drawings.js';
 import { ChartRenderer, type CrosshairState, type RenderState } from './renderer.js';
+import { DEFAULT_APPEARANCE_VARS, readAppearanceVars, type ChartAppearance, type ChartAppearanceVars } from '../ui/settings.js';
 import { PriceMapper } from './scales.js';
 import {
-  applyFormingBarToViewport, formingTailDirtyX, nearestBarIndex, panHorizontal, priceRect,
-  refitPrice, TimeMapper, zoomHorizontal, type ViewportState,
+  applyFormingBarToViewport, DEFAULT_BAR_SPACING, formingTailDirtyX, isValidDisplayTimezone,
+  nearestBarIndex, panHorizontal, panPrice, priceRect, refitPrice, resetPriceScale,
+  resetTimeScale, scalePrice, setAutoPriceScale, setBarSpacing, TimeMapper, timeRect,
+  zoomHorizontal, type ExtendedChartType, type ViewportState,
 } from './viewport.js';
 
 type DragMode =
   | { readonly kind: 'none' }
   | { readonly kind: 'pan'; readonly startX: number }
+  | { readonly kind: 'price-scale'; readonly startY: number }
+  | { readonly kind: 'time-scale'; readonly startX: number }
   | { readonly kind: 'draw' }
   | { readonly kind: 'brush' }
   | { readonly kind: 'move-handle'; readonly drawingId: string; readonly handleIndex: number; readonly startAnchor: DrawingAnchor }
@@ -42,6 +47,12 @@ export class ChartControllerImpl implements ChartController {
   private plots: readonly Plot[] = [];
   private activeTool: string | null = null;
   private magnet: MagnetMode = 'weak';
+  private showGrid = DEFAULT_APPEARANCE_VARS.showGrid;
+  private crosshairMode: 'normal' | 'magnet' = DEFAULT_APPEARANCE_VARS.crosshairMode;
+  private displayTimezone = DEFAULT_APPEARANCE_VARS.displayTimezone;
+  private magnetStrength: 'weak' | 'strong' = DEFAULT_APPEARANCE_VARS.magnetStrength;
+  private appearanceOverrides: { -readonly [K in keyof ChartAppearanceVars]?: ChartAppearanceVars[K] } = {};
+  private lastCssBarSpacing = DEFAULT_BAR_SPACING;
   private syncListener: ((time: number | null, price: number | null, sourceId: string) => void) | null = null;
   private crosshair: CrosshairState | null = null;
   private syncedCrosshair: CrosshairState | null = null;
@@ -102,8 +113,10 @@ export class ChartControllerImpl implements ChartController {
     overlay.addEventListener('pointerup', this.onPointerUp);
     overlay.addEventListener('pointercancel', this.onPointerUp);
     overlay.addEventListener('pointerleave', this.onPointerLeave);
+    overlay.addEventListener('dblclick', this.onDoubleClick);
     overlay.addEventListener('wheel', this.onWheel);
     container.addEventListener('keydown', this.onKeyDown);
+    this.syncAppearance();
     this.resize(container.clientWidth || this.viewport.width, container.clientHeight || this.viewport.height);
   }
 
@@ -148,7 +161,7 @@ export class ChartControllerImpl implements ChartController {
     this.renderer?.renderFormingTail(this.renderState(), formingTailDirtyX(this.viewport));
   }
 
-  setChartType(type: ChartType): void {
+  setChartType(type: ExtendedChartType): void {
     this.viewport.chartType = type;
     this.renderer?.invalidateCache();
     refitPrice(this.viewport, this.plots);
@@ -162,9 +175,76 @@ export class ChartControllerImpl implements ChartController {
   }
 
   setPriceScale(scale: PriceScale): void {
+    this.syncAppearance();
     this.viewport.priceScale = { ...scale };
     this.viewport.autoPrice = scale.auto;
     refitPrice(this.viewport, this.plots);
+    this.render();
+  }
+
+  /** Applies appearance properties directly (used when the shell does not set CSS vars). */
+  setAppearance(next: Partial<ChartAppearance>): void {
+    if (next.showGrid !== undefined) this.appearanceOverrides.showGrid = next.showGrid;
+    if (next.crosshairMode !== undefined) this.appearanceOverrides.crosshairMode = next.crosshairMode;
+    if (next.displayTimezone !== undefined) this.appearanceOverrides.displayTimezone = isValidDisplayTimezone(next.displayTimezone) ? next.displayTimezone : 'UTC';
+    if (next.barSpacing !== undefined) this.appearanceOverrides.barSpacing = Math.max(0.002, Math.min(40, next.barSpacing));
+    if (next.magnetStrength !== undefined) this.appearanceOverrides.magnetStrength = next.magnetStrength;
+    this.refreshAppearance();
+  }
+
+  setShowGrid(enabled: boolean): void {
+    this.appearanceOverrides.showGrid = enabled;
+    this.refreshAppearance();
+  }
+
+  setCrosshairMode(mode: 'normal' | 'magnet'): void {
+    this.appearanceOverrides.crosshairMode = mode;
+    this.refreshAppearance();
+  }
+
+  /** View-only display time zone; UTC bar timestamps are never modified. */
+  setDisplayTimezone(zone: string): void {
+    this.appearanceOverrides.displayTimezone = isValidDisplayTimezone(zone) ? zone : 'UTC';
+    this.refreshAppearance();
+  }
+
+  setBarSpacing(spacing: number): void {
+    this.appearanceOverrides.barSpacing = Math.max(0.002, Math.min(40, spacing));
+    this.lastCssBarSpacing = this.appearanceOverrides.barSpacing;
+    setBarSpacing(this.viewport, this.appearanceOverrides.barSpacing, undefined, this.plots);
+    this.render();
+  }
+
+  getBarSpacing(): number {
+    return this.viewport.barSpacing;
+  }
+
+  resetPriceScale(): void {
+    resetPriceScale(this.viewport, this.plots);
+    this.render();
+  }
+
+  resetTimeScale(): void {
+    resetTimeScale(this.viewport, this.plots);
+    this.render();
+  }
+
+  /** Reads appearance CSS vars from the container and syncs chart interaction state. */
+  syncAppearance(): void {
+    const vars: ChartAppearanceVars = { ...readAppearanceVars(this.container), ...this.appearanceOverrides };
+    this.showGrid = vars.showGrid;
+    this.crosshairMode = vars.crosshairMode;
+    this.displayTimezone = vars.displayTimezone;
+    this.magnetStrength = vars.magnetStrength;
+    if (this.magnet !== 'off') this.magnet = vars.magnetStrength;
+    if (vars.barSpacing !== this.lastCssBarSpacing || this.appearanceOverrides.barSpacing !== undefined) {
+      this.lastCssBarSpacing = vars.barSpacing;
+      setBarSpacing(this.viewport, vars.barSpacing, undefined, this.plots);
+    }
+  }
+
+  refreshAppearance(): void {
+    this.syncAppearance();
     this.render();
   }
 
@@ -191,6 +271,7 @@ export class ChartControllerImpl implements ChartController {
   /** Sets magnet snapping strength for new drawing anchors (engine-local default: weak). */
   setMagnet(mode: MagnetMode): void {
     this.magnet = mode;
+    if (mode !== 'off') this.appearanceOverrides.magnetStrength = mode;
   }
 
   setCrosshairSync(listener: (time: number | null, price: number | null, sourceId: string) => void): void {
@@ -256,6 +337,7 @@ export class ChartControllerImpl implements ChartController {
       this.overlayCanvas.removeEventListener('pointerup', this.onPointerUp);
       this.overlayCanvas.removeEventListener('pointercancel', this.onPointerUp);
       this.overlayCanvas.removeEventListener('pointerleave', this.onPointerLeave);
+      this.overlayCanvas.removeEventListener('dblclick', this.onDoubleClick);
       this.overlayCanvas.removeEventListener('wheel', this.onWheel);
       this.overlayCanvas.remove();
     }
@@ -289,6 +371,8 @@ export class ChartControllerImpl implements ChartController {
       previewDrawing: this.draftTool !== null && this.draftAnchors.length > 0
         ? createDrawing(this.draftTool, this.draftAnchors)
         : null,
+      showGrid: this.showGrid,
+      displayTimezone: this.displayTimezone,
     };
   }
 
@@ -337,7 +421,7 @@ export class ChartControllerImpl implements ChartController {
     const rect = priceRect(this.viewport);
     const bar = view.timeMapper.barAtX(x);
     let price = view.priceMapper.unmap(y);
-    if (ctrlKey && bar.index >= 0) {
+    if ((ctrlKey || this.crosshairMode === 'magnet') && bar.index >= 0) {
       const source = this.viewport.bars[bar.index];
       if (source) {
         const candidates = [source.open, source.high, source.low, source.close];
@@ -375,6 +459,17 @@ export class ChartControllerImpl implements ChartController {
     if (event.button !== 0) return;
     const { x, y } = this.localPoint(event);
     this.overlayCanvas?.setPointerCapture?.(event.pointerId);
+    const plot = priceRect(this.viewport);
+    const axis = timeRect(this.viewport);
+    // Axis drags take precedence over drawing tools so they never create a drawing.
+    if (x >= plot.left + plot.width && y < axis.top) {
+      this.drag = { kind: 'price-scale', startY: y };
+      return;
+    }
+    if (y >= axis.top) {
+      this.drag = { kind: 'time-scale', startX: x };
+      return;
+    }
     this.updateCrosshair(x, y, event.ctrlKey || event.metaKey);
 
     if (this.activeTool && (DRAWING_TOOLS as readonly string[]).includes(this.activeTool)) {
@@ -411,6 +506,28 @@ export class ChartControllerImpl implements ChartController {
     const { x, y } = this.localPoint(event);
     this.updateCrosshair(x, y, event.ctrlKey || event.metaKey);
     const view = this.view();
+    if (this.drag.kind === 'price-scale') {
+      const plot = priceRect(this.viewport);
+      const delta = y - this.drag.startY;
+      if (event.shiftKey) panPrice(this.viewport, delta, this.plots);
+      else scalePrice(this.viewport, Math.exp(delta / 150), plot.top + plot.height / 2);
+      this.drag = { kind: 'price-scale', startY: y };
+      this.render();
+      return;
+    }
+    if (this.drag.kind === 'time-scale') {
+      const plot = priceRect(this.viewport);
+      const delta = x - this.drag.startX;
+      if (event.shiftKey) {
+        panHorizontal(this.viewport, delta);
+        refitPrice(this.viewport, this.plots);
+      } else {
+        setBarSpacing(this.viewport, this.viewport.barSpacing * Math.exp(delta / 150), plot.left + plot.width, this.plots);
+      }
+      this.drag = { kind: 'time-scale', startX: x };
+      this.render();
+      return;
+    }
     if (this.drag.kind === 'pan') {
       panHorizontal(this.viewport, x - this.drag.startX);
       this.drag = { kind: 'pan', startX: x };
@@ -484,16 +601,41 @@ export class ChartControllerImpl implements ChartController {
     this.renderOverlay();
   };
 
+  /** Double-click a price axis to restore auto-scale, or a time axis to reset bar spacing. */
+  private readonly onDoubleClick = (event: MouseEvent): void => {
+    event.preventDefault?.();
+    const box = this.overlayCanvas?.getBoundingClientRect();
+    const x = event.clientX - (box?.left ?? 0);
+    const y = event.clientY - (box?.top ?? 0);
+    const plot = priceRect(this.viewport);
+    const axis = timeRect(this.viewport);
+    if (y >= axis.top && x <= plot.left + plot.width) this.resetTimeScale();
+    else this.resetPriceScale();
+  };
+
   private setAutoPrice(enabled: boolean): void {
-    this.viewport.autoPrice = enabled;
-    this.viewport.priceScale = { ...this.viewport.priceScale, auto: enabled };
+    setAutoPriceScale(this.viewport, enabled);
   }
 
   private readonly onWheel = (event: WheelEvent): void => {
     event.preventDefault?.();
     const { x, y } = this.localPoint(event);
     const view = this.view();
+    const plot = priceRect(this.viewport);
+    const axis = timeRect(this.viewport);
     const factor = event.deltaY < 0 ? 1.15 : 1 / 1.15;
+    if (x >= plot.left + plot.width && y < axis.top) {
+      this.setAutoPrice(false);
+      this.viewport.priceRange = view.priceMapper.zoom(event.deltaY < 0 ? 0.9 : 1.1, y);
+      this.render();
+      return;
+    }
+    if (y >= axis.top) {
+      zoomHorizontal(this.viewport, factor, x);
+      refitPrice(this.viewport, this.plots);
+      this.render();
+      return;
+    }
     if (event.ctrlKey || event.metaKey) {
       this.setAutoPrice(false);
       this.viewport.priceRange = view.priceMapper.zoom(event.deltaY < 0 ? 0.9 : 1.1, y);
@@ -511,17 +653,7 @@ export class ChartControllerImpl implements ChartController {
     const view = this.view();
     const rect = priceRect(this.viewport);
     const ctrl = event.ctrlKey || event.metaKey;
-    if (ctrl && (event.key === 'z' || event.key === 'Z')) {
-      if (event.shiftKey) this.redo();
-      else this.undo();
-      event.preventDefault?.();
-      return;
-    }
-    if (ctrl && (event.key === 'y' || event.key === 'Y')) {
-      this.redo();
-      event.preventDefault?.();
-      return;
-    }
+    // Undo/redo is owned by the shell's document listener; handling it here too double-fires.
     if (event.key === 'Escape') {
       this.draftAnchors = [];
       this.draftTool = null;
