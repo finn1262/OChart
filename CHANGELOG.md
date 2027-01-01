@@ -1,6 +1,8 @@
 # Changelog
 
-## [Unreleased] - 0.2.0
+## 0.2.0 - Unreleased
 
-- Rebuilding O-Chart as an Electron + strict TypeScript cross-platform application (Windows, macOS, Linux).
-- Legacy Rust application preserved at tag `legacy-rust` and branch `backup/legacy-rust`.
+- Rebuilt O-Chart as an Electron + strict TypeScript cross-platform workstation (Windows, macOS, Linux), dark mode only.
+- Preserved the legacy Rust implementation at tag `legacy-rust` and branch `backup/legacy-rust`; see [PLAN.md](docs/PLAN.md).
+- Added hardened main/renderer split (`contextIsolation`, `sandbox`, `nodeIntegration: false`, CSP `connect-src 'none'`) and validated `contextBridge` IPC with venue host allowlist, atomic checksummed workspace persistence, licence/advisory/secret gates and Playwright running-app QA.
+- Added own Canvas2D chart renderer, UTC timeframe aggregation, seven keyless venue adapters, dark UI shell, multi-chart layouts, watchlist, drawing tools, built-in indicators and sandboxed script runtimes.
