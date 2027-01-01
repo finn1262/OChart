@@ -1,0 +1,439 @@
+import type {
+  DrawingStyle, PriceScaleMode, ScriptLanguage, StudyInstance,
+} from '../shared/types.js';
+import type { ChartAppearance } from './settings.js';
+import { validateAppearance } from './settings.js';
+import { clearChildren, el, makeButton } from './dom.js';
+
+/** O-Chart modal dialogs: settings, studies/scripts and drawing properties. */
+
+export interface DialogHandle {
+  readonly element: HTMLElement;
+  close(): void;
+}
+
+export class DialogLayer {
+  readonly element: HTMLElement;
+  private readonly handles = new Set<DialogHandle>();
+
+  constructor(root: HTMLElement) {
+    this.element = el('div', 'ochart-dialog-layer');
+    root.appendChild(this.element);
+  }
+
+  get hasOpen(): boolean {
+    return this.handles.size > 0;
+  }
+
+  open(title: string, body: HTMLElement, wide = false): DialogHandle {
+    this.closeAll();
+    const backdrop = el('div', 'ochart-dialog-backdrop');
+    const card = el('div', wide ? 'ochart-dialog is-wide' : 'ochart-dialog');
+    card.setAttribute('role', 'dialog');
+    card.setAttribute('aria-modal', 'true');
+    const header = el('div', 'ochart-dialog-header');
+    header.appendChild(el('h2', 'ochart-dialog-title', title));
+    header.appendChild(makeButton({
+      className: 'ochart-icon-btn',
+      iconName: 'close',
+      title: 'Close dialog',
+      onClick: () => handle.close(),
+    }));
+    card.append(header, body);
+    backdrop.appendChild(card);
+    backdrop.addEventListener('pointerdown', (event) => {
+      if (event.target === backdrop) handle.close();
+    });
+    this.element.appendChild(backdrop);
+    const handle: DialogHandle = {
+      element: backdrop,
+      close: () => {
+        this.handles.delete(handle);
+        backdrop.remove();
+      },
+    };
+    this.handles.add(handle);
+    return handle;
+  }
+
+  closeAll(): void {
+    for (const handle of [...this.handles]) handle.close();
+  }
+}
+
+function field(label: string, control: HTMLElement): HTMLElement {
+  const row = el('label', 'ochart-field');
+  row.appendChild(el('span', 'ochart-field-label', label));
+  row.appendChild(control);
+  return row;
+}
+
+function footer(actions: readonly HTMLElement[]): HTMLElement {
+  const bar = el('div', 'ochart-dialog-footer');
+  bar.append(...actions);
+  return bar;
+}
+
+export function openSettingsDialog(
+  layer: DialogLayer,
+  appearance: ChartAppearance,
+  onApply: (next: ChartAppearance) => void,
+): DialogHandle {
+  const body = el('div', 'ochart-dialog-body');
+  const grid = el('div', 'ochart-settings-grid');
+  const colors: readonly ['background' | 'panel' | 'up' | 'down' | 'grid' | 'crosshair' | 'text', string][] = [
+    ['background', 'Chart background'], ['panel', 'Panel surface'], ['up', 'Rising bars'],
+    ['down', 'Falling bars'], ['grid', 'Grid lines'], ['crosshair', 'Crosshair'], ['text', 'Text'],
+  ];
+  const colorInputs = new Map<string, HTMLInputElement>();
+  for (const [key, label] of colors) {
+    const input = el('input');
+    input.type = 'color';
+    input.value = appearance[key];
+    input.setAttribute('aria-label', label);
+    colorInputs.set(key, input);
+    grid.appendChild(field(label, input));
+  }
+  body.appendChild(grid);
+
+  const showGrid = el('input');
+  showGrid.type = 'checkbox';
+  showGrid.checked = appearance.showGrid;
+  body.appendChild(field('Show chart grid', showGrid));
+
+  const autoScale = el('input');
+  autoScale.type = 'checkbox';
+  autoScale.checked = appearance.autoScale;
+  body.appendChild(field('Auto price scale', autoScale));
+
+  const invertScale = el('input');
+  invertScale.type = 'checkbox';
+  invertScale.checked = appearance.invertScale;
+  body.appendChild(field('Invert price scale', invertScale));
+
+  const crosshairMode = el('select');
+  for (const [value, label] of [['normal', 'Free crosshair'], ['magnet', 'Magnet to OHLC']] as const) {
+    const option = el('option', '', label);
+    option.value = value;
+    crosshairMode.appendChild(option);
+  }
+  crosshairMode.value = appearance.crosshairMode;
+  body.appendChild(field('Crosshair mode', crosshairMode));
+
+  const scaleMode = el('select');
+  for (const [value, label] of [
+    ['regular', 'Regular'], ['log', 'Logarithmic'], ['percent', 'Percent'], ['indexed', 'Indexed'],
+  ] as const) {
+    const option = el('option', '', label);
+    option.value = value;
+    scaleMode.appendChild(option);
+  }
+  scaleMode.value = appearance.scaleMode;
+  body.appendChild(field('Price scale mode', scaleMode));
+
+  const error = el('div', 'ochart-form-error');
+  body.append(error, footer([
+    makeButton({ label: 'Cancel', title: 'Cancel', onClick: () => handle.close() }),
+    makeButton({
+      className: 'ochart-btn ochart-btn-primary',
+      label: 'Apply settings',
+      title: 'Apply settings',
+      onClick: () => {
+        const color = (key: string): string => colorInputs.get(key)?.value ?? '#000000';
+        const candidate: ChartAppearance = {
+          background: color('background'),
+          panel: color('panel'),
+          up: color('up'),
+          down: color('down'),
+          grid: color('grid'),
+          crosshair: color('crosshair'),
+          text: color('text'),
+          showGrid: showGrid.checked,
+          crosshairMode: crosshairMode.value === 'magnet' ? 'magnet' : 'normal',
+          scaleMode: scaleMode.value as PriceScaleMode,
+          autoScale: autoScale.checked,
+          invertScale: invertScale.checked,
+        };
+        const valid = validateAppearance(candidate);
+        if (!valid) {
+          error.textContent = 'Invalid colour or scale setting.';
+          return;
+        }
+        onApply(valid);
+        handle.close();
+      },
+    }),
+  ]));
+  const handle = layer.open('Chart settings', body);
+  return handle;
+}
+
+export interface IndicatorDialogOptions {
+  readonly plugins: readonly { id: string; name: string; pane: 'overlay' | 'pane' }[];
+  readonly activeStudies: readonly StudyInstance[];
+  readonly onAddStudy: (
+    pluginId: string,
+    inputs: Record<string, number | boolean | string>,
+    styles: Record<string, string>,
+  ) => Promise<string | null>;
+  readonly onToggleStudy: (studyId: string) => void;
+  readonly onRemoveStudy: (studyId: string) => void;
+  readonly onRegisterScript: (source: string, language: ScriptLanguage, name: string) => Promise<string | null>;
+}
+
+export function openIndicatorDialog(layer: DialogLayer, options: IndicatorDialogOptions): DialogHandle {
+  const body = el('div', 'ochart-dialog-body');
+  const tabs = el('div', 'ochart-tabs');
+  const panels = el('div', 'ochart-tab-panels');
+  const studyPanel = el('div', 'ochart-tab-panel');
+  const activePanel = el('div', 'ochart-tab-panel');
+  const scriptPanel = el('div', 'ochart-tab-panel');
+  panels.append(studyPanel, activePanel, scriptPanel);
+
+  const activate = (name: 'studies' | 'active' | 'scripts'): void => {
+    studyPanel.hidden = name !== 'studies';
+    activePanel.hidden = name !== 'active';
+    scriptPanel.hidden = name !== 'scripts';
+    for (const [key, button] of tabButtons) button.classList.toggle('is-active', key === name);
+  };
+  const tabButtons = new Map<string, HTMLButtonElement>();
+  for (const [key, label] of [['studies', 'Indicators'], ['active', 'Active'], ['scripts', 'Script editor']] as const) {
+    const button = makeButton({ className: 'ochart-tab', label, title: label, onClick: () => activate(key) });
+    tabButtons.set(key, button);
+    tabs.appendChild(button);
+  }
+
+  // Studies tab
+  const filter = el('input', 'ochart-input');
+  filter.placeholder = 'Filter indicators…';
+  filter.setAttribute('aria-label', 'Filter indicators');
+  studyPanel.appendChild(filter);
+  const pluginList = el('div', 'ochart-picker-list');
+  const detail = el('div', 'ochart-study-form');
+  studyPanel.append(pluginList, detail);
+  let selectedPlugin: string | null = null;
+  const periodInput = el('input', 'ochart-input');
+  periodInput.type = 'number';
+  periodInput.min = '1';
+  periodInput.max = '1000';
+  periodInput.value = '14';
+  const sourceSelect = el('select', 'ochart-input');
+  for (const value of ['close', 'open', 'high', 'low']) {
+    const option = el('option', '', value);
+    option.value = value;
+    sourceSelect.appendChild(option);
+  }
+  const colorInput = el('input');
+  colorInput.type = 'color';
+  colorInput.value = '#4dd0c1';
+  const studyError = el('div', 'ochart-form-error');
+  detail.append(
+    field('Period', periodInput),
+    field('Source', sourceSelect),
+    field('Plot colour', colorInput),
+    studyError,
+    footer([
+      makeButton({
+        className: 'ochart-btn ochart-btn-primary',
+        label: 'Add indicator',
+        title: 'Add selected indicator to the active chart',
+        onClick: () => {
+          if (!selectedPlugin) {
+            studyError.textContent = 'Choose an indicator first.';
+            return;
+          }
+          const period = Number(periodInput.value);
+          if (!Number.isInteger(period) || period < 1 || period > 1000) {
+            studyError.textContent = 'Period must be between 1 and 1000.';
+            return;
+          }
+          void options.onAddStudy(selectedPlugin, { period, source: sourceSelect.value }, { color: colorInput.value })
+            .then((error) => {
+              studyError.textContent = error ?? '';
+              if (!error) handle.close();
+            });
+        },
+      }),
+    ]),
+  );
+
+  function renderPlugins(): void {
+    clearChildren(pluginList);
+    const query = filter.value.trim().toLowerCase();
+    const matches = options.plugins.filter((plugin) =>
+      plugin.name.toLowerCase().includes(query) || plugin.id.toLowerCase().includes(query));
+    if (matches.length === 0) pluginList.appendChild(el('div', 'ochart-empty', 'No indicators available'));
+    for (const plugin of matches.slice(0, 60)) {
+      const row = makeButton({
+        className: plugin.id === selectedPlugin ? 'ochart-menu-row is-active' : 'ochart-menu-row',
+        label: plugin.name,
+        title: plugin.id,
+        onClick: () => {
+          selectedPlugin = plugin.id;
+          renderPlugins();
+        },
+      });
+      row.appendChild(el('span', 'ochart-muted', plugin.pane));
+      pluginList.appendChild(row);
+    }
+  }
+  filter.addEventListener('input', renderPlugins);
+  renderPlugins();
+
+  // Active tab
+  function renderActive(): void {
+    clearChildren(activePanel);
+    if (options.activeStudies.length === 0) {
+      activePanel.appendChild(el('div', 'ochart-empty', 'No active studies on this chart'));
+      return;
+    }
+    for (const study of options.activeStudies) {
+      const row = el('div', 'ochart-object-row');
+      row.append(el('span', 'ochart-object-name', study.pluginId));
+      row.appendChild(makeButton({
+        className: 'ochart-icon-btn',
+        iconName: study.visible ? 'eye' : 'eyeOff',
+        title: study.visible ? 'Hide study' : 'Show study',
+        onClick: () => {
+          options.onToggleStudy(study.id);
+          renderActive();
+        },
+      }));
+      row.appendChild(makeButton({
+        className: 'ochart-icon-btn',
+        iconName: 'trash',
+        title: 'Remove study',
+        onClick: () => {
+          options.onRemoveStudy(study.id);
+          renderActive();
+        },
+      }));
+      activePanel.appendChild(row);
+    }
+  }
+  renderActive();
+
+  // Script editor tab
+  const nameInput = el('input', 'ochart-input');
+  nameInput.placeholder = 'Script name';
+  nameInput.setAttribute('aria-label', 'Script name');
+  const languageSelect = el('select', 'ochart-input');
+  for (const language of ['javascript', 'typescript', 'pine', 'python'] as const) {
+    const option = el('option', '', language);
+    option.value = language;
+    languageSelect.appendChild(option);
+  }
+  const sourceArea = el('textarea', 'ochart-code-area');
+  sourceArea.rows = 12;
+  sourceArea.spellcheck = false;
+  sourceArea.setAttribute('aria-label', 'Script source');
+  sourceArea.placeholder = '// Original O-Chart indicator script';
+  const scriptError = el('div', 'ochart-form-error');
+  scriptPanel.append(
+    field('Name', nameInput),
+    field('Language', languageSelect),
+    field('Source', sourceArea),
+    scriptError,
+    footer([
+      makeButton({
+        className: 'ochart-btn ochart-btn-primary',
+        label: 'Compile & add',
+        title: 'Compile script and add to the chart',
+        onClick: () => {
+          const source = sourceArea.value.trim();
+          if (source.length === 0) {
+            scriptError.textContent = 'Enter script source first.';
+            return;
+          }
+          void options.onRegisterScript(source, languageSelect.value as ScriptLanguage, nameInput.value.trim() || 'Untitled script')
+            .then((error) => {
+              scriptError.textContent = error ?? '';
+              if (!error) handle.close();
+            });
+        },
+      }),
+    ]),
+  );
+
+  body.append(tabs, panels, footer([
+    makeButton({ label: 'Close', title: 'Close', onClick: () => handle.close() }),
+  ]));
+  const handle = layer.open('Indicators & scripts', body, true);
+  activate('studies');
+  return handle;
+}
+
+export function openDrawingPropertiesDialog(
+  layer: DialogLayer,
+  tool: string,
+  style: DrawingStyle,
+  onApply: (style: DrawingStyle) => void,
+  onDelete: () => void,
+): DialogHandle {
+  const body = el('div', 'ochart-dialog-body');
+  body.appendChild(el('div', 'ochart-muted', `Object: ${tool}`));
+  const color = el('input');
+  color.type = 'color';
+  color.value = style.color;
+  const width = el('input', 'ochart-input');
+  width.type = 'number';
+  width.min = '1';
+  width.max = '16';
+  width.value = String(style.lineWidth);
+  const lineStyle = el('select', 'ochart-input');
+  for (const [value, label] of [['solid', 'Solid'], ['dashed', 'Dashed'], ['dotted', 'Dotted']] as const) {
+    const option = el('option', '', label);
+    option.value = value;
+    lineStyle.appendChild(option);
+  }
+  lineStyle.value = style.lineStyle;
+  const opacity = el('input', 'ochart-input');
+  opacity.type = 'number';
+  opacity.min = '0.1';
+  opacity.max = '1';
+  opacity.step = '0.1';
+  opacity.value = String(style.opacity);
+  const text = el('input', 'ochart-input');
+  text.value = style.text ?? '';
+  text.placeholder = 'Optional label';
+  const error = el('div', 'ochart-form-error');
+  let handle: DialogHandle | null = null;
+  body.append(
+    field('Colour', color),
+    field('Line width', width),
+    field('Line style', lineStyle),
+    field('Opacity', opacity),
+    field('Label text', text),
+    error,
+    footer([
+      makeButton({ className: 'ochart-btn ochart-btn-danger', iconName: 'trash', label: 'Delete', title: 'Delete drawing', onClick: () => { onDelete(); handle?.close(); } }),
+      makeButton({ label: 'Cancel', title: 'Cancel', onClick: () => handle?.close() }),
+      makeButton({
+        className: 'ochart-btn ochart-btn-primary',
+        label: 'Apply',
+        title: 'Apply drawing style',
+        onClick: () => {
+          const lineWidth = Number(width.value);
+          const alpha = Number(opacity.value);
+          if (!Number.isFinite(lineWidth) || lineWidth < 1 || lineWidth > 16 ||
+              !Number.isFinite(alpha) || alpha < 0.1 || alpha > 1) {
+            error.textContent = 'Width must be 1–16 and opacity 0.1–1.';
+            return;
+          }
+          const label = text.value.trim().slice(0, 2000);
+          const next: DrawingStyle = {
+            color: color.value,
+            lineWidth: Math.floor(lineWidth),
+            lineStyle: lineStyle.value === 'dashed' || lineStyle.value === 'dotted' ? lineStyle.value : 'solid',
+            opacity: alpha,
+            ...(label.length > 0 ? { text: label } : {}),
+          };
+          onApply(next);
+          handle?.close();
+        },
+      }),
+    ]),
+  );
+  handle = layer.open('Drawing properties', body);
+  return handle;
+}
