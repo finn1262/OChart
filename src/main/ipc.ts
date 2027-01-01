@@ -30,16 +30,16 @@ function monotonicEpochMs(): number {
 }
 
 /** Reads the timeframe bucket from either a REST `interval=` query or a WS `@kline_<interval>` stream. */
-function parseMockBucketMs(rawUrl: string): number {
+function parseMockBucketMs(rawUrl: string): number | undefined {
   try {
     const url = new URL(rawUrl);
     const interval = url.searchParams.get('interval') ?? /@kline_([0-9]+[sm])/.exec(url.pathname)?.[1] ?? null;
     const bucket = interval === null ? undefined : MOCK_INTERVAL_MS[interval];
     if (bucket !== undefined) return bucket;
   } catch {
-    // Fall through to the safe 1m default for malformed test URLs.
+    // No recognizable kline interval (for example a trade-channel or malformed URL).
   }
-  return MOCK_INTERVAL_MS['1m'] as number;
+  return undefined;
 }
 
 /** Deterministic synthetic Binance-shaped klines used only by the env-gated latency test bridge. */
@@ -130,7 +130,9 @@ export function registerIpc(): void {
   if (process.env.OCHART_LATENCY_TEST === '1') {
     ipcMain.handle('latency:mock:open', (event, rawUrl: string) => {
       const sender = assertSender(event);
-      if (typeof rawUrl === 'string') mockBuckets.set(sender.id, parseMockBucketMs(rawUrl));
+      // Only the kline socket advertises an interval; trade sockets must not overwrite the bucket.
+      const bucket = typeof rawUrl === 'string' ? parseMockBucketMs(rawUrl) : undefined;
+      if (bucket !== undefined) mockBuckets.set(sender.id, bucket);
       sender.send('net:socket:status', MOCK_SOCKET_ID, 'OPEN');
       return MOCK_SOCKET_ID;
     });
@@ -143,7 +145,7 @@ export function registerIpc(): void {
       return mockKlines(
         Number.isFinite(limit) ? limit : 500,
         Number.isFinite(endTime) ? endTime : Date.now(),
-        parseMockBucketMs(rawUrl),
+        parseMockBucketMs(rawUrl) ?? 60_000,
       );
     });
     ipcMain.handle('latency:mock:emit', (event, text: string) => {
@@ -152,7 +154,7 @@ export function registerIpc(): void {
         throw new Error('Invalid mock message');
       }
       // Verify the injected kline matches the interval advertised on the mock WS URL.
-      const bucketMs = mockBuckets.get(sender.id) ?? (MOCK_INTERVAL_MS['1m'] as number);
+      const bucketMs = mockBuckets.get(sender.id) ?? 60_000;
       try {
         const parsed = JSON.parse(text) as { k?: { t?: unknown } };
         const barTime = parsed.k?.t;
