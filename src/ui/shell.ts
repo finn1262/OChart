@@ -68,6 +68,11 @@ function utcClock(): string {
   return `${new Date().toISOString().slice(11, 19)} UTC`;
 }
 
+/** Epoch-aligned monotonic clock, comparable with main's `receivedAt` timestamp. */
+function epochNow(): number {
+  return performance.timeOrigin + performance.now();
+}
+
 function scriptExtension(language: ScriptLanguage): string {
   switch (language) {
     case 'javascript': return 'js';
@@ -107,6 +112,13 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
   const panes: PaneRuntime[] = [];
   const loadGeneration = new Map<number, number>();
   const prices = new Map<string, { lastPrice: number; changePercent?: number }>();
+
+  // Latest main-process WebSocket receipt timestamp and the one queued for the next live frame commit.
+  let latestReceivedAt: number | null = null;
+  let pendingReceivedAt: number | null = null;
+  const stopSocketClock = window.ochart.onSocketMessage((_socketId, _data, receivedAt) => {
+    if (typeof receivedAt === 'number' && Number.isFinite(receivedAt)) latestReceivedAt = receivedAt;
+  });
 
   const toolbar: ToolbarParts = createToolbar({
     onSymbolClick: () => openSearch('pane'),
@@ -288,6 +300,7 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       window.cancelAnimationFrame(runtime.pendingCommit);
       runtime.pendingCommit = null;
     }
+    pendingReceivedAt = null;
     runtime.stopLive?.();
     runtime.stopLive = null;
     try {
@@ -310,7 +323,14 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       (bar) => {
         if (destroyed || loadGeneration.get(index) !== generation) return;
         const update = applyLiveBar(runtime.bars, bar, MAX_BARS);
-        if (!update.changed || runtime.pendingCommit !== null) return;
+        if (!update.changed) return;
+        // Keep the freshest main-process receipt timestamp covered by this coalesced frame.
+        if (latestReceivedAt !== null) {
+          pendingReceivedAt = pendingReceivedAt === null
+            ? latestReceivedAt
+            : Math.max(pendingReceivedAt, latestReceivedAt);
+        }
+        if (runtime.pendingCommit !== null) return;
         runtime.pendingCommit = window.requestAnimationFrame(() => commitLive(index));
       },
       (nextFeed) => {
@@ -331,6 +351,11 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     if (index === activePane) statusOhlc = formatOhlc(runtime.bars[runtime.bars.length - 1]);
     rightPanel.updatePrices(prices);
     refreshStatus();
+    if (pendingReceivedAt !== null) {
+      const delta = epochNow() - pendingReceivedAt;
+      if (delta >= 0 && delta < 60_000) window.ochartLatency.recordMessageToScreen(delta, runtime.bars.length);
+      pendingReceivedAt = null;
+    }
   }
 
   function updateStatusFromCrosshair(index: number, time: number | null): void {
@@ -350,6 +375,7 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
   }
 
   function destroyPanes(): void {
+    pendingReceivedAt = null;
     for (const runtime of panes) {
       if (runtime.pendingCommit !== null) {
         window.cancelAnimationFrame(runtime.pendingCommit);
@@ -911,6 +937,7 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       if (saveTimer !== undefined) window.clearTimeout(saveTimer);
       if (toastTimer !== undefined) window.clearTimeout(toastTimer);
       window.clearInterval(clockTimer);
+      stopSocketClock();
       document.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('resize', applyGrid);
       observer?.disconnect();
