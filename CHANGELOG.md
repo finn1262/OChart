@@ -3,6 +3,20 @@
 All notable changes to OChart are documented in this file. The format follows Keep a Changelog and the project uses semantic versioning once releases begin.
 
 
+## [0.1.0-beta.2] - 2027-01-01
+
+Second public beta of OChart (`v0.1.0-beta.2`, pending tag/publication), delivering the TradingView charting parity run (issues #123-#130, #140; PRs #131-#133, #136-#142): chart interaction parity, the full 102-tool drawing catalogue and UX, the full TradingView interval set with custom entry/starred favourites, range bars from raw trades, and exchange session/OHLCV accuracy verification. No new runtime dependencies; all existing features preserved.
+
+Highlights:
+- **P1 chart interaction:** 1:1 pointer-captured panning, free `+`-prefixed horizontal crosshair and bar-stepped vertical crosshair, weak/strong/Off magnet with Ctrl toggle, wheel/Ctrl+wheel/Shift+wheel zoom, time- and price-axis drag stretch, `A`/`L` price-axis badges, double-click axis reset, auto-scale, `Lock price to bar ratio`, `Move scale to left/right`, plot double-click / `Alt+Enter` pane maximize, price-scale context menu and keyboard chart navigation. Cached crosshair-only display-list path keeps moving the crosshair off the candle redraw path (10k-bar p95 0.300 ms display list; release cached benchmark 0.338 ms p50 / 5.159 ms p95 under load).
+- **P2 drawing tools:** 102 tool variants across 19 categories (93 persisted + 9 cursor modes) driven by one shared `ToolSpec` base and OChart-native geometry generator; 19 category flyouts, OChart-native vector icons, Weak/Strong magnet, Keep drawing, Lock/Hide/Remove flyouts with counts, right-side Object tree / Data window panel, Shift+click Measure, Shift constrain, Ctrl+click multi-select, press-held Ctrl+drag clone vs mid-drag OHLC snap, Ctrl+C/V, Delete/Backspace/middle-click, arrow nudge, Eraser + Ctrl partial erase, Zoom-in rectangle, favourites toolbar, per-symbol and timeframe-independent data-space anchors, undo/redo, and forward-compatible storage params.
+- **P3 timeframes and accuracy:** full grouped interval catalogue (seconds 1s..45s, minutes 1m..45m, hours 1h..4h, days/months 1D/1W/1M/3M/6M/12M, ticks 1T..1000T, ranges 1R..1000R), custom `<n>s/m/h/D/W/M/T/R` entry, starred favourites (defaults 1m,5m,15m,1h,4h,1D,1W,1M), DST-safe `SessionCalendar`, `RangeBarBuilder` from raw trades in minimum-tick units, honest per-venue capability declarations and history-start markers (no invented bars).
+- **Data accuracy and docs:** `docs/parity.md` binding checklist with live-evidence tags; opt-in `ohlcv_accuracy` live harness verifying exchange session rules and aggregated OHLCV (11/12 venue×market cells 0 price/0 volume mismatches, 10/12 tick/range cells 0 mismatches, 12/12 forming checks aligned); Deribit dated future `BTC-1JAN27` higher-timeframe price discrepancy is honestly recorded as unresolved.
+
+Verification and remaining limitations are recorded in `docs/testing.md`, `docs/parity.md` and `docs/benchmarks.md`. The owner-gated manual M9 checks from `v0.1.0-beta.1` remain open, and `v1.0.0` remains gated on them.
+
+Verification on this tree: `cargo xtask check` PASS, `cargo xtask build` PASS, `cargo xtask test-ui` PASS, `cargo xtask package` PASS with packaged smoke `OCHART_SMOKE_OK frames=20 size=1440x900 bars=20000 text=DirectWrite elapsed_ms=552`; GitHub Actions `check` green on every merged PR. Artifacts: `ochart-0.1.0-beta.2-windows-x64-setup.exe` (4,086,012 B), `ochart-0.1.0-beta.2-windows-x64-portable.zip` (5,806,132 B) and `SHA256SUMS.txt`. Final running-app QA beside TradingView verified 29 of 60 `docs/parity.md` items; the remaining 31 (v1-unavailable options, the full 102-tool lifecycle matrix, and manual/exchange checks including the unresolved Deribit dated-future discrepancy) are recorded honestly in `docs/parity.md`, `docs/testing.md` §3.12 and open issue #130.
+
 ## [Unreleased]
 
 - **Review follow-ups on PR #142 (issue #140):** wired `Lock price to bar ratio` into
