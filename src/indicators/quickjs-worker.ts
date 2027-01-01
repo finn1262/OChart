@@ -42,7 +42,7 @@ let disposed = false;
 if (typeof worker.addEventListener === 'function') {
   worker.addEventListener('message', (event: MessageEvent<QuickJSWorkerRequest>) => {
     const request = event.data;
-    if (disposed) return;
+    if (disposed || (request && (request as { channel?: unknown }).channel !== undefined)) return;
     if (request.type === 'dispose') disposed = true;
     void handleQuickJSMessage(request).then(
       (response) => worker.postMessage(response),
