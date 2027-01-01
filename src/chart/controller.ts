@@ -31,6 +31,11 @@ function clamp(value: number, low: number, high: number): number {
 /** Canvas2D implementation of the shared {@link ChartController} contract. */
 export class ChartControllerImpl implements ChartController {
   readonly id = `chart-${nextControllerId++}`;
+
+  /** Current effective price scale (including manual-zoom auto flag). */
+  get priceScale(): PriceScale {
+    return { ...this.viewport.priceScale };
+  }
   private readonly viewport: ViewportState;
   private readonly drawingListeners = new Set<(drawings: readonly Drawing[]) => void>();
   private readonly store: DrawingStore;
@@ -66,6 +71,8 @@ export class ChartControllerImpl implements ChartController {
       autoPrice: true,
       barsVersion: 0,
       envelopeCache: new EnvelopeCache(),
+      haBars: null,
+      haBarsVersion: -1,
       width: 800,
       height: 600,
     };
@@ -452,13 +459,18 @@ export class ChartControllerImpl implements ChartController {
     this.renderOverlay();
   };
 
+  private setAutoPrice(enabled: boolean): void {
+    this.viewport.autoPrice = enabled;
+    this.viewport.priceScale = { ...this.viewport.priceScale, auto: enabled };
+  }
+
   private readonly onWheel = (event: WheelEvent): void => {
     event.preventDefault?.();
     const { x, y } = this.localPoint(event);
     const view = this.view();
     const factor = event.deltaY < 0 ? 1.15 : 1 / 1.15;
     if (event.ctrlKey || event.metaKey) {
-      this.viewport.autoPrice = false;
+      this.setAutoPrice(false);
       this.viewport.priceRange = view.priceMapper.zoom(event.deltaY < 0 ? 0.9 : 1.1, y);
     } else if (event.shiftKey) {
       panHorizontal(this.viewport, event.deltaY);
@@ -507,14 +519,14 @@ export class ChartControllerImpl implements ChartController {
       this.render();
       event.preventDefault?.();
     } else if (event.key === 'ArrowUp') {
-      this.viewport.autoPrice = false;
+      this.setAutoPrice(false);
       this.viewport.priceRange = ctrl
         ? view.priceMapper.zoom(0.85, rect.top + rect.height / 2)
         : view.priceMapper.pan(30);
       this.render();
       event.preventDefault?.();
     } else if (event.key === 'ArrowDown') {
-      this.viewport.autoPrice = false;
+      this.setAutoPrice(false);
       this.viewport.priceRange = ctrl
         ? view.priceMapper.zoom(1.18, rect.top + rect.height / 2)
         : view.priceMapper.pan(-30);

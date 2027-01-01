@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { toHeikinAshi } from '../../src/chart/heikin-ashi.js';
+import { displayBars, type ViewportState } from '../../src/chart/viewport.js';
 import { makeBars } from './fixtures.js';
 
 describe('Heikin Ashi', () => {
@@ -32,6 +33,23 @@ describe('Heikin Ashi', () => {
     }
     expect(ha[ha.length - 1]!.forming).toBe(true);
     expect(ha[0]!.forming).toBeUndefined();
+  });
+
+  it('caches transformed bars on the viewport until barsVersion changes', () => {
+    const bars = makeBars(100, { seed: 99 });
+    const state: ViewportState = {
+      bars, chartType: 'heikin-ashi', volume: false,
+      priceScale: { mode: 'regular', auto: true, invert: false },
+      firstVisibleIndex: 0, barSpacing: 8,
+      priceRange: { low: 0, high: 100, reference: 100 },
+      autoPrice: true, barsVersion: 1, haBars: null, haBarsVersion: -1,
+      width: 800, height: 600,
+    };
+    const first = displayBars(state);
+    expect(displayBars(state)).toBe(first);
+    expect(first).toEqual(toHeikinAshi(bars));
+    state.barsVersion = 2;
+    expect(displayBars(state)).not.toBe(first);
   });
 
   it('is prefix-stable (no future bar influences earlier output)', () => {

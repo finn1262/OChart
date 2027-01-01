@@ -1,8 +1,9 @@
 import type { DrawContext, RenderSurface } from '../../src/chart/canvas.js';
 
-function assertFinite(...values: number[]): void {
-  for (const v of values) {
-    if (!Number.isFinite(v)) throw new Error(`Non-finite canvas coordinate: ${v}`);
+function assertFinite(a: number, b = 0, c = 0, d = 0, e = 0, f = 0): void {
+  if (!Number.isFinite(a) || !Number.isFinite(b) || !Number.isFinite(c)
+    || !Number.isFinite(d) || !Number.isFinite(e) || !Number.isFinite(f)) {
+    throw new Error('Non-finite canvas coordinate');
   }
 }
 

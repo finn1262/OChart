@@ -63,9 +63,64 @@ export function buildPixelEnvelope(params: EnvelopeParams): PixelEnvelope {
 /** Full-series min/max envelope in virtual columns anchored to bar index 0. */
 export interface VirtualEnvelope extends PixelEnvelope {
   readonly barSpacing: number;
+  /** Allocated typed-array capacity; buffers are reused across zoom steps. */
+  readonly capacity: number;
 }
 
-/** Builds a pan-invariant envelope once per barSpacing; panning only shifts the column offset. */
+/** One level of the min/max envelope pyramid (each cell covers barsPerCell bars). */
+export interface EnvelopeLevel {
+  readonly barsPerCell: number;
+  readonly columns: number;
+  readonly low: Float64Array;
+  readonly high: Float64Array;
+  readonly open: Float64Array;
+  readonly close: Float64Array;
+  readonly volume: Float64Array;
+}
+
+/** Builds level 0 (one cell per bar) or merges adjacent cells from the previous level. */
+export function buildEnvelopeLevel(
+  bars: readonly Bar[],
+  barsPerCell: number,
+  previous?: EnvelopeLevel,
+): EnvelopeLevel {
+  if (barsPerCell <= 1 || !previous) {
+    const columns = bars.length;
+    const low = new Float64Array(columns);
+    const high = new Float64Array(columns);
+    const open = new Float64Array(columns);
+    const close = new Float64Array(columns);
+    const volume = new Float64Array(columns);
+    for (let i = 0; i < columns; i++) {
+      const bar = bars[i]!;
+      low[i] = bar.low;
+      high[i] = bar.high;
+      open[i] = bar.open;
+      close[i] = bar.close;
+      volume[i] = bar.volume;
+    }
+    return { barsPerCell: 1, columns, low, high, open, close, volume };
+  }
+  const columns = Math.ceil(previous.columns / 2);
+  const low = new Float64Array(columns);
+  const high = new Float64Array(columns);
+  const open = new Float64Array(columns);
+  const close = new Float64Array(columns);
+  const volume = new Float64Array(columns);
+  for (let c = 0; c < columns; c++) {
+    const left = 2 * c;
+    const right = left + 1;
+    const hasRight = right < previous.columns;
+    low[c] = hasRight ? Math.min(previous.low[left]!, previous.low[right]!) : previous.low[left]!;
+    high[c] = hasRight ? Math.max(previous.high[left]!, previous.high[right]!) : previous.high[left]!;
+    open[c] = previous.open[left]!;
+    close[c] = hasRight ? previous.close[right]! : previous.close[left]!;
+    volume[c] = previous.volume[left]! + (hasRight ? previous.volume[right]! : 0);
+  }
+  return { barsPerCell: previous.barsPerCell * 2, columns, low, high, open, close, volume };
+}
+
+/** Builds a pan-invariant envelope directly from bars (used by exact envelope tests). */
 export function buildVirtualEnvelope(bars: readonly Bar[], barSpacing: number): VirtualEnvelope {
   const columns = Math.max(1, Math.ceil(bars.length * barSpacing) + 2);
   const low = new Float64Array(columns).fill(Infinity);
@@ -93,13 +148,15 @@ export function buildVirtualEnvelope(bars: readonly Bar[], barSpacing: number): 
       volume[col] = volume[col]! + bar.volume;
     }
   }
-  return { columns, barSpacing, low, high, open, close, volume, filled };
+  return { columns, capacity: columns, barSpacing, low, high, open, close, volume, filled };
 }
 
 /** Virtual column index corresponding to a screen pixel column. */
 export function virtualColumnAt(env: VirtualEnvelope, screenColumn: number, offset: number): number {
   return Math.max(0, Math.min(env.columns - 1, Math.round(screenColumn - offset)));
 }
+
+type PriceRangeMode = Parameters<typeof toScale>[1];
 
 /** Fits a price range using the cached virtual envelope in O(visible pixels). */
 export function fitPriceRangeFromEnvelope(
@@ -114,16 +171,16 @@ export function fitPriceRangeFromEnvelope(
   let min = Infinity;
   let max = -Infinity;
   const width = Math.min(Math.floor(plotWidth), env.columns);
+  const linear = mode === 'regular';
   for (let col = 0; col < width; col++) {
     const v = virtualColumnAt(env, col, offset);
     if (env.filled[v] !== 1) continue;
-    const lo = toScale(env.low[v]!, mode, reference);
-    const hi = toScale(env.high[v]!, mode, reference);
+    const lo = linear ? env.low[v]! : toScale(env.low[v]!, mode, reference);
+    const hi = linear ? env.high[v]! : toScale(env.high[v]!, mode, reference);
     if (lo < min) min = lo;
     if (hi > max) max = hi;
   }
   if (plots.length > 0) {
-    // Plots are aligned to bar indices; sample at the envelope's bar density.
     const step = Math.max(1, Math.ceil(1 / env.barSpacing));
     const start = Math.max(0, Math.floor(firstVisibleIndex));
     const end = Math.ceil(firstVisibleIndex + plotWidth / env.barSpacing);
@@ -131,12 +188,12 @@ export function fitPriceRangeFromEnvelope(
       for (let i = start; i <= Math.min(end, plot.values.length - 1); i += step) {
         const val = plot.values[i];
         if (val === null || val === undefined || !Number.isFinite(val)) continue;
-        const s = toScale(val, mode, reference);
+        const s = linear ? val : toScale(val, mode, reference);
         if (s < min) min = s;
         if (s > max) max = s;
         const v2 = plot.values2?.[i];
         if (v2 !== undefined && v2 !== null && Number.isFinite(v2)) {
-          const w = toScale(v2, mode, reference);
+          const w = linear ? v2 : toScale(v2, mode, reference);
           if (w < min) min = w;
           if (w > max) max = w;
         }
@@ -157,14 +214,18 @@ export function fitPriceRangeFromEnvelope(
   return { low: min - pad, high: max + pad, reference };
 }
 
-type PriceRangeMode = Parameters<typeof toScale>[1];
-
-/** Memoized envelope cache keyed on the visible mapping (or pan-invariant spacing). */
+/**
+ * Memoized envelope cache. For >1 bar/pixel, a built-once envelope pyramid lets
+ * both pan and zoom rebuild per-pixel envelopes in O(visible pixels) instead of
+ * rescanning all bars on every frame.
+ */
 export class EnvelopeCache {
   private key = '';
   private cached: PixelEnvelope | null = null;
   private virtualKey = '';
   private virtualCached: VirtualEnvelope | null = null;
+  private pyramidKey = '';
+  private pyramid: EnvelopeLevel[] = [];
 
   get(params: EnvelopeParams): PixelEnvelope {
     const key = [
@@ -183,10 +244,49 @@ export class EnvelopeCache {
     return envelope;
   }
 
-  getVirtual(bars: readonly Bar[], barSpacing: number, version: number): VirtualEnvelope {
-    const key = `${version}|${bars.length}|${barSpacing.toFixed(6)}|${bars[0]?.time ?? 0}|${bars[bars.length - 1]?.time ?? 0}`;
+  getVirtual(bars: readonly Bar[], barSpacing: number, version: number, tag = ''): VirtualEnvelope {
+    const key = `${version}|${tag}|${bars.length}|${barSpacing.toFixed(6)}|${bars[0]?.time ?? 0}|${bars[bars.length - 1]?.time ?? 0}`;
     if (this.virtualCached && this.virtualKey === key) return this.virtualCached;
-    const envelope = buildVirtualEnvelope(bars, barSpacing);
+    const spacing = Math.max(0.0001, Math.min(1, barSpacing));
+    const columns = Math.max(1, Math.ceil(bars.length * spacing) + 2);
+    const capacity = Math.max(columns, this.virtualCached?.capacity ?? Math.ceil(columns * 1.25) + 64);
+    const reuse = this.virtualCached;
+    const canReuse = reuse !== null && reuse.capacity >= columns;
+    const low = canReuse ? reuse.low : new Float64Array(capacity);
+    const high = canReuse ? reuse.high : new Float64Array(capacity);
+    const open = canReuse ? reuse.open : new Float64Array(capacity);
+    const close = canReuse ? reuse.close : new Float64Array(capacity);
+    const volume = canReuse ? reuse.volume : new Float64Array(capacity);
+    const filled = canReuse ? reuse.filled : new Uint8Array(capacity);
+    low.fill(Infinity, 0, columns);
+    high.fill(-Infinity, 0, columns);
+    open.fill(0, 0, columns);
+    close.fill(0, 0, columns);
+    volume.fill(0, 0, columns);
+    filled.fill(0, 0, columns);
+
+    const level = this.levelFor(bars, version, tag, spacing);
+    const cellsPerColumn = level.barsPerCell * spacing;
+    const maxColumn = columns - 1;
+    for (let cell = 0; cell < level.columns; cell++) {
+      const col = Math.max(0, Math.min(maxColumn, Math.floor(cell / cellsPerColumn)));
+      const lo = level.low[cell]!;
+      const hi = level.high[cell]!;
+      if (filled[col] === 0) {
+        filled[col] = 1;
+        low[col] = lo;
+        high[col] = hi;
+        open[col] = level.open[cell]!;
+        close[col] = level.close[cell]!;
+        volume[col] = level.volume[cell]!;
+      } else {
+        if (lo < low[col]!) low[col] = lo;
+        if (hi > high[col]!) high[col] = hi;
+        close[col] = level.close[cell]!;
+        volume[col] = volume[col]! + level.volume[cell]!;
+      }
+    }
+    const envelope: VirtualEnvelope = { columns, capacity, barSpacing: spacing, low, high, open, close, volume, filled };
     this.virtualCached = envelope;
     this.virtualKey = key;
     return envelope;
@@ -197,5 +297,21 @@ export class EnvelopeCache {
     this.key = '';
     this.virtualCached = null;
     this.virtualKey = '';
+    this.pyramid = [];
+    this.pyramidKey = '';
+  }
+
+  private levelFor(bars: readonly Bar[], version: number, tag: string, spacing: number): EnvelopeLevel {
+    const pyramidKey = `${version}|${tag}|${bars.length}|${bars[0]?.time ?? 0}|${bars[bars.length - 1]?.time ?? 0}`;
+    if (this.pyramidKey !== pyramidKey) {
+      this.pyramid = [];
+      this.pyramidKey = pyramidKey;
+    }
+    const targetLevel = Math.max(0, Math.min(20, Math.floor(Math.log2(1 / spacing))));
+    while (this.pyramid.length <= targetLevel) {
+      const previous = this.pyramid.length > 0 ? this.pyramid[this.pyramid.length - 1] : undefined;
+      this.pyramid.push(buildEnvelopeLevel(bars, 1 << this.pyramid.length, previous));
+    }
+    return this.pyramid[targetLevel]!;
   }
 }

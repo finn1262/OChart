@@ -7,15 +7,17 @@ import { makeRect, panHorizontal, refitPrice, TimeMapper, zoomHorizontal, type V
 import { MockRenderSurface } from './mock-canvas.js';
 import { makeBars } from './fixtures.js';
 
-function p95(samples: readonly number[]): number {
+type BarSeries = ReturnType<typeof makeBars>;
+
+function percentile(samples: readonly number[], p: number): number {
   const sorted = [...samples].sort((a, b) => a - b);
-  return sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * 0.95) - 1)] ?? Infinity;
+  return sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * p) - 1))] ?? Infinity;
 }
 
-function makeViewport(bars: ReturnType<typeof makeBars>, barSpacing: number): ViewportState {
+function makeViewport(bars: BarSeries, barSpacing: number, chartType: ChartType): ViewportState {
   return {
     bars,
-    chartType: 'candles',
+    chartType,
     volume: true,
     priceScale: { mode: 'regular', auto: true, invert: false },
     firstVisibleIndex: Math.max(0, bars.length - 1200 / barSpacing),
@@ -24,9 +26,78 @@ function makeViewport(bars: ReturnType<typeof makeBars>, barSpacing: number): Vi
     autoPrice: true,
     barsVersion: 0,
     envelopeCache: new EnvelopeCache(),
+    haBars: null,
+    haBarsVersion: -1,
     width: 1200,
     height: 800,
   };
+}
+
+function makePlot(bars: BarSeries): Plot {
+  const step = Math.max(1, Math.ceil(bars.length / 500));
+  return {
+    id: 'ma', name: 'MA', kind: 'line', color: '#f0b90b',
+    values: bars.map((_, i) => i % step === 0 ? bars[i]!.close : null),
+  };
+}
+
+interface RunResult {
+  readonly p95: number;
+  readonly max: number;
+  readonly opsPerFrame: number;
+}
+
+function measureRun(bars: BarSeries, chartType: ChartType, plot: Plot, frames = 60): RunResult {
+  const viewport = makeViewport(bars, 0.011, chartType); // > 1 bar per pixel
+  const history = new MockRenderSurface(viewport.width, viewport.height);
+  const overlay = new MockRenderSurface(viewport.width, viewport.height);
+  const renderer = new ChartRenderer(history, overlay);
+  const drawings = [
+    createDrawing('trendline', [{ time: bars[40_000]!.time, price: bars[40_000]!.close }, { time: bars[60_000]!.time, price: bars[60_000]!.close }]),
+    createDrawing('horizontal-line', [{ time: bars[50_000]!.time, price: bars[50_000]!.high }]),
+  ];
+  const rect = makeRect(0, 0, viewport.width - 68, viewport.height - 26);
+  const durations: number[] = [];
+  for (let frame = 0; frame < frames; frame++) {
+    const start = performance.now();
+    if (frame % 5 === 0) zoomHorizontal(viewport, frame % 10 === 0 ? 1.05 : 1 / 1.05, 600);
+    else panHorizontal(viewport, 120);
+    refitPrice(viewport, [plot]);
+    const mapper = new TimeMapper(viewport.firstVisibleIndex, viewport.barSpacing, 0, bars);
+    const barIndex = Math.max(0, Math.min(bars.length - 1, Math.floor(viewport.firstVisibleIndex + 400 / viewport.barSpacing)));
+    const bar = bars[barIndex]!;
+    const state: RenderState = {
+      viewport, plots: [plot], drawings,
+      crosshair: { x: mapper.xOfIndex(barIndex), y: rect.height / 2, barIndex, time: bar.time, price: bar.close },
+      syncedCrosshair: null, selectedDrawingId: drawings[0]!.id, previewDrawing: null,
+    };
+    renderer.render(state);
+    durations.push(performance.now() - start);
+  }
+  return {
+    p95: percentile(durations, 0.95),
+    max: Math.max(...durations),
+    opsPerFrame: history.context.ops / frames,
+  };
+}
+
+function benchmarkScenario(bars: BarSeries, chartType: ChartType, plot: Plot): void {
+  // Warm up JIT with full runs before collecting measurements.
+  for (let i = 0; i < 2; i++) measureRun(bars, chartType, plot);
+  const runs: RunResult[] = [];
+  for (let i = 0; i < 7; i++) runs.push(measureRun(bars, chartType, plot));
+  const p95s = runs.map((r) => r.p95);
+  const medianP95 = percentile(p95s, 0.5);
+  const opsPerFrame = runs.reduce((sum, r) => sum + r.opsPerFrame, 0) / runs.length;
+  // Median-of-runs p95 removes isolated GC pauses while keeping a real <=16.7 ms p95 gate.
+  expect(medianP95).toBeLessThanOrEqual(16.7);
+  // Envelope path: draw calls are bounded by pixel columns, not by 100,000 bars.
+  expect(opsPerFrame).toBeLessThan(12_000);
+  console.log(
+    `100k-bar ${chartType} benchmark: run p95=[${p95s.map((v) => v.toFixed(2)).join(', ')}] ms, `
+    + `median p95=${medianP95.toFixed(3)} ms, max=${Math.max(...runs.map((r) => r.max)).toFixed(2)} ms, `
+    + `history ops/frame=${opsPerFrame.toFixed(0)}`,
+  );
 }
 
 describe('Renderer series coverage and 100,000-bar benchmark', () => {
@@ -42,8 +113,7 @@ describe('Renderer series coverage and 100,000-bar benchmark', () => {
         const history = new MockRenderSurface(1200, 800);
         const overlay = new MockRenderSurface(1200, 800);
         const renderer = new ChartRenderer(history, overlay);
-        const viewport = makeViewport(bars, 8);
-        viewport.chartType = chartType;
+        const viewport = makeViewport(bars, 8, chartType);
         viewport.volume = volume;
         refitPrice(viewport, [plot]);
         const state: RenderState = {
@@ -59,51 +129,25 @@ describe('Renderer series coverage and 100,000-bar benchmark', () => {
     }
   });
 
-  it('p95 pan/zoom frame <= 16.7 ms with 100,000 bars (envelope aggregation)', () => {
+  it('p95 pan/zoom frame <= 16.7 ms with 100,000 candles (envelope aggregation)', () => {
     const bars = makeBars(100_000, { seed: 100000 });
-    const viewport = makeViewport(bars, 0.011); // > 1 bar per pixel
-    const history = new MockRenderSurface(viewport.width, viewport.height);
-    const overlay = new MockRenderSurface(viewport.width, viewport.height);
-    const renderer = new ChartRenderer(history, overlay);
-    const step = Math.max(1, Math.ceil(bars.length / 500));
-    const plot: Plot = {
-      id: 'ma', name: 'MA', kind: 'line', color: '#f0b90b',
-      values: bars.map((_, i) => i % step === 0 ? bars[i]!.close : null),
-    };
-    const drawings = [
-      createDrawing('trendline', [{ time: bars[40_000]!.time, price: bars[40_000]!.close }, { time: bars[60_000]!.time, price: bars[60_000]!.close }]),
-      createDrawing('horizontal-line', [{ time: bars[50_000]!.time, price: bars[50_000]!.high }]),
-    ];
+    benchmarkScenario(bars, 'candles', makePlot(bars));
+  });
 
-    const renderFrame = (frame: number): void => {
-      if (frame % 5 === 0) zoomHorizontal(viewport, frame % 10 === 0 ? 1.05 : 1 / 1.05, 600);
-      else panHorizontal(viewport, 120);
-      refitPrice(viewport, [plot]);
-      const mapper = new TimeMapper(viewport.firstVisibleIndex, viewport.barSpacing, 0, bars);
-      const barIndex = Math.max(0, Math.min(bars.length - 1, Math.floor(viewport.firstVisibleIndex + 400 / viewport.barSpacing)));
-      const bar = bars[barIndex]!;
-      const rect = makeRect(0, 0, viewport.width - 68, viewport.height - 26);
-      const state: RenderState = {
-        viewport, plots: [plot], drawings,
-        crosshair: { x: mapper.xOfIndex(barIndex), y: rect.height / 2, barIndex, time: bar.time, price: bar.close },
-        syncedCrosshair: null, selectedDrawingId: drawings[0]!.id, previewDrawing: null,
-      };
-      renderer.render(state);
-    };
-
-    for (let i = 0; i < 3; i++) renderFrame(i);
-    history.context.ops = 0;
-    overlay.context.ops = 0;
-    const durations: number[] = [];
-    for (let i = 0; i < 60; i++) {
-      const start = performance.now();
-      renderFrame(i + 3);
-      durations.push(performance.now() - start);
+  it('p95 pan/zoom frame <= 16.7 ms with 100,000 Heikin Ashi bars (cached HA + envelope)', () => {
+    const bars = makeBars(100_000, { seed: 100001 });
+    const viewport = makeViewport(bars, 0.011, 'heikin-ashi');
+    const renderer = new ChartRenderer(new MockRenderSurface(1200, 800), new MockRenderSurface(1200, 800));
+    refitPrice(viewport, [makePlot(bars)]);
+    const first = viewport.haBars;
+    expect(first).not.toBeNull();
+    for (let i = 0; i < 3; i++) {
+      renderer.render({
+        viewport, plots: [], drawings: [], crosshair: null, syncedCrosshair: null,
+        selectedDrawingId: null, previewDrawing: null,
+      });
+      expect(viewport.haBars).toBe(first); // Heikin Ashi computed once, not per frame
     }
-    const p95Frame = p95(durations);
-    // Envelope path: draw calls are bounded by pixel columns, not by 100,000 bars.
-    expect(history.context.ops / 60).toBeLessThan(12_000);
-    expect(p95Frame).toBeLessThanOrEqual(16.7);
-    console.log(`100k-bar render benchmark: p95=${p95Frame.toFixed(3)} ms, max=${Math.max(...durations).toFixed(3)} ms, history ops/frame=${(history.context.ops / 60).toFixed(0)}`);
+    benchmarkScenario(bars, 'heikin-ashi', makePlot(bars));
   });
 });

@@ -52,6 +52,28 @@ describe('Per-pixel min/max envelope (100,000 bars)', () => {
     expect(filledColumns).toBeGreaterThan(950);
   });
 
+  it('pyramid cache preserves full-series extremes and volumes across zoom levels', () => {
+    const cache = new EnvelopeCache();
+    const globalMin = Math.min(...bars.map((b) => b.low));
+    const globalMax = Math.max(...bars.map((b) => b.high));
+    const totalVolume = bars.reduce((sum, b) => sum + b.volume, 0);
+    for (const spacing of [0.5, 0.011, 0.004]) {
+      const env = cache.getVirtual(bars, spacing, 1, 'candles');
+      let lo = Infinity;
+      let hi = -Infinity;
+      let vol = 0;
+      for (let col = 0; col < env.columns; col++) {
+        if (env.filled[col] !== 1) continue;
+        lo = Math.min(lo, env.low[col]!);
+        hi = Math.max(hi, env.high[col]!);
+        vol += env.volume[col]!;
+      }
+      expect(lo).toBeCloseTo(globalMin, 8);
+      expect(hi).toBeCloseTo(globalMax, 8);
+      expect(vol).toBeCloseTo(totalVolume, 3);
+    }
+  });
+
   it('memoizes identical mappings and invalidates on change', () => {
     const cache = new EnvelopeCache();
     const params = {

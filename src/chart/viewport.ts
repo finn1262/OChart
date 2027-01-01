@@ -23,6 +23,9 @@ export interface ViewportState {
   barsVersion: number;
   /** Shared pan-invariant envelope cache, used when >1 bar maps to a pixel. */
   readonly envelopeCache?: EnvelopeCache;
+  /** Lazily computed Heikin Ashi bars, invalidated by barsVersion. */
+  haBars: readonly Bar[] | null;
+  haBarsVersion: number;
   width: number;
   height: number;
 }
@@ -60,18 +63,24 @@ export function visibleBarRange(state: ViewportState): { start: number; end: num
 
 /** Effective bars used for drawing (Heikin Ashi transforms source bars on demand). */
 export function displayBars(state: ViewportState): readonly Bar[] {
-  return state.chartType === 'heikin-ashi' ? toHeikinAshi(state.bars) : state.bars;
+  if (state.chartType !== 'heikin-ashi') return state.bars;
+  if (state.haBars !== null && state.haBarsVersion === state.barsVersion) return state.haBars;
+  const ha = toHeikinAshi(state.bars);
+  state.haBars = ha;
+  state.haBarsVersion = state.barsVersion;
+  return ha;
 }
 
 export function refitPrice(state: ViewportState, plots: readonly Plot[] = []): void {
   if (!state.autoPrice) return;
-  if (state.barSpacing < 1 && state.chartType !== 'heikin-ashi' && state.bars.length > 0 && state.envelopeCache) {
-    const env = state.envelopeCache.getVirtual(state.bars, state.barSpacing, state.barsVersion);
+  if (state.barSpacing < 1 && state.bars.length > 0 && state.envelopeCache) {
+    const display = displayBars(state);
+    const env = state.envelopeCache.getVirtual(display, state.barSpacing, state.barsVersion, state.chartType);
     const rect = priceRect(state);
     const offset = rect.left - state.firstVisibleIndex * state.barSpacing;
     state.priceRange = fitPriceRangeFromEnvelope(
       env, offset, state.firstVisibleIndex, rect.width,
-      scaleReference(state.bars, state.firstVisibleIndex), state.priceScale.mode, plots,
+      scaleReference(display, state.firstVisibleIndex), state.priceScale.mode, plots,
     );
     return;
   }

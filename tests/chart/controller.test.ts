@@ -119,6 +119,7 @@ describe('ChartController interaction contract', () => {
   it('supports drag pan, wheel zoom, keyboard pan/zoom, drawing and undo/redo', () => {
     const container = installDom();
     const controller = createChartController();
+    controller.setPriceScale({ mode: 'regular', auto: true, invert: false });
     const bars = makeBars(1000, { seed: 6 });
     controller.attach(container);
     controller.setBars(bars);
@@ -140,6 +141,8 @@ describe('ChartController interaction contract', () => {
     fire(container, 'keydown', { key: 'ArrowLeft', ctrlKey: false, shiftKey: false, preventDefault: () => {} });
     fire(container, 'keydown', { key: 'ArrowUp', ctrlKey: true, shiftKey: false, preventDefault: () => {} });
     fire(overlay, 'wheel', { clientX: 400, clientY: 200, deltaY: 100, ctrlKey: true, shiftKey: false, preventDefault: () => {} });
+    const impl = controller as typeof controller & { readonly priceScale: { readonly auto: boolean } };
+    expect(impl.priceScale.auto).toBe(false);
     fire(overlay, 'wheel', { clientX: 400, clientY: 200, deltaY: 100, ctrlKey: false, shiftKey: true, preventDefault: () => {} });
 
     let changes = 0;

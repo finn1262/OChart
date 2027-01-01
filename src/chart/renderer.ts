@@ -295,28 +295,62 @@ export class ChartRenderer {
     ctx.globalAlpha = 1;
     ctx.lineWidth = 1;
     const isLineOrArea = viewport.chartType === 'line' || viewport.chartType === 'area';
+    if (isLineOrArea) {
+      ctx.fillStyle = 'rgba(41, 98, 255, 0.18)';
+      ctx.strokeStyle = THEME.up;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      let started = false;
+      for (let col = 0; col < rect.width; col++) {
+        const v = virtualColumnAt(env, col, offset);
+        if (env.filled[v] !== 1) continue;
+        const x = rect.left + col + 0.5;
+        const y = mapper.map(env.high[v] ?? 0);
+        if (!started) { ctx.moveTo(x, y); started = true; }
+        else ctx.lineTo(x, y);
+      }
+      if (started) {
+        for (let col = rect.width - 1; col >= 0; col--) {
+          const v = virtualColumnAt(env, col, offset);
+          if (env.filled[v] !== 1) continue;
+          ctx.lineTo(rect.left + col + 0.5, mapper.map(env.low[v] ?? 0));
+        }
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.beginPath();
+      started = false;
+      for (let col = 0; col < rect.width; col++) {
+        const v = virtualColumnAt(env, col, offset);
+        if (env.filled[v] !== 1) continue;
+        const x = rect.left + col + 0.5;
+        const y = mapper.map(env.close[v] ?? 0);
+        if (!started) { ctx.moveTo(x, y); started = true; }
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+      return;
+    }
     for (let col = 0; col < rect.width; col++) {
       const v = virtualColumnAt(env, col, offset);
       if (env.filled[v] !== 1) continue;
       const x = rect.left + col + 0.5;
       const up = (env.close[v] ?? 0) >= (env.open[v] ?? 0);
-      ctx.strokeStyle = isLineOrArea ? THEME.up : up ? THEME.up : THEME.down;
+      ctx.strokeStyle = up ? THEME.up : THEME.down;
+      ctx.fillStyle = up ? THEME.up : THEME.down;
       ctx.beginPath();
       ctx.moveTo(x, mapper.map(env.high[v] ?? 0));
       ctx.lineTo(x, mapper.map(env.low[v] ?? 0));
       ctx.stroke();
-      if (!isLineOrArea) {
-        ctx.fillStyle = up ? THEME.up : THEME.down;
-        const y1 = mapper.map(env.open[v] ?? 0);
-        const y2 = mapper.map(env.close[v] ?? 0);
-        ctx.fillRect(x - 0.5, Math.min(y1, y2), 1, Math.max(1, Math.abs(y2 - y1)));
-      }
+      const y1 = mapper.map(env.open[v] ?? 0);
+      const y2 = mapper.map(env.close[v] ?? 0);
+      ctx.fillRect(x - 0.5, Math.min(y1, y2), 1, Math.max(1, Math.abs(y2 - y1)));
     }
   }
 
   private virtualEnvelope(viewport: ViewportState): VirtualEnvelope {
     const cache = viewport.envelopeCache ?? this.localEnvelopes;
-    return cache.getVirtual(viewport.bars, viewport.barSpacing, viewport.barsVersion);
+    return cache.getVirtual(displayBars(viewport), viewport.barSpacing, viewport.barsVersion, viewport.chartType);
   }
 
   private volumeMax(
