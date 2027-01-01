@@ -124,6 +124,17 @@ pub const CMD_DRAW_LOWER: &str = "drawing.lower";
 /// Command id: activate the Select tool.
 pub const CMD_TOOL_SELECT: &str = "tool.select";
 
+/// Hide all drawings on the active pane (TradingView `Ctrl+Alt+H`).
+pub const CMD_DRAW_HIDE_ALL: &str = "drawing.hide_all";
+/// Toggle Keep drawing mode.
+pub const CMD_DRAW_KEEP: &str = "drawing.keep";
+/// Toggle the right-side Object tree / Data window panel.
+pub const CMD_OBJECT_TREE: &str = "app.object_tree";
+/// Open the Magnets flyout.
+pub const CMD_MAGNETS: &str = "app.magnets";
+/// Arm Zoom in (drag rectangle) utility.
+pub const CMD_ZOOM_IN_RECT: &str = "app.zoom_in_rect";
+
 /// Returns the palette command id that adds built-in study `key` to the active pane.
 pub fn study_add_command(key: &str) -> String {
     format!("studies.add.{key}")
@@ -131,10 +142,7 @@ pub fn study_add_command(key: &str) -> String {
 
 /// Returns the palette command id that selects drawing tool `tool`.
 pub fn tool_command(tool: DrawingTool) -> String {
-    match crate::drawings_ui::tool_storage_id(tool) {
-        Some(id) => format!("tool.{id}"),
-        None => String::from(CMD_TOOL_SELECT),
-    }
+    format!("tool.{}", tool.storage_id())
 }
 
 /// Snapshot of undoable view configuration (never holds loaded bars).
@@ -438,6 +446,11 @@ pub fn command_specs() -> Vec<CommandSpec> {
         spec(CMD_DRAW_RAISE, "Drawing: raise one step", None),
         spec(CMD_DRAW_LOWER, "Drawing: lower one step", None),
         spec(CMD_TOOL_SELECT, "Tool: Select", None),
+        spec(CMD_DRAW_HIDE_ALL, "Drawing: hide all", Some("Ctrl+Alt+H")),
+        spec(CMD_DRAW_KEEP, "Drawing: keep drawing", None),
+        spec(CMD_OBJECT_TREE, "Object tree / Data window", None),
+        spec(CMD_MAGNETS, "Magnets: Off / Weak / Strong", None),
+        spec(CMD_ZOOM_IN_RECT, "Zoom in (drag rectangle)", None),
     ];
     for (key, label, _) in BUILTIN_STUDIES {
         specs.push(spec(
@@ -446,14 +459,14 @@ pub fn command_specs() -> Vec<CommandSpec> {
             None,
         ));
     }
-    for tool in DrawingTool::ALL {
+    for tool in DrawingTool::ALL_TOOLS {
         if tool == DrawingTool::Select {
             continue;
         }
         specs.push(spec(
             &tool_command(tool),
-            &format!("Tool: {}", tool.label()),
-            None,
+            &format!("Tool: {}", tool.spec().name),
+            tool.spec().shortcut,
         ));
     }
     specs

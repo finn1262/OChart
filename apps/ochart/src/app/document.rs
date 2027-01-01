@@ -689,6 +689,11 @@ pub(super) fn apply_loaded_prefs(data: &mut AppData, stored: &crate::prefs::Stor
     data.settings.timeframe_favourites = stored.timeframe_favourites.clone();
     data.settings.timeframe_menu_intervals = stored.timeframe_menu_intervals.clone();
     data.settings.drawing_toolbar_offset = stored.drawing_toolbar_offset;
+    data.settings.magnet_mode = stored.magnet_mode;
+    data.settings.magnet = stored.magnet_mode.is_enabled();
+    data.settings.keep_drawing = stored.keep_drawing;
+    data.settings.snap_to_indicators = stored.snap_to_indicators;
+    data.settings.always_remove_locked = stored.always_remove_locked;
     if let Some(chart) = &stored.chart {
         data.settings.chart = chart.clone().sanitized();
     }

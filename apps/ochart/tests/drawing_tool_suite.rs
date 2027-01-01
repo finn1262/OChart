@@ -1391,9 +1391,21 @@ fn releasing_chart_drag_over_favourites_toolbar_still_delivers_pointer_up() {
         &original.anchors
     ));
 
-    // Ctrl+drag on the body released over the toolbar also finishes cleanly and records one edit.
+    // Pressing Ctrl mid-drag (snapped move, no clone) and releasing over the toolbar also
+    // finishes cleanly and records one edit.
     t.click_at(body.0, body.1);
-    t.drag(body, release, Modifiers::NONE.with_ctrl());
+    t.mouse_move_frame(body.0, body.1);
+    t.mouse_down(body.0, body.1);
+    t.frame();
+    t.mouse_move((body.0 + release.0) * 0.5, (body.1 + release.1) * 0.5);
+    t.frame();
+    t.modifiers_changed(Modifiers::NONE.with_ctrl());
+    t.mouse_move(release.0, release.1);
+    t.frame();
+    t.mouse_up_mods(release.0, release.1, Modifiers::NONE.with_ctrl());
+    t.frame();
+    t.frame();
+    t.modifiers_changed(Modifiers::NONE);
     let ctrl_moved = t.app.pane_chart(0).unwrap().drawing(id).unwrap().clone();
     assert_ne!(
         ctrl_moved.anchors, original.anchors,
@@ -1691,16 +1703,18 @@ fn ctrl_multi_drag_moves_path_and_brush_members_with_primary() {
     assert_eq!(t.app.selected_drawings(), &[brush_id, path_id, trend_id]);
     assert_eq!(t.app.pane_chart(0).unwrap().selection, Some(trend_id));
 
-    // Ctrl+drag the primary Trendline: start with Ctrl (snapped), release Ctrl mid-drag so the
-    // multi-selection re-evaluates to free translation, then release over the chart.
+    // Drag the primary Trendline and press Ctrl mid-drag (snapped, no clone), then release Ctrl
+    // so the multi-selection re-evaluates to free translation, then release over the chart.
     let ctrl = Modifiers::NONE.with_ctrl();
     let mid = (trend_body.0 + 18.0, trend_body.1 + 12.0);
     let end = (trend_body.0 + 36.0, trend_body.1 + 24.0);
     t.mouse_move(trend_body.0, trend_body.1);
     t.frame();
-    t.mouse_down_mods(trend_body.0, trend_body.1, ctrl);
+    t.mouse_down(trend_body.0, trend_body.1);
     t.frame();
     t.mouse_move_frame(mid.0, mid.1);
+    t.modifiers_changed(ctrl);
+    t.frame();
     let snapped_path = t
         .app
         .pane_chart(0)

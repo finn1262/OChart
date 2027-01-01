@@ -4,7 +4,6 @@
 use super::*;
 
 use crate::chart_settings::{ChartSettings, clean_watermark_text};
-use ochart_engine::MagnetMode;
 use ochart_engine::Watermark;
 
 /// Alpha applied to the theme's muted text colour for the default watermark.
@@ -88,11 +87,7 @@ pub(super) fn build_chart(
     chart.set_theme(resolved_chart_theme(settings, dpi, true));
     chart.watermark = chart_watermark(&settings.chart, &base_theme);
     let _ = chart.set_timezone(&settings.timezone);
-    chart.set_magnet_mode(if settings.magnet {
-        MagnetMode::Strong
-    } else {
-        MagnetMode::Off
-    });
+    chart.set_magnet_mode(settings.magnet_mode);
     for pane in &mut chart.panes {
         let mut scale = TimeScale::with_bar_width(DEFAULT_BAR_WIDTH_DIP * dpi.clamp(0.5, 4.0));
         scale.right_offset = 5.0;

@@ -8,7 +8,9 @@ use std::sync::Arc;
 use ochart_adapters::{AssetClass, ExchangeType};
 use ochart_core::{ClosedBar, Expiry, FormingBar, MarketType, SeriesKey, Timeframe};
 use ochart_data::{ImportFormat, TimestampUnit};
-use ochart_engine::{Chart, ChartTheme, Drawing, DrawingId, DrawingTool, LineStyle};
+use ochart_engine::{
+    Chart, ChartTheme, DataAnchor, Drawing, DrawingId, DrawingTool, LineStyle, MagnetMode,
+};
 use ochart_indicators::BuiltinCatalog;
 use ochart_platform::Clipboard;
 use ochart_render::{Color, Rect};
@@ -1170,8 +1172,16 @@ pub struct AppSettings {
     pub reduced_motion: bool,
     /// Play a sound when alerts fire (Phase B2 delivery).
     pub sound: bool,
-    /// Snap drawing anchors and the crosshair to OHLC values.
+    /// Snap drawing anchors and the crosshair to OHLC values (kept in sync with `magnet_mode`).
     pub magnet: bool,
+    /// Persistent magnet sensitivity for crosshair and drawing snapping (P2-23).
+    pub magnet_mode: MagnetMode,
+    /// Arm repeated placement of the active drawing tool (P2-24).
+    pub keep_drawing: bool,
+    /// Magnet flyout "Snap to indicators" option (advisory note for v1).
+    pub snap_to_indicators: bool,
+    /// Remove objects flyout "Always remove locked drawings" option (P2-25).
+    pub always_remove_locked: bool,
     /// Explicit opt-in for local/private webhook endpoints (Phase B2 delivery).
     pub local_webhook_opt_in: bool,
     /// Compute-swarm concurrency (producer worker count).
@@ -1206,6 +1216,10 @@ impl Default for AppSettings {
             reduced_motion: false,
             sound: false,
             magnet: false,
+            magnet_mode: MagnetMode::Off,
+            keep_drawing: false,
+            snap_to_indicators: false,
+            always_remove_locked: false,
             local_webhook_opt_in: false,
             swarm_workers: 4,
             swarm_budget_units: 10_000,
@@ -1219,6 +1233,28 @@ impl Default for AppSettings {
             drawing_toolbar_offset: DEFAULT_TOOLBAR_OFFSET,
         }
     }
+}
+
+/// Temporary two-point Measure readout created by Shift+click (P2-28).
+///
+/// Stored in data space (UTC ms + price); rendered as an ephemeral overlay without creating a
+/// persisted Measure drawing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TemporaryMeasure {
+    /// First clicked anchor.
+    pub start: DataAnchor,
+    /// Second clicked anchor.
+    pub end: DataAnchor,
+    /// Price change (`end.price - start.price`).
+    pub price_delta: f64,
+    /// Percent price change relative to `start.price`.
+    pub percent: f64,
+    /// Elapsed bars between the two clicked bar times.
+    pub bars: i64,
+    /// Elapsed time in milliseconds.
+    pub duration_ms: i64,
+    /// Logical-pixel position of the readout overlay.
+    pub anchor_pixel: ochart_render::Point,
 }
 
 /// Draft form state for the Drawing properties dialog. Text fields hold raw user input until
@@ -1660,6 +1696,24 @@ pub(crate) struct AppData {
     pub toasts: Vec<Toast>,
     pub next_toast_id: u64,
     pub show_watchlist: bool,
+    /// Right-side Object tree / Data window panel visibility (P2-26).
+    pub show_object_tree: bool,
+    /// Selected tab of the Object tree panel (0 = Object tree, 1 = Data window).
+    pub object_tree_tab: usize,
+    /// Multi-selection of drawing rows in the Object tree panel.
+    pub object_tree_selected: Vec<DrawingId>,
+    /// Temporary Shift+click Measure readout (P2-28); no persisted ruler drawing.
+    pub temporary_measure: Option<TemporaryMeasure>,
+    pub temporary_measure_start: Option<DataAnchor>,
+    pub cursor_mode_pixel: Option<ochart_render::Point>,
+    pub zoom_rect_current: Option<ochart_render::Point>,
+    /// Press point of an active Zoom-in rectangular selection drag (P2-20).
+    pub zoom_rect_armed: bool,
+    pub zoom_rect_press: Option<ochart_render::Point>,
+    /// Hide indicators utility flag (P2-20/P2-25).
+    pub hide_indicators: bool,
+    /// Hide positions and orders utility flag (P2-20/P2-25).
+    pub hide_positions_and_orders: bool,
     pub hide_drawings: bool,
     pub lock_drawings: bool,
     pub history: CommandStack<crate::commands::EditSnapshot>,
@@ -1807,6 +1861,17 @@ impl AppData {
             toasts: Vec::new(),
             next_toast_id: 1,
             show_watchlist: true,
+            show_object_tree: false,
+            object_tree_tab: 0,
+            object_tree_selected: Vec::new(),
+            temporary_measure: None,
+            temporary_measure_start: None,
+            cursor_mode_pixel: None,
+            zoom_rect_current: None,
+            zoom_rect_armed: false,
+            zoom_rect_press: None,
+            hide_indicators: false,
+            hide_positions_and_orders: false,
             hide_drawings: false,
             lock_drawings: false,
             history: CommandStack::with_default_capacity(),

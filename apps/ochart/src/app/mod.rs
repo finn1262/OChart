@@ -1210,6 +1210,7 @@ impl App {
     pub fn set_magnet_mode(&mut self, mode: ochart_engine::MagnetMode) {
         let on = mode.is_enabled();
         if self.data.settings.magnet == on
+            && self.data.settings.magnet_mode == mode
             && self
                 .data
                 .panes
@@ -1219,10 +1220,58 @@ impl App {
             return;
         }
         self.data.settings.magnet = on;
+        self.data.settings.magnet_mode = mode;
         for pane in &mut self.data.panes {
             pane.chart.set_magnet_mode(mode);
         }
         self.mark_dirty();
+    }
+
+    /// Sets the left rail's vertical scroll offset in logical pixels.
+    pub fn set_rail_scroll(&mut self, offset: f32) {
+        self.ui
+            .set_scroll_offset(ochart_ui::id("rail.scroll"), offset);
+    }
+
+    /// Closes any open toolkit popup (used by UI automation and tests).
+    pub fn close_popup(&mut self) {
+        self.ui.close_popup();
+    }
+
+    /// Arms or disarms Keep drawing (P2-24) and persists the preference.
+    pub fn set_keep_drawing(&mut self, on: bool) {
+        if self.data.settings.keep_drawing != on {
+            self.data.settings.keep_drawing = on;
+            self.mark_dirty();
+        }
+    }
+
+    /// Current Keep drawing flag.
+    pub fn keep_drawing(&self) -> bool {
+        self.data.settings.keep_drawing
+    }
+
+    /// Current "Always remove locked drawings" option.
+    pub fn always_remove_locked(&self) -> bool {
+        self.data.settings.always_remove_locked
+    }
+
+    /// Current temporary Shift+click Measure readout, if any.
+    pub fn temporary_measure(&self) -> Option<&crate::state::TemporaryMeasure> {
+        self.data.temporary_measure.as_ref()
+    }
+
+    /// True when the right-side Object tree panel is visible.
+    pub fn object_tree_visible(&self) -> bool {
+        self.data.show_object_tree
+    }
+
+    /// Shows or hides the right-side Object tree / Data window panel.
+    pub fn set_object_tree_visible(&mut self, visible: bool) {
+        if self.data.show_object_tree != visible {
+            self.data.show_object_tree = visible;
+            self.mark_dirty();
+        }
     }
 
     /// Current magnet sensitivity on the active pane.

@@ -576,3 +576,14 @@ bridge, painter, theme tokens/contrast and semantics helpers.
 - **Text input undo** stores one snapshot per edit (no typing-run coalescing) and is bounded to 200
   entries; selection excludes the trailing newline for multi-line clipboard input (fields are
   single-line and strip line breaks on paste).
+## 5. Drawing UX toolkit additions (issue #127)
+
+`BuiltinIcon` gained OChart-native vector glyphs (`ArrowRight`, `Magnet`, `Keep`, `EyeOff`,
+`Unlock`, `Ruler`, `Eraser`, `TextGlyph`, `Crosshair`, `Group`, `ZoomIn`, `Channel`, `Levels`,
+`Gann`, `Shapes`, `Arrow`) drawn on the toolkit's 16-unit vector grid with `painter::paint_icon`;
+the unit test in `painter.rs` covers every icon. No TradingView icons or assets are used.
+
+`UiFrame::context_menu` is used declaratively for the 19 category tool flyouts and the Magnets,
+Lock, Hide and Remove objects flyouts, with shortcut hints surfaced as menu-item accessibility
+descriptions. `Ui::open_context_menu(id, x, y)` opens them programmatically from rail buttons, and
+`UiAction::Clicked(item_id)` / `UiAction::MenuClosed(owner_id)` drive the app state.

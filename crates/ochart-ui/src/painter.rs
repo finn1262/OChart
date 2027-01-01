@@ -81,6 +81,38 @@ pub enum BuiltinIcon {
     LongPosition,
     /// Short position (downward arrow under a top line).
     ShortPosition,
+    /// Right-pointing chevron (`>` flyout arrow).
+    ArrowRight,
+    /// Magnet horseshoe (OHLC snapping).
+    Magnet,
+    /// Keep-drawing repeat loop.
+    Keep,
+    /// Crossed-out eye (hidden objects).
+    EyeOff,
+    /// Open padlock (unlocked objects).
+    Unlock,
+    /// Measuring ruler.
+    Ruler,
+    /// Eraser block.
+    Eraser,
+    /// Text / note glyph (outlined "T").
+    TextGlyph,
+    /// Crosshair target.
+    Crosshair,
+    /// Group of drawings (overlapping squares).
+    Group,
+    /// Magnifier with plus (rectangular zoom-in).
+    ZoomIn,
+    /// Parallel channel glyph.
+    Channel,
+    /// Fibonacci level glyph.
+    Levels,
+    /// Gann square with diagonal.
+    Gann,
+    /// Geometric shapes glyph (triangle and circle).
+    Shapes,
+    /// Diagonal arrow glyph.
+    Arrow,
 }
 
 /// Painter that converts logical widget-local drawing commands into physical display items.
@@ -609,6 +641,149 @@ pub fn paint_icon(
             line(painter, (8.0, 4.0), (8.0, 12.5));
             line(painter, (5.0, 12.5), (11.0, 12.5));
         }
+        BuiltinIcon::ArrowRight => poly(painter, &[(5.0, 3.0), (11.0, 8.0), (5.0, 13.0)], false),
+        BuiltinIcon::Magnet => {
+            poly(
+                painter,
+                &[
+                    (4.0, 12.0),
+                    (4.0, 7.0),
+                    (5.0, 4.5),
+                    (8.0, 3.5),
+                    (11.0, 4.5),
+                    (12.0, 7.0),
+                    (12.0, 12.0),
+                ],
+                false,
+            );
+            line(painter, (4.0, 12.0), (6.5, 12.0));
+            line(painter, (9.5, 12.0), (12.0, 12.0));
+            line(painter, (4.0, 7.0), (6.0, 7.0));
+            line(painter, (10.0, 7.0), (12.0, 7.0));
+        }
+        BuiltinIcon::Keep => {
+            poly(
+                painter,
+                &[(3.0, 6.0), (3.0, 4.0), (13.0, 4.0), (11.0, 2.0)],
+                false,
+            );
+            poly(
+                painter,
+                &[(13.0, 10.0), (13.0, 12.0), (3.0, 12.0), (5.0, 14.0)],
+                false,
+            );
+        }
+        BuiltinIcon::EyeOff => {
+            poly(
+                painter,
+                &[
+                    (2.0, 8.0),
+                    (5.0, 5.0),
+                    (8.0, 4.0),
+                    (11.0, 5.0),
+                    (14.0, 8.0),
+                    (11.0, 11.0),
+                    (8.0, 12.0),
+                    (5.0, 11.0),
+                ],
+                true,
+            );
+            circle(painter, (8.0, 8.0), 2.0, None, None);
+            line(painter, (3.0, 13.0), (13.0, 3.0));
+        }
+        BuiltinIcon::Unlock => {
+            poly(
+                painter,
+                &[(5.0, 8.0), (5.0, 5.5), (7.0, 3.5), (10.0, 3.5), (12.0, 5.5)],
+                false,
+            );
+            poly(
+                painter,
+                &[(3.5, 8.0), (12.5, 8.0), (12.5, 13.0), (3.5, 13.0)],
+                true,
+            );
+        }
+        BuiltinIcon::Ruler => {
+            poly(
+                painter,
+                &[(2.0, 10.0), (10.0, 2.0), (14.0, 6.0), (6.0, 14.0)],
+                true,
+            );
+            line(painter, (5.0, 7.0), (7.0, 9.0));
+            line(painter, (8.0, 4.0), (10.0, 6.0));
+        }
+        BuiltinIcon::Eraser => {
+            poly(
+                painter,
+                &[
+                    (3.0, 10.0),
+                    (9.0, 4.0),
+                    (13.5, 8.5),
+                    (7.5, 14.0),
+                    (3.0, 14.0),
+                ],
+                true,
+            );
+            line(painter, (6.0, 7.0), (11.0, 12.0));
+        }
+        BuiltinIcon::TextGlyph => {
+            line(painter, (3.0, 4.0), (13.0, 4.0));
+            line(painter, (8.0, 4.0), (8.0, 13.0));
+            line(painter, (6.0, 13.0), (10.0, 13.0));
+        }
+        BuiltinIcon::Crosshair => {
+            circle(painter, (8.0, 8.0), 4.0, None, None);
+            line(painter, (8.0, 1.0), (8.0, 4.0));
+            line(painter, (8.0, 12.0), (8.0, 15.0));
+            line(painter, (1.0, 8.0), (4.0, 8.0));
+            line(painter, (12.0, 8.0), (15.0, 8.0));
+        }
+        BuiltinIcon::Group => {
+            poly(
+                painter,
+                &[(2.0, 2.0), (9.0, 2.0), (9.0, 9.0), (2.0, 9.0)],
+                true,
+            );
+            poly(
+                painter,
+                &[(7.0, 7.0), (14.0, 7.0), (14.0, 14.0), (7.0, 14.0)],
+                true,
+            );
+        }
+        BuiltinIcon::ZoomIn => {
+            circle(painter, (7.0, 7.0), 4.5, None, None);
+            line(painter, (10.5, 10.5), (14.0, 14.0));
+            line(painter, (7.0, 5.0), (7.0, 9.0));
+            line(painter, (5.0, 7.0), (9.0, 7.0));
+        }
+        BuiltinIcon::Channel => {
+            line(painter, (2.0, 11.0), (13.0, 4.0));
+            line(painter, (3.0, 14.0), (14.0, 7.0));
+            line(painter, (5.0, 10.0), (6.0, 13.0));
+        }
+        BuiltinIcon::Levels => {
+            line(painter, (3.0, 13.0), (13.0, 3.0));
+            line(painter, (3.0, 11.0), (11.0, 3.0));
+            line(painter, (3.0, 7.0), (7.0, 3.0));
+            line(painter, (3.0, 3.0), (13.0, 13.0));
+        }
+        BuiltinIcon::Gann => {
+            poly(
+                painter,
+                &[(3.0, 3.0), (13.0, 3.0), (13.0, 13.0), (3.0, 13.0)],
+                true,
+            );
+            line(painter, (3.0, 3.0), (13.0, 13.0));
+            line(painter, (3.0, 13.0), (13.0, 3.0));
+        }
+        BuiltinIcon::Shapes => {
+            poly(painter, &[(3.0, 13.0), (7.0, 4.0), (11.0, 13.0)], true);
+            circle(painter, (12.0, 5.0), 2.5, None, None);
+        }
+        BuiltinIcon::Arrow => {
+            line(painter, (3.0, 13.0), (12.0, 4.0));
+            poly(painter, &[(8.0, 4.0), (12.0, 4.0), (12.0, 8.0)], false);
+        }
         BuiltinIcon::ShortPosition => {
             poly(painter, &[(3.0, 6.8), (8.0, 12.0), (13.0, 6.8)], false);
             line(painter, (8.0, 3.5), (8.0, 12.0));
@@ -745,6 +920,22 @@ mod tests {
             BuiltinIcon::Brush,
             BuiltinIcon::LongPosition,
             BuiltinIcon::ShortPosition,
+            BuiltinIcon::ArrowRight,
+            BuiltinIcon::Magnet,
+            BuiltinIcon::Keep,
+            BuiltinIcon::EyeOff,
+            BuiltinIcon::Unlock,
+            BuiltinIcon::Ruler,
+            BuiltinIcon::Eraser,
+            BuiltinIcon::TextGlyph,
+            BuiltinIcon::Crosshair,
+            BuiltinIcon::Group,
+            BuiltinIcon::ZoomIn,
+            BuiltinIcon::Channel,
+            BuiltinIcon::Levels,
+            BuiltinIcon::Gann,
+            BuiltinIcon::Shapes,
+            BuiltinIcon::Arrow,
         ];
         for icon in icons {
             let mut items = Vec::new();

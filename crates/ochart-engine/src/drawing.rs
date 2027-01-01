@@ -1332,6 +1332,51 @@ pub fn constrain_angle(origin: Point, target: Point, step_degrees: f32) -> Point
     if result.is_finite() { result } else { target }
 }
 
+/// Constrains a drawing creation or handle-resize target when Shift is held (P2-27).
+///
+/// Lines and channels snap to 45°/horizontal multiples, rectangles/ellipses/circles become
+/// squares/circles in screen space, and Gann tools use fixed screen-space increments.
+pub fn constrain_tool_target(tool: DrawingTool, origin: Point, target: Point) -> Point {
+    if !origin.is_finite() || !target.is_finite() {
+        return target;
+    }
+    let dx = target.x - origin.x;
+    let dy = target.y - origin.y;
+    let sx = if dx >= 0.0 { 1.0 } else { -1.0 };
+    let sy = if dy >= 0.0 { 1.0 } else { -1.0 };
+    match tool {
+        DrawingTool::Trendline
+        | DrawingTool::Ray
+        | DrawingTool::InfoLine
+        | DrawingTool::ExtendedLine
+        | DrawingTool::TrendAngle
+        | DrawingTool::ParallelChannel
+        | DrawingTool::FlatTopBottom
+        | DrawingTool::DisjointChannel
+        | DrawingTool::RegressionTrend
+        | DrawingTool::FibChannel
+        | DrawingTool::FibSpeedResistanceFan
+        | DrawingTool::GannFan => constrain_angle(origin, target, ANGLE_SNAP_STEP_DEGREES),
+        DrawingTool::Rectangle
+        | DrawingTool::RotatedRectangle
+        | DrawingTool::Circle
+        | DrawingTool::Ellipse
+        | DrawingTool::GannSquare
+        | DrawingTool::GannBox
+        | DrawingTool::Triangle
+        | DrawingTool::Arc => {
+            let side = dx.abs().max(dy.abs());
+            Point::new(origin.x + sx * side, origin.y + sy * side)
+        }
+        DrawingTool::GannSquareFixed => {
+            let step = 32.0_f32;
+            let side = (dx.abs().max(dy.abs()) / step).round().max(1.0) * step;
+            Point::new(origin.x + sx * side, origin.y + sy * side)
+        }
+        _ => target,
+    }
+}
+
 /// Result of resolving a raw pointer pixel through the chart's shared OHLC snapping path.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SnapResult {
@@ -1600,15 +1645,10 @@ pub fn resize_drawing_handle(
         return false;
     }
     let mut target = target_pixel;
-    if constrain_angle_enabled
-        && matches!(drawing.tool, DrawingTool::Trendline | DrawingTool::Ray)
-        && drawing.anchors.len() >= 2
-    {
+    if constrain_angle_enabled && drawing.anchors.len() >= 2 {
         let other = if handle == 0 { 1 } else { 0 };
         let origin = tf.anchor_to_point(&drawing.anchors[other]);
-        if origin.is_finite() {
-            target = constrain_angle(origin, target, ANGLE_SNAP_STEP_DEGREES);
-        }
+        target = constrain_tool_target(drawing.tool, origin, target);
     }
     apply_resize_target(drawing, handle, tf.point_to_anchor(target))
 }

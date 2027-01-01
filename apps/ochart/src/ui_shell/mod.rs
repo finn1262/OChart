@@ -24,6 +24,7 @@ use crate::state::{
 };
 
 mod chart_column;
+mod object_tree;
 mod overlays;
 mod status_strip;
 mod timeframe_menu;
@@ -34,7 +35,10 @@ mod watchlist;
 
 use crate::drawing_toolbar::toolbar_layout as favourites_toolbar_layout;
 use chart_column::chart_column;
-use overlays::{drawing_context_menu, price_scale_context_menu, toasts};
+use overlays::{
+    category_flyouts, drawing_context_menu, drawing_cursor_overlay, price_scale_context_menu,
+    temporary_measure_overlay, toasts, utility_flyouts,
+};
 use status_strip::status_strip;
 use timeframe_menu::timeframe_menu;
 use tool_rail::rail;
@@ -103,6 +107,10 @@ pub(crate) fn build(
         crate::dialogs::build(ui, data, alerts, replay);
         drawing_context_menu(ui, data);
         price_scale_context_menu(ui, data);
+        category_flyouts(ui, data);
+        utility_flyouts(ui, data);
+        temporary_measure_overlay(ui, data);
+        drawing_cursor_overlay(ui, data);
     });
 }
 
@@ -179,7 +187,17 @@ fn body(ui: &mut UiFrame<'_>, data: &AppData, replay: &ReplayController) {
         |ui| rail(ui, data),
         |ui| {
             let rest_w = (logical_w - rail_w - handle).max(220.0);
-            if data.show_watchlist {
+            if data.show_object_tree {
+                let chart_w = (rest_w - handle - watch_w).max(220.0);
+                ui.split_h(
+                    id("chart.object_tree.split"),
+                    chart_w,
+                    220.0,
+                    chart_w,
+                    |ui| chart_column(ui, data, replay, chart_w, logical_h, handle),
+                    |ui| object_tree::object_tree_panel(ui, data, watch_w),
+                );
+            } else if data.show_watchlist {
                 let chart_w = (rest_w - handle - watch_w).max(220.0);
                 ui.split_h(
                     id("chart.watch.split"),

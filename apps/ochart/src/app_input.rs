@@ -3,8 +3,9 @@
 
 use super::*;
 use crate::state::DrawingContextMenu;
+use crate::state::TemporaryMeasure;
 use ochart_engine::{
-    ChartEvent, DEFAULT_HIT_TOLERANCE, HANDLE_HIT_TOLERANCE, hit_handle, hit_test,
+    ChartEvent, DEFAULT_HIT_TOLERANCE, DataAnchor, HANDLE_HIT_TOLERANCE, hit_handle, hit_test,
 };
 use ochart_platform::MouseButton;
 use ochart_render::Point;
@@ -107,26 +108,7 @@ impl App {
         let toolbar_layout = crate::drawing_toolbar::toolbar_layout(&self.data);
         // A chart context-menu item click, click-away close or Escape close was handled by the
         // toolkit popup layer this frame; the same pointer/key events must not reach the chart.
-        let context_menu_consumed = out.actions.iter().any(|action| match action {
-            UiAction::MenuClosed(owner) => {
-                *owner == ids::chart_context_menu() || *owner == ids::price_scale_context_menu()
-            }
-            UiAction::Clicked(widget) => {
-                *widget == ids::ctx_delete_drawing()
-                    || *widget == ids::ctx_remove_all_drawings()
-                    || *widget == ids::ctx_drawing_properties()
-                    || *widget == ids::ctx_toggle_lock_drawing()
-                    || *widget == ids::ctx_hide_drawing()
-                    || *widget == ids::ctx_price_auto()
-                    || *widget == ids::ctx_price_invert()
-                    || *widget == ids::ctx_price_regular()
-                    || *widget == ids::ctx_price_percent()
-                    || *widget == ids::ctx_price_indexed()
-                    || *widget == ids::ctx_price_log()
-                    || *widget == ids::ctx_price_labels_lines()
-            }
-            _ => false,
-        });
+        let context_menu_consumed = out.actions.iter().any(flyout_consumed);
         for event in events {
             match event {
                 InputEvent::KeyDown { key, modifiers, .. } => {
@@ -186,9 +168,11 @@ impl App {
                             if let Some(ChartEvent::DrawingCreated(id)) =
                                 self.data.panes[pane].chart.finish_pending()
                             {
-                                self.data.panes[pane]
-                                    .chart
-                                    .set_drawing_tool(DrawingTool::Select);
+                                if !self.data.settings.keep_drawing {
+                                    self.data.panes[pane]
+                                        .chart
+                                        .set_drawing_tool(DrawingTool::Select);
+                                }
                                 self.data.selected_drawings = vec![id];
                                 self.drawing_drag = None;
                                 self.pending_ctrl_click = None;
@@ -202,6 +186,11 @@ impl App {
                         self.pending_ctrl_click = None;
                         self.drawing_toolbar_drag = None;
                         self.interaction_pane = None;
+                        self.data.temporary_measure = None;
+                        self.data.temporary_measure_start = None;
+                        self.data.zoom_rect_armed = false;
+                        self.data.zoom_rect_press = None;
+                        self.data.zoom_rect_current = None;
                         let pane = self.data.active_index();
                         let chart = &mut self.data.panes[pane].chart;
                         chart.cancel_pending();
@@ -256,6 +245,18 @@ impl App {
                     if !self.handle_price_axis_right_click(*x, *y) {
                         self.handle_chart_right_click(*x, *y, dpi);
                     }
+                }
+                InputEvent::MouseDown {
+                    button: MouseButton::Middle,
+                    x,
+                    y,
+                    modifiers,
+                } => {
+                    self.apply_modifiers(*modifiers);
+                    if overlay_open || context_menu_consumed {
+                        continue;
+                    }
+                    self.delete_drawing_at_point(*x, *y, dpi);
                 }
                 InputEvent::MouseDown {
                     button: MouseButton::Left,
@@ -320,11 +321,50 @@ impl App {
                         // Click in the pane header: activation only.
                         continue;
                     }
+                    // Zoom-in rectangular selection utility (P2-20).
+                    if self.data.zoom_rect_armed {
+                        if let Some(tf) = self.data.panes[index].chart.transform(0)
+                            && tf.plot.contains(point.x, point.y)
+                        {
+                            self.data.zoom_rect_press = Some(point);
+                            self.data.zoom_rect_current = Some(point);
+                            self.interaction_pane = Some(index);
+                        }
+                        continue;
+                    }
+                    // Eraser cursor: drag erases drawings under the stroke; Ctrl+drag partially
+                    // erases polylines/paths/brushes (P2-32).
+                    if self.data.panes[index].chart.drawing_tool == DrawingTool::Eraser {
+                        let before = self.capture_edit();
+                        if self.erase_drawing_at_point(index, point, modifiers.ctrl) {
+                            self.record_edit("Erase drawing", before);
+                        }
+                        self.interaction_pane = Some(index);
+                        continue;
+                    }
+                    // Shift+click temporary Measure readout (P2-28), only in Select mode on
+                    // empty plot space so drawing selection and resize keep working.
+                    if modifiers.shift
+                        && self.data.panes[index].chart.drawing_tool == DrawingTool::Select
+                        && self.chart_drawing_hit(index, point).is_none()
+                        && let Some(anchor) = self.data.panes[index].chart.pixel_to_data(0, point)
+                    {
+                        self.handle_shift_measure_click(index, point, anchor);
+                        self.interaction_pane = None;
+                        continue;
+                    }
+                    if !modifiers.shift
+                        && (self.data.temporary_measure.is_some()
+                            || self.data.temporary_measure_start.is_some())
+                    {
+                        self.data.temporary_measure = None;
+                        self.data.temporary_measure_start = None;
+                    }
                     let mods = engine_modifiers(*modifiers);
                     let selected_snapshot = self.data.selected_drawings.clone();
                     // Ctrl+click on a drawing toggles multi-selection, but only when the press
-                    // stays inside the click threshold; Ctrl+drag moves/resizes the drawing with
-                    // OHLC snapping. Handles of the selected drawing always start a snapped resize.
+                    // stays inside the click threshold; Ctrl+drag on a multi-selection clones;
+                    // otherwise Ctrl+drag moves/resizes the drawing with OHLC snapping.
                     let ctrl_toggle = if modifiers.ctrl
                         && self.data.panes[index].chart.drawing_tool == DrawingTool::Select
                     {
@@ -350,9 +390,11 @@ impl App {
                     let mut created_id = None;
                     match event {
                         Some(ChartEvent::DrawingCreated(id)) => {
-                            self.data.panes[index]
-                                .chart
-                                .set_drawing_tool(DrawingTool::Select);
+                            if !self.data.settings.keep_drawing {
+                                self.data.panes[index]
+                                    .chart
+                                    .set_drawing_tool(DrawingTool::Select);
+                            }
                             self.data.selected_drawings = vec![id];
                             created_id = Some(id);
                             self.record_edit("Create drawing", edit_before);
@@ -406,6 +448,31 @@ impl App {
                     if overlay_open || context_menu_consumed {
                         continue;
                     }
+                    let point = Point::new(*x, *y);
+                    if !self.data.panes[self.data.active_index()]
+                        .chart
+                        .drawing_tool
+                        .is_drawing()
+                    {
+                        self.data.cursor_mode_pixel = Some(point);
+                    }
+                    if self.data.zoom_rect_press.is_some() {
+                        self.data.zoom_rect_current = Some(point);
+                        continue;
+                    }
+                    if self.interaction_pane == Some(self.data.active_index())
+                        && self.data.panes[self.data.active_index()].chart.drawing_tool
+                            == DrawingTool::Eraser
+                    {
+                        let before = self.capture_edit();
+                        let _ = self.erase_drawing_at_point(
+                            self.data.active_index(),
+                            point,
+                            self.modifiers.ctrl,
+                        );
+                        self.record_edit("Erase drawing", before);
+                        continue;
+                    }
                     // A press that moves past the click threshold is a drag, never the first
                     // half of a double-click (axis drags start on the time/price axes).
                     if let Some((_, px, py, _)) = self.last_chart_click {
@@ -444,8 +511,18 @@ impl App {
                             // pointer leaves the click threshold or releases.
                             continue;
                         }
-                        // The press became a drag: subsequent moves are snapped body drags.
-                        self.pending_ctrl_click = None;
+                        let pane = pending.pane;
+                        let multi_before = pending.multi_before.clone();
+                        // Ctrl held at pointer-down and moved past the click threshold clones the
+                        // selected drawing(s) in place and drags the clones (P2-29). Ctrl pressed
+                        // mid-drag (no pending Ctrl+click) keeps #124's snapped move behaviour.
+                        self.clone_and_drag_selection(
+                            pane,
+                            &multi_before,
+                            point,
+                            engine_modifiers(self.modifiers),
+                        );
+                        continue;
                     }
                     if let Some(index) = self.interaction_pane {
                         let point = Point::new(*x, *y);
@@ -455,24 +532,27 @@ impl App {
                         }
                         if let Some(drag) = &self.drawing_drag
                             && drag.pane == index
-                            && drag.multi
                         {
-                            let dragged = drag.dragged;
-                            let before = drag.before.clone();
-                            let others: Vec<DrawingId> = self
-                                .data
-                                .selected_drawings
-                                .iter()
-                                .copied()
-                                .filter(|id| *id != dragged)
-                                .collect();
-                            if let Some(pane) = self.data.panes.get_mut(index) {
-                                drawings_ui::apply_multi_drag(
-                                    &mut pane.chart,
-                                    dragged,
-                                    &others,
-                                    &before,
-                                );
+                            if self.modifiers.shift && !drag.multi {
+                                self.apply_shift_axis_lock(index, drag.dragged);
+                            } else if drag.multi {
+                                let dragged = drag.dragged;
+                                let before = drag.before.clone();
+                                let others: Vec<DrawingId> = self
+                                    .data
+                                    .selected_drawings
+                                    .iter()
+                                    .copied()
+                                    .filter(|id| *id != dragged)
+                                    .collect();
+                                if let Some(pane) = self.data.panes.get_mut(index) {
+                                    drawings_ui::apply_multi_drag(
+                                        &mut pane.chart,
+                                        dragged,
+                                        &others,
+                                        &before,
+                                    );
+                                }
                             }
                         }
                     } else if let Some(index) = self.pane_at_point(*x, *y, dpi, false) {
@@ -499,6 +579,20 @@ impl App {
                 } => {
                     self.apply_modifiers(*modifiers);
                     if context_menu_consumed {
+                        continue;
+                    }
+                    if let Some(press) = self.data.zoom_rect_press.take() {
+                        let current = self.data.zoom_rect_current.take().unwrap_or(press);
+                        self.data.zoom_rect_armed = false;
+                        self.apply_zoom_rect(press, current);
+                        self.interaction_pane = None;
+                        continue;
+                    }
+                    if self.interaction_pane == Some(self.data.active_index())
+                        && self.data.panes[self.data.active_index()].chart.drawing_tool
+                            == DrawingTool::Eraser
+                    {
+                        self.interaction_pane = None;
                         continue;
                     }
                     // Only a mouse-up that belongs to the toolbar itself is consumed; a chart
@@ -551,7 +645,9 @@ impl App {
                             .get_mut(index)
                             .and_then(|pane| pane.chart.pointer_up(point, mods));
                         if let Some(ChartEvent::DrawingCreated(id)) = up_event {
-                            if let Some(pane) = self.data.panes.get_mut(index) {
+                            if !self.data.settings.keep_drawing
+                                && let Some(pane) = self.data.panes.get_mut(index)
+                            {
                                 pane.chart.set_drawing_tool(DrawingTool::Select);
                             }
                             self.data.selected_drawings = vec![id];
@@ -658,10 +754,23 @@ impl App {
             return false;
         }
         let index = self.data.active_index();
+        let selection_blocks_arrows = !self.data.selected_drawings.is_empty();
+        if selection_blocks_arrows && !modifiers.ctrl && !modifiers.alt {
+            match key {
+                Key::Left | Key::Right => {
+                    self.nudge_selected_drawings(if key == Key::Right { 1 } else { -1 }, 0);
+                    return true;
+                }
+                Key::Up | Key::Down => {
+                    self.nudge_selected_drawings(0, if key == Key::Up { 1 } else { -1 });
+                    return true;
+                }
+                _ => {}
+            }
+        }
         let Some(chart) = self.data.panes.get_mut(index).map(|pane| &mut pane.chart) else {
             return false;
         };
-        let selection_blocks_arrows = !self.data.selected_drawings.is_empty();
         match key {
             Key::Left | Key::Right => {
                 if selection_blocks_arrows {
@@ -838,6 +947,376 @@ impl App {
     }
 }
 
+impl App {
+    /// True when a toolkit action belongs to a P2 flyout or chart-management utility and the
+    /// raw pointer/key event in the same frame must not reach the chart.
+    fn chart_drawing_hit(&self, pane: usize, point: Point) -> Option<DrawingId> {
+        let chart = &self.data.panes[pane].chart;
+        let tf = chart.transform(0)?;
+        chart.drawings.iter().rev().find_map(|drawing| {
+            if drawing.locked || !drawing.visible {
+                return None;
+            }
+            hit_test(drawing, &tf, point, DEFAULT_HIT_TOLERANCE).map(|_| drawing.id)
+        })
+    }
+
+    /// Handles one click of the two-point Shift+click temporary Measure flow (P2-28).
+    fn handle_shift_measure_click(&mut self, pane: usize, point: Point, anchor: DataAnchor) {
+        let Some(start) = self.data.temporary_measure_start.take() else {
+            self.data.temporary_measure = None;
+            self.data.temporary_measure_start = Some(anchor);
+            self.data.selected_drawings.clear();
+            let _ = self.data.panes[pane].chart.select_drawing(None);
+            return;
+        };
+        let chart = &self.data.panes[pane].chart;
+        let bars = chart.transform(0).map_or_else(
+            || {
+                let step = drawings_ui::pane_bar_step_ms(&self.data.panes[pane]).max(1);
+                (anchor.time - start.time) / step
+            },
+            |tf| (tf.time_to_index(anchor.time) - tf.time_to_index(start.time)).round() as i64,
+        );
+        let percent = if start.price.abs() > 1e-12 {
+            (anchor.price - start.price) * 100.0 / start.price
+        } else {
+            0.0
+        };
+        self.data.temporary_measure = Some(TemporaryMeasure {
+            price_delta: anchor.price - start.price,
+            percent,
+            bars,
+            duration_ms: anchor.time.saturating_sub(start.time),
+            start,
+            end: anchor,
+            anchor_pixel: point,
+        });
+    }
+
+    /// Deletes an unlocked drawing under `point` (middle-wheel click, P2-30).
+    fn delete_drawing_at_point(&mut self, x: f32, y: f32, dpi: f32) {
+        let Some(pane) = self.pane_at_point(x, y, dpi, false) else {
+            return;
+        };
+        let Some(id) = self.chart_drawing_hit(pane, Point::new(x, y)) else {
+            return;
+        };
+        let before = self.capture_edit();
+        if self.data.panes[pane].chart.delete_drawing(id).is_some() {
+            self.data
+                .selected_drawings
+                .retain(|candidate| *candidate != id);
+            self.data
+                .object_tree_selected
+                .retain(|candidate| *candidate != id);
+            self.record_edit("Delete drawing", before);
+        }
+    }
+
+    /// Erases an unlocked drawing under `point`. With `partial`, variable-anchor tools have the
+    /// touched anchors cut or removed (P2-32).
+    fn erase_drawing_at_point(&mut self, pane: usize, point: Point, partial: bool) -> bool {
+        let Some(hit_id) = self.chart_drawing_hit(pane, point) else {
+            return false;
+        };
+        let chart = &mut self.data.panes[pane].chart;
+        let Some(drawing) = chart.drawing(hit_id).cloned() else {
+            return false;
+        };
+        if !partial || !drawing.tool.has_variable_anchors() {
+            return chart.delete_drawing(hit_id).is_some();
+        }
+        let Some(tf) = chart.transform(0) else {
+            return false;
+        };
+        let radius = DEFAULT_HIT_TOLERANCE;
+        let touched: Vec<usize> = drawing
+            .anchors
+            .iter()
+            .enumerate()
+            .filter(|(_, anchor)| {
+                let px = tf.anchor_to_point(anchor);
+                ((px.x - point.x).powi(2) + (px.y - point.y).powi(2)).sqrt() <= radius
+            })
+            .map(|(index, _)| index)
+            .collect();
+        if touched.is_empty() {
+            let mut best: Option<(usize, f32)> = None;
+            for (index, anchor) in drawing.anchors.iter().enumerate() {
+                let px = tf.anchor_to_point(anchor);
+                let distance = ((px.x - point.x).powi(2) + (px.y - point.y).powi(2)).sqrt();
+                if best.is_none_or(|(_, previous)| distance < previous) {
+                    best = Some((index, distance));
+                }
+            }
+            if let Some((index, _)) = best {
+                return self.partial_erase_anchors(pane, hit_id, &[index]);
+            }
+            return false;
+        }
+        self.partial_erase_anchors(pane, hit_id, &touched)
+    }
+
+    /// Replaces a variable-anchor drawing with its remaining segments/anchors after a partial
+    /// erase. Splits into two drawings when both sides have at least two anchors.
+    fn partial_erase_anchors(&mut self, pane: usize, id: DrawingId, touched: &[usize]) -> bool {
+        let chart = &mut self.data.panes[pane].chart;
+        let Some(drawing) = chart.drawing(id).cloned() else {
+            return false;
+        };
+        let mut segments: Vec<Vec<DataAnchor>> = Vec::new();
+        let mut current: Vec<DataAnchor> = Vec::new();
+        for (index, anchor) in drawing.anchors.iter().enumerate() {
+            if touched.contains(&index) {
+                if current.len() >= 2 {
+                    segments.push(std::mem::take(&mut current));
+                } else {
+                    current.clear();
+                }
+            } else {
+                current.push(*anchor);
+            }
+        }
+        if current.len() >= 2 {
+            segments.push(current);
+        }
+        if segments.is_empty() {
+            // Too few anchors remain to form a valid piece: shorten the original instead.
+            let remaining: Vec<DataAnchor> = drawing
+                .anchors
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| !touched.contains(index))
+                .map(|(_, anchor)| *anchor)
+                .collect();
+            if drawing.tool.valid_anchor_count(remaining.len()) {
+                return chart.set_drawing_anchors(id, remaining);
+            }
+            return false;
+        }
+        let style = drawing.style.clone();
+        let params = drawing.params.clone();
+        let text = drawing.text.clone();
+        if chart.delete_drawing(id).is_none() {
+            return false;
+        }
+        for anchors in segments {
+            let mut piece = drawing.clone();
+            piece.anchors = anchors;
+            piece.style = style.clone();
+            piece.params = params.clone();
+            piece.text = text.clone();
+            let _ = chart.add_drawing(piece);
+        }
+        true
+    }
+
+    /// Constrains an active body drag to one axis when Shift is held (P2-27).
+    fn apply_shift_axis_lock(&mut self, pane: usize, id: DrawingId) {
+        let Some(drag) = &self.drawing_drag else {
+            return;
+        };
+        let Some(original) = drag.before.iter().find(|d| d.id == id).cloned() else {
+            return;
+        };
+        let Some(chart) = self.data.panes.get_mut(pane).map(|p| &mut p.chart) else {
+            return;
+        };
+        let Some(current) = chart.drawing(id).cloned() else {
+            return;
+        };
+        let Some(tf) = chart.transform(0) else {
+            return;
+        };
+        if original.anchors.is_empty() || current.anchors.len() != original.anchors.len() {
+            return;
+        }
+        let first_before = tf.anchor_to_point(&original.anchors[0]);
+        let first_now = tf.anchor_to_point(&current.anchors[0]);
+        let dx = first_now.x - first_before.x;
+        let dy = first_now.y - first_before.y;
+        let (time_delta, price_delta) = if dx.abs() >= dy.abs() {
+            (current.anchors[0].time - original.anchors[0].time, 0.0)
+        } else {
+            (0, current.anchors[0].price - original.anchors[0].price)
+        };
+        let anchors: Vec<DataAnchor> = original
+            .anchors
+            .iter()
+            .map(|anchor| {
+                DataAnchor::new(
+                    anchor.time.saturating_add(time_delta),
+                    drawings_ui::stable_price(anchor.price + price_delta),
+                )
+            })
+            .collect();
+        let _ = chart.set_drawing_anchors(id, anchors);
+    }
+
+    /// Clones the multi-selection in place, starts dragging the clones and records the clone as
+    /// an undoable edit (P2-29).
+    fn clone_and_drag_selection(
+        &mut self,
+        pane: usize,
+        selected: &[DrawingId],
+        point: Point,
+        mods: InputModifiers,
+    ) {
+        let before = self.capture_edit();
+        let chart = &mut self.data.panes[pane].chart;
+        chart.cancel_interaction();
+        let sources = drawings_ui::copy_drawings(chart, selected);
+        let mut created = Vec::new();
+        for mut copy in sources {
+            if let Some(id) = chart.add_drawing(copy.clone()) {
+                copy.id = id;
+                created.push(id);
+            }
+        }
+        if created.is_empty() {
+            self.pending_ctrl_click = None;
+            return;
+        }
+        let _ = chart.pointer_down(point, mods);
+        let after = chart.snapshot_drawings();
+        self.data.selected_drawings = created.clone();
+        self.data.object_tree_selected = created.clone();
+        self.drawing_drag = Some(DrawingDrag {
+            pane,
+            before: after,
+            dragged: created[0],
+            multi: false,
+        });
+        self.pending_ctrl_click = None;
+        self.interaction_pane = Some(pane);
+        self.record_edit("Clone drawings", before);
+    }
+
+    /// Zooms the active pane's time and price scales to the dragged rectangle (P2-20).
+    fn apply_zoom_rect(&mut self, a: Point, b: Point) {
+        let pane = self.data.active_index();
+        let Some(chart) = self.data.panes.get_mut(pane).map(|p| &mut p.chart) else {
+            return;
+        };
+        let Some(tf) = chart.transform(0) else {
+            return;
+        };
+        let plot = tf.plot;
+        let (left, right) = if a.x <= b.x { (a.x, b.x) } else { (b.x, a.x) };
+        let (top, bottom) = if a.y <= b.y { (a.y, b.y) } else { (b.y, a.y) };
+        if right - left < 8.0 || bottom - top < 8.0 {
+            return;
+        }
+        let clipped_left = left.max(plot.x);
+        let clipped_right = right.min(plot.right());
+        let clipped_top = top.max(plot.y);
+        let clipped_bottom = bottom.min(plot.bottom());
+        let Some(scale) = chart.panes.first_mut() else {
+            return;
+        };
+        // Time scale: fit the bar span under the dragged rectangle across the full plot width.
+        let visible_before = scale.time_scale.visible_bars(plot.w);
+        let bars_in_rect = ((clipped_right - clipped_left) / plot.w * visible_before).max(1.0);
+        let desired_bar_width = (plot.w / bars_in_rect).clamp(
+            ochart_engine::TimeScale::MIN_BAR_WIDTH,
+            ochart_engine::TimeScale::MAX_BAR_WIDTH,
+        );
+        // Anchor the right edge of the dragged rectangle to the right edge of the plot.
+        let total_bars = scale.series.len();
+        let index_right = scale
+            .time_scale
+            .x_to_index(clipped_right, plot.x, plot.w, total_bars);
+        scale.time_scale.bar_width = desired_bar_width;
+        let desired_offset = -((total_bars as f32 - 1.0 - index_right) + 0.5);
+        let _ = scale
+            .time_scale
+            .set_right_offset(desired_offset, plot.w, total_bars);
+        // Price scale: show the selected price range with a small margin.
+        let high = tf.y_to_price(clipped_top);
+        let low = tf.y_to_price(clipped_bottom);
+        if low.is_finite() && high.is_finite() && high > low {
+            let margin = (high - low) * 0.05;
+            let _ = scale.price_scale.set_manual(low - margin, high + margin);
+        }
+        chart.refresh_scales();
+        self.mark_dirty();
+    }
+}
+
+/// True when `action` closes/activates one of the P2 tool flyouts, preventing the raw input
+/// event in the same frame from reaching the chart.
+fn flyout_consumed(action: &UiAction) -> bool {
+    match action {
+        UiAction::MenuClosed(owner) => {
+            *owner == ids::chart_context_menu()
+                || *owner == ids::price_scale_context_menu()
+                || *owner == ids::magnets_menu()
+                || *owner == ids::lock_menu()
+                || *owner == ids::hide_menu()
+                || *owner == ids::remove_menu()
+                || ochart_engine::ToolCategory::ALL
+                    .iter()
+                    .any(|category| *owner == ids::category_flyout_menu(*category))
+        }
+        UiAction::Clicked(widget) => {
+            *widget == ids::ctx_delete_drawing()
+                || *widget == ids::ctx_remove_all_drawings()
+                || *widget == ids::ctx_drawing_properties()
+                || *widget == ids::ctx_toggle_lock_drawing()
+                || *widget == ids::ctx_hide_drawing()
+                || *widget == ids::ctx_price_auto()
+                || *widget == ids::ctx_price_invert()
+                || *widget == ids::ctx_price_regular()
+                || *widget == ids::ctx_price_percent()
+                || *widget == ids::ctx_price_indexed()
+                || *widget == ids::ctx_price_log()
+                || *widget == ids::ctx_price_labels_lines()
+                || *widget == ids::rail_magnets()
+                || *widget == ids::rail_lock_flyout()
+                || *widget == ids::rail_hide_flyout()
+                || *widget == ids::rail_remove_flyout()
+                || *widget == ids::magnet_snap_indicators()
+                || *widget == ids::remove_locked_checkbox()
+                || *widget == ids::magnets_indicators_note()
+                || *widget == ids::lock_indicators_note()
+                || *widget == ids::orders_note()
+                || *widget == ids::sync_drawings_note()
+                || *widget == ids::rail_keep_drawing()
+                || *widget == ids::rail_object_tree()
+                || *widget == ids::rail_zoom_in_rect()
+                || *widget == ids::sync_drawings()
+                || ochart_engine::ToolCategory::ALL.iter().any(|category| {
+                    *widget == ids::category_flyout(*category)
+                        || category
+                            .tools()
+                            .iter()
+                            .any(|tool| *widget == ids::category_flyout_tool(*category, *tool))
+                })
+                || [
+                    ochart_engine::MagnetMode::Off,
+                    ochart_engine::MagnetMode::Weak,
+                    ochart_engine::MagnetMode::Strong,
+                ]
+                .iter()
+                .any(|mode| *widget == ids::magnet_mode(*mode))
+                || [
+                    ids::lock_drawings(),
+                    ids::lock_indicators(),
+                    ids::lock_all(),
+                    ids::hide_drawings_item(),
+                    ids::hide_indicators(),
+                    ids::hide_positions_and_orders(),
+                    ids::hide_all(),
+                    ids::remove_drawings(),
+                    ids::remove_indicators(),
+                    ids::remove_both(),
+                ]
+                .contains(widget)
+        }
+        _ => false,
+    }
+}
 /// Returns the Ctrl+click toggle candidate for a press at `point` in Select mode, or `None`
 /// when the press is not on a drawing or is on a handle of the selected drawing (which always
 /// starts a snapped resize).
