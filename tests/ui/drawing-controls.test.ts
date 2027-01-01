@@ -271,6 +271,33 @@ describe('right panel object tree', () => {
     expect(events).toContain('properties:d1');
     expect(walk(root).some((node) => node.textContent.includes('Objects (4)'))).toBe(true);
   });
+
+  it('groups drawings by category once and keeps z-order sorting within each group', () => {
+    installDom();
+    const panel = createRightPanel({
+      onTab: () => {}, onSelectSymbol: () => {}, onAddWatchlist: () => {},
+      onRemoveWatchlist: () => {}, onSelectDrawing: () => {},
+      onPropertiesDrawing: () => {}, onDeleteDrawing: () => {},
+    });
+    panel.update({
+      activeTab: 'objects',
+      watchlist,
+      drawings: [
+        drawing('t1', 'trendline', { zIndex: 0 }),
+        drawing('n1', 'note', { zIndex: 1 }),
+        drawing('t2', 'trendline', { zIndex: 3 }),
+        drawing('e1', 'ellipse', { zIndex: 2 }),
+      ],
+      studies: [],
+      selectedDrawingId: null,
+      prices: new Map(),
+    });
+    const root = asFake(panel.element);
+    expect(root.querySelectorAll('.ochart-object-group').map((node) => node.textContent))
+      .toEqual(['Trend lines', 'Shapes & levels', 'Annotations']);
+    expect(root.querySelectorAll('.ochart-object-row').map((node) => node.dataset.drawingId))
+      .toEqual(['t2', 't1', 'e1', 'n1']);
+  });
 });
 
 describe('drawing properties dialog', () => {

@@ -80,5 +80,27 @@ describe('store-aware drawing history helpers', () => {
     const redone = stepRedo(undone);
     expect(redone.present.length).toBe(3);
   });
+
+  it('rejects content fields on locked drawings even when flags are present in the patch', () => {
+    const locked = [{ ...drawing('a'), locked: true }];
+    const rejected = mutateDrawingRecord(locked, 'a', {
+      locked: false, hidden: true, symbol: 'ETHUSDT',
+      style: { color: '#ff0000' }, anchors: [{ time: 9, price: 9 }],
+    });
+    expect(rejected).toBe(locked);
+    expect(rejected[0]!.style.color).toBe('#f0a948');
+    expect(rejected[0]!.locked).toBe(true);
+    const flagged = mutateDrawingRecord(locked, 'a', { hidden: true, zIndex: 4 });
+    expect(flagged[0]!.hidden).toBe(true);
+    expect(flagged[0]!.zIndex).toBe(4);
+    expect(flagged[0]!.locked).toBe(true);
+    const unlocked = mutateDrawingRecord(locked, 'a', { locked: false });
+    expect(unlocked[0]!.locked).toBe(false);
+    const styled = mutateDrawingRecord(unlocked, 'a', {
+      locked: true, style: { color: '#00ff00' }, anchors: [{ time: 9, price: 9 }],
+    });
+    expect(styled[0]!.style.color).toBe('#00ff00');
+    expect(styled[0]!.anchors).toEqual([{ time: 9, price: 9 }]);
+  });
 });
 

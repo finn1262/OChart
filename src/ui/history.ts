@@ -74,6 +74,10 @@ function replaceAt(drawings: readonly Drawing[], id: string, next: Drawing): rea
   return drawings.map((item) => (item.id === id ? next : item));
 }
 
+function hasContentFields(patch: DrawingRecordPatch): boolean {
+  return patch.anchors !== undefined || patch.style !== undefined || patch.symbol !== undefined;
+}
+
 /** Pure, immutable drawing edit used together with recordDrawingChange. */
 export function mutateDrawingRecord(
   drawings: readonly Drawing[],
@@ -82,10 +86,8 @@ export function mutateDrawingRecord(
 ): readonly Drawing[] {
   const current = drawings.find((d) => d.id === id);
   if (!current) return drawings;
-  const onlyFlags = patch.locked !== undefined || patch.hidden !== undefined || patch.zIndex !== undefined;
-  const unlockOnly = current.locked === true && patch.locked === false && patch.anchors === undefined
-    && patch.style === undefined && patch.symbol === undefined;
-  if (current.locked === true && !unlockOnly && !onlyFlags) return drawings;
+  // A locked drawing accepts flag-only patches (including unlocking) but never content edits.
+  if (current.locked === true && hasContentFields(patch)) return drawings;
   if (patch.anchors !== undefined && (patch.anchors.length === 0 || patch.anchors.some((a) => !Number.isFinite(a.time) || !Number.isFinite(a.price)))) {
     return drawings;
   }

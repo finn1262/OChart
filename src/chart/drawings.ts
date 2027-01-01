@@ -921,6 +921,10 @@ function validAnchors(anchors: readonly DrawingAnchor[]): boolean {
   return anchors.length > 0 && anchors.every((a) => Number.isFinite(a.time) && Number.isFinite(a.price));
 }
 
+function hasContentFields(patch: DrawingPatch): boolean {
+  return patch.anchors !== undefined || patch.style !== undefined || patch.symbol !== undefined;
+}
+
 /** Undoable owner of a pane's drawings. */
 export class DrawingStore {
   private drawings: Drawing[];
@@ -973,10 +977,8 @@ export class DrawingStore {
     if (index < 0) return false;
     const current = this.drawings[index];
     if (!current) return false;
-    const onlyFlags = patch.locked !== undefined || patch.hidden !== undefined || patch.zIndex !== undefined;
-    const unlockOnly = current.locked === true && patch.locked === false && patch.anchors === undefined
-      && patch.style === undefined && patch.symbol === undefined;
-    if (current.locked === true && !unlockOnly && !onlyFlags) return false;
+    // A locked drawing accepts flag-only patches (including unlocking) but never content edits.
+    if (current.locked === true && hasContentFields(patch)) return false;
     if (patch.anchors !== undefined && !validAnchors(patch.anchors)) return false;
     const next = [...this.drawings];
     next[index] = {

@@ -181,8 +181,10 @@ describe('Phase 2B drawing catalogue', () => {
       const restored = parseDrawings(JSON.parse(JSON.stringify(serializeDrawings([drawing]))));
       expect(restored[0]).toEqual(drawing);
     }
-    renderDrawings(ctx, [], view, { preview: createDrawing('trendline', [anchor(5, 90), anchor(20, 110)]) });
-    expect(ctx.texts.some((t) => t.includes('bars'))).toBe(true);
+    const previewCtx = new MockDrawContext();
+    renderDrawings(previewCtx, [], view, { preview: createDrawing('info-line', [anchor(5, 90), anchor(20, 110)]) });
+    expect(previewCtx.ops).toBeGreaterThan(0);
+    expect(previewCtx.texts.some((t) => t.includes('bars'))).toBe(true);
   });
 
   it('derives an editable third anchor for parallel channel and pitchfork', () => {
@@ -312,5 +314,29 @@ describe('Phase 2B drawing catalogue', () => {
     store.redo();
     expect(store.all.length).toBe(3);
     expect(changes.length).toBeGreaterThan(5);
+  });
+
+  it('rejects content edits on locked drawings even when a properties patch includes flags', () => {
+    const store = new DrawingStore();
+    const locked = createDrawing('trendline', [anchor(10, 100), anchor(30, 120)], { locked: true });
+    store.add(locked);
+    const rejected = store.mutateDrawing(locked.id, {
+      locked: false, hidden: true, symbol: 'ETHUSDT',
+      style: { color: '#00ff00', text: 'Bypass' },
+      anchors: [anchor(11, 101), anchor(31, 121)],
+    });
+    expect(rejected).toBe(false);
+    expect(store.all[0]).toEqual(locked);
+    expect(store.mutateDrawing(locked.id, { hidden: true, zIndex: 5 })).toBe(true);
+    expect(store.all[0]!.hidden).toBe(true);
+    expect(store.all[0]!.zIndex).toBe(5);
+    expect(store.all[0]!.locked).toBe(true);
+    expect(store.mutateDrawing(locked.id, { locked: false })).toBe(true);
+    expect(store.all[0]!.locked).toBe(false);
+    expect(store.mutateDrawing(locked.id, {
+      locked: true, style: { color: '#00ff00' }, anchors: [anchor(11, 101), anchor(31, 121)],
+    })).toBe(true);
+    expect(store.all[0]!.style.color).toBe('#00ff00');
+    expect(store.all[0]!.anchors[0]).toEqual(anchor(11, 101));
   });
 });
