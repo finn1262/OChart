@@ -173,6 +173,10 @@ export interface WorkspacePreferences {
   readonly feedStateVisible: boolean;
   readonly showWatchlist: boolean;
   readonly showDrawingToolbar: boolean;
+  /** Collapsible workstation panels; default to right open, bottom closed. */
+  readonly showRightPanel?: boolean;
+  readonly showBottomPanel?: boolean;
+  readonly bottomPanelHeight?: number;
   /** View-only IANA time zone for axis labels; never mutates stored UTC bar times. */
   readonly displayTimezone?: string;
   /** Visible bar width in pixels, shared across panes. */

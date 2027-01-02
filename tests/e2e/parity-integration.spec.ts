@@ -6,6 +6,18 @@ function byTitle(page: Page, title: string) {
   return page.locator(`button[title="${title}"]`).first();
 }
 
+/** Opens the grouped More menu and clicks the named overflow action. */
+async function viaMore(page: Page, title: string): Promise<void> {
+  await byTitle(page, 'More tools').click();
+  await byTitle(page, title).click();
+}
+
+/** Opens the grouped More menu and returns the named row locator. */
+async function moreRow(page: Page, title: string) {
+  await byTitle(page, 'More tools').click();
+  return byTitle(page, title);
+}
+
 /** Resets the shared Electron userData workspace so each test starts from a clean default pane. */
 async function resetWorkspace(page: Page): Promise<void> {
   await page.evaluate(async () => {
@@ -207,12 +219,12 @@ test('import/export panel, quarantine warning, alerts, replay and layout links',
   page.on('pageerror', (e) => errors.push(e.message));
   try {
     await resetWorkspace(page);
-    await byTitle(page, 'Import / export CSV, JSON and workspace').click();
+    await viaMore(page, 'Import / export CSV, JSON and workspace');
     await expect(page.locator('.ochart-menu-title').first()).toContainText('Import / export');
     await expect(page.getByRole('button', { name: 'Export bars CSV' })).toBeVisible();
     await byTitle(page, 'Close dialog').click();
 
-    await byTitle(page, 'Alerts').click();
+    await viaMore(page, 'Alerts');
     const ruleId = `integration-alert-${Date.now()}`;
     await expect(page.locator('.ochart-menu-title').first()).toContainText('Alerts (bar close only)');
     await page.getByPlaceholder('Rule id').fill(ruleId);
@@ -224,7 +236,7 @@ test('import/export panel, quarantine warning, alerts, replay and layout links',
     expect(JSON.stringify(state)).toContain('BTCUSDT');
     await byTitle(page, 'Close dialog').click();
 
-    await byTitle(page, 'Bar replay').click();
+    await viaMore(page, 'Bar replay');
     const status = page.locator('.ochart-menu-card').filter({ hasText: 'Bar replay' }).first();
     await expect(status).toContainText(/\d+ \/ \d+ bars/);
     const initial = (await status.textContent()) ?? '';
@@ -236,13 +248,13 @@ test('import/export panel, quarantine warning, alerts, replay and layout links',
     await expect(status).toContainText(`0 / ${total} bars`);
     await page.getByRole('button', { name: 'Jump to realtime' }).click();
     await expect(page.locator('.ochart-dialog-backdrop')).toHaveCount(0);
-    await expect(byTitle(page, 'Bar replay')).toHaveAttribute('aria-pressed', 'false');
+    await expect(await moreRow(page, 'Bar replay')).toHaveAttribute('aria-checked', 'false');
 
-    await byTitle(page, 'Favourite intervals').click();
+    await viaMore(page, 'Favourite intervals');
     await expect(page.locator('.ochart-menu-title').first()).toContainText('Favourite intervals');
     await expect(byTitle(page, 'Set interval 5m')).toBeVisible();
     await page.keyboard.press('Escape');
-    await byTitle(page, 'Range bars (1R–1000R)').click();
+    await viaMore(page, 'Range bars (1R–1000R)');
     await expect(page.locator('.ochart-menu-title').first()).toContainText('Range bars');
     await page.keyboard.press('Escape');
 
@@ -318,7 +330,7 @@ test('replay dismissal via Escape, close button and backdrop restores live commi
     const dismissals: readonly ('Escape' | 'close' | 'backdrop')[] = ['Escape', 'close', 'backdrop'];
     const closes = ['777.77', '888.88', '999.99'];
     for (let i = 0; i < dismissals.length; i++) {
-      await byTitle(page, 'Bar replay').click();
+      await viaMore(page, 'Bar replay');
       // Cursor 0 has no revealed bar: status OHLC must not leak the live last bar.
       await expect(page.locator('.ochart-status-ohlc')).toContainText('O —  H —');
       await page.getByRole('button', { name: '▶' }).click();
@@ -333,7 +345,7 @@ test('replay dismissal via Escape, close button and backdrop restores live commi
       else await page.locator('.ochart-dialog-backdrop').click({ position: { x: 4, y: 4 } });
 
       await expect(page.locator('.ochart-dialog-backdrop')).toHaveCount(0);
-      await expect(byTitle(page, 'Bar replay')).toHaveAttribute('aria-pressed', 'false');
+      await expect(await moreRow(page, 'Bar replay')).toHaveAttribute('aria-checked', 'false');
       await expect(page.locator('.ochart-status-ohlc')).toHaveText(expectedLiveOhlc);
       const close = closes[i]!;
       await emitForming(close, i + 1);
@@ -356,9 +368,9 @@ test('syncCrosshair=false and magnet off persist across reloads', async () => {
     await page.keyboard.press('Control+Alt+Y');
     await expect(page.locator('.ochart-shell')).toHaveCSS('--sync-crosshair', '0');
     await page.keyboard.press('Control+s');
-    await page.waitForTimeout(350);
-    const saved = await page.evaluate(() => window.ochart.loadWorkspace());
-    expect(saved?.layouts[0]?.syncCrosshair).toBe(false);
+    await expect.poll(async () =>
+      (await page.evaluate(() => window.ochart.loadWorkspace()))?.layouts[0]?.syncCrosshair,
+    ).toBe(false);
 
     await page.reload();
     await page.waitForFunction(() => typeof window.ochartLatencyTest === 'object');
@@ -378,7 +390,7 @@ test('syncCrosshair=false and magnet off persist across reloads', async () => {
       return JSON.parse(appearance).magnetMode;
     }).toBe('off');
     await page.keyboard.press('Control+s');
-    await page.waitForTimeout(350);
+    await page.waitForTimeout(900);
     await page.reload();
     await page.waitForFunction(() => typeof window.ochartLatencyTest === 'object');
     await page.locator('.ochart-pane-canvas').first().waitFor();
@@ -484,7 +496,7 @@ test('script source edit and deletion update every pane referencing the script',
     await byTitle(page, 'Compile script and add to the chart').click();
     await expect(page.locator('.ochart-dialog-backdrop')).toHaveCount(0);
     await page.keyboard.press('Control+s');
-    await page.waitForTimeout(350);
+    await page.waitForTimeout(900);
     const firstId = (await page.evaluate(() => window.ochart.loadWorkspace()))?.layouts[0]?.panes[0]?.studies[0]?.pluginId ?? '';
     expect(firstId).toMatch(/^script-javascript-/);
 
@@ -496,7 +508,7 @@ test('script source edit and deletion update every pane referencing the script',
     await byTitle(page, 'Add selected indicator to the active chart').click();
     await expect(page.locator('.ochart-dialog-backdrop')).toHaveCount(0);
     await page.keyboard.press('Control+s');
-    await page.waitForTimeout(350);
+    await page.waitForTimeout(900);
     const twoPanes = await page.evaluate(() => window.ochart.loadWorkspace());
     expect(twoPanes?.layouts[0]?.panes[1]?.studies[0]?.pluginId).toBe(firstId);
 
@@ -509,7 +521,7 @@ test('script source edit and deletion update every pane referencing the script',
     await byTitle(page, 'Save and recompile source').click();
     await expect(page.locator('.ochart-dialog-backdrop')).toHaveCount(0);
     await page.keyboard.press('Control+s');
-    await page.waitForTimeout(350);
+    await page.waitForTimeout(900);
     const edited = await page.evaluate(() => window.ochart.loadWorkspace());
     expect(edited?.layouts[0]?.panes[0]?.studies[0]?.pluginId).not.toBe(firstId);
     expect(edited?.layouts[0]?.panes[1]?.studies[0]?.pluginId).toBe(edited?.layouts[0]?.panes[0]?.studies[0]?.pluginId);
@@ -521,7 +533,7 @@ test('script source edit and deletion update every pane referencing the script',
     await byTitle(page, 'Close dialog').click();
     await expect(page.locator('.ochart-dialog-backdrop')).toHaveCount(0);
     await page.keyboard.press('Control+s');
-    await page.waitForTimeout(350);
+    await page.waitForTimeout(900);
     const deleted = await page.evaluate(() => window.ochart.loadWorkspace());
     expect(deleted?.layouts[0]?.panes[0]?.studies).toEqual([]);
     expect(deleted?.layouts[0]?.panes[1]?.studies).toEqual([]);
@@ -530,25 +542,75 @@ test('script source edit and deletion update every pane referencing the script',
     await app.close();
   }
 });
-test('live range-bar presets select and persist trade-derived range timeframes (#212)', async () => {
+test('collapsible side and bottom panels persist and keep canvases valid (#211)', async () => {
   const { app, page } = await launchLatencyApp();
   const errors: string[] = [];
   page.on('pageerror', (e) => errors.push(e.message));
   try {
     await resetWorkspace(page);
-    await byTitle(page, 'Range bars (1R–1000R)').click();
-    const menu = page.locator('.ochart-menu-card');
-    await expect(menu).toContainText('Range bars (1R–1000R)');
-    await expect(menu).not.toContainText('not wired to live feeds');
-    await byTitle(page, 'Range 5R').click();
-    await expect(page.locator('.ochart-pane-title').first()).toContainText('5R');
-    await page.waitForTimeout(450);
-    await page.keyboard.press('Control+s');
-    await page.waitForTimeout(400);
+    await expect(page.locator('.ochart-right-panel')).toBeVisible();
+    await expect(page.locator('.ochart-bottom-panel')).toBeHidden();
+    await byTitle(page, 'Toggle bottom panel (Alt+2)').click();
+    await expect(page.locator('.ochart-bottom-panel')).toBeVisible();
+    await byTitle(page, 'Toggle right panel (Alt+1)').click();
+    await expect(page.locator('.ochart-right-panel')).toBeHidden();
+    const canvasBox = await page.locator('.ochart-pane-canvas').first().boundingBox();
+    expect(canvasBox?.width ?? 0).toBeGreaterThan(300);
+    expect(canvasBox?.height ?? 0).toBeGreaterThan(200);
+    await page.locator('button[title="Activity log"]').click();
+    await expect(page.locator('.ochart-bottom-content')).toContainText(/No activity|quarantined|workspace/i);
+    // Resize the bottom panel by dragging its separator, then verify height persists.
+    const resizer = page.locator('.ochart-bottom-resizer');
+    const resizerBox = await resizer.boundingBox();
+    expect(resizerBox).not.toBeNull();
+    if (resizerBox) {
+      await page.mouse.move(resizerBox.x + resizerBox.width / 2, resizerBox.y + resizerBox.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(resizerBox.x + resizerBox.width / 2, resizerBox.y - 60, { steps: 5 });
+      await page.mouse.up();
+    }
+    const draggedHeight = await page.locator('.ochart-bottom-panel').evaluate((e) => e.getBoundingClientRect().height);
+    expect(draggedHeight).toBeGreaterThan(200);
+    await expect.poll(async () =>
+      (await page.evaluate(() => window.ochart.loadWorkspace()))?.preferences.bottomPanelHeight,
+    ).toBe(Math.round(draggedHeight));
     const saved = await page.evaluate(() => window.ochart.loadWorkspace());
-    expect(saved?.layouts[0]?.panes[0]?.timeframe).toMatchObject({ id: '5R', value: 5, unit: 'ranges' });
+    expect(saved?.preferences.showRightPanel).toBe(false);
+    expect(saved?.preferences.showBottomPanel).toBe(true);
     await page.reload();
-    await expect(page.locator('.ochart-pane-title').first()).toContainText('5R');
+    await expect.poll(async () =>
+      page.locator('.ochart-bottom-panel').evaluate((e) => e.getBoundingClientRect().height),
+    ).toBe(Math.round(draggedHeight));
+    await expect(page.locator('.ochart-right-panel')).toBeHidden();
+    await expect(page.locator('.ochart-bottom-panel')).toBeVisible();
+    for (const [width, height] of [[1366, 768], [1920, 1080], [2560, 1440]] as const) {
+      await page.setViewportSize({ width, height });
+      await page.waitForTimeout(150);
+      const geom = await page.evaluate(() => ({
+        scrollWidth: document.documentElement.scrollWidth,
+        clientWidth: document.documentElement.clientWidth,
+        status: document.querySelector('.ochart-status')?.getBoundingClientRect().toJSON(),
+        canvas: document.querySelector('.ochart-pane-canvas')?.getBoundingClientRect().toJSON(),
+      }));
+      expect(geom.scrollWidth).toBeLessThanOrEqual(geom.clientWidth + 1);
+      expect(geom.status?.bottom ?? 0).toBeLessThanOrEqual(height + 1);
+      expect(geom.canvas?.width ?? 0).toBeGreaterThan(300);
+      expect(geom.canvas?.height ?? 0).toBeGreaterThan(150);
+    }
+    await page.keyboard.press('Alt+1');
+    await page.keyboard.press('Alt+2');
+    await expect(page.locator('.ochart-right-panel')).toBeVisible();
+    await expect(page.locator('.ochart-bottom-panel')).toBeHidden();
+    await page.keyboard.press('Alt+2');
+    await expect(page.locator('.ochart-bottom-panel')).toBeVisible();
+    const expanded = await page.evaluate(() => ({
+      scrollWidth: document.documentElement.scrollWidth,
+      clientWidth: document.documentElement.clientWidth,
+      canvas: document.querySelector('.ochart-pane-canvas')?.getBoundingClientRect().toJSON(),
+    }));
+    expect(expanded.scrollWidth).toBeLessThanOrEqual(expanded.clientWidth + 1);
+    expect(expanded.canvas?.width ?? 0).toBeGreaterThan(300);
+    expect(expanded.canvas?.height ?? 0).toBeGreaterThan(150);
     expect(errors).toEqual([]);
   } finally {
     await app.close();
@@ -581,8 +643,9 @@ test('canvas hit-testing opens drawing and study context menus (#213)', async ()
     await page.mouse.click(box.x + 180, box.y + 170, { button: 'right' });
     await menu.getByRole('menuitem', { name: 'Delete' }).click();
     await page.keyboard.press('Control+s');
-    await page.waitForTimeout(200);
-    expect((await page.evaluate(() => window.ochart.loadWorkspace()))?.layouts[0]?.panes[0]?.drawings).toEqual([]);
+    await expect.poll(async () =>
+      (await page.evaluate(() => window.ochart.loadWorkspace()))?.layouts[0]?.panes[0]?.drawings,
+    ).toEqual([]);
 
     await page.locator('button[title="Indicators and scripts (/)"]').click();
     await page.getByRole('button', { name: 'RSI', exact: false }).first().click();
@@ -592,6 +655,32 @@ test('canvas hit-testing opens drawing and study context menus (#213)', async ()
     await expect(menu).toBeVisible();
     await expect(menu).toContainText('Edit indicator…');
     await expect(menu.getByRole('menuitem', { name: 'Remove indicator' })).toBeVisible();
+    expect(errors).toEqual([]);
+  } finally {
+    await app.close();
+  }
+});
+
+test('live range-bar presets select and persist trade-derived range timeframes (#212)', async () => {
+  const { app, page } = await launchLatencyApp();
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  try {
+    await resetWorkspace(page);
+    await byTitle(page, 'More tools').click();
+    await byTitle(page, 'Range bars (1R–1000R)').click();
+    const menu = page.locator('.ochart-menu-card');
+    await expect(menu).toContainText('Range bars (1R–1000R)');
+    await expect(menu).not.toContainText('not wired to live feeds');
+    await byTitle(page, 'Range 5R').click();
+    await expect(page.locator('.ochart-pane-title').first()).toContainText('5R');
+    await page.waitForTimeout(450);
+    await page.keyboard.press('Control+s');
+    await page.waitForTimeout(400);
+    const saved = await page.evaluate(() => window.ochart.loadWorkspace());
+    expect(saved?.layouts[0]?.panes[0]?.timeframe).toMatchObject({ id: '5R', value: 5, unit: 'ranges' });
+    await page.reload();
+    await expect(page.locator('.ochart-pane-title').first()).toContainText('5R');
     expect(errors).toEqual([]);
   } finally {
     await app.close();

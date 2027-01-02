@@ -283,6 +283,88 @@ const LAYOUT_OPTIONS: readonly { kind: LayoutKind; label: string; iconName: Icon
   { kind: '2x2', label: '4 charts · grid', iconName: 'grid2x2' },
 ];
 
+export interface MoreMenuCallbacks {
+  readonly onFavourites: () => void;
+  readonly onRange: () => void;
+  readonly onImportExport: () => void;
+  readonly onAlerts: () => void;
+  readonly onReplay: () => void;
+  readonly onToggleRightPanel: () => void;
+  readonly onToggleBottomPanel: () => void;
+  readonly replayActive: boolean;
+  readonly showRightPanel: boolean;
+  readonly showBottomPanel: boolean;
+}
+
+/** Grouped overflow menu for occasional tools and panel toggles. */
+export function openMoreMenu(
+  layer: PopoverLayer,
+  anchor: HTMLElement,
+  callbacks: MoreMenuCallbacks,
+): PopoverHandle {
+  const card = el('div', 'ochart-menu-card ochart-more-menu');
+  card.setAttribute('role', 'menu');
+  card.setAttribute('aria-label', 'More tools');
+  const sections: readonly (readonly [string, readonly (readonly [string, string, (() => void) | undefined, boolean?])[]])[] = [
+    ['Intervals', [
+      ['Favourite intervals', 'Favourite intervals', callbacks.onFavourites],
+      ['Range bars (1R–1000R)', 'Range bars (1R–1000R)', callbacks.onRange],
+    ]],
+    ['Tools', [
+      ['Import / export CSV, JSON and workspace', 'Import / export CSV, JSON and workspace', callbacks.onImportExport],
+      ['Alerts', 'Alerts', callbacks.onAlerts],
+      ['Bar replay', 'Bar replay', callbacks.onReplay, callbacks.replayActive],
+    ]],
+    ['Panels', [
+      ['Toggle right panel (Alt+1)', 'Toggle right panel', callbacks.onToggleRightPanel, callbacks.showRightPanel],
+      ['Toggle bottom panel (Alt+2)', 'Toggle bottom panel', callbacks.onToggleBottomPanel, callbacks.showBottomPanel],
+    ]],
+  ];
+  const rows: HTMLButtonElement[] = [];
+  for (const [title, items] of sections) {
+    card.appendChild(el('div', 'ochart-menu-title', title));
+    for (const [label, menuTitle, action, checked] of items) {
+      if (action === undefined) continue;
+      const row = makeButton({
+        className: checked ? 'ochart-menu-row is-active' : 'ochart-menu-row',
+        label,
+        title: menuTitle,
+        onClick: () => {
+          layer.closeAll();
+          anchor.focus();
+          action();
+        },
+      });
+      row.setAttribute('role', checked === undefined ? 'menuitem' : 'menuitemcheckbox');
+      if (checked !== undefined) row.setAttribute('aria-checked', String(checked));
+      card.appendChild(row);
+      rows.push(row);
+    }
+  }
+  const handle = layer.open(card, anchor);
+  const focusAt = (index: number): void => {
+    if (rows.length === 0) return;
+    const clamped = (index + rows.length) % rows.length;
+    rows[clamped]?.focus();
+  };
+  card.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      handle.close();
+      anchor.focus();
+    } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp' || event.key === 'Home' || event.key === 'End') {
+      event.preventDefault();
+      const current = rows.indexOf(document.activeElement as HTMLButtonElement);
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? rows.length - 1
+        : current + (event.key === 'ArrowDown' ? 1 : -1);
+      focusAt(next < 0 ? rows.length - 1 : next);
+    }
+  });
+  focusAt(0);
+  return handle;
+}
+
 export function openLayoutMenu(
   layer: PopoverLayer,
   anchor: HTMLElement | null,

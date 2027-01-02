@@ -191,17 +191,29 @@ function checksum(content: string): string {
   return createHash('sha256').update(content).digest('hex');
 }
 
-async function atomicWrite(target: string, content: string): Promise<void> {
-  await fs.mkdir(path.dirname(target), { recursive: true });
-  const temp = `${target}.${process.pid}.${Date.now()}.tmp`;
-  await fs.writeFile(temp, content, 'utf8');
-  const handle = await fs.open(temp, 'r+');
-  try {
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
-  await fs.rename(temp, target);
+const writeQueues = new Map<string, Promise<void>>();
+let writeSequence = 0;
+
+/** Serializes writes per target so rapid appearance changes cannot reorder or collide. */
+function atomicWrite(target: string, content: string): Promise<void> {
+  const previous = writeQueues.get(target) ?? Promise.resolve();
+  const next = previous.catch(() => undefined).then(async () => {
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    const temp = `${target}.${process.pid}.${Date.now()}.${++writeSequence}.tmp`;
+    await fs.writeFile(temp, content, 'utf8');
+    const handle = await fs.open(temp, 'r+');
+    try {
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await fs.rename(temp, target);
+  });
+  writeQueues.set(target, next);
+  void next.finally(() => {
+    if (writeQueues.get(target) === next) writeQueues.delete(target);
+  });
+  return next;
 }
 
 function workspaceDir(): string {
