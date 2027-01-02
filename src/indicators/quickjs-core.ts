@@ -13,6 +13,7 @@ import type {
 import type { IndicatorExecutor } from '../shared/contracts.js';
 import { stripTypeScript } from './ts-strip.js';
 import { fnv1a, normalizeScriptMetadata } from './metadata.js';
+import { resolveIndicatorConfiguration } from './settings.js';
 
 export const DEFAULT_CPU_TIMEOUT_MS = 1_000;
 export const MAX_CPU_TIMEOUT_MS = 5_000;
@@ -458,8 +459,6 @@ export function executeScriptSync(options: ScriptExecutionOptions): ScriptRunRes
 
 /** Build an IndicatorExecutor from a compiled ScriptModule using the QuickJS sandbox. */
 export function createScriptExecutor(module: ScriptModule, source: string): IndicatorExecutor {
-  const defaults = Object.fromEntries(module.inputs.map((input) => [input.key, input.default]));
-  const styleDefaults = Object.fromEntries(module.styles.map((style) => [style.key, style.default]));
   const plugin: IndicatorPlugin = {
     id: module.id,
     name: module.name,
@@ -471,21 +470,13 @@ export function createScriptExecutor(module: ScriptModule, source: string): Indi
   return {
     plugin,
     compute(bars: readonly Bar[], inputs: IndicatorInputs) {
-      const merged = {
-        ...defaults,
-        ...Object.fromEntries(Object.entries(inputs).filter(([key]) => !key.startsWith('style.'))),
-      };
-      const styles = { ...styleDefaults };
-      for (const style of module.styles) {
-        const override = inputs[`style.${style.key}`];
-        if (typeof override === 'string') styles[style.key] = override;
-      }
+      const resolved = resolveIndicatorConfiguration(plugin, inputs);
       const result = executeScriptSync({
         source,
         language: module.language === 'typescript' ? 'typescript' : 'javascript',
         bars,
-        inputs: merged,
-        styles,
+        inputs: resolved.inputs,
+        styles: resolved.styles,
       });
       return { plots: result.plots, ...(result.error ? { error: result.error } : {}) };
     },
