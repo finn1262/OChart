@@ -71,7 +71,7 @@ Declared in `src/ui/theme.css` `:root`; 7 are persisted via `appearance.json` an
 | Grid | `--grid` | `#1a2431` | yes | Chart gridlines (toggled by `--grid-visible`) |
 | Crosshair | `--crosshair` | `#7b8ea5` | yes | Crosshair lines and axis labels |
 
-Indicators use the bounded categorical palette (`#f0a948`, `#60a5fa`, `#c084fc`, `#38bdf8`, `#fbbf24`); state is never conveyed by colour alone (text chips such as `FEED · IMPORTED (snapshot)`, `IMPORTED`, `Locked` / `Hidden` flags, `CLOSE —`).
+Indicators use the bounded categorical palette (`#f0a948`, `#60a5fa`, `#c084fc`, `#38bdf8`, `#fbbf24`); state is never conveyed by colour alone (text chips such as `FEED · IMPORTED (snapshot)`, `IMPORTED`, compact `L` / `H` flags with `title`/`aria-label` "Locked"/"Hidden", `CLOSE —`).
 
 ## 3. Type scale
 
@@ -134,7 +134,7 @@ Own inline SVGs in `src/ui/icons.ts` (24 x 24 viewBox, `stroke="currentColor"`, 
 
 **Top bar** (all titles preserved for tests/automation):
 - Brand (logo + wordmark) | primary group: symbol + venue tag (`Ctrl+K`), interval, chart style, volume toggle, Indicators (`/`) | spacer | secondary group: Layouts, Save (`Ctrl+S`), separator, right-panel toggle (`Alt+1`), bottom-panel toggle (`Alt+2`), separator, Settings, More.
-- The symbol button and layout name truncate with ellipsis; below 1400 px paddings tighten, below 1100 px labels collapse to icons. No `overflow: auto`; verified with 0 px horizontal/vertical overflow at 1280x720 through 2560x1440.
+- The symbol button and layout name truncate with ellipsis; below 1400 px paddings tighten, below 1100 px the chart-style and Indicators labels collapse to icons while the visible "O-Chart" wordmark always stays. No `overflow: auto`; verified with 0 px horizontal/vertical overflow at 1280x720 through 2560x1440 (and the 1024 px default CI window keeps the wordmark in `document.body.innerText`).
 
 **Drawing rail** (`aside[aria-label="Drawing tools"]`, exactly one scroll-free column):
 1. **Pinned favourites** (top, hidden when empty): up to 4 buttons rendered from `appearance.railFavorites` (tool ids or `action:<id>`), each with title `<label> (pinned)` and `data-pinned-id`. Clicking a pinned action runs it; pinned tools show pressed state when active.
@@ -151,7 +151,7 @@ Own inline SVGs in `src/ui/icons.ts` (24 x 24 viewBox, `stroke="currentColor"`, 
 - **Settings dialog (560 px)**: sections **Colours** (7 colour inputs, two-column grid, labels "Chart background" ... "Text"), **Chart** (Show chart grid, Auto price scale, Invert price scale, Crosshair mode, Magnet mode, Price scale mode), **Drawing & workspace** (Stay in drawing mode + explanation, pinned tools chips with unpin buttons). Sticky footer: Reset to defaults | spacer | Cancel | Apply settings. Applying preserves unshown fields (timezone, bar spacing, usage counters). Reset restores appearance defaults and workspace personalisation (D-233-8).
 - **Drawing properties dialog (560 px)**: subtitle (tool flag + "Data-space drawing"), sections **Style** (Colour, Line width 1-16, Line style solid/dashed/dotted, Opacity 0.1-1), **Label** (Font size 8-72, full-width Label text), **State** (Locked, Hidden checkboxes when store actions exist), **Data-space coordinates** (anchor rows with time/price inputs), **Object actions** (Lock/Unlock, Hide/Show, Bring forward, Send backward, Duplicate), footer Delete (danger, left) | spacer | Cancel | Apply.
 - **Feature dialogs (#240)**: Import/export (grouped "Price bars" / "Workspace" action grids), Alerts (two-column field grid + full-width Webhook URL / Webhook secret fields, rule list, redacted delivery log), Bar replay (step controls, speed, status line) render inside `.ochart-dialog > .ochart-feature-panel` filling the 560 px dialog with no nested card, no clipped placeholders and no horizontal overflow.
-- **Right panel**: Watchlist (36 px tabs, 34 px rows with mono price/change) and Objects. Object rows are two lines — full-width selectable name with compact Locked/Hidden/z flags, then a 24 px action strip (lock, hide, up, down, duplicate, properties, delete), so "Trend line" renders in full at 268 px (#243).
+- **Right panel**: Watchlist (36 px tabs, 34 px rows with mono price/change) and Objects. Object rows are two lines — full-width selectable name with compact `L` / `H` / z-order flags (full "Locked" / "Hidden" text in title + aria-label), then a 24 px action strip (lock, hide, up, down, duplicate, properties, delete), so "Trend line" renders in full at 268 px (#243).
 - **Right-panel width is fixed 268 px; bottom panel** tabs "Symbol summary"/"Activity log" use 34 px headers and the 30 px bottom grid.
 - **Status bar**: feed chip (LIVE up / DEMO accent / connecting-stale warning / OFFLINE-ERROR danger / **IMPORTED (snapshot)** warning), OHLC (ellipsis if narrow), spacer, countdown chip `CLOSE mm:ss` or `CLOSE —` (accent when running), UTC clock, timezone, platform · version.
 

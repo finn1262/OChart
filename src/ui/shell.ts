@@ -173,6 +173,9 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
   let clockText = utcClock();
   let countdownText = '—';
   let countdownRunning = false;
+  // Per-pane countdown cache keyed by series, forming-bar time and wall-clock second so
+  // live commit frames do not repeat bucket math for an unchanged label.
+  const countdownCache = new Map<number, { key: string; barTime: number; second: number; active: boolean; label: string }>();
   let catalog: readonly SymbolInfo[] = DEFAULT_CATALOG;
   let saveTimer: number | undefined;
   let saveInFlight: Promise<boolean> | null = null;
@@ -765,7 +768,6 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
   function commitLive(index: number, full: boolean, bar: Bar | null): void {
     const runtime = panes[index];
     if (!runtime || destroyed) return;
-    runtime.barSeriesKey = paneSeriesKey(index);
     if (replayScheduler === null) {
       if (full) runtime.controller.setBars(runtime.bars);
       else if (bar) runtime.controller.updateFormingBar(bar);
@@ -1286,21 +1288,33 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
   function refreshCountdowns(): void {
     let activeLabel = '—';
     let activeRunning = false;
+    const now = Date.now();
+    const second = Math.floor(now / 1000);
     for (const runtime of panes) {
       const state = paneState(runtime.index);
+      const seriesKey = state ? paneSeriesKey(runtime.index) : '';
       let active = false;
       let label = '—';
-      if (state && replayScheduler === null && !runtime.imported && runtime.barSeriesKey === paneSeriesKey(runtime.index)) {
+      if (state && replayScheduler === null && !runtime.imported && runtime.barSeriesKey === seriesKey) {
         const last = runtime.bars[runtime.bars.length - 1];
-        const display = countdownDisplay(last, state.timeframe, Date.now());
-        active = display.active;
-        label = display.label;
+        const barTime = last?.time ?? -1;
+        let cached = countdownCache.get(runtime.index);
+        if (!cached || cached.key !== seriesKey || cached.barTime !== barTime || cached.second !== second) {
+          const display = countdownDisplay(last, state.timeframe, now);
+          cached = { key: seriesKey, barTime, second, active: display.active, label: display.label };
+          countdownCache.set(runtime.index, cached);
+        }
+        active = cached.active;
+        label = cached.label;
+      } else {
+        countdownCache.delete(runtime.index);
       }
       const labelEl = runtime.countdownEl;
       if (labelEl) {
         if (labelEl.textContent !== label) labelEl.textContent = label;
-        labelEl.dataset.countdownActive = String(active);
-        labelEl.classList.toggle('is-active', active);
+        const activeText = String(active);
+        if (labelEl.dataset.countdownActive !== activeText) labelEl.dataset.countdownActive = activeText;
+        if (labelEl.classList.contains('is-active') !== active) labelEl.classList.toggle('is-active', active);
         const title = active
           ? `Time to bar close: ${label}`
           : 'Bar countdown inactive (no forming bar or count-based timeframe)';

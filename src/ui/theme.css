@@ -386,10 +386,13 @@ input[type='range'] { padding: 0; accent-color: var(--accent); }
   .ochart-symbol-btn { max-width: 180px; }
 }
 @media (max-width: 1100px) {
-  .ochart-brand-name { display: none; }
-  .ochart-charttype-btn .ochart-btn-label, .ochart-charttype-btn > span:not(.ochart-btn-label) { display: none; }
+  /* The O-Chart wordmark stays visible at every width (identity + QA assertion). */
+  .ochart-charttype-btn > span:not(.ochart-btn-label) { display: none; }
   .ochart-indicators-btn .ochart-btn-label { display: none; }
   .ochart-indicators-btn { width: var(--control-h); padding: 0; }
+  .ochart-brand { padding-right: 6px; }
+  .ochart-more-btn .ochart-btn-label { display: none; }
+  .ochart-more-btn { width: var(--control-h); padding: 0; }
 }
 @media (max-height: 680px) {
   .ochart-rail { gap: 1px; padding: 3px 3px; }

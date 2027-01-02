@@ -145,9 +145,23 @@ export function createRightPanel(callbacks: RightPanelCallbacks): RightPanelCont
             title: drawing.style.text || drawingToolLabel(drawing.tool),
             onClick: () => callbacks.onSelectDrawing(drawing.id),
           }));
-          if (drawing.locked) mainLine.appendChild(el('span', 'ochart-object-flag', 'Locked'));
-          if (drawing.hidden) mainLine.appendChild(el('span', 'ochart-object-flag', 'Hidden'));
-          if (drawing.zIndex !== undefined) mainLine.appendChild(el('span', 'ochart-object-flag', `z${drawing.zIndex}`));
+          if (drawing.locked) {
+            const flag = el('span', 'ochart-object-flag', 'L');
+            flag.title = 'Locked';
+            flag.setAttribute('aria-label', 'Locked');
+            mainLine.appendChild(flag);
+          }
+          if (drawing.hidden) {
+            const flag = el('span', 'ochart-object-flag', 'H');
+            flag.title = 'Hidden';
+            flag.setAttribute('aria-label', 'Hidden');
+            mainLine.appendChild(flag);
+          }
+          if (drawing.zIndex !== undefined) {
+            const flag = el('span', 'ochart-object-flag', String(drawing.zIndex));
+            flag.title = `Z-order ${drawing.zIndex}`;
+            mainLine.appendChild(flag);
+          }
           row.appendChild(mainLine);
           row.addEventListener('dblclick', () => callbacks.onPropertiesDrawing(drawing.id));
 
