@@ -195,14 +195,17 @@ export class SymbolCatalog {
 
   upsert(symbols: readonly SymbolInfo[], venue?: string): void {
     for (const symbol of symbols) {
-      const key = venue ?? symbol.venue;
+      const rawVenue = venue ?? symbol.venue;
+      const key = rawVenue.trim().toLowerCase();
       let table = this.byVenue.get(key);
       if (table === undefined) {
         table = new Map();
         this.byVenue.set(key, table);
       }
       if (!table.has(symbol.symbol) && table.size >= this.limitPerVenue) continue;
-      table.set(symbol.symbol, { ...symbol, venue: key });
+      // Expose canonical uppercase venue labels consistently with workspace symbols
+      // so live discovery never creates BINANCE/binance duplicates in search results.
+      table.set(symbol.symbol, { ...symbol, venue: rawVenue.trim().toUpperCase() });
     }
   }
 
