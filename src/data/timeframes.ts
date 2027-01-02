@@ -1,4 +1,5 @@
-import type { Timeframe, TimeframeUnit } from '../shared/types.js';
+import type { AnyTimeframe, RangeTimeframe, Timeframe, TimeframeUnit } from '../shared/types.js';
+export type { AnyTimeframe, RangeTimeframe };
 
 /** Milliseconds in one UTC day. */
 export const DAY_MS = 86_400_000;
@@ -41,15 +42,6 @@ export const RANGE_BOUNDS = Object.freeze({ min: 1, max: 1000 });
  * `value` is the range threshold in minimum price ticks; the effective price
  * distance from the bar's open is `value * minTick` (default `minTick = 1`).
  */
-export interface RangeTimeframe {
-  readonly id: string;
-  readonly value: number;
-  readonly unit: 'ranges';
-}
-
-/** Union of UTC/count-based `Timeframe` and trade-derived `RangeTimeframe`. */
-export type AnyTimeframe = Timeframe | RangeTimeframe;
-
 /** Narrows a timeframe to a trade-derived range timeframe. */
 export function isRangeTimeframe(timeframe: AnyTimeframe): timeframe is RangeTimeframe {
   return timeframe.unit === 'ranges';

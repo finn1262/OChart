@@ -1,4 +1,4 @@
-import type { LayoutKind, SymbolInfo, Timeframe, WorkspaceDocument } from '../shared/types.js';
+import type { AnyTimeframe, LayoutKind, SymbolInfo, WorkspaceDocument } from '../shared/types.js';
 import {
   clampBarSpacing, DISPLAY_TIMEZONES, isValidDisplayTimezone, RIGHT_AXIS_WIDTH, TIME_AXIS_HEIGHT,
   type ExtendedChartType,
@@ -192,8 +192,8 @@ export function openSymbolSearch(layer: PopoverLayer, options: SymbolSearchOptio
 export function openTimeframeMenu(
   layer: PopoverLayer,
   anchor: HTMLElement | null,
-  current: Timeframe,
-  onSelect: (timeframe: Timeframe) => void,
+  current: AnyTimeframe,
+  onSelect: (timeframe: AnyTimeframe) => void,
 ): PopoverHandle {
   const card = el('div', 'ochart-menu-card');
   const groups: readonly ['ticks' | 'seconds' | 'minutes' | 'hours' | 'higher', string][] = [

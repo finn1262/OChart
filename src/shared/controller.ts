@@ -1,5 +1,5 @@
 import type {
-  Bar, ChartType, Drawing, FeedState, Plot, PriceScale, SymbolInfo, Timeframe,
+  AnyTimeframe, Bar, ChartType, Drawing, FeedState, Plot, PriceScale, SymbolInfo,
 } from './types.js';
 import type { Unsubscribe } from './contracts.js';
 import type { DrawingPatch, MagnetMode, ZOrderDirection } from '../chart/drawings.js';
@@ -57,10 +57,10 @@ export interface StartLiveOptions {
 
 /** Public API of the data engine used by the renderer shell. */
 export interface DataEngine {
-  loadHistory(symbol: SymbolInfo, timeframe: Timeframe, limit?: number): Promise<readonly Bar[]>;
+  loadHistory(symbol: SymbolInfo, timeframe: AnyTimeframe, limit?: number): Promise<readonly Bar[]>;
   startLive(
     symbol: SymbolInfo,
-    timeframe: Timeframe,
+    timeframe: AnyTimeframe,
     onBar: (bar: Bar) => void,
     onState: (state: FeedState) => void,
     preload?: readonly Bar[] | StartLiveOptions,

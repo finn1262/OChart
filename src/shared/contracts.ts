@@ -1,6 +1,6 @@
 import type {
   Bar, ChartLayout, ChartPaneState, IndicatorInputs, IndicatorPlugin, IndicatorResult,
-  ScriptCompileError, ScriptLanguage, ScriptModule, SymbolInfo, Timeframe, Trade, WorkspaceDocument,
+  AnyTimeframe, ScriptCompileError, ScriptLanguage, ScriptModule, SymbolInfo, Trade, WorkspaceDocument,
 } from './types.js';
 
 export type Unsubscribe = () => void;
@@ -16,7 +16,7 @@ export interface AdapterCapabilities {
 
 export interface HistoryRequest {
   readonly symbol: string;
-  readonly timeframe: Timeframe;
+  readonly timeframe: AnyTimeframe;
   readonly limit: number;
   readonly endTime?: number;
 }
@@ -28,7 +28,7 @@ export interface DataAdapter {
   fetchHistory(request: HistoryRequest, signal?: AbortSignal): Promise<Bar[]>;
   fetchTrades(symbol: string, limit: number, signal?: AbortSignal): Promise<Trade[]>;
   subscribeTrades(symbol: string, onTrade: (trade: Trade) => void, onStatus: FeedStatusListener): Unsubscribe;
-  subscribeBars(symbol: string, timeframe: Timeframe, onBar: (bar: Bar) => void, onStatus: FeedStatusListener): Unsubscribe;
+  subscribeBars(symbol: string, timeframe: AnyTimeframe, onBar: (bar: Bar) => void, onStatus: FeedStatusListener): Unsubscribe;
   discoverSymbols(signal?: AbortSignal): Promise<SymbolInfo[]>;
 }
 

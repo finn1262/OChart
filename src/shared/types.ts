@@ -8,6 +8,16 @@ export interface Timeframe {
   readonly unit: TimeframeUnit;
 }
 
+/** Separate count-based range-bar identity (1R..1000R): no UTC bucket, trade-derived only. */
+export interface RangeTimeframe {
+  readonly id: string;
+  readonly value: number;
+  readonly unit: 'ranges';
+}
+
+/** Union of UTC/count-based `Timeframe` and trade-derived `RangeTimeframe`. */
+export type AnyTimeframe = Timeframe | RangeTimeframe;
+
 export interface Trade {
   readonly time: number;
   readonly price: number;
@@ -140,7 +150,7 @@ export interface Watchlist {
 export interface ChartPaneState {
   readonly id: string;
   readonly symbol: SymbolInfo;
-  readonly timeframe: Timeframe;
+  readonly timeframe: AnyTimeframe;
   readonly chartType: ChartType;
   readonly volume: boolean;
   readonly priceScale: PriceScale;

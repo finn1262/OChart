@@ -316,29 +316,29 @@ export class BridgeVenueAdapter implements DataAdapter {
   async fetchHistory(request: HistoryRequest, signal?: AbortSignal): Promise<Bar[]> {
     throwIfAborted(signal);
     if (request.limit <= 0) return [];
-    const requested = request.timeframe as AnyTimeframe;
+    const requested = request.timeframe;
     if (isRangeTimeframe(requested)) {
       throwIfAborted(signal);
       return [...(await loadRangeHistory(this, request.symbol, requested, request.limit))];
     }
-    const native = this.spec.nativeInterval(request.timeframe);
+    const native = this.spec.nativeInterval(requested);
     if (native === null) {
-      throw new DataValidationError(`${this.name} cannot serve ${formatTimeframe(request.timeframe)} history`);
+      throw new DataValidationError(`${this.name} cannot serve ${formatTimeframe(requested)} history`);
     }
     const req = this.spec.historyRequest(request.symbol, native, request);
     const raw = await this.bridge.fetchJson(req.url, req.initJson);
     throwIfAborted(signal);
-    const parsed = normalizeBars(this.spec.parsers.history(parseJson(raw), request.timeframe, native));
+    const parsed = normalizeBars(this.spec.parsers.history(parseJson(raw), requested, native));
     let bars = parsed;
-    if (native.timeframe.id !== request.timeframe.id) {
-      const aggregated = aggregateBars(parsed, request.timeframe, {
+    if (native.timeframe.id !== requested.id) {
+      const aggregated = aggregateBars(parsed, requested, {
         sourceTimeframe: native.timeframe,
         now: Number.POSITIVE_INFINITY,
       });
       bars = [...aggregated.closed, ...(aggregated.forming === null ? [] : [aggregated.forming])];
     }
     const sliced = bars.slice(-request.limit);
-    return markHistoryForming(sliced, request.timeframe);
+    return markHistoryForming(sliced, requested);
   }
 
   async fetchTrades(symbol: string, limit: number, signal?: AbortSignal): Promise<Trade[]> {

@@ -1,4 +1,4 @@
-import type { Bar, ChartLayout, ChartPaneState, LayoutKind, SymbolInfo, Timeframe, WorkspaceDocument } from '../shared/types.js';
+import type { AnyTimeframe, Bar, ChartLayout, ChartPaneState, LayoutKind, SymbolInfo, WorkspaceDocument } from '../shared/types.js';
 import type { OChartBridge } from '../shared/contracts.js';
 import { parseCsvImport, parseJsonImport } from '../data/adapters/catalog.js';
 import type { ImportOptions, ImportResult } from '../data/adapters/catalog.js';
@@ -370,7 +370,7 @@ export function applyLinkedSymbol(
 export function applyLinkedTimeframe(
   layout: ChartLayout,
   sourcePaneId: string,
-  timeframe: Timeframe,
+  timeframe: AnyTimeframe,
   settings: LayoutLinkSettings,
 ): ChartLayout {
   const targets = new Set(linkedPaneIds(layout, sourcePaneId, settings, 'timeframe'));
