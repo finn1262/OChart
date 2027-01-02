@@ -26,11 +26,11 @@ npm run package        # build installers for the current OS
 
 ## Installers
 
-Version 0.3.0 release assets (built on native CI runners):
+Version 0.3.1 release assets (built on native CI runners):
 
-- **Windows:** `O-Chart-0.3.0-win-x64.exe` (NSIS per-user installer) and `O-Chart-0.3.0-win-x64-portable.exe` (portable, no install required).
-- **macOS:** `O-Chart-0.3.0-mac-x64.dmg` and `O-Chart-0.3.0-mac-arm64.dmg`.
-- **Linux:** `O-Chart-0.3.0-linux-x86_64.AppImage` and `O-Chart-0.3.0-linux-amd64.deb`.
+- **Windows:** `O-Chart-0.3.1-win-x64.exe` (NSIS per-user installer) and `O-Chart-0.3.1-win-x64-portable.exe` (portable, no install required).
+- **macOS:** `O-Chart-0.3.1-mac-x64.dmg` and `O-Chart-0.3.1-mac-arm64.dmg`.
+- **Linux:** `O-Chart-0.3.1-linux-x86_64.AppImage` and `O-Chart-0.3.1-linux-amd64.deb`.
 
 Builds are unsigned; published release assets are accompanied by `SHA256SUMS.txt`.
 
