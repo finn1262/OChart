@@ -104,6 +104,13 @@ describe('data engine venue resolution (#208)', () => {
     expect(found.some((s) => s.venue !== 'demo')).toBe(true);
   });
 
+  it('exposes canonical uppercase venue labels across discovery and default catalogs', async () => {
+    const engine = createDataEngine(stubBridge());
+    const found = await engine.searchSymbols('BTCUSDT', 40);
+    expect(found[0]?.venue).toBe('BINANCE');
+    expect(found.every((s) => s.venue === s.venue.toUpperCase())).toBe(true);
+  });
+
   it('does not trigger venue discovery REST calls for a local symbol hit', async () => {
     const urls: string[] = [];
     const bridge = stubBridge();
