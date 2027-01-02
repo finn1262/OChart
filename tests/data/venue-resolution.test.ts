@@ -97,4 +97,30 @@ describe('data engine venue resolution (#208)', () => {
     expect(urls.length).toBeGreaterThanOrEqual(7);
     expect(urls.every((url) => !url.includes('demo'))).toBe(true);
   });
+
+  it('keeps live symbols discoverable even when DEMO symbols match the query', async () => {
+    const engine = createDataEngine(stubBridge());
+    const found = await engine.searchSymbols('BTC', 100);
+    expect(found.some((s) => s.venue !== 'demo')).toBe(true);
+  });
+
+  it('does not replay stale preloaded bars when setVenue restarts a venue-agnostic feed', () => {
+    const urls: string[] = [];
+    const bridge = stubBridge();
+    bridge.fetchJson = async (url: string) => {
+      urls.push(url);
+      return '[]';
+    };
+    const engine = createDataEngine(bridge);
+    const venueAgnostic = { symbol: 'BTCUSDT', description: 'Bitcoin', venue: '', market: 'spot' } as typeof DEFAULT_SYMBOL;
+    const states: string[] = [];
+    const stop = engine.startLive(venueAgnostic, { id: '1m', value: 1, unit: 'minutes' }, () => undefined, (s) => states.push(s), [
+      { time: 1_700_000_000_000, open: 1, high: 2, low: 1, close: 1.5, volume: 1 },
+    ]);
+    expect(states[0]).toBe('DEMO');
+    engine.setVenue('binance');
+    expect(states.at(-1)).toBe('CONNECTING');
+    expect(urls.some((url) => url.includes('data-api.binance.vision'))).toBe(true);
+    stop();
+  });
 });

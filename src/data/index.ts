@@ -48,53 +48,62 @@ export function createDataEngine(bridge?: OChartBridge): DataEngine {
     return adapters.get(id) ?? (adapters.get('demo') as DataAdapter);
   }
 
-  return {
-    async loadHistory(symbol: SymbolInfo, timeframe: Timeframe, limit = 500): Promise<readonly Bar[]> {
-      const adapter = adapterFor(symbol);
-      const key = { venue: adapter.id, symbol: symbol.symbol, timeframe: timeframe.id };
-      if (adapter.id !== 'demo') {
-        const cached = await cache.getEntry(key);
-        if (cached !== null && (cached.bars.length >= limit || cached.requestedLimit >= limit)) {
-          return cached.bars.length > limit ? cached.bars.slice(-limit) : cached.bars;
-        }
+  async function loadHistory(symbol: SymbolInfo, timeframe: Timeframe, limit = 500): Promise<readonly Bar[]> {
+    const adapter = adapterFor(symbol);
+    const key = { venue: adapter.id, symbol: symbol.symbol, timeframe: timeframe.id };
+    if (adapter.id !== 'demo') {
+      const cached = await cache.getEntry(key);
+      if (cached !== null && (cached.bars.length >= limit || cached.requestedLimit >= limit)) {
+        return cached.bars.length > limit ? cached.bars.slice(-limit) : cached.bars;
       }
-      const history = await adapter.fetchHistory({ symbol: symbol.symbol, timeframe, limit });
-      if (adapter.id !== 'demo') cache.set(key, history, limit);
-      return history;
-    },
-    startLive(
-      symbol: SymbolInfo,
-      timeframe: Timeframe,
-      onBar: (bar: Bar) => void,
-      onState: (state: 'DEMO' | 'CONNECTING' | 'LIVE' | 'RECONNECTING' | 'STALE' | 'DELAYED' | 'OFFLINE' | 'ERROR') => void,
-      preload?: readonly Bar[] | StartLiveOptions,
-    ): Unsubscribe {
-      activeFeed?.stop();
-      lastLive = [symbol, timeframe, onBar, onState, preload];
-      const adapter = adapterFor(symbol);
-      const history = preload === undefined ? undefined
-        : Array.isArray(preload) ? (preload as readonly Bar[])
-          : (preload as StartLiveOptions).history;
-      activeFeed = new LiveFeed(adapter);
-      return activeFeed.start(symbol, timeframe, onBar, onState, history === undefined ? {} : { history });
-    },
+    }
+    const history = await adapter.fetchHistory({ symbol: symbol.symbol, timeframe, limit });
+    if (adapter.id !== 'demo') cache.set(key, history, limit);
+    return history;
+  }
+
+  function startLive(
+    symbol: SymbolInfo,
+    timeframe: Timeframe,
+    onBar: (bar: Bar) => void,
+    onState: (state: 'DEMO' | 'CONNECTING' | 'LIVE' | 'RECONNECTING' | 'STALE' | 'DELAYED' | 'OFFLINE' | 'ERROR') => void,
+    preload?: readonly Bar[] | StartLiveOptions,
+  ): Unsubscribe {
+    activeFeed?.stop();
+    lastLive = [symbol, timeframe, onBar, onState, preload];
+    const adapter = adapterFor(symbol);
+    const history = preload === undefined ? undefined
+      : Array.isArray(preload) ? (preload as readonly Bar[])
+        : (preload as StartLiveOptions).history;
+    activeFeed = new LiveFeed(adapter);
+    const unsubscribe = activeFeed.start(symbol, timeframe, onBar, onState, history === undefined ? {} : { history });
+    return () => {
+      lastLive = null;
+      unsubscribe();
+    };
+  }
+
+  return {
+    loadHistory,
+    startLive,
     setVenue(venue: string): void {
       const id = venue.trim().toLowerCase();
       if (!adapters.has(id)) throw new Error(`Unknown venue: ${venue}`);
       activeVenue = id;
-      // Restart the active stream if its symbol has no explicit venue; otherwise
-      // the symbol's declared venue remains authoritative and the feed is unchanged.
+      // Restart only a venue-agnostic live feed, and never replay bars preloaded
+      // from a different adapter into the new one (they would be labeled LIVE).
       if (lastLive !== null) {
-        const [symbol, timeframe, onBar, onState, preload] = lastLive;
+        const [symbol, timeframe, onBar, onState] = lastLive;
         const declared = symbol.venue.trim().toLowerCase();
         if (declared.length === 0 || !adapters.has(declared)) {
-          this.startLive(symbol, timeframe, onBar, onState, preload);
+          startLive(symbol, timeframe, onBar, onState);
         }
       }
     },
     async searchSymbols(query: string, limit = 100): Promise<readonly SymbolInfo[]> {
-      const local = catalog.search(query, limit, activeVenue);
-      return local.length > 0 ? local : catalog.search(query, limit);
+      // Always search the full multi-venue catalogue: scoping to activeVenue
+      // (default 'demo') would hide discovered live symbols behind synthetic hits.
+      return catalog.search(query, limit);
     },
     async refreshCatalog(): Promise<void> {
       // Discover symbols from every keyless live venue, never from the synthetic
