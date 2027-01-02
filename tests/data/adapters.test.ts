@@ -121,6 +121,10 @@ describe('BridgeVenueAdapter over OChartBridge', () => {
       if (venue.paths.trades !== undefined) {
         responses[venue.paths.trades] = JSON.stringify(loadFixture(venue.id, 'trades'));
       }
+      if (venue.id === 'okx') {
+        // OKX pages older history through /market/history-candles.
+        responses['https://www.okx.com/api/v5/market/history-candles'] = JSON.stringify(loadFixture(venue.id, 'history'));
+      }
       const mock = createMockBridge(responses);
       const adapter = createAdapter(venue.id, mock.bridge);
       expect(VENUE_IDS).toContain(adapter.id);
@@ -153,7 +157,8 @@ describe('BridgeVenueAdapter over OChartBridge', () => {
     expect(two).toHaveLength(3);
     expect(two[0]).toMatchObject({ time: T0, open: 100, high: 102, low: 99.5, close: 101.5, volume: 27.5 });
     expect(two[1]).toMatchObject({ time: T0 + 120_000, open: 101.5, high: 101.5, low: 98.5, close: 99.25, volume: 27.25 });
-    await expect(adapter.fetchHistory({ symbol: 'SIMBTCUSDT', timeframe: parseTimeframe('1T'), limit: 10 })).rejects.toThrow(/cannot serve/);
+    const hyperliquid = createAdapter('hyperliquid', mock.bridge);
+    await expect(hyperliquid.fetchHistory({ symbol: 'SIMBTC', timeframe: parseTimeframe('1T'), limit: 10 })).rejects.toThrow(/does not provide/);
   });
 
   it('subscribes via WebSocket and forwards parsed trades and statuses', async () => {
@@ -181,6 +186,11 @@ describe('BridgeVenueAdapter over OChartBridge', () => {
     const unsub = adapter.subscribeBars('SIMBTC-USD', parseTimeframe('1m'), (b) => bars.push(b), () => undefined);
     await Promise.resolve();
     await Promise.resolve();
+    // Subscription frames are queued until the socket reports OPEN.
+    expect(mock.sockets[0]?.sent).toEqual([]);
+    mock.emitStatus(0, 'OPEN');
+    await Promise.resolve();
+    await Promise.resolve();
     expect(mock.sockets[0]?.sent[0]).toContain('"candles"');
     mock.emitMessage(0, JSON.stringify(loadFixture('coinbase', 'ws-candle')));
     expect(bars).toHaveLength(1);
@@ -193,6 +203,10 @@ describe('BridgeVenueAdapter over OChartBridge', () => {
     const adapter = createAdapter('coinbase', mock.bridge);
     const bars: Bar[] = [];
     const unsub = adapter.subscribeBars('SIMBTC-USD', parseTimeframe('1s'), (b) => bars.push(b), () => undefined);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(mock.sockets[0]?.sent).toEqual([]);
+    mock.emitStatus(0, 'OPEN');
     await Promise.resolve();
     await Promise.resolve();
     expect(mock.sockets[0]?.sent[0]).toContain('market_trades');
@@ -368,8 +382,9 @@ describe('trade-derived forming candles, WS heartbeats and ACK/error handling', 
       expect(mock.sockets[1]?.url).toContain(venue.tradeUrlPart);
       const spec = VENUE_SPECS[venue.id];
       const tf = parseTimeframe('1m');
-      expect(mock.sockets[0]?.sent).toEqual(spec?.subscription(venue.symbol, 'bars', spec.nativeInterval(tf) ?? null).messages ?? []);
-      expect(mock.sockets[1]?.sent).toEqual(spec?.subscription(venue.symbol, 'trades', null).messages ?? []);
+      // Sends issued before the bridge socket reaches OPEN are queued, never failed.
+      expect(mock.sockets[0]?.sent).toEqual([]);
+      expect(mock.sockets[1]?.sent).toEqual([]);
       expect(mock.sockets.length).toBeLessThanOrEqual(MAX_SOCKETS_PER_WINDOW);
       for (const socket of mock.sockets) {
         const url = new URL(socket.url);
@@ -377,6 +392,10 @@ describe('trade-derived forming candles, WS heartbeats and ACK/error handling', 
       }
       mock.emitStatus(0, 'OPEN');
       mock.emitStatus(1, 'OPEN');
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(mock.sockets[0]?.sent).toEqual(spec?.subscription(venue.symbol, 'bars', spec.nativeInterval(tf) ?? null).messages ?? []);
+      expect(mock.sockets[1]?.sent).toEqual(spec?.subscription(venue.symbol, 'trades', null).messages ?? []);
       expect(statuses.filter((s) => s.state === 'LIVE')).toHaveLength(1);
 
       // First trade in the bucket seeds the forming bar from the trade stream.
@@ -457,6 +476,9 @@ describe('trade-derived forming candles, WS heartbeats and ACK/error handling', 
         const adapter = createAdapter(venue.id, mock.bridge);
         const unsub = adapter.subscribeBars(venue.symbol, parseTimeframe('1m'), () => undefined, () => undefined);
         for (let i = 0; i < 6; i++) await Promise.resolve();
+        mock.emitStatus(0, 'OPEN');
+        await Promise.resolve();
+        await Promise.resolve();
         const before = mock.sockets[0]?.sent.length ?? 0;
         vi.advanceTimersByTime(spec.keepaliveMs);
         expect(mock.sockets[0]?.sent.slice(before)).toContain(venue.pingPayload);

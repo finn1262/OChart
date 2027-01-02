@@ -168,6 +168,14 @@ describe('BarCache', () => {
     expect(disk.files.get(quarantined[0] as string)).toContain(body.slice(0, 20));
   });
 
+  it('treats legacy v1 cache records as misses after the v2 history-format bump', async () => {
+    const disk = createMemoryDisk();
+    await writeRecord(disk, barCachePath(KEY), recordBody({ version: 1 }));
+    const cache = new BarCache({ bridge: disk.bridge, now: () => BASE });
+    await expect(cache.get(KEY)).resolves.toBeNull();
+    expect([...disk.files.keys()].some((p) => p.startsWith('cache/quarantine/'))).toBe(true);
+  });
+
   it('never writes forming bars to disk', async () => {
     const disk = createMemoryDisk();
     const cache = new BarCache({ bridge: disk.bridge, now: () => BASE });

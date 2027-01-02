@@ -1,6 +1,6 @@
 import type { Bar, Timeframe, Trade } from '../shared/types.js';
 import { bucketEndMs, bucketOpenMs, formatTimeframe, timeframeMs } from './timeframes.js';
-import type { RangeTimeframe } from './timeframes.js';
+import type { BucketAnchor, RangeTimeframe } from './timeframes.js';
 
 /** Result of an aggregation, with the provisional current bucket kept separate from closed history. */
 export interface AggregationResult {
@@ -13,6 +13,8 @@ export interface AggregateOptions {
   readonly now?: number;
   /** Declared timeframe of input bars for `aggregateBars`; prevents inventing smaller bars. */
   readonly sourceTimeframe?: Timeframe;
+  /** Venue calendar anchor for day/week/month buckets (defaults to UTC / Monday weeks). */
+  readonly anchor?: BucketAnchor;
 }
 
 /** Explicit error for invalid market data or impossible timeframe conversions. */
@@ -139,12 +141,12 @@ export function aggregateTrades(
   let current: BucketAccumulator | null = null;
   let currentEnd = 0;
   for (const trade of trades) {
-    const open = bucketOpenMs(trade.time, timeframe);
+    const open = bucketOpenMs(trade.time, timeframe, options.anchor);
     if (current === null || open !== current.time) {
       // Only the tail bucket can be provisional; earlier buckets are always closed.
       if (current !== null) closed.push(toBar(current, false));
       current = { time: open, open: trade.price, high: trade.price, low: trade.price, close: trade.price, volume: trade.size };
-      currentEnd = bucketEndMs(open, timeframe);
+      currentEnd = bucketEndMs(open, timeframe, options.anchor);
     } else {
       appendToBucket(current, trade.price, trade.size);
     }
@@ -202,14 +204,14 @@ export function aggregateBars(
   let current: BucketAccumulator | null = null;
   let currentEnd = 0;
   for (const bar of bars) {
-    const open = bucketOpenMs(bar.time, timeframe);
-    if (bucketOpenMs(bar.time + sourceMs - 1, timeframe) !== open) {
+    const open = bucketOpenMs(bar.time, timeframe, options.anchor);
+    if (bucketOpenMs(bar.time + sourceMs - 1, timeframe, options.anchor) !== open) {
       throw new DataValidationError(`Bar at ${bar.time} crosses ${formatTimeframe(timeframe)} bucket boundaries`);
     }
     if (current === null || open !== current.time) {
       if (current !== null) closed.push(toBar(current, false));
       current = { ...bar, time: open };
-      currentEnd = bucketEndMs(open, timeframe);
+      currentEnd = bucketEndMs(open, timeframe, options.anchor);
     } else {
       if (bar.high > current.high) current.high = bar.high;
       if (bar.low < current.low) current.low = bar.low;
@@ -228,25 +230,25 @@ export function aggregateBars(
  */
 export class LiveBarAggregator {
   private current: BucketAccumulator | null = null;
-  private readonly targetMs: number;
   private readonly sourceMs: number;
+  private readonly anchor: BucketAnchor | undefined;
 
-  constructor(private readonly target: Timeframe, private readonly source: Timeframe) {
+  constructor(private readonly target: Timeframe, private readonly source: Timeframe, anchor?: BucketAnchor) {
     const targetMs = timeframeMs(target) ?? (target.unit === 'months' ? 28 * 86_400_000 : null);
     const sourceMs = timeframeMs(source);
     if (targetMs === null || sourceMs === null || sourceMs >= targetMs) {
       throw new DataValidationError(`Cannot stream ${formatTimeframe(source)} into ${formatTimeframe(target)}`);
     }
-    this.targetMs = targetMs;
     this.sourceMs = sourceMs;
+    this.anchor = anchor;
   }
 
   /** Returns the closed previous bucket and/or the updated forming target bucket. */
   push(bar: Bar): Bar[] {
     validateBar(bar, 0);
     if (bar.forming === true) throw new DataValidationError('Forming bar cannot be aggregated as closed input');
-    const open = bucketOpenMs(bar.time, this.target);
-    if (bucketOpenMs(bar.time + this.sourceMs - 1, this.target) !== open) {
+    const open = bucketOpenMs(bar.time, this.target, this.anchor);
+    if (bucketOpenMs(bar.time + this.sourceMs - 1, this.target, this.anchor) !== open) {
       throw new DataValidationError(`Native bar at ${bar.time} crosses ${formatTimeframe(this.target)} bucket boundaries`);
     }
     const out: Bar[] = [];

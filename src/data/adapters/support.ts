@@ -3,9 +3,15 @@ import { loadRangeHistory } from '../LiveFeed.js';
 import type {
   AdapterCapabilities, DataAdapter, FeedStatusListener, HistoryRequest, OChartBridge, Unsubscribe,
 } from '../../shared/contracts.js';
-import { aggregateBars, aggregateTrades, DataValidationError, LiveBarAggregator, LiveRangeAggregator, validateBar } from '../aggregation.js';
-import { bucketEndMs, bucketOpenMs, formatTimeframe, isRangeTimeframe, timeframeMs, type AnyTimeframe, type RangeTimeframe } from '../timeframes.js';
+import {
+  aggregateBars, aggregateTrades, DataValidationError, LiveBarAggregator, LiveRangeAggregator, LiveTickAggregator, validateBar,
+} from '../aggregation.js';
+import {
+  bucketEndMs, bucketOpenMs, DAY_MS, formatTimeframe, isRangeTimeframe, timeframeMs,
+  type AnyTimeframe, type BucketAnchor, type RangeTimeframe,
+} from '../timeframes.js';
 import { FormingBarBuilder, KlineReconciler, type FormingTrade } from '../forming.js';
+import { venueBucketAnchor } from './anchors.js';
 
 /** Safe JSON value representation for untrusted provider payloads. */
 export type JsonValue = null | boolean | number | string | JsonValue[] | { readonly [key: string]: JsonValue };
@@ -97,13 +103,14 @@ export function normalizeTrades(trades: readonly Trade[]): Trade[] {
   return out;
 }
 
-/** Marks the final historical bar as forming when its UTC bucket has not closed yet. */
-export function markHistoryForming(bars: readonly Bar[], timeframe: Timeframe, now = Date.now()): Bar[] {
+/** Marks the final historical bar as forming when its bucket (including calendar months) has not closed yet. */
+export function markHistoryForming(bars: readonly Bar[], timeframe: Timeframe, now = Date.now(), anchor?: BucketAnchor): Bar[] {
   if (bars.length === 0) return [];
   const result = bars.map((b) => (b.forming ? b : { ...b }));
+  if (timeframe.unit === 'ticks') return result;
   const last = result[result.length - 1] as Bar;
-  const aligned = timeframeMs(timeframe) !== null ? bucketOpenMs(last.time, timeframe) : last.time;
-  if (timeframeMs(timeframe) !== null && bucketEndMs(aligned, timeframe) > now) {
+  const aligned = bucketOpenMs(last.time, timeframe, anchor);
+  if (bucketEndMs(aligned, timeframe, anchor) > now) {
     result[result.length - 1] = { ...last, forming: true };
   }
   return result;
@@ -116,18 +123,41 @@ export function requireBridge(explicit?: OChartBridge): OChartBridge {
   return bridge;
 }
 
-/** Thin wrapper around the bridge WebSocket IPC with status buffering across open(). */
+type BridgeSocketState = 'CONNECTING' | 'OPEN' | 'CLOSED';
+
+interface QueuedSend {
+  readonly payload: string;
+  readonly resolve: () => void;
+  readonly reject: (error: Error) => void;
+}
+
+const MAX_QUEUED_SENDS = 64;
+
+/**
+ * Thin wrapper around the bridge WebSocket IPC with status buffering across open().
+ *
+ * `openSocket` resolves as soon as the socket object exists in the main process,
+ * before the underlying WebSocket reaches OPEN. Sends issued during that window
+ * are queued and flushed once the socket reports OPEN, so venue subscription
+ * frames never fail with "Socket is not open".
+ */
 export class BridgeSocket {
   private readonly bridge: OChartBridge;
   private id: string | null = null;
   private readonly unsubs: Unsubscribe[] = [];
   private readonly earlyStatuses = new Map<string, string[]>();
+  private readonly pending: QueuedSend[] = [];
+  private state: BridgeSocketState = 'CONNECTING';
+  private flushChain: Promise<void> = Promise.resolve();
 
   constructor(bridge?: OChartBridge) {
     this.bridge = requireBridge(bridge);
   }
 
   get socketId(): string | null { return this.id; }
+
+  /** Current lifecycle state observed through bridge socket status events. */
+  get socketState(): BridgeSocketState { return this.state; }
 
   async open(
     url: string,
@@ -138,28 +168,84 @@ export class BridgeSocket {
     this.unsubs.push(this.bridge.onSocketMessage((socketId, data) => {
       if (this.id === socketId) onMessage(data);
     }));
-    this.unsubs.push(this.bridge.onSocketStatus((socketId, status) => {
+    const handleStatus = (socketId: string, status: string): void => {
       if (this.id === socketId) {
+        this.applyStatus(status);
         onStatus(status);
-      } else {
+      } else if (this.id === null) {
         const queue = this.earlyStatuses.get(socketId) ?? [];
-        queue.push(status);
+        if (queue.length < 16) queue.push(status);
         this.earlyStatuses.set(socketId, queue);
       }
-    }));
+    };
+    this.unsubs.push(this.bridge.onSocketStatus(handleStatus));
     const id = await this.bridge.openSocket(url, protocols ? [...protocols] : undefined);
     this.id = id;
-    for (const status of this.earlyStatuses.get(id) ?? []) onStatus(status);
+    const early = this.earlyStatuses.get(id) ?? [];
     this.earlyStatuses.delete(id);
+    for (const status of early) {
+      this.applyStatus(status);
+      onStatus(status);
+    }
     return id;
   }
 
   async send(payload: string): Promise<void> {
-    if (this.id === null) throw new DataValidationError('Socket is not open');
-    await this.bridge.sendSocket(this.id, payload);
+    if (this.state === 'CLOSED') throw new DataValidationError('Socket is not open');
+    if (this.state === 'OPEN' && this.id !== null) {
+      await this.bridge.sendSocket(this.id, payload);
+      return;
+    }
+    if (this.pending.length >= MAX_QUEUED_SENDS) {
+      throw new DataValidationError('Socket send queue is full');
+    }
+    await new Promise<void>((resolve, reject) => {
+      this.pending.push({ payload, resolve, reject });
+    });
+  }
+
+  private applyStatus(status: string): void {
+    if (status === 'OPEN') {
+      if (this.state === 'OPEN') return;
+      this.state = 'OPEN';
+      this.flushPending();
+    } else if (status === 'CLOSED' || status === 'ERROR') {
+      if (this.state === 'CLOSED') return;
+      this.state = 'CLOSED';
+      this.failPending();
+    }
+  }
+
+  private flushPending(): void {
+    const id = this.id;
+    if (id === null || this.state !== 'OPEN') return;
+    const batch = this.pending.splice(0);
+    if (batch.length === 0) return;
+    this.flushChain = this.flushChain.then(async () => {
+      for (const item of batch) {
+        if (this.state !== 'OPEN' || this.id !== id) {
+          item.reject(new DataValidationError('Socket is not open'));
+          continue;
+        }
+        try {
+          await this.bridge.sendSocket(id, item.payload);
+          item.resolve();
+        } catch (error) {
+          item.reject(error instanceof Error ? error : new DataValidationError('Socket send failed'));
+        }
+      }
+    });
+  }
+
+  private failPending(): void {
+    for (const item of this.pending.splice(0)) {
+      item.reject(new DataValidationError('Socket is not open'));
+    }
   }
 
   close(): void {
+    this.state = 'CLOSED';
+    this.failPending();
     for (const unsub of this.unsubs) unsub();
     this.unsubs.length = 0;
     const id = this.id;
@@ -188,6 +274,24 @@ export interface VenueSubscription {
   readonly messages: readonly string[];
 }
 
+/** One page request for venue-native history (bounded by the venue per-request cap). */
+export interface HistoryPage {
+  /** Maximum native bars to request for this page. */
+  readonly limit: number;
+  /** Inclusive upper bound (epoch ms) on bar open times, used when paging backwards or filling a gap. */
+  readonly endTime?: number;
+  /** Exclusive older-than cursor (epoch ms) equal to the oldest bar already collected (OKX `after`). */
+  readonly beforeMs?: number;
+}
+
+/** One page request when paging public trades backwards for tick history. */
+export interface TradePage {
+  /** Inclusive upper bound (epoch ms): only trades at or before this time (venue-dependent, deduped by id). */
+  readonly beforeTime?: number;
+  /** Exclusive venue trade-id cursor (OKX `after`). */
+  readonly beforeId?: string;
+}
+
 /** Declarative description of one keyless venue. */
 export interface VenueSpec {
   readonly id: string;
@@ -195,10 +299,21 @@ export interface VenueSpec {
   readonly restBase: string;
   readonly wsBase: string;
   readonly capabilities: AdapterCapabilities;
-  /** Picks the finest venue-native interval no larger than the requested timeframe. */
+  /** Picks the coarsest aligned venue-native interval that can be aggregated into the requested timeframe. */
   readonly nativeInterval: (timeframe: Timeframe) => NativeInterval | null;
-  readonly historyRequest: (symbol: string, native: NativeInterval, request: HistoryRequest) => { url: string; initJson?: string };
-  readonly tradesRequest?: (symbol: string, limit: number) => { url: string; initJson?: string };
+  /** Builds one history request; `page` bounds the native count and carries the backwards cursor. */
+  readonly historyRequest: (symbol: string, native: NativeInterval, request: HistoryRequest, page?: HistoryPage) => { url: string; initJson?: string };
+  /** Maximum native bars returned per history request (default 1000). */
+  readonly historyPageLimit?: number;
+  /** Maximum sequential history requests per fetchHistory call (default 20). */
+  readonly historyMaxPages?: number;
+  /** False when the venue REST history cannot page backwards beyond its latest window (Kraken OHLC). */
+  readonly historyPaginated?: boolean;
+  readonly tradesRequest?: (symbol: string, limit: number, page?: TradePage) => { url: string; initJson?: string };
+  /** Maximum trades requested per page when building tick history (default 1000). */
+  readonly tradesPageLimit?: number;
+  /** False when the venue trade endpoint only returns its latest window (Bybit recent-trade, Kraken Trades). */
+  readonly tradesPaginated?: boolean;
   readonly symbolsRequest: () => { url: string; initJson?: string };
   readonly socketUrl: (symbol: string, channel: 'trades' | 'bars', native: NativeInterval | null) => string;
   readonly subscription: (symbol: string, channel: 'trades' | 'bars', native: NativeInterval | null) => VenueSubscription;
@@ -313,32 +428,209 @@ export class BridgeVenueAdapter implements DataAdapter {
     this.bridge = requireBridge(bridge);
   }
 
+  private lastHistoryComplete = true;
+
+  /**
+   * True when the last fetchHistory result is final for its requested limit:
+   * either enough closed bars were returned, venue history was exhausted, or
+   * (for ticks) the deterministic trade budget was reached. False when a
+   * time-based fetch stopped at its page cap with fewer bars than requested.
+   */
+  get historyComplete(): boolean { return this.lastHistoryComplete; }
+
   async fetchHistory(request: HistoryRequest, signal?: AbortSignal): Promise<Bar[]> {
     throwIfAborted(signal);
     if (request.limit <= 0) return [];
     const requested = request.timeframe;
     if (isRangeTimeframe(requested)) {
       throwIfAborted(signal);
-      return [...(await loadRangeHistory(this, request.symbol, requested, request.limit, request.minTick))];
+      const bars = [...(await loadRangeHistory(this, request.symbol, requested, request.limit, request.minTick))];
+      this.lastHistoryComplete = true;
+      return bars;
+    }
+    if (requested.unit === 'ticks') {
+      return this.fetchTickHistory(requested, request.symbol, request.limit, signal);
     }
     const native = this.spec.nativeInterval(requested);
     if (native === null) {
+      this.lastHistoryComplete = true;
       throw new DataValidationError(`${this.name} cannot serve ${formatTimeframe(requested)} history`);
     }
-    const req = this.spec.historyRequest(request.symbol, native, request);
-    const raw = await this.bridge.fetchJson(req.url, req.initJson);
-    throwIfAborted(signal);
-    const parsed = normalizeBars(this.spec.parsers.history(parseJson(raw), requested, native));
-    let bars = parsed;
-    if (native.timeframe.id !== requested.id) {
-      const aggregated = aggregateBars(parsed, requested, {
+    const anchor = venueBucketAnchor(this.spec.id, requested);
+    // Compare unit/value, not id: UI timeframes use '1H' while the data layer canonicalises to '1h'.
+    const direct = native.timeframe.id === requested.id
+      || (native.timeframe.unit === requested.unit && native.timeframe.value === requested.value);
+    const pageLimit = Math.max(1, this.spec.historyPageLimit ?? 1000);
+    const maxPages = Math.max(1, this.spec.historyMaxPages ?? 20);
+    const paginated = this.spec.historyPaginated !== false;
+    const targetMs = timeframeMs(requested);
+    const nativeMs = timeframeMs(native.timeframe);
+    let perTarget = 1;
+    if (!direct && nativeMs !== null) {
+      if (targetMs !== null) perTarget = Math.max(1, Math.ceil(targetMs / nativeMs));
+      else if (requested.unit === 'months') perTarget = Math.max(1, Math.ceil((requested.value * 31 * DAY_MS) / nativeMs));
+    }
+    // One extra target bucket of headroom covers the forming bar and any partial oldest bucket.
+    const wantedNative = (request.limit + 1) * perTarget;
+
+    const collected: Bar[] = [];
+    const seen = new Set<number>();
+    let pageEnd: number | undefined = request.endTime;
+    let beforeMs: number | undefined;
+    let previousOldest = Number.POSITIVE_INFINITY;
+    let pages = 0;
+    let exhausted = false;
+    let result: Bar[] = [];
+
+    const finalize = (): Bar[] => {
+      if (collected.length === 0) return [];
+      if (direct) return markHistoryForming(collected, requested, Date.now(), anchor);
+      const oldestSource = (collected[0] as Bar).time;
+      const firstOpen = bucketOpenMs(oldestSource, requested, anchor);
+      const dropBefore = oldestSource === firstOpen ? Number.NEGATIVE_INFINITY : bucketEndMs(firstOpen, requested, anchor);
+      const aggregated = aggregateBars(collected, requested, {
         sourceTimeframe: native.timeframe,
         now: Number.POSITIVE_INFINITY,
+        ...(anchor !== undefined ? { anchor } : {}),
       });
-      bars = [...aggregated.closed, ...(aggregated.forming === null ? [] : [aggregated.forming])];
+      const complete = aggregated.closed.filter((bar) => bar.time >= dropBefore);
+      return markHistoryForming(complete, requested, Date.now(), anchor);
+    };
+
+    while (pages < maxPages) {
+      throwIfAborted(signal);
+      const remaining = Math.max(1, wantedNative - collected.length);
+      const page: HistoryPage = {
+        limit: Math.min(pageLimit, remaining),
+        ...(pageEnd !== undefined ? { endTime: pageEnd } : {}),
+        ...(beforeMs !== undefined ? { beforeMs } : {}),
+      };
+      const req = this.spec.historyRequest(request.symbol, native, request, page);
+      const raw = await this.bridge.fetchJson(req.url, req.initJson);
+      throwIfAborted(signal);
+      pages++;
+      const pageBars = normalizeBars(this.spec.parsers.history(parseJson(raw), requested, native));
+      if (pageBars.length === 0) {
+        exhausted = true;
+        break;
+      }
+      let added = 0;
+      let pageOldest = Number.POSITIVE_INFINITY;
+      for (const bar of pageBars) {
+        if (pageEnd !== undefined && bar.time > pageEnd) continue;
+        if (bar.time < pageOldest) pageOldest = bar.time;
+        if (!seen.has(bar.time)) {
+          seen.add(bar.time);
+          collected.push(bar);
+          added++;
+        }
+      }
+      if (added > 0) collected.sort((a, b) => a.time - b.time);
+      result = finalize();
+      if (result.filter((bar) => !bar.forming).length >= request.limit) break;
+      if (added === 0 || pageOldest >= previousOldest) {
+        exhausted = true;
+        break;
+      }
+      if (!paginated) {
+        exhausted = true;
+        break;
+      }
+      previousOldest = pageOldest;
+      pageEnd = pageOldest - 1;
+      beforeMs = pageOldest;
     }
-    const sliced = bars.slice(-request.limit);
-    return markHistoryForming(sliced, requested);
+
+    const closed = result.filter((bar) => !bar.forming);
+    const forming = result.find((bar) => bar.forming) ?? null;
+    this.lastHistoryComplete = exhausted || closed.length >= request.limit;
+    const selected = [...closed.slice(-request.limit), ...(forming !== null ? [forming] : [])];
+    return selected;
+  }
+
+  /**
+   * Trade-derived tick history (1T..1000T). Pages the venue's public trades
+   * endpoint backwards within a bounded budget (at most 10 requests / 10,000
+   * trades), then groups trades with the same LiveTickAggregator used for live
+   * tick streaming. Large tick sizes (for example 100T on a 10,000-trade
+   * budget) therefore return as many closed bars as the budget covers.
+   */
+  private async fetchTickHistory(requested: Timeframe, symbol: string, limit: number, signal?: AbortSignal): Promise<Bar[]> {
+    if (!this.capabilities.trades || this.spec.tradesRequest === undefined) {
+      this.lastHistoryComplete = true;
+      throw new DataValidationError(`${this.name} does not provide public trade history for ${formatTimeframe(requested)} history`);
+    }
+    const tickSize = requested.value;
+    const pageLimit = Math.max(1, this.spec.tradesPageLimit ?? 1000);
+    const maxPages = 10;
+    const MAX_TICK_TRADES = 10_000;
+    const targetTrades = Math.min((limit + 1) * tickSize, MAX_TICK_TRADES);
+    const paginated = this.spec.tradesPaginated !== false;
+    const trades: Trade[] = [];
+    const seenIds = new Set<string>();
+    const seenFingerprints = new Set<string>();
+    let cursor: TradePage = {};
+    let pages = 0;
+    let previousOldest = Number.POSITIVE_INFINITY;
+    while (pages < maxPages && trades.length < targetTrades) {
+      throwIfAborted(signal);
+      const pageSize = Math.min(pageLimit, Math.max(1, targetTrades - trades.length));
+      const req = this.spec.tradesRequest(symbol, pageSize, cursor);
+      const raw = await this.bridge.fetchJson(req.url, req.initJson);
+      throwIfAborted(signal);
+      pages++;
+      const parsed = this.spec.parsers.trades(parseJson(raw));
+      if (parsed.length === 0) break;
+      const ordered = parsed
+        .map((trade, index) => ({ trade, index }))
+        .sort((a, b) => a.trade.time - b.trade.time || a.index - b.index)
+        .map((entry) => entry.trade);
+      let added = 0;
+      let oldest = Number.POSITIVE_INFINITY;
+      let oldestId: string | undefined;
+      for (const trade of ordered) {
+        const id = (trade as VenueTrade).id;
+        if (id !== undefined) {
+          if (seenIds.has(id)) continue;
+          seenIds.add(id);
+        } else {
+          const fp = `${trade.time}|${trade.price}|${trade.size}`;
+          if (seenFingerprints.has(fp)) continue;
+          seenFingerprints.add(fp);
+        }
+        if (trade.time < oldest) {
+          oldest = trade.time;
+          oldestId = id;
+        }
+        trades.push(trade);
+        added++;
+      }
+      if (added === 0 || oldest >= previousOldest) break;
+      previousOldest = oldest;
+      if (!paginated) break;
+      if (this.spec.id === 'okx' && oldestId === undefined) break;
+      cursor = { beforeTime: oldest, ...(oldestId !== undefined ? { beforeId: oldestId } : {}) };
+    }
+    const sortedTrades = trades
+      .map((trade, index) => ({ trade, index }))
+      .sort((a, b) => {
+        if (a.trade.time !== b.trade.time) return a.trade.time - b.trade.time;
+        const ai = (a.trade as VenueTrade).id;
+        const bi = (b.trade as VenueTrade).id;
+        if (ai !== undefined && bi !== undefined) {
+          const an = Number(ai);
+          const bn = Number(bi);
+          if (Number.isFinite(an) && Number.isFinite(bn) && an !== bn) return an - bn;
+        }
+        return a.index - b.index;
+      })
+      .map((entry) => entry.trade);
+    const aggregator = new LiveTickAggregator(requested);
+    const closed: Bar[] = [];
+    for (const trade of sortedTrades) closed.push(...aggregator.pushTrade(trade));
+    const forming = aggregator.forming;
+    this.lastHistoryComplete = true;
+    return [...closed.slice(-limit), ...(forming !== null ? [forming] : [])];
   }
 
   async fetchTrades(symbol: string, limit: number, signal?: AbortSignal): Promise<Trade[]> {
@@ -385,8 +677,9 @@ export class BridgeVenueAdapter implements DataAdapter {
       return this.subscribeKlinesOnly(symbol, timeframe, native, onBar, onStatus);
     }
 
-    const builder = new FormingBarBuilder(timeframe);
-    const klines = new KlineReconciler(timeframe, native);
+    const anchor = venueBucketAnchor(this.spec.id, timeframe);
+    const builder = new FormingBarBuilder(timeframe, anchor !== undefined ? { anchor } : {});
+    const klines = new KlineReconciler(timeframe, native, anchor);
     const status = guardStatus(onStatus);
     const freshness = this.createFreshness();
     let closed = false;
@@ -558,7 +851,8 @@ export class BridgeVenueAdapter implements DataAdapter {
     onBar: (bar: Bar) => void,
     onStatus: FeedStatusListener,
   ): Unsubscribe {
-    const klines = new KlineReconciler(timeframe, native);
+    const anchor = venueBucketAnchor(this.spec.id, timeframe);
+    const klines = new KlineReconciler(timeframe, native, anchor);
     const status = guardStatus(onStatus);
     const freshness = this.createFreshness();
     let lastEmitted: Bar | null = null;
@@ -610,8 +904,8 @@ export class BridgeVenueAdapter implements DataAdapter {
       if (status === 'OPEN') {
         freshness?.noteMessage();
         onStatus('LIVE');
-      } else if (status === 'CLOSED') onStatus('RECONNECTING');
-      else if (status === 'ERROR') onStatus('ERROR');
+      } else if (status === 'CLOSED') onStatus('RECONNECTING', `${this.name} socket closed`);
+      else if (status === 'ERROR') onStatus('ERROR', `${this.name} socket error`);
     };
     const onMessage = (data: string): void => {
       if (closed) return;
@@ -637,14 +931,18 @@ export class BridgeVenueAdapter implements DataAdapter {
       if (closed) return;
       const sub = this.spec.subscription(symbol, channel, native);
       for (const message of sub.messages) {
-        void socket.send(message).catch(() => onStatus('ERROR', `${this.name} subscription send failed`));
+        void socket.send(message).catch(() => {
+          if (!closed && socket.socketState === 'OPEN') onStatus('ERROR', `${this.name} subscription send failed`);
+        });
       }
       const payload = this.spec.keepalive?.();
       const interval = this.spec.keepaliveMs;
       if (payload !== null && payload !== undefined && interval !== undefined && interval > 0) {
         keepaliveTimer = setInterval(() => {
           if (closed) return;
-          void socket.send(payload).catch(() => onStatus('ERROR', `${this.name} keepalive failed`));
+          void socket.send(payload).catch(() => {
+            if (!closed && socket.socketState === 'OPEN') onStatus('ERROR', `${this.name} keepalive failed`);
+          });
         }, interval);
       }
       if (freshness !== undefined) {
@@ -677,34 +975,31 @@ export class BridgeVenueAdapter implements DataAdapter {
     onStatus: FeedStatusListener,
   ): Unsubscribe {
     if (timeframe.unit !== 'ticks') {
-      const builder = new FormingBarBuilder(timeframe);
+      const anchor = venueBucketAnchor(this.spec.id, timeframe);
+      const builder = new FormingBarBuilder(timeframe, anchor !== undefined ? { anchor } : {});
       return this.subscribeTrades(symbol, (trade) => {
         for (const bar of builder.pushTrade(trade as FormingTrade)) onBar(bar);
       }, onStatus);
     }
-    let current: Bar | null = null;
-    let count = 0;
+    // Tick bars share LiveTickAggregator with tick history so batch and streaming
+    // results agree, including duplicate-id suppression and unique ascending times.
+    const aggregator = new LiveTickAggregator(timeframe);
+    const seenIds = new Set<string>();
+    const idOrder: string[] = [];
     return this.subscribeTrades(symbol, (trade) => {
-      count++;
-      if (current === null) {
-        current = { time: trade.time, open: trade.price, high: trade.price, low: trade.price, close: trade.price, volume: trade.size, forming: true };
-      } else {
-        current = {
-          ...current,
-          high: Math.max(current.high, trade.price),
-          low: Math.min(current.low, trade.price),
-          close: trade.price,
-          volume: current.volume + trade.size,
-          forming: true,
-        };
+      const id = (trade as VenueTrade).id;
+      if (id !== undefined) {
+        if (seenIds.has(id)) return;
+        seenIds.add(id);
+        idOrder.push(id);
+        if (idOrder.length > 8192) {
+          const oldest = idOrder.shift();
+          if (oldest !== undefined) seenIds.delete(oldest);
+        }
       }
-      if (count >= timeframe.value) {
-        onBar({ ...current, forming: false });
-        current = null;
-        count = 0;
-      } else {
-        onBar(current);
-      }
+      for (const closed of aggregator.pushTrade(trade)) onBar(closed);
+      const forming = aggregator.forming;
+      if (forming !== null) onBar(forming);
     }, onStatus);
   }
 

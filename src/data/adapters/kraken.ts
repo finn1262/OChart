@@ -2,8 +2,8 @@ import type { Bar, SymbolInfo, Timeframe, Trade } from '../../shared/types.js';
 import type { HistoryRequest } from '../../shared/contracts.js';
 import { parseTimeframe, timeframeMs } from '../timeframes.js';
 import {
-  asArray, asObject, bool, field, num, str, toBar, toTrade, toVenueTrade, unmarkedBar,
-  type JsonValue, type NativeInterval, type SubscriptionEvent, type VenueSpec,
+  asArray, asObject, bool, field, num, str, toBar, toVenueTrade, unmarkedBar,
+  type HistoryPage, type JsonValue, type NativeInterval, type SubscriptionEvent, type VenueSpec,
 } from './support.js';
 
 const REST = 'https://api.kraken.com';
@@ -17,6 +17,7 @@ const NATIVES: readonly { readonly code: string; readonly minutes: number; reado
   { code: '60', minutes: 60, timeframe: parseTimeframe('1h') },
   { code: '240', minutes: 240, timeframe: parseTimeframe('4h') },
   { code: '1440', minutes: 1440, timeframe: parseTimeframe('1D') },
+  { code: '10080', minutes: 10080, timeframe: parseTimeframe('1W') },
 ];
 
 export const KRAKEN_DEFAULTS: readonly SymbolInfo[] = [
@@ -74,7 +75,11 @@ export function parseTrades(json: JsonValue): readonly Trade[] {
     const size = num(cells[1]);
     const time = num(cells[2]);
     if (time === null || price === null || size === null) continue;
-    trades.push(toTrade(Math.round(time * 1000), price, size));
+    const rawId = cells[6];
+    const id = typeof rawId === 'number' && Number.isFinite(rawId)
+      ? String(Math.trunc(rawId))
+      : typeof rawId === 'string' && rawId.trim() !== '' ? rawId.trim() : null;
+    trades.push(toVenueTrade(Math.round(time * 1000), price, size, id));
   }
   return trades;
 }
@@ -121,7 +126,8 @@ export function parseV2Ohlc(json: JsonValue): readonly Bar[] {
   for (const row of rows) {
     const item = asObject(row);
     if (item === null) continue;
-    const time = v2Time(field(item, 'open_ts')) ?? v2Time(field(item, 'timestamp'));
+    // Kraken v2 OHLC rows carry `interval_begin` (bar open); `timestamp` is the deprecated bar end.
+    const time = v2Time(field(item, 'interval_begin')) ?? v2Time(field(item, 'open_ts')) ?? v2Time(field(item, 'timestamp'));
     const open = num(field(item, 'open'));
     const high = num(field(item, 'high'));
     const low = num(field(item, 'low'));
@@ -172,9 +178,42 @@ export function parseSubscriptionEvent(json: JsonValue): SubscriptionEvent | nul
   return null;
 }
 
+function krakenNative(minutes: number): NativeInterval {
+  const entry = NATIVES.find((item) => item.minutes === minutes);
+  if (entry === undefined) throw new Error(`Missing Kraken native interval ${minutes}`);
+  return entry;
+}
+
+const KRAKEN_WS_ASSET: Readonly<Record<string, string>> = Object.freeze({ XBT: 'BTC', XDG: 'DOGE' });
+const KRAKEN_QUOTES: readonly string[] = Object.freeze([
+  'USDT', 'USDC', 'USD', 'EUR', 'GBP', 'JPY', 'CAD', 'AUD', 'CHF', 'XBT', 'ETH',
+]);
+
+/**
+ * Maps a Kraken REST pair altname (for example `XBTUSD`, the symbol O-Chart
+ * stores from AssetPairs) to the ISO-4217 style symbol required by Kraken WS v2
+ * (`BTC/USD`). Kraken WS rejects legacy `XBTUSD` and even `XBT/USD`.
+ */
+export function krakenWsSymbol(symbol: string): string {
+  const raw = symbol.trim().toUpperCase();
+  if (raw.includes('/')) {
+    return raw.split('/').map((part) => KRAKEN_WS_ASSET[part] ?? part).join('/');
+  }
+  for (const quote of KRAKEN_QUOTES) {
+    if (raw.length > quote.length && raw.endsWith(quote)) {
+      const base = raw.slice(0, raw.length - quote.length);
+      return `${KRAKEN_WS_ASSET[base] ?? base}/${KRAKEN_WS_ASSET[quote] ?? quote}`;
+    }
+  }
+  return raw;
+}
+
 export function krakenNativeInterval(timeframe: Timeframe): NativeInterval | null {
   if (timeframe.unit === 'seconds' || timeframe.unit === 'ticks') return null;
-  if (timeframe.unit === 'weeks' || timeframe.unit === 'months') return NATIVES[6] ?? null;
+  // Kraken has a native weekly interval (10080, Thursday 00:00 UTC) but no native monthly;
+  // monthly targets aggregate from UTC daily candles (OHLC only exposes the latest 720 entries).
+  if (timeframe.unit === 'months') return krakenNative(1440);
+  if (timeframe.unit === 'days') return krakenNative(1440);
   const ms = timeframeMs(timeframe);
   if (ms === null) return null;
   const targetMinutes = ms / 60_000;
@@ -194,14 +233,20 @@ export const krakenSpec: VenueSpec = {
   wsBase: WS,
   capabilities: { history: true, trades: true, bars: true, symbolDiscovery: true, maxHistoryBars: 720 },
   nativeInterval: krakenNativeInterval,
-  historyRequest: (symbol, native, request: HistoryRequest) => {
+  historyPageLimit: 720,
+  historyPaginated: false,
+  historyRequest: (symbol, native, request: HistoryRequest, page?: HistoryPage) => {
     const query = new URLSearchParams({ pair: symbol, interval: native.code });
     const nativeMs = timeframeMs(native.timeframe);
-    if (request.endTime !== undefined && nativeMs !== null) {
-      query.set('since', String(Math.floor((request.endTime - request.limit * nativeMs) / 1000)));
+    const endTime = page !== undefined ? page.endTime : request.endTime;
+    const limit = page?.limit ?? request.limit;
+    if (endTime !== undefined && nativeMs !== null) {
+      query.set('since', String(Math.floor((endTime - limit * nativeMs) / 1000)));
     }
     return { url: `${REST}/0/public/OHLC?${query.toString()}` };
   },
+  tradesPageLimit: 1000,
+  tradesPaginated: false,
   tradesRequest: (symbol, limit) => ({
     url: `${REST}/0/public/Trades?pair=${encodeURIComponent(symbol)}&count=${Math.min(limit, 1000)}`,
   }),
@@ -212,8 +257,8 @@ export const krakenSpec: VenueSpec = {
     messages: [JSON.stringify({
       method: 'subscribe',
       params: channel === 'bars' && native !== null
-        ? { channel: 'ohlc', symbol: [symbol], interval: parseInt(native.code, 10) }
-        : { channel: 'trade', symbol: [symbol] },
+        ? { channel: 'ohlc', symbol: [krakenWsSymbol(symbol)], interval: parseInt(native.code, 10) }
+        : { channel: 'trade', symbol: [krakenWsSymbol(symbol)] },
     })],
   }),
   parsers: {

@@ -108,6 +108,11 @@ describe('createDataEngine', () => {
     expect(await engine.loadHistory(binance, tf, 500)).toHaveLength(30);
     await vi.waitFor(() => expect(JSON.parse(files.get(path) ?? '{}')).toMatchObject({ requestedLimit: 500 }));
     expect(await engine.loadHistory(binance, tf, 500)).toHaveLength(30);
-    expect(mock.requests.filter((r) => r.url.includes('klines'))).toHaveLength(2);
+    // The 500-bar request paginates once more (page 2 returns no older bars and stops),
+    // and the third load is served from cache without a REST request.
+    expect(mock.requests.filter((r) => r.url.includes('klines'))).toHaveLength(3);
+    const beforeCacheHit = mock.requests.filter((r) => r.url.includes('klines')).length;
+    expect(await engine.loadHistory(binance, tf, 500)).toHaveLength(30);
+    expect(mock.requests.filter((r) => r.url.includes('klines')).length).toBe(beforeCacheHit);
   });
 });

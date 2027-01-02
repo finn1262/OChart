@@ -1,6 +1,6 @@
 import type { Bar, Timeframe, Trade } from '../shared/types.js';
 import { aggregateBars, DataValidationError, validateBar, validateTrade } from './aggregation.js';
-import { bucketEndMs, bucketOpenMs, formatTimeframe, parseTimeframe, timeframeMs } from './timeframes.js';
+import { bucketEndMs, bucketOpenMs, formatTimeframe, parseTimeframe, timeframeMs, type BucketAnchor } from './timeframes.js';
 
 /** Venue trade with an optional provider-assigned identifier used for deduplication. */
 export interface FormingTrade extends Trade {
@@ -117,6 +117,7 @@ function insertSorted(list: FormingTrade[], trade: FormingTrade): void {
  */
 export class FormingBarBuilder {
   private readonly target: Timeframe;
+  private readonly anchor: BucketAnchor | undefined;
   private readonly maxTrades: number;
   private readonly maxSeenIds: number;
   private readonly seenIds = new Set<string>();
@@ -131,12 +132,14 @@ export class FormingBarBuilder {
     options: {
       readonly maxTradesPerBucket?: number;
       readonly maxSeenIds?: number;
+      readonly anchor?: BucketAnchor;
     } = {},
   ) {
     this.target = typeof timeframe === 'string' ? parseTimeframe(timeframe) : timeframe;
     if (this.target.unit === 'ticks') {
       throw new DataValidationError(`FormingBarBuilder requires a UTC-aligned timeframe, got ${formatTimeframe(this.target)}`);
     }
+    this.anchor = options.anchor;
     this.maxTrades = options.maxTradesPerBucket ?? DEFAULT_MAX_TRADES_PER_BUCKET;
     this.maxSeenIds = options.maxSeenIds ?? DEFAULT_MAX_SEEN_IDS;
   }
@@ -163,7 +166,7 @@ export class FormingBarBuilder {
     }
     let open: number;
     try {
-      open = bucketOpenMs(trade.time, this.target);
+      open = bucketOpenMs(trade.time, this.target, this.anchor);
     } catch (error) {
       throw new DataValidationError(`Invalid trade timestamp: ${String(error)}`);
     }
@@ -292,18 +295,27 @@ export class FormingBarBuilder {
 export class KlineReconciler {
   private readonly target: Timeframe;
   private readonly native: Timeframe;
-  private readonly nativeMs: number;
+  private readonly nativeMs: number | null;
+  private readonly anchor: BucketAnchor | undefined;
   private readonly byTarget = new Map<number, Map<number, Bar>>();
   private readonly explicitlyClosed = new Set<number>();
   private lastNativeOpen = -1;
   private sealedThrough = -1;
 
-  constructor(target: Timeframe | string, native: KlineSourceInterval) {
+  constructor(target: Timeframe | string, native: KlineSourceInterval, anchor?: BucketAnchor) {
     this.target = typeof target === 'string' ? parseTimeframe(target) : target;
     this.native = native.timeframe;
+    this.anchor = anchor;
     const nativeMs = timeframeMs(this.native);
     const targetMs = timeframeMs(this.target);
-    if (nativeMs === null || targetMs === null || nativeMs > targetMs) {
+    // A native calendar-month interval is only valid for an identical monthly target.
+    const monthsTarget = this.target.unit === 'months';
+    const valid = nativeMs === null
+      ? this.native.id === this.target.id
+      : targetMs !== null
+        ? nativeMs <= targetMs
+        : monthsTarget && nativeMs < 28 * 86_400_000;
+    if (!valid) {
       throw new DataValidationError(
         `Cannot reconcile ${formatTimeframe(this.native)} candles into ${formatTimeframe(this.target)} target`,
       );
@@ -318,11 +330,21 @@ export class KlineReconciler {
     if (bar.forming === false && bar.time > this.sealedThrough) {
       this.explicitlyClosed.add(bar.time);
     }
+    const targetOpen = bucketOpenMs(bar.time, this.target, this.anchor);
     if (bar.time <= this.lastNativeOpen) {
+      // A repeated snapshot for an unsealed native bucket (for example a candle
+      // closing flag, or an updated Kraken/Deribit snapshot) replaces the stored
+      // snapshot so the authoritative close uses the latest OHLCV. Sealed buckets
+      // are removed from byTarget and are never rewritten.
+      const existingBucket = this.byTarget.get(targetOpen);
+      const previous = existingBucket?.get(bar.time);
+      if (existingBucket !== undefined && bar.time > this.sealedThrough
+        && !(previous !== undefined && previous.forming === false && bar.forming !== false)) {
+        existingBucket.set(bar.time, bar);
+      }
       return { closed: this.reconcileClosedBuckets(), forming: this.currentForming() };
     }
     this.lastNativeOpen = bar.time;
-    const targetOpen = bucketOpenMs(bar.time, this.target);
     let natives = this.byTarget.get(targetOpen);
     if (natives === undefined) {
       natives = new Map();
@@ -341,7 +363,7 @@ export class KlineReconciler {
     for (const open of [...this.byTarget.keys()].sort((a, b) => a - b)) {
       const bucket = this.byTarget.get(open);
       if (bucket === undefined) continue;
-      const end = bucketEndMs(open, this.target);
+      const end = bucketEndMs(open, this.target, this.anchor);
       if (this.lastNativeOpen >= end || this.allNativeClosed(open, end, bucket)) {
         const aggregated = this.aggregateBucket(open, bucket);
         if (aggregated !== null) closed.push(aggregated);
@@ -371,7 +393,7 @@ export class KlineReconciler {
     let expected = 0;
     while (current < end && expected < 10_000) {
       if (!bucket.has(current) || !this.explicitlyClosed.has(current)) return false;
-      current = bucketEndMs(current, this.native);
+      current = bucketEndMs(current, this.native, this.anchor);
       expected++;
     }
     return expected > 0 && current === end;
@@ -383,12 +405,16 @@ export class KlineReconciler {
       .map(([, bar]) => asClosedBar(bar));
     const first = bars[0];
     if (first === undefined) return null;
-    if (this.nativeMs === timeframeMs(this.target)) return asClosedBar(bars[bars.length - 1] as Bar);
-    if (bucketOpenMs(first.time + this.nativeMs - 1, this.target) !== open) return null;
+    if (this.native.id === this.target.id || this.nativeMs === timeframeMs(this.target)) {
+      return asClosedBar(bars[bars.length - 1] as Bar);
+    }
+    if (this.nativeMs === null) return null;
+    if (bucketOpenMs(first.time + this.nativeMs - 1, this.target, this.anchor) !== open) return null;
     try {
       const result = aggregateBars(bars, this.target, {
         sourceTimeframe: this.native,
         now: Number.POSITIVE_INFINITY,
+        ...(this.anchor !== undefined ? { anchor: this.anchor } : {}),
       });
       const aggregated = result.closed[0] ?? result.forming;
       if (aggregated === null) return null;

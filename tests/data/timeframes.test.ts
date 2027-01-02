@@ -49,13 +49,25 @@ describe('timeframes', () => {
     expect(bucketEndMs(open, parseTimeframe('1D'))).toBe(Date.UTC(2023, 10, 15));
   });
 
-  it('aligns weeks to epoch Thursdays 00:00 UTC', () => {
+  it('aligns weeks to Monday 00:00 UTC and supports venue anchors', () => {
     const t = Date.UTC(2023, 10, 14, 22, 13, 20);
     const open = bucketOpenMs(t, parseTimeframe('1W'));
-    expect(new Date(open).getUTCDay()).toBe(4);
+    expect(new Date(open).getUTCDay()).toBe(1);
     expect(new Date(open).getUTCHours()).toBe(0);
-    expect(open).toBe(Date.UTC(2023, 10, 9));
-    expect(bucketEndMs(open, parseTimeframe('1W'))).toBe(Date.UTC(2023, 10, 16));
+    expect(open).toBe(Date.UTC(2023, 10, 13));
+    expect(bucketEndMs(open, parseTimeframe('1W'))).toBe(Date.UTC(2023, 10, 20));
+    // OKX daily/weekly/monthly buckets open at 00:00 UTC+8 = 16:00 UTC the previous day.
+    const okx = { timezoneOffsetMs: 8 * 3_600_000 };
+    expect(bucketOpenMs(Date.UTC(2023, 10, 14, 22), parseTimeframe('1D'), okx)).toBe(Date.UTC(2023, 10, 14, 16));
+    expect(bucketOpenMs(Date.UTC(2023, 10, 15, 0), parseTimeframe('1W'), okx)).toBe(Date.UTC(2023, 10, 12, 16));
+    expect(bucketOpenMs(Date.UTC(2023, 10, 15, 0), parseTimeframe('1M'), okx)).toBe(Date.UTC(2023, 9, 31, 16));
+    // Kraken weekly opens Thursday 00:00 UTC.
+    const kraken = { weekAnchorMs: 0 };
+    expect(bucketOpenMs(Date.UTC(2023, 10, 14, 22), parseTimeframe('1W'), kraken)).toBe(Date.UTC(2023, 10, 9));
+    // Deribit daily opens 08:00 UTC (UTC-8 local midnight).
+    const deribit = { timezoneOffsetMs: -8 * 3_600_000 };
+    expect(bucketOpenMs(Date.UTC(2023, 10, 14, 12), parseTimeframe('1D'), deribit)).toBe(Date.UTC(2023, 10, 14, 8));
+    expect(bucketEndMs(Date.UTC(2023, 10, 14, 8), parseTimeframe('1D'), deribit)).toBe(Date.UTC(2023, 10, 15, 8));
   });
 
   it('aligns months to calendar UTC boundaries', () => {

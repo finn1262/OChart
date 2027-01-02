@@ -1,6 +1,6 @@
 import type { Bar, Timeframe } from '../shared/types.js';
 import { DataValidationError, validateBar } from './aggregation.js';
-import { bucketEndMs, bucketOpenMs, timeframeMs } from './timeframes.js';
+import { bucketEndMs, bucketOpenMs, type BucketAnchor } from './timeframes.js';
 
 /** Conflict resolution applied when a backfill bar conflicts with an existing closed bar. */
 export type ConflictPolicy = 'existing-wins' | 'incoming-wins' | 'reject';
@@ -31,31 +31,31 @@ function assertAscendingClosed(bars: readonly Bar[], label: string): void {
 }
 
 /** Finds contiguous runs of missing bucket opens between the first and last closed bars. */
-export function detectGaps(bars: readonly Bar[], timeframe: Timeframe, endTime?: number): readonly GapRange[] {
+export function detectGaps(bars: readonly Bar[], timeframe: Timeframe, endTime?: number, anchor?: BucketAnchor): readonly GapRange[] {
   assertAscendingClosed(bars, 'Bars');
-  if (timeframeMs(timeframe) === null) return [];
+  if (timeframe.unit === 'ticks') return [];
   if (bars.length === 0) return [];
 
   const first = bars[0] as Bar;
   const last = bars[bars.length - 1] as Bar;
   const existing = new Set(bars.map((b) => b.time));
   const cutoff = endTime !== undefined && endTime > last.time
-    ? bucketOpenMs(endTime, timeframe)
-    : bucketEndMs(last.time, timeframe);
+    ? bucketOpenMs(endTime, timeframe, anchor)
+    : bucketEndMs(last.time, timeframe, anchor);
   const opens: number[] = [];
-  let cursor = bucketOpenMs(first.time, timeframe);
+  let cursor = bucketOpenMs(first.time, timeframe, anchor);
   while (cursor < cutoff && opens.length < 500_000) {
     if (!existing.has(cursor)) opens.push(cursor);
-    cursor = bucketEndMs(cursor, timeframe);
+    cursor = bucketEndMs(cursor, timeframe, anchor);
   }
 
   const ranges: GapRange[] = [];
   for (const open of opens) {
     const prev = ranges[ranges.length - 1];
     if (prev !== undefined && prev.to === open) {
-      ranges[ranges.length - 1] = { from: prev.from, to: bucketEndMs(open, timeframe), missing: prev.missing + 1 };
+      ranges[ranges.length - 1] = { from: prev.from, to: bucketEndMs(open, timeframe, anchor), missing: prev.missing + 1 };
     } else {
-      ranges.push({ from: open, to: bucketEndMs(open, timeframe), missing: 1 });
+      ranges.push({ from: open, to: bucketEndMs(open, timeframe, anchor), missing: 1 });
     }
   }
   return ranges;

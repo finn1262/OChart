@@ -3,8 +3,21 @@ export type { AnyTimeframe, RangeTimeframe };
 
 /** Milliseconds in one UTC day. */
 export const DAY_MS = 86_400_000;
-/** Milliseconds in one epoch-aligned week (Thursday 00:00 UTC). */
+/** Milliseconds in one week. */
 export const WEEK_MS = 7 * DAY_MS;
+/** Epoch offset of Monday 00:00 UTC (1970-01-05), the default weekly bucket anchor. */
+export const MONDAY_OFFSET_MS = 4 * DAY_MS;
+
+/**
+ * Venue-specific calendar anchor for day/week/month buckets.
+ * Intraday buckets (seconds/minutes/hours) are always UTC-aligned.
+ */
+export interface BucketAnchor {
+  /** Venue local time minus UTC in ms (OKX +8h, Deribit daily -8h). Defaults to 0 (UTC). */
+  readonly timezoneOffsetMs?: number;
+  /** Weekly bucket phase in shifted-local epoch ms. Defaults to Monday 00:00 UTC (MONDAY_OFFSET_MS); Kraken weekly is 0 (Thursday 00:00 UTC). */
+  readonly weekAnchorMs?: number;
+}
 
 /**
  * Inclusive min/max custom interval bounds shared by the data layer and UI.
@@ -113,13 +126,25 @@ function floorDiv(value: number, divisor: number): number {
   return Math.floor(value / divisor);
 }
 
+function anchorFor(timeframe: AnyTimeframe, anchor?: BucketAnchor): { readonly tz: number; readonly weekAnchor: number } {
+  const calendar = timeframe.unit === 'days' || timeframe.unit === 'weeks' || timeframe.unit === 'months';
+  const tz = calendar ? (anchor?.timezoneOffsetMs ?? 0) : 0;
+  if (!Number.isFinite(tz)) throw new Error('Bucket anchor offset must be finite');
+  const weekAnchor = anchor?.weekAnchorMs ?? MONDAY_OFFSET_MS;
+  if (!Number.isFinite(weekAnchor)) throw new Error('Week bucket anchor must be finite');
+  return { tz, weekAnchor };
+}
+
 /**
  * UTC-aligned bucket open time (epoch ms) containing `time`.
- * Days open at UTC midnight; weeks at epoch-aligned Thursdays 00:00 UTC;
- * months at the first day of the aligned calendar month in UTC.
+ * Days open at midnight; weeks open Monday 00:00 UTC by default; months at the
+ * first day of the aligned calendar month in UTC. A venue `anchor` shifts
+ * day/week/month boundaries to the venue's local calendar (for example OKX
+ * daily candles open 16:00 UTC = 00:00 UTC+8) or sets a venue-specific weekly
+ * phase (Kraken weekly candles open Thursday 00:00 UTC).
  * Count-based units (ticks, ranges) have no UTC bucket and throw.
  */
-export function bucketOpenMs(time: number, timeframe: AnyTimeframe): number {
+export function bucketOpenMs(time: number, timeframe: AnyTimeframe, anchor?: BucketAnchor): number {
   if (!Number.isFinite(time)) throw new Error('Time must be finite');
   if (isRangeTimeframe(timeframe)) throw new Error(`Timeframe ${formatRangeTimeframe(timeframe)} has no UTC-aligned bucket`);
   switch (timeframe.unit) {
@@ -127,33 +152,47 @@ export function bucketOpenMs(time: number, timeframe: AnyTimeframe): number {
       throw new Error(`Timeframe ${formatTimeframe(timeframe)} has no UTC-aligned bucket`);
     case 'seconds':
     case 'minutes':
-    case 'hours':
-    case 'days':
-    case 'weeks': {
+    case 'hours': {
       const ms = timeframeMs(timeframe);
       if (ms === null) throw new Error('Invalid fixed timeframe');
       return floorDiv(time, ms) * ms;
     }
+    case 'days':
+    case 'weeks': {
+      const ms = timeframeMs(timeframe);
+      if (ms === null) throw new Error('Invalid fixed timeframe');
+      const { tz, weekAnchor } = anchorFor(timeframe, anchor);
+      const shifted = time + tz;
+      if (timeframe.unit === 'weeks') return floorDiv(shifted - weekAnchor, ms) * ms + weekAnchor - tz;
+      return floorDiv(shifted, ms) * ms - tz;
+    }
     case 'months': {
-      const date = new Date(time);
+      const { tz } = anchorFor(timeframe, anchor);
+      const shifted = time + tz;
+      const date = new Date(shifted);
       if (Number.isNaN(date.getTime())) throw new Error('Time out of Date range');
       const monthIndex = date.getUTCFullYear() * 12 + date.getUTCMonth();
       const aligned = floorDiv(monthIndex, timeframe.value) * timeframe.value;
-      return Date.UTC(Math.floor(aligned / 12), aligned % 12, 1);
+      const year = Math.floor(aligned / 12);
+      const month = aligned % 12;
+      const open = Date.UTC(year, month, 1);
+      if (!Number.isFinite(open)) throw new Error('Time out of Date range');
+      return open - tz;
     }
   }
 }
 
 /** Exclusive end of the bucket starting at `openMs` (epoch ms). */
-export function bucketEndMs(openMs: number, timeframe: AnyTimeframe): number {
-  const start = bucketOpenMs(openMs, timeframe);
+export function bucketEndMs(openMs: number, timeframe: AnyTimeframe, anchor?: BucketAnchor): number {
+  const start = bucketOpenMs(openMs, timeframe, anchor);
   if (start !== openMs) throw new Error('Bucket open is not aligned');
   switch (timeframe.unit) {
     case 'ticks':
       throw new Error(`Timeframe ${formatTimeframe(timeframe)} has no UTC-aligned bucket`);
     case 'months': {
-      const date = new Date(start);
-      return Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + timeframe.value, 1);
+      const { tz } = anchorFor(timeframe, anchor);
+      const date = new Date(start + tz);
+      return Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + timeframe.value, 1) - tz;
     }
     default: {
       const ms = timeframeMs(timeframe);
@@ -164,7 +203,7 @@ export function bucketEndMs(openMs: number, timeframe: AnyTimeframe): number {
 }
 
 /** Every UTC-aligned bucket open in `[startMs, endMs)`. */
-export function bucketOpens(startMs: number, endMs: number, timeframe: AnyTimeframe, limit = 100_000): number[] {
+export function bucketOpens(startMs: number, endMs: number, timeframe: AnyTimeframe, limit = 100_000, anchor?: BucketAnchor): number[] {
   if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs > endMs) {
     throw new Error('Invalid bucket range');
   }
@@ -172,10 +211,10 @@ export function bucketOpens(startMs: number, endMs: number, timeframe: AnyTimefr
     throw new Error(`Timeframe ${formatTimeframe(timeframe)} has no UTC-aligned bucket`);
   }
   const opens: number[] = [];
-  let current = bucketOpenMs(startMs, timeframe);
+  let current = bucketOpenMs(startMs, timeframe, anchor);
   while (current < endMs && opens.length < limit) {
     opens.push(current);
-    current = bucketEndMs(current, timeframe);
+    current = bucketEndMs(current, timeframe, anchor);
   }
   return opens;
 }

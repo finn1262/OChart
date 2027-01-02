@@ -2,8 +2,8 @@ import type { Bar, SymbolInfo, Timeframe, Trade } from '../../shared/types.js';
 import type { HistoryRequest } from '../../shared/contracts.js';
 import { parseTimeframe, timeframeMs } from '../timeframes.js';
 import {
-  asArray, asObject, bool, chooseNativeInterval, field, num, str, toBar, toTrade, toVenueTrade,
-  type JsonValue, type NativeInterval, type SubscriptionEvent, type VenueSpec,
+  asArray, asObject, bool, chooseNativeInterval, field, num, str, toBar, toVenueTrade,
+  type HistoryPage, type JsonValue, type NativeInterval, type SubscriptionEvent, type TradePage, type VenueSpec,
 } from './support.js';
 
 const REST = 'https://data-api.binance.vision';
@@ -21,8 +21,15 @@ const NATIVES: readonly { readonly code: string; readonly timeframe: Timeframe }
   { code: '4h', timeframe: parseTimeframe('4h') },
   { code: '1d', timeframe: parseTimeframe('1D') },
   { code: '3d', timeframe: parseTimeframe('3D') },
-  { code: '5d', timeframe: parseTimeframe('5D') },
+  { code: '1w', timeframe: parseTimeframe('1W') },
+  { code: '1M', timeframe: parseTimeframe('1M') },
 ];
+
+function binanceNative(code: string): NativeInterval {
+  const entry = NATIVES.find((item) => item.code === code);
+  if (entry === undefined) throw new Error(`Missing Binance native interval ${code}`);
+  return entry;
+}
 
 export const BINANCE_DEFAULTS: readonly SymbolInfo[] = [
   { symbol: 'BTCUSDT', description: 'BTC / USDT Spot', venue: 'binance', market: 'spot' },
@@ -62,7 +69,9 @@ export function parseAggTrades(json: JsonValue): readonly Trade[] {
     const price = num(field(obj, 'p'));
     const size = num(field(obj, 'q'));
     if (time === null || price === null || size === null) continue;
-    trades.push(toTrade(time, price, size));
+    const idNum = num(field(obj, 'a'));
+    const id = idNum === null ? str(field(obj, 'a')) : String(idNum);
+    trades.push(toVenueTrade(time, price, size, id));
   }
   return trades;
 }
@@ -131,7 +140,9 @@ export function parseSubscriptionEvent(json: JsonValue): SubscriptionEvent | nul
 
 export function binanceNativeInterval(timeframe: Timeframe): NativeInterval | null {
   if (timeframe.unit === 'ticks') return null;
-  if (timeframe.unit === 'months') return NATIVES[9] ?? null;
+  // Binance has native monthly candles (1M); multi-month targets aggregate from daily bars.
+  if (timeframe.unit === 'months') return timeframe.value === 1 ? binanceNative('1M') : binanceNative('1d');
+  if (timeframe.unit === 'days') return binanceNative('1d');
   const ms = timeframeMs(timeframe);
   return ms === null ? null : chooseNativeInterval(NATIVES, ms);
 }
@@ -143,14 +154,21 @@ export const binanceSpec: VenueSpec = {
   wsBase: WS,
   capabilities: { history: true, trades: true, bars: true, symbolDiscovery: true, maxHistoryBars: 1000 },
   nativeInterval: binanceNativeInterval,
-  historyRequest: (symbol, native, request: HistoryRequest) => {
-    const query = new URLSearchParams({ symbol, interval: native.code, limit: String(Math.min(request.limit, 1000)) });
-    if (request.endTime !== undefined) query.set('endTime', String(request.endTime));
+  historyPageLimit: 1000,
+  historyRequest: (symbol, native, request: HistoryRequest, page?: HistoryPage) => {
+    const limit = Math.min(page?.limit ?? request.limit, 1000);
+    const query = new URLSearchParams({ symbol, interval: native.code, limit: String(limit) });
+    const endTime = page?.endTime ?? request.endTime;
+    if (endTime !== undefined) query.set('endTime', String(endTime));
     return { url: `${REST}/api/v3/klines?${query.toString()}` };
   },
-  tradesRequest: (symbol, limit) => ({
-    url: `${REST}/api/v3/aggTrades?symbol=${encodeURIComponent(symbol)}&limit=${Math.min(limit, 1000)}`,
-  }),
+  tradesPageLimit: 1000,
+  tradesRequest: (symbol, limit, page?: TradePage) => {
+    const query = new URLSearchParams({ symbol, limit: String(Math.min(limit, 1000)) });
+    // aggTrades endTime is inclusive; step 1 ms back so the next page never repeats the boundary trade.
+    if (page?.beforeTime !== undefined) query.set('endTime', String(page.beforeTime - 1));
+    return { url: `${REST}/api/v3/aggTrades?${query.toString()}` };
+  },
   symbolsRequest: () => ({ url: `${REST}/api/v3/exchangeInfo` }),
   socketUrl: (symbol, channel, native) => {
     const stream = channel === 'bars' && native !== null

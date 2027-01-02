@@ -75,7 +75,7 @@ export interface DataEngine {
     symbol: SymbolInfo,
     timeframe: AnyTimeframe,
     onBar: (bar: Bar) => void,
-    onState: (state: FeedState) => void,
+    onState: (state: FeedState, detail?: string) => void,
     preload?: readonly Bar[] | StartLiveOptions,
   ): Unsubscribe;
   setVenue(venue: string): void;

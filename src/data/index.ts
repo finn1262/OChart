@@ -2,7 +2,8 @@ import type { AnyTimeframe, Bar, SymbolInfo } from '../shared/types.js';
 import type { DataEngine, StartLiveOptions } from '../shared/controller.js';
 import type { DataAdapter, OChartBridge, Unsubscribe } from '../shared/contracts.js';
 import { createAdapter, VENUE_IDS, VENUE_SPECS } from './adapters/index.js';
-import { isRangeTimeframe } from './timeframes.js';
+import { BridgeVenueAdapter } from './adapters/support.js';
+import { formatTimeframe, isRangeTimeframe } from './timeframes.js';
 import { rangeMinTick } from './LiveFeed.js';
 import { DEMO_SYMBOLS } from './adapters/demo.js';
 import { SymbolCatalog } from './adapters/catalog.js';
@@ -23,13 +24,24 @@ export { SymbolCatalog, parseCsvImport, parseJsonImport, inferColumnMapping } fr
 export { createAdapter, VENUE_IDS, VENUE_SPECS } from './adapters/index.js';
 export { generateDemoBars, generateDemoTrades, DEMO_SYMBOLS } from './adapters/demo.js';
 
+interface ActiveLiveFeed {
+  feed: LiveFeed;
+  unsubscribe: Unsubscribe;
+  readonly symbol: SymbolInfo;
+  readonly timeframe: AnyTimeframe;
+  readonly onBar: (bar: Bar) => void;
+  readonly onState: Parameters<DataEngine['startLive']>[3];
+  readonly preload: readonly Bar[] | StartLiveOptions | undefined;
+}
+
 /** Creates the renderer-side data engine wired to the keyless venue registry and bridge. */
 export function createDataEngine(bridge?: OChartBridge): DataEngine {
   const catalog = new SymbolCatalog();
   const adapters = new Map<string, DataAdapter>();
   let activeVenue = 'demo';
-  let activeFeed: LiveFeed | null = null;
-  let lastLive: Parameters<DataEngine['startLive']> | null = null;
+  // One independent feed per startLive call so multi-pane layouts can stream
+  // different symbols/timeframes concurrently (#245).
+  const activeFeeds = new Set<ActiveLiveFeed>();
   const discoveredVenues = new Set<string>();
   const cache = bridge === undefined ? new BarCache() : new BarCache({ bridge });
 
@@ -42,18 +54,22 @@ export function createDataEngine(bridge?: OChartBridge): DataEngine {
   function adapterFor(symbol?: SymbolInfo): DataAdapter {
     // A symbol's declared venue is authoritative: the default workspace symbol
     // (Binance BTCUSDT) must never fall back to the demo adapter when activeVenue
-    // has not been set explicitly. activeVenue is used only when the symbol has
-    // no recognised venue.
+    // has not been set explicitly, and an unknown venue must fail explicitly
+    // instead of serving synthetic DEMO bars under a real-looking venue label (#254).
     const requested = symbol?.venue.trim().toLowerCase();
-    const id = requested !== undefined && requested.length > 0 && adapters.has(requested)
-      ? requested
-      : activeVenue;
-    return adapters.get(id) ?? (adapters.get('demo') as DataAdapter);
+    if (requested !== undefined && requested.length > 0) {
+      const declared = adapters.get(requested);
+      if (declared === undefined) throw new Error(`Unsupported venue: ${symbol?.venue.trim() ?? ''}`);
+      return declared;
+    }
+    const fallback = adapters.get(activeVenue) ?? adapters.get('demo');
+    if (fallback === undefined) throw new Error('Unsupported venue: ' + activeVenue);
+    return fallback;
   }
 
   async function loadHistory(symbol: SymbolInfo, timeframe: AnyTimeframe, limit = 500): Promise<readonly Bar[]> {
     const adapter = adapterFor(symbol);
-    const key = { venue: adapter.id, symbol: symbol.symbol, timeframe: timeframe.id };
+    const key = { venue: adapter.id, symbol: symbol.symbol, timeframe: formatTimeframe(timeframe) };
     if (adapter.id !== 'demo' && !isRangeTimeframe(timeframe)) {
       const cached = await cache.getEntry(key);
       if (cached !== null && (cached.bars.length >= limit || cached.requestedLimit >= limit)) {
@@ -65,7 +81,13 @@ export function createDataEngine(bridge?: OChartBridge): DataEngine {
       symbol: symbol.symbol, timeframe, limit,
       ...(minTick !== undefined ? { minTick } : {}),
     });
-    if (adapter.id !== 'demo' && !isRangeTimeframe(timeframe)) cache.set(key, history, limit);
+    if (adapter.id !== 'demo' && !isRangeTimeframe(timeframe)) {
+      const closedCount = history.filter((bar) => !bar.forming).length;
+      // Never cache a page-capped short result as if it satisfied a larger limit;
+      // a complete result (satisfied, venue-exhausted, or bounded tick budget) may.
+      const complete = adapter instanceof BridgeVenueAdapter ? adapter.historyComplete : closedCount >= limit;
+      cache.set(key, history, complete ? limit : closedCount);
+    }
     return history;
   }
 
@@ -73,21 +95,39 @@ export function createDataEngine(bridge?: OChartBridge): DataEngine {
     symbol: SymbolInfo,
     timeframe: AnyTimeframe,
     onBar: (bar: Bar) => void,
-    onState: (state: 'DEMO' | 'CONNECTING' | 'LIVE' | 'RECONNECTING' | 'STALE' | 'DELAYED' | 'OFFLINE' | 'ERROR') => void,
+    onState: (state: 'DEMO' | 'CONNECTING' | 'LIVE' | 'RECONNECTING' | 'STALE' | 'DELAYED' | 'OFFLINE' | 'ERROR', detail?: string) => void,
     preload?: readonly Bar[] | StartLiveOptions,
   ): Unsubscribe {
-    activeFeed?.stop();
-    lastLive = [symbol, timeframe, onBar, onState, preload];
-    const adapter = adapterFor(symbol);
+    let adapter: DataAdapter;
+    try {
+      adapter = adapterFor(symbol);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      onState('ERROR', detail);
+      return () => undefined;
+    }
     const history = preload === undefined ? undefined
       : Array.isArray(preload) ? (preload as readonly Bar[])
         : (preload as StartLiveOptions).history;
-    activeFeed = new LiveFeed(adapter);
-    const unsubscribe = activeFeed.start(symbol, timeframe, onBar, onState, history === undefined ? {} : { history });
-    return () => {
-      lastLive = null;
-      unsubscribe();
+    const feed = new LiveFeed(adapter);
+    const entry: ActiveLiveFeed = {
+      feed,
+      symbol,
+      timeframe,
+      onBar,
+      onState,
+      preload,
+      unsubscribe: () => undefined,
     };
+    const stopFeed = (): void => {
+      if (!activeFeeds.delete(entry)) return;
+      entry.unsubscribe();
+      entry.feed.stop();
+    };
+    const unsubscribe = feed.start(symbol, timeframe, onBar, onState, history === undefined ? {} : { history });
+    entry.unsubscribe = unsubscribe;
+    activeFeeds.add(entry);
+    return stopFeed;
   }
 
   return {
@@ -97,24 +137,25 @@ export function createDataEngine(bridge?: OChartBridge): DataEngine {
       const id = venue.trim().toLowerCase();
       if (!adapters.has(id)) throw new Error(`Unknown venue: ${venue}`);
       activeVenue = id;
-      // Restart only a venue-agnostic live feed, and never replay bars preloaded
+      // Restart only venue-agnostic live feeds, and never replay bars preloaded
       // from a different adapter into the new one (they would be labeled LIVE).
-      if (lastLive !== null) {
-        const [symbol, timeframe, onBar, onState] = lastLive;
-        const declared = symbol.venue.trim().toLowerCase();
-        if (declared.length === 0 || !adapters.has(declared)) {
-          startLive(symbol, timeframe, onBar, onState);
-        }
+      for (const entry of [...activeFeeds]) {
+        const declared = entry.symbol.venue.trim().toLowerCase();
+        if (declared.length > 0 && adapters.has(declared)) continue;
+        activeFeeds.delete(entry);
+        entry.unsubscribe();
+        entry.feed.stop();
+        startLive(entry.symbol, entry.timeframe, entry.onBar, entry.onState, entry.preload);
       }
     },
     async searchSymbols(query: string, limit = 100): Promise<readonly SymbolInfo[]> {
       // Always search the full multi-venue catalogue: scoping to activeVenue
       // (default 'demo') would hide discovered live symbols behind synthetic hits.
       // Discover full venue symbol lists lazily on the first real query (once per
-      // venue), rather than firing seven REST calls on every app launch.
+      // venue), rather than firing seven REST calls on every app launch. Lazy
+      // discovery is fire-and-forget here; awaiting it for first-query results
+      // (issue #241) is scheduled for the follow-up data PR after #229 merges.
       const local = catalog.search(query, limit);
-      // Discover full venue lists only when the curated local catalogue has no
-      // match, so ordinary symbol switches never fire seven REST discovery calls.
       if (query.trim().length > 0 && local.length === 0) {
         for (const id of VENUE_IDS) {
           if (id === 'demo' || discoveredVenues.has(id)) continue;
