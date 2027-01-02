@@ -1,13 +1,14 @@
-# O-Chart 0.2.0
+# O-Chart 0.3.0
 
 Cross-platform, local-first charting workstation built with Electron and strict TypeScript (dark mode only).
 
 ## Installers
 
-- **Windows:** `O-Chart-0.2.0-win-x64.exe` (NSIS per-user installer)
-- **macOS:** `O-Chart-0.2.0-mac-x64.dmg` and `O-Chart-0.2.0-mac-arm64.dmg`
-- **Linux:** `O-Chart-0.2.0-linux-x86_64.AppImage` and `O-Chart-0.2.0-linux-amd64.deb`
-- `SHA256SUMS.txt` contains SHA-256 checksums for all assets.
+- **Windows installer:** `O-Chart-0.3.0-win-x64.exe` (NSIS per-user installer)
+- **Windows portable:** `O-Chart-0.3.0-win-x64-portable.exe` (no installation required; extracts to a temporary directory on launch)
+- **macOS:** `O-Chart-0.3.0-mac-x64.dmg` and `O-Chart-0.3.0-mac-arm64.dmg`
+- **Linux:** `O-Chart-0.3.0-linux-x86_64.AppImage` and `O-Chart-0.3.0-linux-amd64.deb`
+- `SHA256SUMS.txt` contains SHA-256 checksums for the published release assets.
 
 ## What works
 
@@ -22,6 +23,7 @@ Cross-platform, local-first charting workstation built with Electron and strict 
 
 - `npm run check`: lint, strict TypeScript typecheck, Vitest unit/property/golden tests, licence audit, runtime advisory audit, secret scan and build.
 - `npm run test:e2e`: Playwright running-app QA against both dev and packaged Windows executables.
+- Windows CI (`build-win`): builds the NSIS installer and portable exe, smoke-launches the unpacked and portable executables, runs packaged running-app QA and uploads both `.exe` artifacts.
 - 100,000-bar pan/zoom CPU command-emission benchmark: median p95 4.5 ms (candles), 2.2 ms (Heikin Ashi) against the 16.7 ms budget.
 
 ## Known limitations

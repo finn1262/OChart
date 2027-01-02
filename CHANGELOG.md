@@ -1,6 +1,11 @@
 # Changelog
 
-## 0.2.0 - Unreleased
+## 0.3.0 - Unreleased
+
+- Added a Windows portable executable (`O-Chart-0.3.0-win-x64-portable.exe`) alongside the NSIS per-user installer (`O-Chart-0.3.0-win-x64.exe`); both are built on Windows CI, smoke-launched and uploaded as separate artifacts (Refs #214).
+- Running-app QA and feature work since 0.2.0: trade-derived forming candles, local disk bar cache, incremental live commits, range timeframes, import/export, alerts, replay, drawing catalogue, settings and oscillator indicator panes.
+
+## 0.2.0
 
 - Rebuilt O-Chart as an Electron + strict TypeScript cross-platform workstation (Windows, macOS, Linux), dark mode only.
 - Preserved the legacy Rust implementation at tag `legacy-rust` and branch `backup/legacy-rust`; see [PLAN.md](docs/PLAN.md).
