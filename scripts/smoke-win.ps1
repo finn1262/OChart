@@ -20,7 +20,9 @@ function Stop-ProcessTree([int] $ProcessId) {
   try { Stop-Process -Id $ProcessId -Force -ErrorAction Stop } catch { }
 }
 
-$p = Start-Process -FilePath $ExePath -PassThru
+$userData = Join-Path $env:TEMP ("ochart-smoke-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $userData -Force | Out-Null
+$p = Start-Process -FilePath $ExePath -ArgumentList "--user-data-dir=`"$userData`"" -PassThru
 try {
   $deadline = (Get-Date).AddSeconds($WaitSeconds)
   $title = ''
@@ -39,4 +41,5 @@ try {
   Write-Output "$Marker pid=$($p.Id) title='$title' exe=$ExePath"
 } finally {
   if (-not $p.HasExited) { Stop-ProcessTree ([int] $p.Id) }
+  try { Remove-Item -LiteralPath $userData -Recurse -Force -ErrorAction SilentlyContinue } catch { }
 }
