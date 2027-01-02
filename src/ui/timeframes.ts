@@ -1,6 +1,6 @@
 import type { Timeframe, TimeframeUnit } from '../shared/types.js';
 import { parseRangeTimeframe, TIMEFRAME_BOUNDS } from '../data/timeframes.js';
-import type { RangeTimeframe } from '../data/timeframes.js';
+import type { AnyTimeframe, RangeTimeframe } from '../data/timeframes.js';
 
 /** Pure timeframe presets, favourites and custom interval parsing. */
 
@@ -75,7 +75,7 @@ export function parseInterval(text: string): Timeframe | RangeTimeframe | null {
   return parseTimeframe(text) ?? parseRangeTimeframe(text);
 }
 
-export function sameTimeframe(a: Timeframe, b: Timeframe): boolean {
+export function sameTimeframe(a: AnyTimeframe, b: AnyTimeframe): boolean {
   return a.value === b.value && a.unit === b.unit;
 }
 

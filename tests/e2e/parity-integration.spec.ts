@@ -530,6 +530,31 @@ test('script source edit and deletion update every pane referencing the script',
     await app.close();
   }
 });
+test('live range-bar presets select and persist trade-derived range timeframes (#212)', async () => {
+  const { app, page } = await launchLatencyApp();
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  try {
+    await resetWorkspace(page);
+    await byTitle(page, 'Range bars (1R–1000R)').click();
+    const menu = page.locator('.ochart-menu-card');
+    await expect(menu).toContainText('Range bars (1R–1000R)');
+    await expect(menu).not.toContainText('not wired to live feeds');
+    await byTitle(page, 'Range 5R').click();
+    await expect(page.locator('.ochart-pane-title').first()).toContainText('5R');
+    await page.waitForTimeout(450);
+    await page.keyboard.press('Control+s');
+    await page.waitForTimeout(400);
+    const saved = await page.evaluate(() => window.ochart.loadWorkspace());
+    expect(saved?.layouts[0]?.panes[0]?.timeframe).toMatchObject({ id: '5R', value: 5, unit: 'ranges' });
+    await page.reload();
+    await expect(page.locator('.ochart-pane-title').first()).toContainText('5R');
+    expect(errors).toEqual([]);
+  } finally {
+    await app.close();
+  }
+});
+
 test('canvas hit-testing opens drawing and study context menus (#213)', async () => {
   const { app, page } = await launchLatencyApp();
   const errors: string[] = [];
@@ -544,7 +569,6 @@ test('canvas hit-testing opens drawing and study context menus (#213)', async ()
     await drawTrendline(page);
     await page.keyboard.press('Control+s');
     await page.waitForTimeout(250);
-    // Midpoint of the trendline from (120,140) to (240,200).
     await page.mouse.click(box.x + 180, box.y + 170, { button: 'right' });
     const menu = page.locator('.ochart-context-menu');
     await expect(menu).toBeVisible();
@@ -560,12 +584,10 @@ test('canvas hit-testing opens drawing and study context menus (#213)', async ()
     await page.waitForTimeout(200);
     expect((await page.evaluate(() => window.ochart.loadWorkspace()))?.layouts[0]?.panes[0]?.drawings).toEqual([]);
 
-    // Add a pane study (RSI) and right-click inside its oscillator lane.
     await page.locator('button[title="Indicators and scripts (/)"]').click();
     await page.getByRole('button', { name: 'RSI', exact: false }).first().click();
     await page.locator('button[title="Add selected indicator to the active chart"]').click();
     await expect(page.locator('.ochart-dialog-backdrop')).toHaveCount(0);
-    // Oscillator pane sits below the price area and above the volume lane.
     await page.mouse.click(box.x + 180, box.y + Math.round(box.height * 0.68), { button: 'right' });
     await expect(menu).toBeVisible();
     await expect(menu).toContainText('Edit indicator…');

@@ -1,7 +1,7 @@
 import type {
-  Bar, ChartLayout, ChartPaneState, ChartType, Drawing, DrawingAnchor, DrawingStyle,
-  FeedState, LayoutKind, PriceScale, PriceScaleMode, StudyInstance, SymbolInfo, Timeframe,
-  TimeframeUnit, Watchlist, WatchlistEntry, WorkspaceDocument, WorkspacePreferences,
+  AnyTimeframe, Bar, ChartLayout, ChartPaneState, ChartType, Drawing, DrawingAnchor, DrawingStyle,
+  FeedState, LayoutKind, PriceScale, PriceScaleMode, StudyInstance, SymbolInfo,
+  Timeframe, TimeframeUnit, Watchlist, WatchlistEntry, WorkspaceDocument, WorkspacePreferences,
 } from '../shared/types.js';
 import { paneCount } from './layout.js';
 
@@ -116,8 +116,9 @@ function parseSymbolInfo(raw: unknown): SymbolInfo | null {
       : null;
 }
 
-function parseTimeframe(raw: unknown): Timeframe | null {
+function parseTimeframe(raw: unknown): AnyTimeframe | null {
   if (!record(raw) || !text(raw.id) || !finite(raw.value) || raw.value < 1 || raw.value > 1000) return null;
+  if (raw.unit === 'ranges') return { id: raw.id.slice(0, 16), value: Math.floor(raw.value), unit: 'ranges' };
   if (typeof raw.unit !== 'string' || !TIMEFRAME_UNITS.includes(raw.unit)) return null;
   return { id: raw.id.slice(0, 16), value: Math.floor(raw.value), unit: raw.unit as TimeframeUnit };
 }

@@ -108,6 +108,45 @@ describe('import/export helpers, workspace migration and layout linking', () => 
     expect(parseWorkspaceImport('{"version":99}').document).toBeNull();
   });
 
+  it('round-trips a 5R range timeframe through workspace import/export and quarantines invalid ranges (#212)', () => {
+    const doc = createDefaultWorkspace();
+    const withRange = {
+      ...doc,
+      layouts: doc.layouts.map((layout) => ({
+        ...layout,
+        panes: layout.panes.map((pane, i) => i === 0
+          ? { ...pane, timeframe: { id: '5R', value: 5, unit: 'ranges' as const } }
+          : pane),
+      })),
+    };
+    const roundTrip = parseWorkspaceImport(serializeWorkspace(withRange));
+    expect(roundTrip.warnings).toEqual([]);
+    expect(roundTrip.document?.layouts[0]?.panes[0]?.timeframe).toMatchObject({ id: '5R', value: 5, unit: 'ranges' });
+
+    const outOfBounds = {
+      ...withRange,
+      layouts: withRange.layouts.map((layout) => ({
+        ...layout,
+        panes: layout.panes.map((pane, i) => i === 0
+          ? { ...pane, timeframe: { id: '5000R', value: 5000, unit: 'ranges' } }
+          : pane),
+      })),
+    };
+    expect(parseWorkspaceImport(JSON.stringify(outOfBounds)).document).toBeNull();
+    expect(parseWorkspaceImport(JSON.stringify(outOfBounds)).warnings.some((w) => w.includes('quarantined'))).toBe(true);
+
+    const conflictingId = {
+      ...withRange,
+      layouts: withRange.layouts.map((layout) => ({
+        ...layout,
+        panes: layout.panes.map((pane, i) => i === 0
+          ? { ...pane, timeframe: { id: '10R', value: 5, unit: 'ranges' } }
+          : pane),
+      })),
+    };
+    expect(parseWorkspaceImport(JSON.stringify(conflictingId)).document).toBeNull();
+  });
+
   it('validates external file paths for import/export IPC', () => {
     expect(validateImportExportPath('C:\\data\\bars.csv')).toBe('C:\\data\\bars.csv');
     expect(() => validateImportExportPath('relative/bars.csv')).toThrow(/Invalid file path/);

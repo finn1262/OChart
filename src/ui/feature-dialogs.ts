@@ -1,9 +1,9 @@
-import type { Bar, ChartLayout, ChartPaneState, LayoutKind, SymbolInfo, Timeframe, WorkspaceDocument } from '../shared/types.js';
+import type { AnyTimeframe, Bar, ChartLayout, ChartPaneState, LayoutKind, SymbolInfo, WorkspaceDocument } from '../shared/types.js';
 import type { OChartBridge } from '../shared/contracts.js';
 import { parseCsvImport, parseJsonImport } from '../data/adapters/catalog.js';
 import type { ImportOptions, ImportResult } from '../data/adapters/catalog.js';
 import { validateBar } from '../data/aggregation.js';
-import { formatTimeframe, TIMEFRAME_BOUNDS, tryParseTimeframe } from '../data/timeframes.js';
+import { formatTimeframe, RANGE_BOUNDS, TIMEFRAME_BOUNDS, tryParseTimeframe } from '../data/timeframes.js';
 import type { TimeframeUnit } from '../shared/types.js';
 import { clampSplit, isLayoutKind, paneCount } from './layout.js';
 import type { Split } from './layout.js';
@@ -144,19 +144,29 @@ export function normalizeWorkspaceDocument(raw: unknown): WorkspaceImportResult 
       const tf = pane.timeframe;
       const unit = tf.unit;
       const value = tf.value;
-      if (typeof unit !== 'string' || !TIMEFRAME_UNITS.has(unit as TimeframeUnit)
+      let canonicalId: string;
+      if (unit === 'ranges' && Number.isInteger(value)) {
+        canonicalId = `${value}R`;
+        if ((value as number) < RANGE_BOUNDS.min || (value as number) > RANGE_BOUNDS.max) {
+          return { document: null, warnings: ['Workspace range timeframe is outside supported bounds; quarantined'] };
+        }
+        if (typeof tf.id === 'string' && tf.id.length > 0 && tf.id !== `${value}R`) {
+          return { document: null, warnings: ['Workspace range timeframe id conflicts with its value; quarantined'] };
+        }
+      } else if (typeof unit !== 'string' || !TIMEFRAME_UNITS.has(unit as TimeframeUnit)
         || !Number.isInteger(value)) {
         return { document: null, warnings: ['Workspace contains an invalid timeframe unit or value; quarantined'] };
-      }
-      const bounds = TIMEFRAME_BOUNDS[unit as TimeframeUnit];
-      if ((value as number) < bounds.min || (value as number) > bounds.max) {
-        return { document: null, warnings: ['Workspace timeframe is outside supported bounds; quarantined'] };
-      }
-      const canonicalId = formatTimeframe({ id: '', value: value as number, unit: unit as TimeframeUnit });
-      if (typeof tf.id === 'string' && tf.id.length > 0) {
-        const parsedId = tryParseTimeframe(tf.id);
-        if (parsedId === null || parsedId.value !== value || parsedId.unit !== unit) {
-          return { document: null, warnings: ['Workspace timeframe id conflicts with its value and unit; quarantined'] };
+      } else {
+        const bounds = TIMEFRAME_BOUNDS[unit as TimeframeUnit];
+        if ((value as number) < bounds.min || (value as number) > bounds.max) {
+          return { document: null, warnings: ['Workspace timeframe is outside supported bounds; quarantined'] };
+        }
+        canonicalId = formatTimeframe({ id: '', value: value as number, unit: unit as TimeframeUnit });
+        if (typeof tf.id === 'string' && tf.id.length > 0) {
+          const parsedId = tryParseTimeframe(tf.id);
+          if (parsedId === null || parsedId.value !== value || parsedId.unit !== unit) {
+            return { document: null, warnings: ['Workspace timeframe id conflicts with its value and unit; quarantined'] };
+          }
         }
       }
       const base = defaults.layouts[0]?.panes[0];
@@ -370,7 +380,7 @@ export function applyLinkedSymbol(
 export function applyLinkedTimeframe(
   layout: ChartLayout,
   sourcePaneId: string,
-  timeframe: Timeframe,
+  timeframe: AnyTimeframe,
   settings: LayoutLinkSettings,
 ): ChartLayout {
   const targets = new Set(linkedPaneIds(layout, sourcePaneId, settings, 'timeframe'));
