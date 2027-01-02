@@ -6,7 +6,7 @@ import { SeriesStore } from './series.js';
 import { bucketEndMs, bucketOpenMs, isRangeTimeframe, timeframeMs, type AnyTimeframe, type RangeTimeframe } from './timeframes.js';
 
 /** Minimum price tick used to size range bars for a symbol, defaulting to 1. */
-function rangeMinTick(symbol: SymbolInfo): number | undefined {
+export function rangeMinTick(symbol: SymbolInfo): number | undefined {
   return symbol.tickSize !== undefined && Number.isFinite(symbol.tickSize) && symbol.tickSize > 0
     ? symbol.tickSize
     : undefined;
@@ -18,12 +18,11 @@ export async function loadRangeHistory(
   symbol: SymbolInfo | string,
   timeframe: RangeTimeframe,
   limit = 500,
+  minTick = typeof symbol === 'string' ? undefined : rangeMinTick(symbol),
 ): Promise<readonly Bar[]> {
   const tradeLimit = Math.min(Math.max(limit * 10, 1000), 5000);
   const trades = await adapter.fetchTrades(typeof symbol === 'string' ? symbol : symbol.symbol, tradeLimit);
-  const result = aggregateRangeBars(trades, timeframe, {
-    minTick: typeof symbol === 'string' ? undefined : rangeMinTick(symbol),
-  });
+  const result = aggregateRangeBars(trades, timeframe, { minTick });
   const all = [...result.closed, ...(result.forming === null ? [] : [result.forming])];
   return all.slice(-limit);
 }
@@ -99,7 +98,7 @@ export class LiveFeed {
   /** Fetches REST history and applies it without opening a live stream. */
   async loadHistory(symbol: SymbolInfo, timeframe: AnyTimeframe, limit = this.options.historyLimit): Promise<readonly Bar[]> {
     const history = isRangeTimeframe(timeframe)
-      ? await loadRangeHistory(this.adapter, symbol, timeframe, limit)
+      ? await loadRangeHistory(this.adapter, symbol, timeframe, limit, rangeMinTick(symbol))
       : await this.adapter.fetchHistory({ symbol: symbol.symbol, timeframe, limit });
     const closed = history.filter((b) => !b.forming);
     const forming = history.find((b) => b.forming) ?? null;

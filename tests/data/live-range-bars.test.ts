@@ -4,11 +4,11 @@ import type {
   AdapterCapabilities, DataAdapter, FeedStatusListener, HistoryRequest, Unsubscribe,
 } from '../../src/shared/contracts.js';
 import { aggregateRangeBars, LiveRangeAggregator } from '../../src/data/aggregation.js';
-import { LiveFeed, loadRangeHistory } from '../../src/data/LiveFeed.js';
+import { LiveFeed, loadRangeHistory, rangeMinTick } from '../../src/data/LiveFeed.js';
+import { createMockBridge } from './helpers.js';
 import { DemoAdapter } from '../../src/data/adapters/demo.js';
 import { createAdapter } from '../../src/data/adapters/index.js';
 import { parseRangeTimeframe, type RangeTimeframe } from '../../src/data/timeframes.js';
-import { createMockBridge } from './helpers.js';
 
 const R1 = parseRangeTimeframe('1R') as RangeTimeframe;
 const R2 = parseRangeTimeframe('2R') as RangeTimeframe;
@@ -274,5 +274,23 @@ describe('live trade-derived range bars', () => {
     assertEmissionOrder(bars);
     unsub();
     expect(mock.sockets[0]?.closed).toBe(true);
+  });
+});
+
+describe('range minTick propagation (#212 review)', () => {
+  it('uses the same symbol tickSize for range history and live aggregation', async () => {
+    const adapter = new TradeAdapter();
+    const minTick = rangeMinTick(sym);
+    expect(minTick).toBe(sym.tickSize);
+    adapter.history = [
+      trade(BASE, 100),
+      trade(BASE + 1000, 100 + R5.value * (minTick ?? 1)),
+      trade(BASE + 2000, 100 + 2 * R5.value * (minTick ?? 1)),
+    ];
+    const history = await loadRangeHistory(adapter, sym, R5, 10, minTick);
+    expect(history.length).toBeGreaterThanOrEqual(2);
+    expect(history[0]?.high).toBeCloseTo(100 + R5.value * (minTick ?? 1), 6);
+    const withDefaultTick = await loadRangeHistory(adapter, sym, R5, 10, 1);
+    expect(withDefaultTick.length).toBeLessThan(history.length);
   });
 });

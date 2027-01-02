@@ -3,6 +3,7 @@ import type { DataEngine, StartLiveOptions } from '../shared/controller.js';
 import type { DataAdapter, OChartBridge, Unsubscribe } from '../shared/contracts.js';
 import { createAdapter, VENUE_IDS, VENUE_SPECS } from './adapters/index.js';
 import { isRangeTimeframe } from './timeframes.js';
+import { rangeMinTick } from './LiveFeed.js';
 import { DEMO_SYMBOLS } from './adapters/demo.js';
 import { SymbolCatalog } from './adapters/catalog.js';
 import { LiveFeed } from './LiveFeed.js';
@@ -52,7 +53,11 @@ export function createDataEngine(bridge?: OChartBridge): DataEngine {
           return cached.bars.length > limit ? cached.bars.slice(-limit) : cached.bars;
         }
       }
-      const history = await adapter.fetchHistory({ symbol: symbol.symbol, timeframe, limit });
+      const minTick = isRangeTimeframe(timeframe) ? rangeMinTick(symbol) : undefined;
+      const history = await adapter.fetchHistory({
+        symbol: symbol.symbol, timeframe, limit,
+        ...(minTick !== undefined ? { minTick } : {}),
+      });
       if (adapter.id !== 'demo' && !isRangeTimeframe(timeframe)) cache.set(key, history, limit);
       return history;
     },

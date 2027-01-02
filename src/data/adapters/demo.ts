@@ -99,7 +99,7 @@ export class DemoAdapter implements DataAdapter {
     const limit = Math.min(Math.max(1, request.limit), 5000);
     const endTime = request.endTime ?? Date.now();
     if (isRangeTimeframe(request.timeframe)) {
-      return [...(await loadRangeHistory(this, request.symbol, request.timeframe, limit))];
+      return [...(await loadRangeHistory(this, request.symbol, request.timeframe, limit, request.minTick))];
     }
     return generateDemoBars(request.symbol, request.timeframe, limit, endTime);
   }

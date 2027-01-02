@@ -18,6 +18,8 @@ export interface HistoryRequest {
   readonly symbol: string;
   readonly timeframe: AnyTimeframe;
   readonly limit: number;
+  /** Minimum price tick for trade-derived range bars; supplied by the caller. */
+  readonly minTick?: number;
   readonly endTime?: number;
 }
 

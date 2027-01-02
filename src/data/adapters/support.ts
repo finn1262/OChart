@@ -319,7 +319,7 @@ export class BridgeVenueAdapter implements DataAdapter {
     const requested = request.timeframe;
     if (isRangeTimeframe(requested)) {
       throwIfAborted(signal);
-      return [...(await loadRangeHistory(this, request.symbol, requested, request.limit))];
+      return [...(await loadRangeHistory(this, request.symbol, requested, request.limit, request.minTick))];
     }
     const native = this.spec.nativeInterval(requested);
     if (native === null) {
