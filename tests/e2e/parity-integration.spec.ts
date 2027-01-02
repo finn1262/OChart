@@ -660,3 +660,29 @@ test('canvas hit-testing opens drawing and study context menus (#213)', async ()
     await app.close();
   }
 });
+
+test('live range-bar presets select and persist trade-derived range timeframes (#212)', async () => {
+  const { app, page } = await launchLatencyApp();
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  try {
+    await resetWorkspace(page);
+    await byTitle(page, 'More tools').click();
+    await byTitle(page, 'Range bars (1R–1000R)').click();
+    const menu = page.locator('.ochart-menu-card');
+    await expect(menu).toContainText('Range bars (1R–1000R)');
+    await expect(menu).not.toContainText('not wired to live feeds');
+    await byTitle(page, 'Range 5R').click();
+    await expect(page.locator('.ochart-pane-title').first()).toContainText('5R');
+    await page.waitForTimeout(450);
+    await page.keyboard.press('Control+s');
+    await page.waitForTimeout(400);
+    const saved = await page.evaluate(() => window.ochart.loadWorkspace());
+    expect(saved?.layouts[0]?.panes[0]?.timeframe).toMatchObject({ id: '5R', value: 5, unit: 'ranges' });
+    await page.reload();
+    await expect(page.locator('.ochart-pane-title').first()).toContainText('5R');
+    expect(errors).toEqual([]);
+  } finally {
+    await app.close();
+  }
+});

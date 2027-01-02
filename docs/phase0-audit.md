@@ -171,7 +171,7 @@ strategies, Pine Script v5/v6 cloud runtime, multi-chart layouts, alerts and bar
 | Seconds, minutes, hours, days, weeks, months (30 presets) | done | `src/ui/timeframes.ts`, `src/data/timeframes.ts` |
 | Custom intervals | partial | UI allows <=1000 of any unit; data caps 45s/45m/4h/365D/52W/12M |
 | Tick (`1T`-`1000T`) | partial | history aggregation in `src/data/aggregation.ts`; live trade-derived forming bars for supported venues |
-| Range bars (`1R`-`1000R`) | partial | `RangeTimeframe`, parser, presets, favourites and toolbar range menu exist, but **live trade-derived range aggregation is not wired** (menu shows an explicit unavailable notice) |
+| Range bars (`1R`-`1000R`) | done | `RangeTimeframe`, parser, presets, favourites and toolbar range menu wired to `LiveRangeAggregator` over venue trade streams (#212); forming/closed separation, `minTick` propagation and persistence covered by unit + E2E tests |
 | Favourites / starred intervals | done | `src/ui/timeframes.ts` (`loadFavouriteTimeframes`, `saveFavouriteTimeframes`, `toggleFavouriteTimeframe`) + toolbar ★ menu |
 | Session alignment / timezone selector | partial | view-only IANA timezone selector via context menu and status bar; no session alignment |
 
@@ -229,7 +229,7 @@ strategies, Pine Script v5/v6 cloud runtime, multi-chart layouts, alerts and bar
 
 ### 4.8 Honest blocked / remaining gaps
 
-- Range-bar live aggregation: `1R`–`1000R` identities, parser and UI hooks exist, but no live trade stream builds range bars; selecting a range preset shows an explicit unavailable notice.
+- Range-bar live aggregation: resolved in #212 via `LiveRangeAggregator` fed by trade streams; trade-gap recovery after a disconnect remains a documented follow-up (bar history is not silently rewritten).
 - Context-menu drawing/study hit-testing: resolved in #213 via `ChartController.hitTestAt` wired into `contextMenuCallbacks`; overlay study plot proximity is still scope-limited to study pane rects because `this.plots` lacks a plot-to-studyId mapping.
 - Drawing groups/favourites, copy/paste and per-interval visibility; hover tooltips; volume MA; session alignment; additional chart styles (updown/baseline/step/Renko/Kagi/P&F/volume profile) remain unimplemented.
 - CSV/JSON parsing and script execution still run on the renderer UI thread / main-thread sandbox fallback where worker probing fails; full worker offload remains a performance follow-up.

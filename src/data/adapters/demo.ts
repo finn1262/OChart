@@ -1,9 +1,10 @@
-import type { Bar, SymbolInfo, Timeframe, Trade } from '../../shared/types.js';
+import type { AnyTimeframe, Bar, SymbolInfo, Timeframe, Trade } from '../../shared/types.js';
 import type {
   AdapterCapabilities, DataAdapter, FeedStatusListener, HistoryRequest, Unsubscribe,
 } from '../../shared/contracts.js';
 import { aggregateTrades, validateBar } from '../aggregation.js';
-import { bucketEndMs, bucketOpenMs, formatTimeframe, timeframeMs } from '../timeframes.js';
+import { loadRangeHistory } from '../LiveFeed.js';
+import { bucketEndMs, bucketOpenMs, formatTimeframe, isRangeTimeframe, timeframeMs } from '../timeframes.js';
 
 /** Fixed UTC anchor for deterministic synthetic DEMO history. */
 export const DEMO_ANCHOR_MS = Date.UTC(2027, 0, 1, 0, 0, 0);
@@ -97,6 +98,9 @@ export class DemoAdapter implements DataAdapter {
   async fetchHistory(request: HistoryRequest): Promise<Bar[]> {
     const limit = Math.min(Math.max(1, request.limit), 5000);
     const endTime = request.endTime ?? Date.now();
+    if (isRangeTimeframe(request.timeframe)) {
+      return [...(await loadRangeHistory(this, request.symbol, request.timeframe, limit, request.minTick))];
+    }
     return generateDemoBars(request.symbol, request.timeframe, limit, endTime);
   }
 
@@ -119,7 +123,8 @@ export class DemoAdapter implements DataAdapter {
     return () => clearInterval(timer);
   }
 
-  subscribeBars(symbol: string, timeframe: Timeframe, onBar: (bar: Bar) => void, onStatus: FeedStatusListener): Unsubscribe {
+  subscribeBars(symbol: string, timeframe: AnyTimeframe, onBar: (bar: Bar) => void, onStatus: FeedStatusListener): Unsubscribe {
+    if (isRangeTimeframe(timeframe)) return this.subscribeTrades(symbol, () => undefined, onStatus);
     const ms = timeframeMs(timeframe);
     if (ms === null) return this.subscribeTrades(symbol, () => undefined, onStatus);
     let current: Bar | null = null;
