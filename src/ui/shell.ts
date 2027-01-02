@@ -95,6 +95,9 @@ interface PaneRuntime {
   pendingCommit: FrameCoalescer | null;
   stopLive: Unsubscribe | null;
   stopDrawings: Unsubscribe | null;
+  stopSelection: Unsubscribe | null;
+  stopToolChange: Unsubscribe | null;
+  stopToolComplete: Unsubscribe | null;
   contextMenu: ChartContextMenu;
   studyPanes: StudyPaneLayout | null;
   lastClosedBarTime: number;
@@ -216,9 +219,10 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       refreshUI();
       scheduleSave();
     },
-    onSelectDrawing: (id) => { selectedDrawingId = id; refreshUI(); },
+    onSelectDrawing: (id) => selectDrawing(id),
     onPropertiesDrawing: (id) => {
       selectedDrawingId = id;
+      activeController()?.setSelectedDrawing?.(id);
       refreshUI();
       openDrawingProperties();
     },
@@ -755,6 +759,9 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       runtime.pendingCommit = null;
       runtime.stopLive?.();
       runtime.stopDrawings?.();
+      runtime.stopSelection?.();
+      runtime.stopToolChange?.();
+      runtime.stopToolComplete?.();
       runtime.contextMenu.destroy();
       runtime.controller.destroy();
       runtime.element.remove();
@@ -843,8 +850,7 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       title.type = 'button';
       title.textContent = `${state.symbol.symbol} · ${formatInterval(state.timeframe)}`;
       title.addEventListener('click', () => {
-        activePane = index;
-        refreshUI();
+        activatePane(index);
       });
       const actions = el('div', 'ochart-pane-actions');
       actions.appendChild(makeButton({
@@ -869,6 +875,8 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       controller.setPriceScale(state.priceScale);
       controller.setAppearance(appearance);
       controller.setMagnet(magnet);
+      controller.setStayInDrawingMode?.(stayInDrawing());
+      controller.setActiveTool(index === activePane ? activeTool : null);
       controller.setDrawings(state.drawings);
       controller.setCrosshairSync((time, price) => {
         if (currentLayout().syncCrosshair) {
@@ -886,6 +894,9 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
         pendingCommit: null,
         stopLive: null,
         stopDrawings: null,
+        stopSelection: null,
+        stopToolChange: null,
+        stopToolComplete: null,
         contextMenu,
         studyPanes: null,
         lastClosedBarTime: 0,
@@ -903,12 +914,31 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
         scheduleSave();
       });
       runtime.stopDrawings = stopDrawings;
-      canvas.addEventListener('pointerdown', () => {
-        if (activePane !== index) {
-          activePane = index;
-          refreshUI();
+      runtime.stopSelection = controller.onSelectionChange?.((id) => {
+        if (destroyed) return;
+        if (index !== activePane) {
+          if (id === null) return;
+          activatePane(index);
         }
-      });
+        selectedDrawingId = id;
+        refreshUI();
+      }) ?? null;
+      runtime.stopToolChange = controller.onActiveToolChange?.((tool) => {
+        if (destroyed || index !== activePane) return;
+        if (activeTool === tool) return;
+        activeTool = tool;
+        refreshUI();
+      }) ?? null;
+      runtime.stopToolComplete = controller.onToolComplete?.(() => {
+        if (destroyed || index !== activePane) return;
+        if (!stayInDrawing() && activeTool !== null) setActiveTool(null);
+        else refreshUI();
+      }) ?? null;
+      // Capture phase: activate the pane and apply the global tool before the controller's
+      // own pointerdown listener runs so a drag in a non-active pane draws with the rail tool (#266).
+      canvas.addEventListener('pointerdown', () => {
+        if (activePane !== index) activatePane(index);
+      }, { capture: true });
       panes.push(runtime);
       void loadPaneData(index);
     });
@@ -950,13 +980,14 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       doc = updatePane(doc, index, (pane) => ({ ...pane, symbol }));
     }
     if (index === activePane) selectedDrawingId = null;
+    panes[index]?.controller.setSelectedDrawing?.(null);
     rebuildPaneHeaders();
     refreshUI();
     scheduleSave();
-    const panes = currentLayout().panes;
-    for (let paneIndex = 0; paneIndex < panes.length; paneIndex++) {
+    const nextPanes = currentLayout().panes;
+    for (let paneIndex = 0; paneIndex < nextPanes.length; paneIndex++) {
       const previous = before[paneIndex];
-      const current = panes[paneIndex]?.symbol;
+      const current = nextPanes[paneIndex]?.symbol;
       if (!previous || !current || symbolKey(previous) === symbolKey(current)) continue;
       void loadPaneData(paneIndex);
     }
@@ -1034,6 +1065,34 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     refreshUI();
   }
 
+  /**
+   * Switches the active pane and moves the global drawing tool/selection with it so the
+   * rail's pressed tool always applies to the controller that receives the next gesture (#266).
+   */
+  function activatePane(index: number): void {
+    if (index === activePane || index < 0 || index >= panes.length) return;
+    const previous = panes[activePane];
+    const next = panes[index];
+    previous?.controller.setActiveTool(null);
+    previous?.controller.setSelectedDrawing?.(null);
+    activePane = index;
+    selectedDrawingId = null;
+    next?.controller.setActiveTool(activeTool);
+    refreshUI();
+  }
+
+  /** Stay-in-drawing preference (owned by the appearance/rail UI; absent means one-shot). */
+  function stayInDrawing(): boolean {
+    return (appearance as ChartAppearance & { readonly stayInDrawingMode?: boolean }).stayInDrawingMode === true;
+  }
+
+  /** Shell-side selection sync: updates right-panel row state and the controller's handles. */
+  function selectDrawing(id: string | null): void {
+    selectedDrawingId = id;
+    activeController()?.setSelectedDrawing?.(id);
+    refreshUI();
+  }
+
   function toggleDrawingsFlag(key: 'locked' | 'hidden'): void {
     const state = paneState(activePane);
     const runtime = panes[activePane];
@@ -1099,7 +1158,10 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       toast('Drawing is locked');
       return;
     }
-    if (selectedDrawingId === target) selectedDrawingId = null;
+    if (selectedDrawingId === target) {
+      selectedDrawingId = null;
+      runtime.controller.setSelectedDrawing?.(null);
+    }
     refreshUI();
     scheduleSave();
   }
@@ -1126,7 +1188,18 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
         ...(drawing.hidden === undefined ? {} : { hidden: drawing.hidden }),
         ...(drawing.zIndex === undefined ? {} : { zIndex: drawing.zIndex }),
         onApplyPatch: (patch) => {
-          runtime.controller.mutateDrawing(drawing.id, patch);
+          const current = runtime.controller.getDrawings().find((item) => item.id === drawing.id);
+          if (current?.locked === true) {
+            // Locked drawings accept flag changes only; content edits stay rejected by the store.
+            if (patch.hidden !== undefined && patch.hidden !== (current.hidden === true)) {
+              runtime.controller.toggleDrawingHidden(drawing.id);
+            }
+            if (patch.locked !== undefined && patch.locked !== (current.locked === true)) {
+              runtime.controller.toggleDrawingLock(drawing.id);
+            }
+          } else {
+            runtime.controller.mutateDrawing(drawing.id, patch);
+          }
           refreshUI();
           scheduleSave();
         },
@@ -1174,6 +1247,7 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       runtime.controller.setAppearance(next);
       runtime.controller.setPriceScale(scale);
       runtime.controller.setMagnet(magnet);
+      runtime.controller.setStayInDrawingMode?.(stayInDrawing());
     }
     // The active layout's syncCrosshair is the source of truth; appearance only overrides
     // it when explicitly supplied (Settings dialog), and setSyncCrosshair keeps both in sync.
@@ -1269,6 +1343,7 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       onDrawingProperties: (id) => {
         activePane = index;
         selectedDrawingId = id;
+        controller()?.setSelectedDrawing?.(id);
         rightTab = 'objects';
         refreshUI();
         openDrawingProperties();
@@ -1632,8 +1707,11 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
         if (popovers.hasOpen || dialogs.hasOpen) {
           popovers.closeAll();
           dialogs.closeAll();
+        } else if (panes[activePane]?.controller.cancelDraft?.()) {
+          refreshUI();
         } else {
           setActiveTool(null);
+          if (selectedDrawingId !== null) selectDrawing(null);
         }
         return;
       case 'symbol-search': openSearch('pane'); return;

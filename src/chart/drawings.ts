@@ -192,13 +192,15 @@ function pointOf(anchor: DrawingAnchor, view: DrawingView): Point {
 
 function timeAtX(x: number, view: DrawingView): number {
   const { timeMapper, bars } = view;
-  if (bars.length === 0) return 0;
+  // Without bars there is no time axis; use wall-clock time so shifted pointers never
+  // produce a zero/epoch anchor (matches the controller's pre-history fallback).
+  if (bars.length === 0) return Date.now();
   const fractional = timeMapper.indexAtX(x);
   const i0 = Math.max(0, Math.min(bars.length - 1, Math.floor(fractional)));
   const i1 = Math.max(0, Math.min(bars.length - 1, i0 + 1));
   const b0 = bars[i0];
   const b1 = bars[i1];
-  if (!b0) return 0;
+  if (!b0) return Date.now();
   if (!b1 || i0 === i1) return b0.time;
   const t = Math.max(0, Math.min(1, fractional - i0));
   return b0.time + (b1.time - b0.time) * t;
@@ -263,7 +265,9 @@ export function applyShiftConstraint(
   tool: string,
   view: DrawingView,
 ): DrawingAnchor {
-  if (SINGLE_ANCHOR_TOOLS.has(tool)) return { time: anchor.time, price: anchor.price };
+  if (SINGLE_ANCHOR_TOOLS.has(tool) || view.bars.length === 0) {
+    return { time: anchor.time, price: anchor.price };
+  }
   const a = pointOf(origin, view);
   const p = pointOf(anchor, view);
   const dx = p.x - a.x;
@@ -283,6 +287,34 @@ export function applyShiftConstraint(
     time: Number.isFinite(result.time) ? result.time : anchor.time,
     price: Number.isFinite(result.price) ? result.price : anchor.price,
   };
+}
+
+/**
+ * Ctrl/Meta snap: snaps only the price to the nearest OHLC value of the bar under the
+ * cursor (or nearest to the anchor time when x is omitted), independent of magnet mode.
+ */
+export function snapAnchorToBarOhlc(
+  anchor: DrawingAnchor,
+  view: DrawingView,
+  x?: number,
+): DrawingAnchor {
+  if (view.bars.length === 0 || !Number.isFinite(anchor.price)) return anchor;
+  const index = x === undefined
+    ? nearestBarIndex(view.bars, anchor.time)
+    : view.timeMapper.barAtX(x).index;
+  const bar = view.bars[index];
+  if (!bar) return anchor;
+  const cursorY = view.priceMapper.map(anchor.price);
+  let bestPrice = anchor.price;
+  let bestDist = Infinity;
+  for (const candidate of [bar.open, bar.high, bar.low, bar.close]) {
+    const dist = Math.abs(view.priceMapper.map(candidate) - cursorY);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestPrice = candidate;
+    }
+  }
+  return { time: anchor.time, price: bestPrice };
 }
 
 /** Combined magnet + Shift constraint used when creating or dragging anchors. */

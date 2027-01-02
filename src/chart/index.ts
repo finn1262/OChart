@@ -20,7 +20,7 @@ export { buildPixelEnvelope, EnvelopeCache, type EnvelopeParams, type PixelEnvel
 export {
   createDrawing, defaultStyleFor, distanceToSegment, drawingHandles, drawingPoints,
   hitTestDrawing, parseDrawings, renderDrawing, renderDrawings, requiredAnchors,
-  serializeDrawings, snapAnchor, DrawingStore, DRAWING_TOOLS, FIB_LEVELS,
+  serializeDrawings, snapAnchor, snapAnchorToBarOhlc, DrawingStore, DRAWING_TOOLS, FIB_LEVELS,
   type DrawingHit, type DrawingTool, type DrawingView, type MagnetMode,
 } from './drawings.js';
 export { DomRenderSurface, type DrawContext, type RenderSurface } from './canvas.js';
