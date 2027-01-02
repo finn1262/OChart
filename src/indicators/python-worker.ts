@@ -74,7 +74,9 @@ export function loadSandboxPyodide(indexURL = defaultIndexURL()): Promise<Pyodid
 
 function pythonError(error: unknown): { message: string; line?: number } {
   const text = error instanceof Error ? error.message : String(error);
-  const lineMatch = /File "user\.py", line (\d+)/.exec(text);
+  // Use the deepest user-script frame so wrapper call sites do not mask the raising line.
+  const lineMatches = [...text.matchAll(/File "user\.py", line (\d+)/g)];
+  const lineMatch = lineMatches[lineMatches.length - 1];
   const meaningful = text.split('\n').filter((line) => line.trim().length > 0 && !line.startsWith('Traceback') && !line.startsWith('  File') && !line.startsWith('    '));
   const last = meaningful[meaningful.length - 1] ?? 'Python script failed';
   return { message: last.slice(0, 400), ...(lineMatch ? { line: Number(lineMatch[1]) } : {}) };

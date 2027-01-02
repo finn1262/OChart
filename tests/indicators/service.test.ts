@@ -13,11 +13,11 @@ const bars: Bar[] = [1, 2, 3, 4, 5].map((close, i) => ({
 }));
 
 describe('IndicatorService contract', () => {
-  it('lists the nine built-ins and computes a built-in study', async () => {
+  it('lists the built-ins and computes a built-in study', async () => {
     const service = createIndicatorService();
     const plugins = service.listPlugins();
     expect(plugins.map((p) => p.id)).toEqual([
-      'sma', 'ema', 'vwap', 'bollinger', 'rsi', 'macd', 'atr', 'stochastic', 'volume',
+      'sma', 'ema', 'wma', 'hma', 'vwma', 'vwap', 'session-vwap', 'bollinger', 'keltner', 'donchian', 'supertrend', 'ichimoku', 'rsi', 'macd', 'stochastic', 'stoch-rsi', 'cci', 'williams-r', 'roc', 'adx', 'atr', 'obv', 'mfi', 'volume',
     ]);
     expect(plugins.find((p) => p.id === 'rsi')?.pane).toBe('pane');
     const plots = await service.compute('sma', bars, { period: 3 });

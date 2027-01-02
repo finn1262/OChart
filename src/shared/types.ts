@@ -95,6 +95,8 @@ export interface IndicatorStyleDef {
   readonly key: string;
   readonly label: string;
   readonly default: string;
+  /** Value presentation: colour (default) or whole-number line width 1..6. */
+  readonly kind?: 'color' | 'width';
 }
 
 export type IndicatorInputs = Record<string, number | boolean | string>;
@@ -119,6 +121,8 @@ export interface IndicatorPlugin {
   readonly styles: readonly IndicatorStyleDef[];
   readonly pane: 'overlay' | 'pane';
   readonly description?: string;
+  /** Picker category; scripts use the derived Custom / Scripts category. */
+  readonly category?: string;
 }
 
 export interface IndicatorResult {

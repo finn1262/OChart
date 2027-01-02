@@ -8,7 +8,7 @@ import { compileScript, createScriptExecutor } from './quickjs-core.js';
 import { createPineRuntime, transpilePine } from './pine/transpiler.js';
 import { createPythonRuntime } from './python-worker.js';
 import { ScriptComputeError, toCompileError, toScriptError, type ScriptError } from './errors.js';
-import { resolveIndicatorConfiguration, resolveIndicatorInputs } from './settings.js';
+import { resolveIndicatorConfiguration } from './settings.js';
 import {
   INDICATOR_WORKER_CHANNEL, isIndicatorWorkerRequest,
   type IndicatorWorkerCompileRequest, type IndicatorWorkerExecuteRequest,
@@ -67,10 +67,10 @@ export async function handleIndicatorWorkerMessage(
       if (request.kind === 'compile') {
         return { channel: INDICATOR_WORKER_CHANNEL, id: request.id, ok: true, module: compiled.module };
       }
-      const resolved = resolveIndicatorInputs(compiled.module, request.inputs);
+      const resolved = resolveIndicatorConfiguration(compiled.module, request.inputs);
       const response = await handleQuickJSMessage({
         id: request.id, type: 'execute', source: compiled.code, language: 'javascript',
-        bars: request.bars, inputs: resolved,
+        bars: request.bars, inputs: resolved.inputs, styles: resolved.styles,
       });
       return toChannelResponse(response);
     }
