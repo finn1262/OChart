@@ -1,8 +1,31 @@
-import type { Bar, FeedState, SymbolInfo, Timeframe } from '../shared/types.js';
+import type { Bar, FeedState, SymbolInfo, Timeframe, Trade } from '../shared/types.js';
 import type { DataAdapter, FeedStatusListener, Unsubscribe } from '../shared/contracts.js';
+import { aggregateRangeBars, LiveRangeAggregator } from './aggregation.js';
 import { detectGaps, mergeBackfill, type ConflictPolicy } from './gap.js';
 import { SeriesStore } from './series.js';
-import { bucketEndMs, bucketOpenMs, timeframeMs } from './timeframes.js';
+import { bucketEndMs, bucketOpenMs, isRangeTimeframe, timeframeMs, type AnyTimeframe, type RangeTimeframe } from './timeframes.js';
+
+/** Minimum price tick used to size range bars for a symbol, defaulting to 1. */
+export function rangeMinTick(symbol: SymbolInfo): number | undefined {
+  return symbol.tickSize !== undefined && Number.isFinite(symbol.tickSize) && symbol.tickSize > 0
+    ? symbol.tickSize
+    : undefined;
+}
+
+/** Builds trade-derived range-bar history (including the forming tail) from recent trades. */
+export async function loadRangeHistory(
+  adapter: DataAdapter,
+  symbol: SymbolInfo | string,
+  timeframe: RangeTimeframe,
+  limit = 500,
+  minTick = typeof symbol === 'string' ? undefined : rangeMinTick(symbol),
+): Promise<readonly Bar[]> {
+  const tradeLimit = Math.min(Math.max(limit * 10, 1000), 5000);
+  const trades = await adapter.fetchTrades(typeof symbol === 'string' ? symbol : symbol.symbol, tradeLimit);
+  const result = aggregateRangeBars(trades, timeframe, { minTick });
+  const all = [...result.closed, ...(result.forming === null ? [] : [result.forming])];
+  return all.slice(-limit);
+}
 
 export interface LiveFeedOptions {
   readonly now?: () => number;
@@ -28,7 +51,11 @@ export class LiveFeed {
   private readonly clock: () => number;
   private adapter: DataAdapter;
   private symbol: SymbolInfo | null = null;
-  private timeframe: Timeframe | null = null;
+  private timeframe: AnyTimeframe | null = null;
+  private rangeAggregator: LiveRangeAggregator | null = null;
+  private rangeSeeded = false;
+  private rangeSkipReplay = false;
+  private lastAcceptedTrade: Trade | null = null;
   private onBar: ((bar: Bar) => void) | null = null;
   private onState: ((state: FeedState) => void) | null = null;
   private state: FeedState = 'OFFLINE';
@@ -69,8 +96,10 @@ export class LiveFeed {
   }
 
   /** Fetches REST history and applies it without opening a live stream. */
-  async loadHistory(symbol: SymbolInfo, timeframe: Timeframe, limit = this.options.historyLimit): Promise<readonly Bar[]> {
-    const history = await this.adapter.fetchHistory({ symbol: symbol.symbol, timeframe, limit });
+  async loadHistory(symbol: SymbolInfo, timeframe: AnyTimeframe, limit = this.options.historyLimit): Promise<readonly Bar[]> {
+    const history = isRangeTimeframe(timeframe)
+      ? await loadRangeHistory(this.adapter, symbol, timeframe, limit, rangeMinTick(symbol))
+      : await this.adapter.fetchHistory({ symbol: symbol.symbol, timeframe, limit });
     const closed = history.filter((b) => !b.forming);
     const forming = history.find((b) => b.forming) ?? null;
     this.store.setClosedBars(closed);
@@ -86,7 +115,7 @@ export class LiveFeed {
    */
   start(
     symbol: SymbolInfo,
-    timeframe: Timeframe,
+    timeframe: AnyTimeframe,
     onBar: (bar: Bar) => void,
     onState: (state: FeedState) => void,
     options: LiveFeedStartOptions | readonly Bar[] = {},
@@ -96,6 +125,12 @@ export class LiveFeed {
     this.stopped = false;
     this.symbol = symbol;
     this.timeframe = timeframe;
+    this.rangeAggregator = isRangeTimeframe(timeframe)
+      ? new LiveRangeAggregator(timeframe, { minTick: rangeMinTick(symbol) })
+      : null;
+    this.rangeSeeded = false;
+    this.rangeSkipReplay = false;
+    this.lastAcceptedTrade = null;
     this.onBar = onBar;
     this.onState = onState;
     this.reconnectAttempts = 0;
@@ -137,8 +172,8 @@ export class LiveFeed {
   }
 
   /** True when cached history ends before the current bucket and needs a parallel gap fill. */
-  private shouldBackfill(timeframe: Timeframe): boolean {
-    if (this.isDemo || timeframeMs(timeframe) === null) return false;
+  private shouldBackfill(timeframe: AnyTimeframe): boolean {
+    if (this.isDemo || isRangeTimeframe(timeframe) || timeframeMs(timeframe) === null) return false;
     const last = this.store.closed[this.store.closed.length - 1];
     if (last === undefined) return true;
     return bucketOpenMs(this.clock(), timeframe) > bucketEndMs(last.time, timeframe);
@@ -148,7 +183,7 @@ export class LiveFeed {
   private async fetchInitialHistory(
     token: number,
     symbol: SymbolInfo,
-    timeframe: Timeframe,
+    timeframe: AnyTimeframe,
     onBar: (bar: Bar) => void,
   ): Promise<void> {
     try {
@@ -176,6 +211,10 @@ export class LiveFeed {
     this.onState = null;
     this.symbol = null;
     this.timeframe = null;
+    this.rangeAggregator = null;
+    this.rangeSeeded = false;
+    this.rangeSkipReplay = false;
+    this.lastAcceptedTrade = null;
   }
 
   private clearTimers(): void {
@@ -195,12 +234,13 @@ export class LiveFeed {
     const symbol = this.symbol;
     const timeframe = this.timeframe;
     const wasReconnect = this.reconnectAttempts > 0;
+    const token = this.bootToken;
     const status: FeedStatusListener = (statusValue, detail) => {
       if (this.stopped) return;
       if (statusValue === 'LIVE') {
         this.reconnectAttempts = 0;
         this.lastLiveAt = this.clock();
-        if (wasReconnect) void this.refetchGaps(symbol, timeframe);
+        if (wasReconnect && !isRangeTimeframe(timeframe)) void this.refetchGaps(symbol, timeframe);
         this.setState(this.isDemo ? 'DEMO' : 'LIVE');
         if (detail !== undefined && detail.length > 0) this.checkStale();
       } else if (statusValue === 'RECONNECTING') {
@@ -211,8 +251,39 @@ export class LiveFeed {
         this.scheduleReconnect();
       }
     };
-    const token = this.bootToken;
-    this.unsubscribeFeed = this.adapter.subscribeBars(symbol.symbol, timeframe, (bar) => {
+    if (this.rangeAggregator !== null) {
+      const aggregator = this.rangeAggregator;
+      if (!this.rangeSeeded) {
+        const active = this.store.forming;
+        if (active !== null) {
+          aggregator.seedForming(active, this.store.closed[this.store.closed.length - 1]?.time ?? -1);
+        }
+        this.rangeSeeded = true;
+      }
+      this.unsubscribeFeed = this.adapter.subscribeTrades(symbol.symbol, (trade) => {
+        if (this.stopped || token !== this.bootToken) return;
+        if (this.rangeSkipReplay && this.lastAcceptedTrade !== null
+          && trade.time === this.lastAcceptedTrade.time
+          && trade.price === this.lastAcceptedTrade.price
+          && trade.size === this.lastAcceptedTrade.size) {
+          this.rangeSkipReplay = false;
+          return;
+        }
+        this.rangeSkipReplay = false;
+        try {
+          this.lastLiveAt = this.clock();
+          for (const closed of aggregator.pushTrade(trade)) this.queueBar(closed, symbol, timeframe);
+          const forming = aggregator.forming;
+          if (forming !== null) this.queueBar(forming, symbol, timeframe);
+          this.lastAcceptedTrade = trade;
+          this.setState(this.isDemo ? 'DEMO' : 'LIVE');
+        } catch {
+          this.setState('ERROR');
+        }
+      }, status);
+      return;
+    }
+    this.unsubscribeFeed = this.adapter.subscribeBars(symbol.symbol, timeframe as Timeframe, (bar) => {
       if (this.stopped || token !== this.bootToken) return;
       this.lastLiveAt = this.clock();
       this.queueBar(bar, symbol, timeframe);
@@ -232,6 +303,7 @@ export class LiveFeed {
       return;
     }
     this.setState('RECONNECTING');
+    if (this.rangeAggregator !== null) this.rangeSkipReplay = true;
     if (this.unsubscribeFeed !== null) {
       this.unsubscribeFeed();
       this.unsubscribeFeed = null;
@@ -245,7 +317,7 @@ export class LiveFeed {
   }
 
   /** Buffers incoming bars so at most one commit per open time happens per frame. */
-  private queueBar(bar: Bar, symbol: SymbolInfo, timeframe: Timeframe): void {
+  private queueBar(bar: Bar, symbol: SymbolInfo, timeframe: AnyTimeframe): void {
     this.pending.set(bar.time, bar);
     if (this.flushTimer === null) {
       this.flushTimer = setTimeout(() => {
@@ -255,7 +327,7 @@ export class LiveFeed {
     }
   }
 
-  private flushPending(symbol: SymbolInfo, timeframe: Timeframe): void {
+  private flushPending(symbol: SymbolInfo, timeframe: AnyTimeframe): void {
     if (this.stopped || this.pending.size === 0) return;
     const batch = [...this.pending.values()].sort((a, b) => a.time - b.time);
     this.pending.clear();
@@ -291,7 +363,7 @@ export class LiveFeed {
     this.checkDelayed(batch[batch.length - 1] as Bar, symbol, timeframe);
   }
 
-  private checkDelayed(bar: Bar, symbol: SymbolInfo, timeframe: Timeframe): void {
+  private checkDelayed(bar: Bar, symbol: SymbolInfo, timeframe: AnyTimeframe): void {
     if (this.isDemo || this.state === 'OFFLINE' || this.state === 'ERROR') return;
     const ms = timeframeMs(timeframe);
     const reference = ms === null ? bar.time : bucketEndMs(bar.time, timeframe);
@@ -316,7 +388,10 @@ export class LiveFeed {
   }
 
   /** Refetches recent history after reconnect or staleness and fills detected gaps. */
-  async refetchGaps(symbol: SymbolInfo, timeframe: Timeframe): Promise<void> {
+  async refetchGaps(symbol: SymbolInfo, timeframe: AnyTimeframe): Promise<void> {
+    // Range bars are trade-derived with no UTC buckets; reconnect keeps the same
+    // in-memory aggregator and never rewrites closed history from REST candles.
+    if (isRangeTimeframe(timeframe)) return;
     const token = this.bootToken;
     try {
       const recent = await this.adapter.fetchHistory({
@@ -348,7 +423,7 @@ export class LiveFeed {
     if (incoming.length === 0) return;
     const before = new Set(this.store.closed.map((b) => b.time));
     const active = this.store.forming;
-    const merged = mergeBackfill(this.store.closed, incoming, this.timeframe ?? { id: '1m', value: 1, unit: 'minutes' }, this.options.conflictPolicy);
+    const merged = mergeBackfill(this.store.closed, incoming, (this.timeframe as Timeframe | null) ?? { id: '1m', value: 1, unit: 'minutes' }, this.options.conflictPolicy);
     this.store.setClosedBars(merged.bars);
     if (active !== null && active.time > (this.store.lastTime ?? -1)) this.store.upsertForming(active);
     for (const bar of merged.bars) {

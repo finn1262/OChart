@@ -1,8 +1,8 @@
 import type { ChartController, DataEngine, IndicatorService } from '../shared/controller.js';
 import type { AlertIpcChannel, Unsubscribe } from '../shared/contracts.js';
 import type {
-  Bar, ChartLayout, ChartType, FeedState, IndicatorInputs, IndicatorPlugin, IndicatorStyles,
-  LayoutKind, Plot, PriceScale, ScriptLanguage, StudyInstance, SymbolInfo, Timeframe,
+  AnyTimeframe, Bar, ChartLayout, ChartType, FeedState, IndicatorInputs, IndicatorPlugin, IndicatorStyles,
+  LayoutKind, Plot, PriceScale, ScriptLanguage, StudyInstance, SymbolInfo,
   WorkspaceDocument,
 } from '../shared/types.js';
 import type { AlertRule, AlertSeriesKey } from '../alerts/types.js';
@@ -30,7 +30,6 @@ import {
   canRedo, canUndo, createDrawingHistory, recordDrawingChange, sameDrawings,
   stepRedo, stepUndo, type DrawingHistory,
 } from './history.js';
-import { formatTimeframe } from './timeframes.js';
 import {
   SHORTCUT_TO_TOOL, resolveAction, type ShortcutAction,
 } from './shortcuts.js';
@@ -309,7 +308,7 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       updateToolbar(toolbar, {
         symbol: state.symbol.symbol,
         venue: state.symbol.venue,
-        timeframe: formatTimeframe(state.timeframe),
+        timeframe: formatInterval(state.timeframe),
         chartType: state.chartType,
         volume: state.volume,
         layoutName: layout.name,
@@ -430,7 +429,7 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     return {
       venue: (state?.symbol.venue ?? 'DEMO').toUpperCase(),
       symbol: (state?.symbol.symbol ?? 'BTCUSDT').toUpperCase(),
-      timeframe: formatTimeframe(state?.timeframe ?? DEFAULT_TIMEFRAME),
+      timeframe: formatInterval(state?.timeframe ?? DEFAULT_TIMEFRAME),
     };
   }
 
@@ -737,7 +736,7 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       const header = el('div', 'ochart-pane-header');
       const title = el('button', 'ochart-pane-title');
       title.type = 'button';
-      title.textContent = `${state.symbol.symbol} · ${formatTimeframe(state.timeframe)}`;
+      title.textContent = `${state.symbol.symbol} · ${formatInterval(state.timeframe)}`;
       title.addEventListener('click', () => {
         activePane = index;
         refreshUI();
@@ -818,7 +817,7 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       const state = layout.panes[index];
       if (!state) return;
       const title = runtime.element.querySelector('.ochart-pane-title');
-      if (title) title.textContent = `${state.symbol.symbol} · ${formatTimeframe(state.timeframe)}`;
+      if (title) title.textContent = `${state.symbol.symbol} · ${formatInterval(state.timeframe)}`;
       const maxButton = runtime.element.querySelector<HTMLButtonElement>('.ochart-icon-btn');
       if (maxButton) {
         maxButton.innerHTML = icon(maximized === index ? 'restore' : 'maximize');
@@ -858,7 +857,7 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     }
   }
 
-  function changeTimeframe(index: number, timeframe: Timeframe): void {
+  function changeTimeframe(index: number, timeframe: AnyTimeframe): void {
     const before = currentLayout().panes.map((pane) => pane.timeframe);
     const sourceId = paneState(index)?.id;
     if (sourceId !== undefined) {
@@ -1730,8 +1729,7 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
           title: `Set interval ${id}`,
           onClick: () => {
             const parsed = parseInterval(id);
-            if (parsed && parsed.unit !== 'ranges') changeTimeframe(activePane, parsed);
-            else toast(`Range interval ${id} requires trade-derived aggregation`);
+            if (parsed) changeTimeframe(activePane, parsed);
             popovers.closeAll();
           },
         }));
@@ -1760,13 +1758,13 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     });
     const current = el('div', 'ochart-menu-section');
     current.appendChild(makeButton({
-      label: favouriteIds.includes(formatTimeframe(paneState(activePane)?.timeframe ?? DEFAULT_TIMEFRAME))
+      label: favouriteIds.includes(formatInterval(paneState(activePane)?.timeframe ?? DEFAULT_TIMEFRAME))
         ? 'Unstar current interval'
         : 'Star current interval',
       title: 'Toggle current interval in favourites',
       onClick: () => {
         favouriteIds = saveFavouriteTimeframes(toggleFavouriteTimeframe(
-          favouriteIds, formatTimeframe(paneState(activePane)?.timeframe ?? DEFAULT_TIMEFRAME),
+          favouriteIds, formatInterval(paneState(activePane)?.timeframe ?? DEFAULT_TIMEFRAME),
         ));
         popovers.closeAll();
       },
@@ -1775,11 +1773,10 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     popovers.open(card, toolbar.favouritesButton);
   }
 
-  /** Range-bar preset menu; range bars are shown as an explicit unavailable live mode. */
+  /** Range-bar preset menu backed by live trade-derived range aggregation. */
   function openRangeMenu(): void {
     const card = el('div', 'ochart-menu-card');
     card.appendChild(el('div', 'ochart-menu-title', 'Range bars (1R–1000R)'));
-    card.appendChild(el('div', 'ochart-muted', 'Trade-derived range aggregation is not wired to live feeds yet.'));
     const chips = el('div', 'ochart-menu-chips');
     for (const preset of RANGE_PRESETS) {
       chips.appendChild(makeButton({
@@ -1787,7 +1784,7 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
         label: preset.id,
         title: `Range ${preset.id}`,
         onClick: () => {
-          toast(`Range ${preset.id} selected: live range-bar aggregation is not available yet`);
+          changeTimeframe(activePane, preset);
           popovers.closeAll();
         },
       }));

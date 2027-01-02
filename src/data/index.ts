@@ -1,7 +1,9 @@
-import type { Bar, SymbolInfo, Timeframe } from '../shared/types.js';
+import type { AnyTimeframe, Bar, SymbolInfo } from '../shared/types.js';
 import type { DataEngine, StartLiveOptions } from '../shared/controller.js';
 import type { DataAdapter, OChartBridge, Unsubscribe } from '../shared/contracts.js';
 import { createAdapter, VENUE_IDS, VENUE_SPECS } from './adapters/index.js';
+import { isRangeTimeframe } from './timeframes.js';
+import { rangeMinTick } from './LiveFeed.js';
 import { DEMO_SYMBOLS } from './adapters/demo.js';
 import { SymbolCatalog } from './adapters/catalog.js';
 import { LiveFeed } from './LiveFeed.js';
@@ -42,22 +44,26 @@ export function createDataEngine(bridge?: OChartBridge): DataEngine {
   }
 
   return {
-    async loadHistory(symbol: SymbolInfo, timeframe: Timeframe, limit = 500): Promise<readonly Bar[]> {
+    async loadHistory(symbol: SymbolInfo, timeframe: AnyTimeframe, limit = 500): Promise<readonly Bar[]> {
       const adapter = adapterFor(symbol);
       const key = { venue: adapter.id, symbol: symbol.symbol, timeframe: timeframe.id };
-      if (adapter.id !== 'demo') {
+      if (adapter.id !== 'demo' && !isRangeTimeframe(timeframe)) {
         const cached = await cache.getEntry(key);
         if (cached !== null && (cached.bars.length >= limit || cached.requestedLimit >= limit)) {
           return cached.bars.length > limit ? cached.bars.slice(-limit) : cached.bars;
         }
       }
-      const history = await adapter.fetchHistory({ symbol: symbol.symbol, timeframe, limit });
-      if (adapter.id !== 'demo') cache.set(key, history, limit);
+      const minTick = isRangeTimeframe(timeframe) ? rangeMinTick(symbol) : undefined;
+      const history = await adapter.fetchHistory({
+        symbol: symbol.symbol, timeframe, limit,
+        ...(minTick !== undefined ? { minTick } : {}),
+      });
+      if (adapter.id !== 'demo' && !isRangeTimeframe(timeframe)) cache.set(key, history, limit);
       return history;
     },
     startLive(
       symbol: SymbolInfo,
-      timeframe: Timeframe,
+      timeframe: AnyTimeframe,
       onBar: (bar: Bar) => void,
       onState: (state: 'DEMO' | 'CONNECTING' | 'LIVE' | 'RECONNECTING' | 'STALE' | 'DELAYED' | 'OFFLINE' | 'ERROR') => void,
       preload?: readonly Bar[] | StartLiveOptions,

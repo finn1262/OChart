@@ -11,7 +11,7 @@ import { validateFetchInit, validateWorkspaceDocument } from './validation.js';
 import { alertRuntimeWarnings, createAlertManager } from '../alerts/manager.js';
 import { bindAlertIpc } from '../alerts/ipc.js';
 import { sanitizeDetail } from '../alerts/redact.js';
-import { TIMEFRAME_BOUNDS } from '../data/timeframes.js';
+import { RANGE_BOUNDS, TIMEFRAME_BOUNDS } from '../data/timeframes.js';
 import type { TimeframeUnit } from '../shared/types.js';
 
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
@@ -55,7 +55,7 @@ function validateWorkspaceDocumentAndTimeframes(document: WorkspaceDocument): vo
   for (const layout of document.layouts) {
     for (const pane of layout.panes) {
       const tf = pane.timeframe;
-      const bounds = TIMEFRAME_BOUNDS[tf.unit as TimeframeUnit];
+      const bounds = tf.unit === 'ranges' ? RANGE_BOUNDS : TIMEFRAME_BOUNDS[tf.unit as TimeframeUnit];
       if (!bounds || !Number.isInteger(tf.value) || tf.value < bounds.min || tf.value > bounds.max) {
         throw new Error(`Workspace timeframe ${tf.id} is outside supported bounds`);
       }
