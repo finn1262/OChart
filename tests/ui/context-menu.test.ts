@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   PopoverLayer, buildContextMenu, contextMenuTargetAt, createChartContextMenu,
   dispatchContextMenuAction, openBarSpacingMenu, openChartTypeMenu, openDisplayTimezoneMenu,
+  openMoreMenu, openTimeframeMenu,
   type ChartContextMenuCallbacks, type ChartContextMenuState,
 } from '../../src/ui/popovers.js';
 import { appearanceToCssVars, DEFAULT_APPEARANCE, readAppearanceVars, validateAppearance } from '../../src/ui/settings.js';
@@ -386,5 +387,69 @@ describe('chart context menus', () => {
       displayTimezone: 'Europe/Berlin',
     });
     expect(status.element.textContent).toContain('Europe/Berlin');
+  });
+
+  it('accepts range timeframes like 10R in the custom interval box (#247)', () => {
+    installDom();
+    const root = new FakeElement('div');
+    const layer = new PopoverLayer(root as unknown as HTMLElement);
+    const picked: Array<{ value: number; unit: string }> = [];
+    openTimeframeMenu(layer, null, { id: '1m', value: 1, unit: 'minutes' }, (tf) => picked.push({ value: tf.value, unit: tf.unit }));
+    const input = layer.element.descendants().find((node) => node.getAttribute('aria-label') === 'Custom interval');
+    const form = layer.element.descendants().find((node) => node.tagName === 'FORM');
+    expect(input).toBeDefined();
+    expect(form).toBeDefined();
+    input!.value = '10R';
+    form!.dispatch('submit');
+    expect(picked).toEqual([{ value: 10, unit: 'ranges' }]);
+
+    layer.closeAll();
+    const invalid: string[] = [];
+    openTimeframeMenu(layer, null, { id: '1m', value: 1, unit: 'minutes' }, (tf) => invalid.push(tf.id));
+    const input2 = layer.element.descendants().find((node) => node.getAttribute('aria-label') === 'Custom interval');
+    const form2 = layer.element.descendants().find((node) => node.tagName === 'FORM');
+    input2!.value = 'abc';
+    form2!.dispatch('submit');
+    expect(invalid).toEqual([]);
+    const error = layer.element.descendants().find((node) => node.textContent.includes('range bars'));
+    expect(error).toBeDefined();
+    input2!.value = '4H';
+    form2!.dispatch('submit');
+    expect(invalid).toEqual(['4H']);
+  });
+
+  it('exposes stay-in-drawing-mode in the More menu and countdown in the status bar', () => {
+    installDom();
+    const root = new FakeElement('div');
+    const layer = new PopoverLayer(root as unknown as HTMLElement);
+    const anchor = new FakeElement('button');
+    let toggled = 0;
+    openMoreMenu(layer, anchor as unknown as HTMLElement, {
+      onFavourites: () => {}, onRange: () => {}, onImportExport: () => {}, onAlerts: () => {},
+      onReplay: () => {}, onToggleRightPanel: () => {}, onToggleBottomPanel: () => {},
+      replayActive: false, showRightPanel: true, showBottomPanel: false,
+      stayInDrawingMode: true, onToggleStayMode: () => { toggled++; },
+    });
+    const stayRow = layer.element.descendants().find((node) => node.getAttribute('aria-label') === 'Stay in drawing mode');
+    expect(stayRow?.getAttribute('aria-checked')).toBe('true');
+    stayRow?.dispatch('click');
+    expect(toggled).toBe(1);
+    expect(layer.hasOpen).toBe(false);
+
+    const status = createStatusBar();
+    status.update({
+      feed: 'LIVE', ohlc: 'O 1', clock: '19:00 UTC', platform: 'win32', version: '0.4.0',
+      countdown: '02:31', countdownActive: true,
+    });
+    const label = status.element.descendants().find((node) => node.className === 'ochart-status-countdown');
+    expect(label?.textContent).toBe('CLOSE 02:31');
+    expect(label?.dataset.state).toBe('running');
+    expect(label?.hidden).toBe(false);
+    status.update({
+      feed: 'LIVE', ohlc: 'O 1', clock: '19:00 UTC', platform: 'win32', version: '0.4.0',
+      countdown: '—', countdownActive: false,
+    });
+    expect(label?.textContent).toBe('CLOSE —');
+    expect(label?.dataset.state).toBe('inactive');
   });
 });

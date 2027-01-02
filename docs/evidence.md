@@ -73,3 +73,56 @@ Canvas widths above exclude the 268 px right panel (measured with the bottom pan
 - Hardware compositor presentation latency for live updates and pan/zoom is unmeasured (only CPU draw-call submission and receipt→commit rAF frame are measured).
 - Trade-gap recovery after a disconnect for range bars and overlay study plot proximity hit-testing remain documented follow-ups.
 - DOM↔Canvas token binding (#224): E2E verifies a custom chart background (`#123456`) appears in the Canvas2D pixel buffer, persists across reload, and returns to `#0b0f14` via Reset to defaults; volume alpha roles derive from the up/down colours in `chartThemeFromColors`.
+
+## 5. UI redesign v0.4 run (2027-01-02, issue #233)
+
+All numbers below are real outputs from the running Electron build on this machine (Windows 10 Pro 22H2, default display scaling 125%, 1280x720..2560x1440) with isolated temporary `--user-data-dir` profiles.
+
+### Before / after geometry (1280x720)
+
+| Measurement | Before (main @ ad44ef5c, 0.3.1) | After (#233) |
+|---|---|---|
+| Drawing rail content width | 42 px, 31 flat buttons | 58 px, cursor + 4 flyout groups (23 tools) + 9 actions |
+| Rail clientHeight / scrollHeight at 1280x720 | 639 / 708 (scrollbar) | 648 / 648 (no scrollbar) |
+| Rail with 4 pinned favourites | n/a | 648 / 648 |
+| Rail with bottom panel open (+4 pins) | n/a | 468 / 468 (container-query compact rows; 696/696 and 516/516 at 1366x768) |
+| Top bar client/scroll | fits | 1280 / 1280, clientH 45 / scrollH 45, all buttons inside bar |
+| Document horizontal overflow | none | none at 1280, 1366, 1920, 2560 |
+| Candle countdown in DOM | absent | `.ochart-pane-countdown` 00:27..00:06 ticking + status `CLOSE mm:ss`; `—` for ticks/ranges/replay/imported |
+| Settings / drawing properties dialog | 440 px single-column rows | 560 px sectioned; settings 560x558 (body 509/509), properties 560x634 (body 585 client / 589 scroll) |
+| Alerts dialog body | 340 px nested card, clipped Webhook placeholders | 560 px dialog, body 558/558, Webhook URL + secret inputs 526 px (client 525 = scroll 525) |
+| Replay dialog | 340 px card, status 0 / N, chart blank | 560 px panel, status `499 / 499 bars · 100%`, OHLC populated, chart visible, countdown `—` |
+| Objects row label at 268 px | "Trei" clipped | "Trend line" label scrollWidth <= clientWidth, 7 actions inside panel |
+
+### DPI matrix (running app, `tests/e2e/ui-redesign.spec.ts`, real log excerpt)
+
+Launch args `--force-device-scale-factor=<scale> . --disable-gpu --user-data-dir=<temp>` (switch before the app path); window content size set through `BrowserWindow.setContentSize`; `window.devicePixelRatio` reported by Chromium. 1366 px at 125% reports innerWidth 1368 due to Windows physical-pixel rounding.
+
+| Requested size | DPR 1 rail / doc / canvas backing | DPR 1.25 rail / doc / canvas backing | DPR 1.5 rail / doc / canvas backing |
+|---|---|---|---|
+| 1280x720 | 648/648, 1280=1280, 954 px (ratio 1.000) | 648/648, 1280=1280, 1193 px (ratio 1.2505) | 648/648, 1280=1280, 1431 px (ratio 1.500) |
+| 1366x768 | 696/696, 1366=1366, 1040 px (1.000) | 696/696, inner 1368=1368, 1303 px (1.2505) | 696/696, 1366=1366, 1560 px (1.500) |
+| 1920x1080 | 1008/1008, 1920=1920, 1594 px (1.000) | 1008/1008, 1920=1920, 1993 px (1.2503) | 1008/1008, 1920=1920, 2391 px (1.500) |
+| 2560x1440 | 1368/1368, 2560=2560, 2234 px (1.000) | 1368/1368, 2560=2560, 2793 px (1.2502) | 1368/1368, 2560=2560, 3351 px (1.500) |
+
+DPR 1 also verified right-panel hidden (canvas widens 954 -> 1222 px, rail 648/648) and bottom panel open (canvas 954x438, rail 468/468 with 4 pins); DPR 1.25 and 1.5 verified the same toggles at 1280x720. Raw row sample from the Playwright log:
+`{"label":"1280x720@1.5","dpr":1.5,"inner":[1280,720],"rail":{"clientH":648,"scrollH":648,"clientW":57,"scrollW":57},"topbar":{"clientH":45,"scrollH":45,"clientW":1280,"scrollW":1280},"doc":[1280,1280],"backing":{"width":1431,"height":972,"cssWidth":954}}`.
+
+### Isolated-userData E2E (`npx playwright test tests/e2e/ui-redesign.spec.ts --reporter=list`)
+
+10 tests, all green: rail/top bar fit at 1280x720, 1366x768, 1920x1080, 2560x1440; grouped flyouts expose all 24 tools, close on Escape/outside click, focus returns to trigger, most-used tool promoted after reload; pinned favourites persist across reload, cap at 4, compact rail stays scroll-free; 1m countdown ticks down (sampled 00:xx -> 2.3 s later), 5s resets each bar and stays <= 5 s, 1T shows `—` immediately and 1m resumes; personalisation (colours #123456/#00ff88, stay mode, pin, Line chart style, volume off, bottom panel open) survives reload and Reset restores appearance + workspace defaults; alert/import-export/replay dialogs have no clipped controls; Objects panel shows full labels + 7 actions at 268 px; interval box accepts 10R and rejects invalid text with a range-bars hint; CSV import (100 bars, close 100..199) while the mock bridge emits live klines shows `FEED · IMPORTED (snapshot)`, OHLC `O 198.5000  H 200.0000  L 198.0000  C 199.0000`, watchlist `199.0000` / `+0.51%` unchanged after emitting 777.77, then clicking the IMPORTED chip reloads live history and a later 888.88 kline updates OHLC and restarts the countdown; DPR 1/1.25/1.5 matrix above.
+
+Rebased on main after #253 (isolated E2E launch helper: `tests/e2e/launch.ts`), #234 and #255, the **full suite** `npm run test:e2e` ran locally against isolated temp userData: **40 passed (3.9 min)** — indicators-234 (3), latency-store (1), latency (3; p95 81.83 / 84.46 / 82.79 ms for 1s / 1m / 5m), parity-integration (15, including the #239 replay expectations updated to open at the latest closed bar and the compact `L`/`H` object flags), qa (6, including the always-visible "O-Chart" wordmark at narrow widths), shell-integration (2), ui-redesign (10), workspace-isolation (3). `npm run check` after the same rebase: 65 test files / 591 tests passed, licences 359 packages 0 outside allowlist, advisories 0, secret scan 0 hits, build `dist/renderer/bundle.js 798.5kb`.
+
+Narrow-window check (run probe, no screenshots in repo): at 1024x768, 1100x720 and 900x600 the brand shows "O-Chart", `document.body.innerText.includes('O-Chart')` is true, `topbar.scrollWidth === clientWidth`, no top-bar button is clipped, and the rail fits (696/696, 648/648, 528/528).
+
+### Screenshots (`docs/evidence/ui/`)
+
+- Before (main 0.3.1 @ 1280x720): `before-1280x720-live.png` (31-button scrolling rail, no countdown), `before-1280x720-drawn.png` (Objects row "Trei" clip), `before-1280x720-alerts.png` (narrow nested card, clipped webhook fields), `before-1280x720-replay.png` (blank chart, 0 / N).
+- After (this branch @ 1280x720 unless noted): `after-1280x720.png`, `after-1366x768.png`, `after-1920x1080.png`, `after-1280x720-flyout.png` (trend flyout with shortcuts + pin stars), `after-1280x720-pinned.png` (4 pins + stay mode), `after-1280x720-objects.png` (full "Trend line" labels, action strip), `after-1280x720-drawing-properties.png`, `after-1280x720-settings.png`, `after-1280x720-alerts.png`, `after-1280x720-import-export.png`, `after-1280x720-replay.png` (499/499 bars · 100%, chart visible), `after-1280x720-bottom-panel.png`, `after-1280x720-dpr150.png` (DPR 1.5).
+
+### Not verified / limits
+
+- Windows display scaling was exercised through Chromium's `--force-device-scale-factor` (DPR 1, 1.25, 1.5) rather than the OS Settings slider / mixed-DPI multi-monitor setups; the machine's native 125% scaling was the default during probes.
+- The packaged installer/portable exe was not rebuilt or E2E-tested in this branch (CI `build-win` does that after merge).
+- Visual pixel-diff snapshots are not automated; screenshots above are the reviewed evidence.

@@ -44,6 +44,10 @@ import { createDrawingRail, type DrawingRailController } from './drawing-rail.js
 import { createRightPanel, type RightPanelController, type RightPanelTab } from './right-panel.js';
 import { createBottomPanel, type BottomPanelController } from './bottom-panel.js';
 import { createStatusBar, type StatusBarController } from './status-bar.js';
+import { countdownDisplay } from './countdown.js';
+import {
+  RAIL_MAX_FAVORITES, normalizeRailFavorites, recordRailUsage, toggleRailFavorite,
+} from './rail-model.js';
 import { DialogLayer, openDrawingPropertiesDialog, openIndicatorDialog, openSettingsDialog } from './dialogs.js';
 import {
   PopoverLayer, createChartContextMenu, openChartTypeMenu, openLayoutMenu, openMoreMenu,
@@ -95,9 +99,28 @@ interface PaneRuntime {
   pendingCommit: FrameCoalescer | null;
   stopLive: Unsubscribe | null;
   stopDrawings: Unsubscribe | null;
+  stopToolComplete: Unsubscribe | null;
   contextMenu: ChartContextMenu;
   studyPanes: StudyPaneLayout | null;
   lastClosedBarTime: number;
+  /** Symbol|timeframe key of the bars currently held, used to ignore stale countdowns. */
+  barSeriesKey: string;
+  /** Pane-header countdown label element. */
+  countdownEl: HTMLElement | null;
+  /** True while the pane shows an imported bar snapshot with no live subscription. */
+  imported: boolean;
+  /** Pane-header "IMPORTED" chip that resumes the live feed when clicked. */
+  importedEl: HTMLElement | null;
+}
+
+/** Optional drawing-workflow methods implemented by the chart controller in #231. */
+type ToolLifecycleController = ChartController & {
+  setStayInDrawingMode?: (enabled: boolean) => void;
+  onToolComplete?: (listener: () => void) => Unsubscribe;
+};
+
+function toolLifecycle(controller: ChartController): ToolLifecycleController {
+  return controller as ToolLifecycleController;
 }
 
 const DEFAULT_EMPTY_WATCHLIST = { id: 'watchlist-empty', name: 'Watchlist', entries: [] };
@@ -148,6 +171,11 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
   let feed: FeedState = 'DEMO';
   let statusOhlc = 'O —  H —  L —  C —';
   let clockText = utcClock();
+  let countdownText = '—';
+  let countdownRunning = false;
+  // Per-pane countdown cache keyed by series, forming-bar time and wall-clock second so
+  // live commit frames do not repeat bucket math for an unchanged label.
+  const countdownCache = new Map<number, { key: string; barTime: number; second: number; active: boolean; label: string }>();
   let catalog: readonly SymbolInfo[] = DEFAULT_CATALOG;
   let saveTimer: number | undefined;
   let saveInFlight: Promise<boolean> | null = null;
@@ -199,6 +227,9 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     onRedo: () => redo(),
     onDelete: () => deleteSelectedDrawing(),
     onProperties: () => openDrawingProperties(),
+    onToggleFavorite: (id) => toggleRailFavoritePreference(id),
+    onStayMode: () => toggleStayInDrawingMode(),
+    onToolUsed: (toolId) => recordToolUsage(toolId),
   });
 
   const grid = el('div', 'ochart-grid');
@@ -329,6 +360,8 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       replayActive,
       showRightPanel,
       showBottomPanel,
+      stayInDrawingMode: appearance.stayInDrawingMode === true,
+      onToggleStayMode: () => toggleStayInDrawingMode(),
     });
   }
 
@@ -369,6 +402,7 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
   }
 
   function refreshStatus(): void {
+    refreshCountdowns();
     statusBar.update({
       feed,
       ohlc: statusOhlc,
@@ -376,6 +410,9 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       platform: window.ochart.platform,
       version: window.ochart.version,
       ...(appearance.displayTimezone === undefined ? {} : { displayTimezone: appearance.displayTimezone }),
+      countdown: countdownText,
+      countdownActive: countdownRunning,
+      imported: panes[activePane]?.imported === true,
     });
     refreshWarnings();
     updateBottomPanel();
@@ -406,6 +443,9 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       hidden: drawings.length > 0 && drawings.every((item) => item.hidden === true),
       canUndo: runtime ? canUndo(runtime.history) : false,
       canRedo: runtime ? canRedo(runtime.history) : false,
+      favorites: appearance.railFavorites ?? [],
+      usage: appearance.railUsage ?? {},
+      stayInDrawingMode: appearance.stayInDrawingMode === true,
     });
     rightPanel.update({
       activeTab: rightTab,
@@ -415,6 +455,9 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       selectedDrawingId,
       prices,
     });
+    for (const paneRuntime of panes) {
+      if (paneRuntime.importedEl) paneRuntime.importedEl.hidden = !paneRuntime.imported;
+    }
     indicatorErrorEl.textContent = indicatorError;
     indicatorErrorEl.hidden = indicatorError.length === 0;
     refreshStatus();
@@ -608,6 +651,16 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     closeFeaturePanel();
   }
 
+  /** Leaves imported-snapshot mode and reloads history plus the live subscription. */
+  function resumeLivePane(index: number): void {
+    const runtime = panes[index];
+    if (!runtime || !runtime.imported) return;
+    runtime.imported = false;
+    if (runtime.importedEl) runtime.importedEl.hidden = true;
+    void loadPaneData(index);
+    toast('Live feed resumed');
+  }
+
   async function loadPaneData(index: number): Promise<void> {
     const runtime = panes[index];
     const state = paneState(index);
@@ -620,11 +673,18 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     pendingReceivedAt = null;
     runtime.stopLive?.();
     runtime.stopLive = null;
+    runtime.imported = false;
+    if (runtime.importedEl) runtime.importedEl.hidden = true;
+    // Drop the previous series immediately so the countdown and live commits never mix
+    // bars from an old symbol/timeframe while the new history loads.
+    runtime.bars = [];
+    runtime.barSeriesKey = paneSeriesKey(index);
     let bars: readonly Bar[] = [];
     try {
       bars = await deps.data.loadHistory(state.symbol, state.timeframe);
       if (destroyed || loadGeneration.get(index) !== generation || panes[index] !== runtime) return;
       runtime.bars = [...bars];
+      runtime.barSeriesKey = paneSeriesKey(index);
       runtime.controller.setBars(runtime.bars);
       const last = runtime.bars[runtime.bars.length - 1];
       runtime.lastClosedBarTime = last && last.forming !== true ? last.time : 0;
@@ -634,6 +694,8 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       }
       refreshUI();
     } catch {
+      runtime.bars = [];
+      runtime.barSeriesKey = paneSeriesKey(index);
       if (replayScheduler === null && index === activePane) statusOhlc = 'O —  H —  L —  C —';
       refreshUI();
     }
@@ -756,6 +818,7 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       runtime.pendingCommit = null;
       runtime.stopLive?.();
       runtime.stopDrawings?.();
+      runtime.stopToolComplete?.();
       runtime.contextMenu.destroy();
       runtime.controller.destroy();
       runtime.element.remove();
@@ -847,7 +910,19 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
         activePane = index;
         refreshUI();
       });
+      const countdownEl = el('span', 'ochart-pane-countdown', '—');
+      countdownEl.title = 'Time to bar close';
+      countdownEl.dataset.countdown = String(index);
+      countdownEl.dataset.countdownActive = 'false';
+      const importedEl = makeButton({
+        className: 'ochart-pane-imported',
+        label: 'IMPORTED',
+        title: 'Imported snapshot — live feed paused. Click to resume live.',
+        onClick: () => resumeLivePane(index),
+      });
+      importedEl.hidden = true;
       const actions = el('div', 'ochart-pane-actions');
+      actions.append(importedEl, countdownEl);
       actions.appendChild(makeButton({
         className: 'ochart-icon-btn',
         iconName: maximized === index ? 'restore' : 'maximize',
@@ -870,6 +945,14 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       controller.setPriceScale(state.priceScale);
       controller.setAppearance(appearance);
       controller.setMagnet(magnet);
+      toolLifecycle(controller).setStayInDrawingMode?.(appearance.stayInDrawingMode === true);
+      const stopToolComplete = toolLifecycle(controller).onToolComplete?.(() => {
+        if (destroyed) return;
+        if (appearance.stayInDrawingMode !== true) {
+          activeTool = null;
+          refreshUI();
+        }
+      }) ?? null;
       controller.setDrawings(state.drawings);
       controller.setCrosshairSync((time, price) => {
         if (currentLayout().syncCrosshair) {
@@ -887,9 +970,14 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
         pendingCommit: null,
         stopLive: null,
         stopDrawings: null,
+        stopToolComplete,
         contextMenu,
         studyPanes: null,
         lastClosedBarTime: 0,
+        barSeriesKey: '',
+        countdownEl,
+        imported: false,
+        importedEl,
       };
       const stopDrawings = controller.onDrawingsChanged((drawings) => {
         if (destroyed) return;
@@ -954,11 +1042,12 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     rebuildPaneHeaders();
     refreshUI();
     scheduleSave();
-    const panes = currentLayout().panes;
-    for (let paneIndex = 0; paneIndex < panes.length; paneIndex++) {
+    const nextPanes = currentLayout().panes;
+    for (let paneIndex = 0; paneIndex < nextPanes.length; paneIndex++) {
       const previous = before[paneIndex];
-      const current = panes[paneIndex]?.symbol;
-      if (!previous || !current || symbolKey(previous) === symbolKey(current)) continue;
+      const current = nextPanes[paneIndex]?.symbol;
+      const wasImported = panes[paneIndex]?.imported === true;
+      if (!previous || !current || (symbolKey(previous) === symbolKey(current) && !wasImported)) continue;
       void loadPaneData(paneIndex);
     }
   }
@@ -974,11 +1063,12 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     rebuildPaneHeaders();
     refreshUI();
     scheduleSave();
-    const panes = currentLayout().panes;
-    for (let paneIndex = 0; paneIndex < panes.length; paneIndex++) {
+    const nextPanes = currentLayout().panes;
+    for (let paneIndex = 0; paneIndex < nextPanes.length; paneIndex++) {
       const previous = before[paneIndex];
-      const current = panes[paneIndex]?.timeframe;
-      if (!previous || !current || sameTimeframe(previous, current)) continue;
+      const current = nextPanes[paneIndex]?.timeframe;
+      const wasImported = panes[paneIndex]?.imported === true;
+      if (!previous || !current || (sameTimeframe(previous, current) && !wasImported)) continue;
       void loadPaneData(paneIndex);
     }
   }
@@ -1155,6 +1245,91 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     );
   }
 
+  function paneSeriesKey(index: number): string {
+    const state = paneState(index);
+    if (!state) return '';
+    return `${symbolKey(state.symbol)}|${formatInterval(state.timeframe)}`;
+  }
+
+  function persistAppearanceFile(): void {
+    void window.ochart.writeWorkspaceFile('appearance.json', JSON.stringify(appearance)).catch(() => undefined);
+  }
+
+  /** Records one tool activation so flyouts surface most-used tools first. */
+  function recordToolUsage(toolId: string): void {
+    appearance = { ...appearance, railUsage: recordRailUsage(appearance.railUsage ?? {}, toolId) };
+    persistAppearanceFile();
+    refreshUI();
+  }
+
+  function toggleRailFavoritePreference(id: string): void {
+    const current = normalizeRailFavorites(appearance.railFavorites ?? []);
+    const next = toggleRailFavorite(current, id);
+    if (next.length === current.length && !current.includes(id)) {
+      toast(`Favourites are full (${RAIL_MAX_FAVORITES} pinned max) — unpin one first`);
+      return;
+    }
+    appearance = { ...appearance, railFavorites: next };
+    persistAppearanceFile();
+    refreshUI();
+    toast(next.includes(id) ? 'Pinned to rail favourites' : 'Unpinned from rail favourites');
+  }
+
+  function toggleStayInDrawingMode(): void {
+    const enabled = !(appearance.stayInDrawingMode === true);
+    applyAppearance({ ...appearance, stayInDrawingMode: enabled });
+    toast(enabled ? 'Stay in drawing mode on' : 'Stay in drawing mode off');
+  }
+
+  /**
+   * Recomputes the forming-bar countdown for every pane header and the active pane's
+   * status-bar chip. Inactive (dash) for closed bars, count-based timeframes, replay
+   * mode and while a symbol/timeframe switch is still loading.
+   */
+  function refreshCountdowns(): void {
+    let activeLabel = '—';
+    let activeRunning = false;
+    const now = Date.now();
+    const second = Math.floor(now / 1000);
+    for (const runtime of panes) {
+      const state = paneState(runtime.index);
+      const seriesKey = state ? paneSeriesKey(runtime.index) : '';
+      let active = false;
+      let label = '—';
+      if (state && replayScheduler === null && !runtime.imported && runtime.barSeriesKey === seriesKey) {
+        const last = runtime.bars[runtime.bars.length - 1];
+        const barTime = last?.time ?? -1;
+        let cached = countdownCache.get(runtime.index);
+        if (!cached || cached.key !== seriesKey || cached.barTime !== barTime || cached.second !== second) {
+          const display = countdownDisplay(last, state.timeframe, now);
+          cached = { key: seriesKey, barTime, second, active: display.active, label: display.label };
+          countdownCache.set(runtime.index, cached);
+        }
+        active = cached.active;
+        label = cached.label;
+      } else {
+        countdownCache.delete(runtime.index);
+      }
+      const labelEl = runtime.countdownEl;
+      if (labelEl) {
+        if (labelEl.textContent !== label) labelEl.textContent = label;
+        const activeText = String(active);
+        if (labelEl.dataset.countdownActive !== activeText) labelEl.dataset.countdownActive = activeText;
+        if (labelEl.classList.contains('is-active') !== active) labelEl.classList.toggle('is-active', active);
+        const title = active
+          ? `Time to bar close: ${label}`
+          : 'Bar countdown inactive (no forming bar or count-based timeframe)';
+        if (labelEl.title !== title) labelEl.title = title;
+      }
+      if (runtime.index === activePane) {
+        activeLabel = label;
+        activeRunning = active;
+      }
+    }
+    countdownText = activeLabel;
+    countdownRunning = activeRunning;
+  }
+
   function applyAppearance(next: ChartAppearance): void {
     appearance = next;
     for (const [key, value] of Object.entries(appearanceToCssVars(next))) {
@@ -1175,13 +1350,14 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       runtime.controller.setAppearance(next);
       runtime.controller.setPriceScale(scale);
       runtime.controller.setMagnet(magnet);
+      toolLifecycle(runtime.controller).setStayInDrawingMode?.(next.stayInDrawingMode === true);
     }
     // The active layout's syncCrosshair is the source of truth; appearance only overrides
     // it when explicitly supplied (Settings dialog), and setSyncCrosshair keeps both in sync.
     setSyncCrosshair(next.syncCrosshair ?? currentLayout().syncCrosshair, false);
     refreshUI();
     scheduleSave();
-    void window.ochart.writeWorkspaceFile('appearance.json', JSON.stringify(appearance)).catch(() => undefined);
+    persistAppearanceFile();
   }
 
   function setSyncCrosshair(enabled: boolean, persist = true): void {
@@ -1215,7 +1391,7 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       runtime.controller.setMagnet(mode);
     }
     refreshUI();
-    void window.ochart.writeWorkspaceFile('appearance.json', JSON.stringify(appearance)).catch(() => undefined);
+    persistAppearanceFile();
   }
 
   function contextMenuCallbacks(index: number): ChartContextMenuCallbacks {
@@ -1323,8 +1499,27 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     }).catch(() => undefined);
   }
 
+  /** Restores layout, chart style and panel visibility to workspace defaults (watchlists kept). */
+  function resetPersonalization(): void {
+    const base = createDefaultWorkspace();
+    doc = { ...base, watchlists: doc.watchlists };
+    split = { ...DEFAULT_SPLIT };
+    maximized = null;
+    activePane = 0;
+    activeTool = null;
+    selectedDrawingId = null;
+    showRightPanel = base.preferences.showRightPanel ?? true;
+    showBottomPanel = base.preferences.showBottomPanel ?? false;
+    bottomPanelHeight = base.preferences.bottomPanelHeight ?? 180;
+    defaultDrawingStyle = DEFAULT_DRAWING_STYLE;
+    rebuildPanes();
+    applyPanelVisibility();
+    void persist();
+    toast('Workspace reset to defaults');
+  }
+
   function openSettings(): void {
-    openSettingsDialog(dialogs, appearance, applyAppearance);
+    openSettingsDialog(dialogs, appearance, applyAppearance, resetPersonalization);
   }
 
   function addToWatchlist(symbol: SymbolInfo): void {
@@ -1743,14 +1938,31 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
         onBarsImported: (result) => {
           const runtime = panes[activePane];
           if (!runtime) return;
+          // Imported bars are a static snapshot: detach the live subscription and any
+          // queued frame commit before swapping the series so venue messages can never
+          // be appended to imported data (#248).
+          loadGeneration.set(activePane, (loadGeneration.get(activePane) ?? 0) + 1);
+          runtime.stopLive?.();
+          runtime.stopLive = null;
+          runtime.pendingCommit?.cancel();
+          runtime.pendingCommit = null;
+          latestReceivedAt = null;
+          pendingReceivedAt = null;
           runtime.bars = [...result.bars];
+          runtime.imported = true;
+          runtime.barSeriesKey = paneSeriesKey(activePane);
           const last = runtime.bars[runtime.bars.length - 1];
           runtime.lastClosedBarTime = last && last.forming !== true ? last.time : 0;
           runtime.controller.setBars(runtime.bars);
+          if (replayScheduler === null) statusOhlc = formatOhlc(last);
           updatePricesFromBars(activePane);
-          void applyStudies(activePane, loadGeneration.get(activePane) ?? 0);
+          feed = 'OFFLINE';
           refreshUI();
+          if (paneState(activePane)) {
+            void applyStudies(activePane, loadGeneration.get(activePane) ?? 0);
+          }
           scheduleSave();
+          toast(`Imported ${result.bars.length} bars — live feed paused`);
         },
         onWorkspaceImported: (result) => {
           if (result.document === null) {
@@ -1790,6 +2002,9 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       const runtime = panes[activePane];
       const closed = () => (runtime?.bars ?? []).filter((bar) => bar.forming !== true);
       const scheduler = new ReplayScheduler({ total: closed().length, baseIntervalMs: DEFAULT_BASE_INTERVAL_MS });
+      // Start at the latest closed bar with full history visible (#239); the user steps
+      // back or seeks to an earlier bar before playing, instead of blanking the chart.
+      scheduler.seek(closed().length);
       replayScheduler = scheduler;
       handle = createReplayDialog({
         getCursor: () => scheduler.cursorSnapshot,

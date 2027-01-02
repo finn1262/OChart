@@ -50,12 +50,13 @@ const TYPE_LABELS: Readonly<Record<ChartType, string>> = {
 
 export function createToolbar(callbacks: ToolbarCallbacks): ToolbarParts {
   const element = el('header', 'ochart-topbar');
+  element.setAttribute('aria-label', 'Main toolbar');
   const brand = el('div', 'ochart-brand');
   brand.innerHTML = icon('brand', 22);
   brand.appendChild(el('span', 'ochart-brand-name', 'O-Chart'));
   element.appendChild(brand);
 
-  const group = el('div', 'ochart-toolbar-group');
+  const primary = el('div', 'ochart-toolbar-group ochart-toolbar-primary');
   const symbolButton = makeButton({
     className: 'ochart-tool-btn ochart-symbol-btn',
     title: 'Change symbol (Ctrl+K)',
@@ -63,79 +64,84 @@ export function createToolbar(callbacks: ToolbarCallbacks): ToolbarParts {
     onClick: callbacks.onSymbolClick,
   });
   const timeframeButton = makeButton({
-    className: 'ochart-tool-btn',
+    className: 'ochart-tool-btn ochart-timeframe-btn',
     title: 'Change interval',
     iconName: 'clock',
     onClick: callbacks.onTimeframeClick,
   });
   const chartTypeButton = makeButton({
-    className: 'ochart-tool-btn',
+    className: 'ochart-tool-btn ochart-charttype-btn',
     title: 'Chart style',
     iconName: 'candles',
     onClick: callbacks.onChartTypeClick,
   });
   const volumeButton = makeButton({
-    className: 'ochart-tool-btn',
+    className: 'ochart-tool-btn ochart-tool-icon ochart-volume-btn',
     title: 'Toggle volume',
     iconName: 'volume',
+    pressed: false,
     onClick: callbacks.onToggleVolume,
   });
   const indicatorsButton = makeButton({
-    className: 'ochart-tool-btn',
+    className: 'ochart-tool-btn ochart-indicators-btn',
     title: 'Indicators and scripts (/)',
     iconName: 'indicator',
     label: 'Indicators',
     onClick: callbacks.onIndicatorsClick,
   });
-  group.append(symbolButton, timeframeButton, chartTypeButton, volumeButton, indicatorsButton);
-  element.appendChild(group);
+  primary.append(symbolButton, timeframeButton, chartTypeButton, volumeButton, indicatorsButton);
+  element.appendChild(primary);
 
   const spacer = el('div', 'ochart-topbar-spacer');
   element.appendChild(spacer);
 
-  const right = el('div', 'ochart-toolbar-group');
+  const secondary = el('div', 'ochart-toolbar-group ochart-toolbar-secondary');
   const layoutButton = makeButton({
-    className: 'ochart-tool-btn',
+    className: 'ochart-tool-btn ochart-layout-btn',
     title: 'Layouts',
     iconName: 'layout',
     label: 'Default',
     onClick: callbacks.onLayoutClick,
   });
   const saveButton = makeButton({
-    className: 'ochart-tool-btn',
+    className: 'ochart-tool-btn ochart-tool-icon',
     title: 'Save layout (Ctrl+S)',
     iconName: 'save',
     onClick: callbacks.onSaveLayout,
   });
   const rightPanelButton = makeButton({
-    className: 'ochart-icon-btn',
+    className: 'ochart-tool-btn ochart-tool-icon ochart-panel-toggle',
     iconName: 'watchlist',
     title: 'Toggle right panel (Alt+1)',
     pressed: true,
     onClick: callbacks.onToggleRightPanel,
   });
   const bottomPanelButton = makeButton({
-    className: 'ochart-icon-btn',
+    className: 'ochart-tool-btn ochart-tool-icon ochart-panel-toggle',
     iconName: 'sliders',
     title: 'Toggle bottom panel (Alt+2)',
     pressed: false,
     onClick: callbacks.onToggleBottomPanel,
   });
   const settingsButton = makeButton({
-    className: 'ochart-icon-btn',
+    className: 'ochart-tool-btn ochart-tool-icon',
     iconName: 'settings',
     title: 'Chart settings',
     onClick: callbacks.onSettingsClick,
   });
   const moreButton = makeButton({
-    className: 'ochart-tool-btn',
+    className: 'ochart-tool-btn ochart-more-btn',
     iconName: 'chevronDown',
     label: 'More',
     title: 'More tools',
     onClick: callbacks.onMoreClick,
   });
-  right.append(layoutButton, saveButton, rightPanelButton, bottomPanelButton, settingsButton, moreButton);
-  element.appendChild(right);
+  secondary.append(
+    layoutButton, saveButton, el('div', 'ochart-toolbar-sep'),
+    rightPanelButton, bottomPanelButton, el('div', 'ochart-toolbar-sep'),
+    settingsButton, moreButton,
+  );
+  element.appendChild(secondary);
   return {
     element, symbolButton, timeframeButton, chartTypeButton, volumeButton, indicatorsButton,
     layoutButton, rightPanelButton, bottomPanelButton, moreButton,

@@ -442,7 +442,7 @@ export function createImportExportDialog(
   bridge: ImportExportBridge,
   callbacks: ImportExportDialogCallbacks,
 ): FeatureDialogHandle {
-  const card = node('div', 'ochart-menu-card');
+  const card = node('div', 'ochart-menu-card ochart-feature-panel');
   card.appendChild(node('div', 'ochart-menu-title', 'Import / export'));
   const status = node('div', 'ochart-form-error');
   const report = (message: string, error = false): void => {
@@ -457,14 +457,15 @@ export function createImportExportDialog(
     }
   };
 
-  card.appendChild(button('Import CSV / JSON bars', () => void run(async () => {
-    const picked = await pickAndImportBars(bridge);
-    if (picked === null) return;
-    callbacks.onBarsImported(picked.result, picked.filePath);
-    const warnings = picked.result.warnings.length > 0 ? ` (${picked.result.warnings.length} warnings)` : '';
-    report(`Imported ${picked.result.bars.length} bars, quarantined ${picked.result.skipped}${warnings}`);
-  })));
-  card.appendChild(row(
+  const barActions = node('div', 'ochart-feature-actions');
+  barActions.append(
+    button('Import CSV / JSON bars', () => void run(async () => {
+      const picked = await pickAndImportBars(bridge);
+      if (picked === null) return;
+      callbacks.onBarsImported(picked.result, picked.filePath);
+      const warnings = picked.result.warnings.length > 0 ? ` (${picked.result.warnings.length} warnings)` : '';
+      report(`Imported ${picked.result.bars.length} bars, quarantined ${picked.result.skipped}${warnings}`);
+    })),
     button('Export bars CSV', () => void run(async () => {
       const path = await pickAndExportBars(bridge, callbacks.getBars(), 'ochart-bars', 'csv');
       if (path !== null) report(`Exported bars to ${path}`);
@@ -473,19 +474,28 @@ export function createImportExportDialog(
       const path = await pickAndExportBars(bridge, callbacks.getBars(), 'ochart-bars', 'json');
       if (path !== null) report(`Exported bars to ${path}`);
     })),
-  ));
-  card.appendChild(button('Import workspace', () => void run(async () => {
-    const picked = await pickAndImportWorkspace(bridge);
-    if (picked === null) return;
-    callbacks.onWorkspaceImported(picked.result, picked.filePath);
-    report(picked.result.document === null
-      ? `Workspace quarantined: ${picked.result.warnings.join('; ')}`
-      : `Workspace imported${picked.result.warnings.length > 0 ? `: ${picked.result.warnings.join('; ')}` : ''}`);
-  })));
-  card.appendChild(button('Export workspace', () => void run(async () => {
-    const path = await pickAndExportWorkspace(bridge, callbacks.getWorkspace());
-    if (path !== null) report(`Exported workspace to ${path}`);
-  })));
+  );
+  const workspaceActions = node('div', 'ochart-feature-actions');
+  workspaceActions.append(
+    button('Import workspace', () => void run(async () => {
+      const picked = await pickAndImportWorkspace(bridge);
+      if (picked === null) return;
+      callbacks.onWorkspaceImported(picked.result, picked.filePath);
+      report(picked.result.document === null
+        ? `Workspace quarantined: ${picked.result.warnings.join('; ')}`
+        : `Workspace imported${picked.result.warnings.length > 0 ? `: ${picked.result.warnings.join('; ')}` : ''}`);
+    })),
+    button('Export workspace', () => void run(async () => {
+      const path = await pickAndExportWorkspace(bridge, callbacks.getWorkspace());
+      if (path !== null) report(`Exported workspace to ${path}`);
+    })),
+  );
+  card.append(
+    node('div', 'ochart-feature-section-label', 'Price bars'),
+    barActions,
+    node('div', 'ochart-feature-section-label', 'Workspace'),
+    workspaceActions,
+  );
   const warnings = node('div', 'ochart-form-error');
   void loadWorkspaceWarnings(bridge).then((items) => { warnings.textContent = items.join(' '); });
   card.append(status, warnings);
@@ -533,7 +543,7 @@ export interface AlertsDialogCallbacks {
 
 /** Alert rule editor and redacted delivery log panel. */
 export function createAlertsDialog(callbacks: AlertsDialogCallbacks): FeatureDialogHandle {
-  const card = node('div', 'ochart-menu-card');
+  const card = node('div', 'ochart-menu-card ochart-feature-panel');
   card.appendChild(node('div', 'ochart-menu-title', 'Alerts (bar close only)'));
   const error = node('div', 'ochart-form-error');
   const list = node('div', 'ochart-menu-section');
@@ -568,11 +578,35 @@ export function createAlertsDialog(callbacks: AlertsDialogCallbacks): FeatureDia
   secretInput.placeholder = 'Webhook secret (memory only)';
   secretInput.autocomplete = 'off';
 
-  const form = node('form', 'ochart-menu-custom');
-  form.append(idInput, levelInput, condition, frequency, urlInput, secretInput);
+  idInput.setAttribute('aria-label', 'Rule id');
+  levelInput.setAttribute('aria-label', 'Price level');
+  condition.setAttribute('aria-label', 'Alert condition');
+  frequency.setAttribute('aria-label', 'Alert frequency');
+  urlInput.setAttribute('aria-label', 'Webhook URL');
+  secretInput.setAttribute('aria-label', 'Webhook secret');
+  const formField = (label: string, control: HTMLElement): HTMLLabelElement => {
+    const wrap = node('label', 'ochart-field');
+    wrap.append(node('span', 'ochart-field-label', label), control);
+    return wrap;
+  };
+  const formGrid = node('div', 'ochart-settings-grid');
+  formGrid.append(
+    formField('Rule id', idInput),
+    formField('Price level', levelInput),
+    formField('Condition', condition),
+    formField('Frequency', frequency),
+  );
+  const urlField = formField('Webhook URL', urlInput);
+  urlField.classList.add('ochart-field-wide');
+  const secretField = formField('Webhook secret (memory only)', secretInput);
+  secretField.classList.add('ochart-field-wide');
+  const form = node('form', 'ochart-feature-form');
+  form.append(formGrid, urlField, secretField);
   const submit = button('Add alert', () => undefined, 'ochart-btn ochart-btn-primary');
   submit.type = 'submit';
-  form.appendChild(submit);
+  const submitRow = node('div', 'ochart-form-actions');
+  submitRow.appendChild(submit);
+  form.appendChild(submitRow);
   form.addEventListener('submit', (event) => {
     event.preventDefault();
     const level = Number(levelInput.value);
@@ -646,9 +680,9 @@ export interface ReplayDialogCallbacks {
 
 /** Bar-replay controls panel; cursor state is supplied by the shell's scheduler. */
 export function createReplayDialog(callbacks: ReplayDialogCallbacks): FeatureDialogHandle & { refresh(): void } {
-  const card = node('div', 'ochart-menu-card');
+  const card = node('div', 'ochart-menu-card ochart-feature-panel ochart-replay-panel');
   card.appendChild(node('div', 'ochart-menu-title', 'Bar replay'));
-  const status = node('div', 'ochart-form-error');
+  const status = node('div', 'ochart-replay-status');
   const toggle = button('Play', callbacks.onToggle);
   const speedSelect = node('select', 'ochart-input');
   for (const speed of REPLAY_SPEEDS) {
@@ -657,13 +691,15 @@ export function createReplayDialog(callbacks: ReplayDialogCallbacks): FeatureDia
     speedSelect.appendChild(option);
   }
   speedSelect.addEventListener('change', () => callbacks.onSpeed(Number(speedSelect.value) as ReplaySpeed));
+  const controls = node('div', 'ochart-replay-controls');
+  controls.append(
+    button('◀', () => callbacks.onStep(-1), 'ochart-btn ochart-replay-step'),
+    toggle,
+    button('▶', () => callbacks.onStep(1), 'ochart-btn ochart-replay-step'),
+    speedSelect,
+  );
   card.append(
-    row(
-      button('◀', () => callbacks.onStep(-1)),
-      toggle,
-      button('▶', () => callbacks.onStep(1)),
-      speedSelect,
-    ),
+    controls,
     button('Jump to realtime', callbacks.onJumpToRealtime),
     status,
   );

@@ -2,6 +2,8 @@ import type { IconName } from './icon-names.js';
 
 /** Original O-Chart inline SVG icon set. No external assets or third-party artwork. */
 
+const STAR_PATH = 'M12 3.5l2.6 5.4 5.9.8-4.3 4.1 1 5.9L12 16.9 6.8 19.7l1-5.9L3.5 9.7l5.9-.8z';
+
 const SHAPES: Readonly<Record<IconName, string>> = {
   brand: '<circle cx="12" cy="12" r="9"/><path d="M4.8 15.5l4-4.2 3 2 4-6.3 3.4 3"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2"/>',
   search: '<circle cx="10.5" cy="10.5" r="6"/><path d="M15 15l5 5"/><path d="M8 10.5h5"/>',
@@ -20,14 +22,25 @@ const SHAPES: Readonly<Record<IconName, string>> = {
   cursor: '<path d="M5 3l14 9-6 1-3 6z"/>',
   trendline: '<path d="M4 20L20 4"/><circle cx="5" cy="19" r="2"/><circle cx="19" cy="5" r="2"/>',
   ray: '<path d="M4 20L21 3"/><circle cx="5" cy="19" r="2"/><path d="M16 3h5v5"/>',
+  horizontalRay: '<path d="M6 12h15"/><path d="M17 8l4 4-4 4"/><circle cx="5" cy="12" r="2"/>',
   hline: '<path d="M3 12h18"/><circle cx="7" cy="12" r="1.5"/><circle cx="17" cy="12" r="1.5"/>',
   vline: '<path d="M12 3v18"/><circle cx="12" cy="7" r="1.5"/><circle cx="12" cy="17" r="1.5"/>',
   crossline: '<path d="M3 12h18M12 3v18"/><circle cx="12" cy="12" r="2"/>',
+  channel: '<path d="M4 16L16 4M8 20L20 8"/><circle cx="5.5" cy="14.5" r="1.5"/><circle cx="14.5" cy="9.5" r="1.5"/>',
+  regression: '<path d="M4 5v15h16"/><path d="M6 17l12-9"/><circle cx="8" cy="13" r="1.1"/><circle cx="11" cy="15" r="1.1"/><circle cx="13" cy="10" r="1.1"/><circle cx="17" cy="9" r="1.1"/>',
   rectangle: '<rect x="4" y="6" width="16" height="12" rx="1"/><circle cx="4" cy="6" r="1.5"/><circle cx="20" cy="18" r="1.5"/>',
+  ellipse: '<ellipse cx="12" cy="12" rx="8" ry="5.5"/><circle cx="8" cy="10.5" r="1.3"/>',
+  triangle: '<path d="M12 4L20 19H4z"/><circle cx="12" cy="4" r="1.5"/>',
   fib: '<path d="M3 6h18M3 10h18M3 14h18M3 18h18"/><path d="M4 20L20 4"/>',
+  fibExt: '<path d="M4 5h11M4 10h11M4 15h11M4 20h11"/><path d="M19 18V6M16 9l3-3 3 3"/>',
+  pitchfork: '<path d="M4 20L11 4L18 20M11 4v16"/><path d="M6 20h10" opacity="0.45"/>',
   text: '<path d="M4 6V4h16v2M12 4v16M8 20h8"/>',
+  note: '<path d="M5 4h11l3 3v13H5z"/><path d="M8 10h8M8 14h6"/>',
+  arrow: '<path d="M5 19L19 5M11 5h8v8"/>',
+  info: '<path d="M3 17h18"/><path d="M11 16V4h7l-2 2.6L18 9h-7"/>',
   measure: '<path d="M3 16L16 3l5 5L8 21z"/><path d="M11 8l2 2M14 5l2 2M8 11l2 2"/>',
   brush: '<path d="M18 3l3 3-9 9-4 1 1-4z"/><path d="M6 16c-2 0-3 2-3 5 3 0 5-1 5-3"/>',
+  priceRange: '<path d="M6 4v16M3 4h6M3 20h6"/><path d="M12 8h8M12 16h8M16 8v8"/>',
   long: '<path d="M4 17l5-5 4 3 7-8"/><path d="M16 7h4v4"/>',
   short: '<path d="M4 7l5 5 4-3 7 8"/><path d="M16 17h4v-4"/>',
   magnet: '<path d="M6 4v8a6 6 0 0012 0V4"/><path d="M6 8h4M14 8h4"/><path d="M6 4v4M18 4v4"/>',
@@ -53,6 +66,9 @@ const SHAPES: Readonly<Record<IconName, string>> = {
   splitV: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/>',
   splitH: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 12h18"/>',
   grid2x2: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16M3 12h18"/>',
+  star: `<path d="${STAR_PATH}"/>`,
+  starFilled: `<path fill="currentColor" d="${STAR_PATH}"/>`,
+  stay: '<path d="M15 5l4 4L8 20H4v-4z"/><path d="M13 7l4 4"/><path d="M19 14a4 4 0 01-7 3"/>',
 };
 
 export function icon(name: IconName, size = 16): string {

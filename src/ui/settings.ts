@@ -1,5 +1,6 @@
 import type { PriceScaleMode } from '../shared/types.js';
 import { clampBarSpacing, DEFAULT_BAR_SPACING, isValidDisplayTimezone } from '../chart/viewport.js';
+import { normalizeRailFavorites, normalizeRailUsage } from './rail-model.js';
 
 /** Pure chart appearance settings and CSS variable mapping. */
 
@@ -26,6 +27,12 @@ export interface ChartAppearance {
   readonly displayTimezone?: string;
   /** Visible bar width in pixels; default 8. */
   readonly barSpacing?: number;
+  /** Keep the active drawing tool armed after a drawing completes; default false. */
+  readonly stayInDrawingMode?: boolean;
+  /** Pinned rail tools/actions in display order (tool ids or `action:<id>`); max 5. */
+  readonly railFavorites?: readonly string[];
+  /** Tool activation counters used to surface most-used tools first. */
+  readonly railUsage?: Readonly<Record<string, number>>;
 }
 
 export const DEFAULT_APPEARANCE: ChartAppearance = {
@@ -45,6 +52,9 @@ export const DEFAULT_APPEARANCE: ChartAppearance = {
   magnetStrength: 'weak',
   displayTimezone: 'UTC',
   barSpacing: DEFAULT_BAR_SPACING,
+  stayInDrawingMode: false,
+  railFavorites: Object.freeze([]) as readonly string[],
+  railUsage: Object.freeze({}),
 };
 
 const HEX = /^#[0-9a-fA-F]{6}$/;
@@ -71,6 +81,9 @@ export function validateAppearance(raw: unknown): ChartAppearance | null {
   if (raw.magnetMode !== undefined && raw.magnetMode !== 'off' && raw.magnetMode !== 'weak' && raw.magnetMode !== 'strong') return null;
   if (raw.displayTimezone !== undefined && !isValidDisplayTimezone(raw.displayTimezone)) return null;
   if (raw.barSpacing !== undefined && (typeof raw.barSpacing !== 'number' || !Number.isFinite(raw.barSpacing) || raw.barSpacing <= 0)) return null;
+  if (raw.stayInDrawingMode !== undefined && typeof raw.stayInDrawingMode !== 'boolean') return null;
+  if (raw.railFavorites !== undefined && !Array.isArray(raw.railFavorites)) return null;
+  if (raw.railUsage !== undefined && (typeof raw.railUsage !== 'object' || raw.railUsage === null || Array.isArray(raw.railUsage))) return null;
   return {
     background: result.background as string,
     panel: result.panel as string,
@@ -91,6 +104,10 @@ export function validateAppearance(raw: unknown): ChartAppearance | null {
     ...(isValidDisplayTimezone(raw.displayTimezone) ? { displayTimezone: raw.displayTimezone } : {}),
     ...(typeof raw.barSpacing === 'number' && Number.isFinite(raw.barSpacing)
       ? { barSpacing: clampBarSpacing(raw.barSpacing) } : {}),
+    ...(typeof raw.stayInDrawingMode === 'boolean' ? { stayInDrawingMode: raw.stayInDrawingMode } : {}),
+    ...(Array.isArray(raw.railFavorites) ? { railFavorites: normalizeRailFavorites(raw.railFavorites) } : {}),
+    ...(typeof raw.railUsage === 'object' && raw.railUsage !== null && !Array.isArray(raw.railUsage)
+      ? { railUsage: normalizeRailUsage(raw.railUsage) } : {}),
   };
 }
 
