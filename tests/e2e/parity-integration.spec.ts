@@ -247,7 +247,7 @@ test('import/export panel, quarantine warning, alerts, replay and layout links',
     await expect(status).toContainText(`0 / ${total} bars`);
     await page.getByRole('button', { name: 'Jump to realtime' }).click();
     await expect(page.locator('.ochart-dialog-backdrop')).toHaveCount(0);
-    await expect(await moreRow(page, 'Bar replay')).toHaveAttribute('aria-pressed', 'false');
+    await expect(await moreRow(page, 'Bar replay')).toHaveAttribute('aria-checked', 'false');
 
     await viaMore(page, 'Favourite intervals');
     await expect(page.locator('.ochart-menu-title').first()).toContainText('Favourite intervals');
@@ -311,7 +311,7 @@ test('replay dismissal via Escape, close button and backdrop restores live commi
       else await page.locator('.ochart-dialog-backdrop').click({ position: { x: 4, y: 4 } });
 
       await expect(page.locator('.ochart-dialog-backdrop')).toHaveCount(0);
-      await expect(await moreRow(page, 'Bar replay')).toHaveAttribute('aria-pressed', 'false');
+      await expect(await moreRow(page, 'Bar replay')).toHaveAttribute('aria-checked', 'false');
       await expect(page.locator('.ochart-status-ohlc')).toHaveText(expectedLiveOhlc);
       const close = closes[i]!;
       await emitForming(close, i + 1);
@@ -551,6 +551,17 @@ test('collapsible side and bottom panels persist and keep canvases valid (#211)'
     await page.keyboard.press('Alt+2');
     await expect(page.locator('.ochart-right-panel')).toBeVisible();
     await expect(page.locator('.ochart-bottom-panel')).toBeHidden();
+    // Geometry also verified with both panels expanded.
+    await page.keyboard.press('Alt+2');
+    await expect(page.locator('.ochart-bottom-panel')).toBeVisible();
+    const expanded = await page.evaluate(() => ({
+      scrollWidth: document.documentElement.scrollWidth,
+      clientWidth: document.documentElement.clientWidth,
+      canvas: document.querySelector('.ochart-pane-canvas')?.getBoundingClientRect().toJSON(),
+    }));
+    expect(expanded.scrollWidth).toBeLessThanOrEqual(expanded.clientWidth + 1);
+    expect(expanded.canvas?.width ?? 0).toBeGreaterThan(300);
+    expect(expanded.canvas?.height ?? 0).toBeGreaterThan(150);
     expect(errors).toEqual([]);
   } finally {
     await app.close();

@@ -36,6 +36,10 @@ export function createBottomPanel(callbacks: BottomPanelCallbacks): BottomPanelC
   resizer.setAttribute('role', 'separator');
   resizer.setAttribute('aria-orientation', 'horizontal');
   resizer.setAttribute('aria-label', 'Resize bottom panel');
+  resizer.tabIndex = 0;
+  resizer.setAttribute('aria-valuemin', String(MIN_HEIGHT));
+  resizer.setAttribute('aria-valuemax', String(MAX_HEIGHT));
+  resizer.setAttribute('aria-valuenow', String(180));
 
   const header = el('div', 'ochart-bottom-header');
   const tabs = el('div', 'ochart-bottom-tabs');
@@ -118,6 +122,16 @@ export function createBottomPanel(callbacks: BottomPanelCallbacks): BottomPanelC
     window.addEventListener('pointerup', onUp);
   });
 
+  resizer.addEventListener('keydown', (event) => {
+    if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+    event.preventDefault();
+    const delta = event.key === 'ArrowUp' ? 20 : -20;
+    const next = Math.max(MIN_HEIGHT, Math.min(MAX_HEIGHT, Math.round(element.getBoundingClientRect().height) + delta));
+    element.style.height = `${next}px`;
+    resizer.setAttribute('aria-valuenow', String(next));
+    callbacks.onHeightChange(next);
+  });
+
   render();
   return {
     element,
@@ -125,6 +139,7 @@ export function createBottomPanel(callbacks: BottomPanelCallbacks): BottomPanelC
     setHeight(height) {
       const clamped = Math.max(MIN_HEIGHT, Math.min(MAX_HEIGHT, Math.round(height)));
       element.style.height = `${clamped}px`;
+      resizer.setAttribute('aria-valuenow', String(clamped));
     },
     setExpanded(expanded) { element.hidden = !expanded; },
   };

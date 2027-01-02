@@ -229,7 +229,7 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
   const statusBar: StatusBarController = createStatusBar();
   const bottomPanel: BottomPanelController = createBottomPanel({
     onCollapse: () => toggleBottomPanel(),
-    onHeightChange: (height) => { bottomPanelHeight = height; scheduleSave(); },
+    onHeightChange: (height) => { bottomPanelHeight = height; updatePreferences({ bottomPanelHeight: height }); },
   });
   bottomPanel.setExpanded(showBottomPanel);
   bottomPanel.setHeight(bottomPanelHeight);

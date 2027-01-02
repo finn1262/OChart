@@ -304,6 +304,7 @@ export function openMoreMenu(
 ): PopoverHandle {
   const card = el('div', 'ochart-menu-card ochart-more-menu');
   card.setAttribute('role', 'menu');
+  card.setAttribute('aria-label', 'More tools');
   const sections: readonly (readonly [string, readonly (readonly [string, string, (() => void) | undefined, boolean?])[]])[] = [
     ['Intervals', [
       ['Favourite intervals', 'Favourite intervals', callbacks.onFavourites],
@@ -319,25 +320,49 @@ export function openMoreMenu(
       ['Toggle bottom panel (Alt+2)', 'Toggle bottom panel', callbacks.onToggleBottomPanel, callbacks.showBottomPanel],
     ]],
   ];
-  for (const [title, rows] of sections) {
+  const rows: HTMLButtonElement[] = [];
+  for (const [title, items] of sections) {
     card.appendChild(el('div', 'ochart-menu-title', title));
-    for (const [label, menuTitle, action, pressed] of rows) {
+    for (const [label, menuTitle, action, checked] of items) {
       if (action === undefined) continue;
       const row = makeButton({
-        className: pressed ? 'ochart-menu-row is-active' : 'ochart-menu-row',
+        className: checked ? 'ochart-menu-row is-active' : 'ochart-menu-row',
         label,
         title: menuTitle,
         onClick: () => {
           layer.closeAll();
+          anchor.focus();
           action();
         },
       });
       row.setAttribute('role', 'menuitem');
-      if (pressed !== undefined) row.setAttribute('aria-pressed', String(pressed));
+      if (checked !== undefined) row.setAttribute('aria-checked', String(checked));
       card.appendChild(row);
+      rows.push(row);
     }
   }
-  return layer.open(card, anchor);
+  const handle = layer.open(card, anchor);
+  const focusAt = (index: number): void => {
+    if (rows.length === 0) return;
+    const clamped = (index + rows.length) % rows.length;
+    rows[clamped]?.focus();
+  };
+  card.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      handle.close();
+      anchor.focus();
+    } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp' || event.key === 'Home' || event.key === 'End') {
+      event.preventDefault();
+      const current = rows.indexOf(document.activeElement as HTMLButtonElement);
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? rows.length - 1
+        : current + (event.key === 'ArrowDown' ? 1 : -1);
+      focusAt(next < 0 ? rows.length - 1 : next);
+    }
+  });
+  focusAt(0);
+  return handle;
 }
 
 export function openLayoutMenu(
