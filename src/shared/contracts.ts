@@ -90,6 +90,20 @@ export interface LatencyRecorder {
   reset(): void;
 }
 
+/** Exactly the alert IPC channels registered by `bindAlertIpc` in `src/alerts/ipc.ts`. */
+export const ALERT_IPC_CHANNELS = Object.freeze([
+  'alerts:state',
+  'alerts:log',
+  'alerts:add-rule',
+  'alerts:remove-rule',
+  'alerts:set-enabled',
+  'alerts:rearm',
+  'alerts:set-secret',
+  'alerts:evaluate',
+] as const);
+
+export type AlertIpcChannel = (typeof ALERT_IPC_CHANNELS)[number];
+
 /** Narrow contextBridge API available in the sandboxed renderer. No Node APIs. */
 export interface OChartBridge {
   readonly platform: string;
@@ -109,6 +123,14 @@ export interface OChartBridge {
   showOpenDialog(filters?: readonly { name: string; extensions: readonly string[] }[]): Promise<DialogResult>;
   showSaveDialog(defaultName?: string): Promise<DialogResult>;
   latencyStats(): LatencyStats;
+  /** Additive Phase 2D bridge: reads an OS-selected CSV/JSON/TXT file chosen via showOpenDialog. */
+  readImportFile(filePath: string): Promise<string>;
+  /** Additive Phase 2D bridge: atomically writes an OS-selected CSV/JSON export. */
+  writeExportFile(filePath: string, content: string): Promise<void>;
+  /** Additive Phase 2D bridge: quarantine warnings recorded by main. */
+  workspaceStatus(): Promise<{ readonly warnings: readonly string[] }>;
+  /** Additive Phase 2D bridge: strict `alerts:*`-only allowlist matching `src/alerts/ipc.ts`. */
+  alertInvoke(channel: AlertIpcChannel, ...args: unknown[]): Promise<unknown>;
 }
 
 /** Env-var gated (`OCHART_LATENCY_TEST=1`) deterministic mock socket bridge for E2E tests. */

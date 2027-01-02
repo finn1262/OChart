@@ -20,6 +20,8 @@ export interface ChartAppearance {
   readonly syncCrosshair?: boolean;
   /** OHLC anchor strength for new drawing anchors; default weak. */
   readonly magnetStrength?: 'weak' | 'strong';
+  /** Explicit magnet mode persisted by the shell; 'off' must survive reloads. */
+  readonly magnetMode?: 'off' | 'weak' | 'strong';
   /** View-only IANA zone used for axis labels; default UTC. */
   readonly displayTimezone?: string;
   /** Visible bar width in pixels; default 8. */
@@ -66,6 +68,7 @@ export function validateAppearance(raw: unknown): ChartAppearance | null {
   if (typeof raw.scaleMode !== 'string' || !SCALES.includes(raw.scaleMode)) return null;
   if (raw.syncCrosshair !== undefined && typeof raw.syncCrosshair !== 'boolean') return null;
   if (raw.magnetStrength !== undefined && raw.magnetStrength !== 'weak' && raw.magnetStrength !== 'strong') return null;
+  if (raw.magnetMode !== undefined && raw.magnetMode !== 'off' && raw.magnetMode !== 'weak' && raw.magnetMode !== 'strong') return null;
   if (raw.displayTimezone !== undefined && !isValidDisplayTimezone(raw.displayTimezone)) return null;
   if (raw.barSpacing !== undefined && (typeof raw.barSpacing !== 'number' || !Number.isFinite(raw.barSpacing) || raw.barSpacing <= 0)) return null;
   return {
@@ -83,6 +86,8 @@ export function validateAppearance(raw: unknown): ChartAppearance | null {
     invertScale: raw.invertScale,
     ...(raw.syncCrosshair !== undefined ? { syncCrosshair: raw.syncCrosshair } : {}),
     ...(raw.magnetStrength === 'weak' || raw.magnetStrength === 'strong' ? { magnetStrength: raw.magnetStrength } : {}),
+    ...(raw.magnetMode === 'off' || raw.magnetMode === 'weak' || raw.magnetMode === 'strong'
+      ? { magnetMode: raw.magnetMode } : {}),
     ...(isValidDisplayTimezone(raw.displayTimezone) ? { displayTimezone: raw.displayTimezone } : {}),
     ...(typeof raw.barSpacing === 'number' && Number.isFinite(raw.barSpacing)
       ? { barSpacing: clampBarSpacing(raw.barSpacing) } : {}),
@@ -102,6 +107,7 @@ export function appearanceToCssVars(appearance: ChartAppearance): Record<string,
     '--crosshair-magnet': appearance.crosshairMode === 'magnet' ? '1' : '0',
     '--sync-crosshair': (appearance.syncCrosshair ?? true) ? '1' : '0',
     '--magnet-strength': appearance.magnetStrength === 'strong' ? 'strong' : 'weak',
+    '--magnet-mode': appearance.magnetMode ?? 'off',
     '--display-timezone': isValidDisplayTimezone(appearance.displayTimezone) ? appearance.displayTimezone : 'UTC',
     '--bar-spacing': String(clampBarSpacing(appearance.barSpacing ?? DEFAULT_BAR_SPACING)),
   };

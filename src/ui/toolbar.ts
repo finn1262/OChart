@@ -18,6 +18,9 @@ export interface ToolbarCallbacks {
   readonly onImportExportClick?: () => void;
   readonly onAlertsClick?: () => void;
   readonly onReplayClick?: () => void;
+  /** Favourite intervals and range-bar presets. */
+  readonly onFavouritesClick?: () => void;
+  readonly onRangeClick?: () => void;
 }
 
 export interface ToolbarState {
@@ -41,10 +44,12 @@ export interface ToolbarParts {
   readonly importButton: HTMLButtonElement | null;
   readonly alertsButton: HTMLButtonElement | null;
   readonly replayButton: HTMLButtonElement | null;
+  readonly favouritesButton: HTMLButtonElement | null;
+  readonly rangeButton: HTMLButtonElement | null;
 }
 
 const TYPE_LABELS: Readonly<Record<ChartType, string>> = {
-  candles: 'Candles', bars: 'Bars', line: 'Line', area: 'Area', 'heikin-ashi': 'Heikin Ashi',
+  candles: 'Candles', 'hollow-candles': 'Hollow candles', bars: 'Bars', line: 'Line', area: 'Area', 'heikin-ashi': 'Heikin Ashi',
 };
 
 export function createToolbar(callbacks: ToolbarCallbacks): ToolbarParts {
@@ -87,6 +92,26 @@ export function createToolbar(callbacks: ToolbarCallbacks): ToolbarParts {
     onClick: callbacks.onIndicatorsClick,
   });
   group.append(symbolButton, timeframeButton, chartTypeButton, volumeButton, indicatorsButton);
+  let favouritesButton: HTMLButtonElement | null = null;
+  let rangeButton: HTMLButtonElement | null = null;
+  if (callbacks.onFavouritesClick !== undefined) {
+    favouritesButton = makeButton({
+      className: 'ochart-tool-btn',
+      label: '★',
+      title: 'Favourite intervals',
+      onClick: callbacks.onFavouritesClick,
+    });
+    group.appendChild(favouritesButton);
+  }
+  if (callbacks.onRangeClick !== undefined) {
+    rangeButton = makeButton({
+      className: 'ochart-tool-btn',
+      label: 'Range',
+      title: 'Range bars (1R–1000R)',
+      onClick: callbacks.onRangeClick,
+    });
+    group.appendChild(rangeButton);
+  }
   let importButton: HTMLButtonElement | null = null;
   let alertsButton: HTMLButtonElement | null = null;
   let replayButton: HTMLButtonElement | null = null;
@@ -146,7 +171,7 @@ export function createToolbar(callbacks: ToolbarCallbacks): ToolbarParts {
   });
   right.append(layoutButton, saveButton, settingsButton);
   element.appendChild(right);
-  return { element, symbolButton, timeframeButton, chartTypeButton, volumeButton, indicatorsButton, layoutButton, importButton, alertsButton, replayButton };
+  return { element, symbolButton, timeframeButton, chartTypeButton, volumeButton, indicatorsButton, layoutButton, importButton, alertsButton, replayButton, favouritesButton, rangeButton };
 }
 
 export function updateToolbar(parts: ToolbarParts, state: ToolbarState): void {

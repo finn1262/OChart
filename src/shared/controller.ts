@@ -2,6 +2,9 @@ import type {
   Bar, ChartType, Drawing, FeedState, Plot, PriceScale, SymbolInfo, Timeframe,
 } from './types.js';
 import type { Unsubscribe } from './contracts.js';
+import type { DrawingPatch, MagnetMode, ZOrderDirection } from '../chart/drawings.js';
+import type { ChartAppearance } from '../ui/settings.js';
+import type { StudyPaneLayout } from '../indicators/panes.js';
 
 /** Public API of a single chart pane controller, shared by chart engine and UI shell. */
 export interface ChartController {
@@ -15,10 +18,32 @@ export interface ChartController {
   setDrawings(drawings: readonly Drawing[]): void;
   setPlots(plots: readonly Plot[]): void;
   setActiveTool(tool: string | null): void;
+  /** Sets drawing-anchor magnet strength (off / weak / strong). */
+  setMagnet(mode: MagnetMode): void;
+  /** Applies chart appearance behaviour properties across panes. */
+  setAppearance(next: Partial<ChartAppearance>): void;
+  /** Supplies separate scaled oscillator lanes for `pane` studies. */
+  setStudyPanes(layout: StudyPaneLayout | null): void;
+  /** Local hover listener independent of cross-pane crosshair sync. */
+  setLocalHoverListener(listener: (time: number | null, price: number | null, sourceId: string) => void): void;
+  /** Resets both price and time scales to auto-fit. */
+  resetScales(): void;
+  resetPriceScale(): void;
+  resetTimeScale(): void;
+  setSyncCrosshair(enabled: boolean): void;
+  setBarSpacing(spacing: number): void;
+  getBarSpacing(): number;
   setCrosshairSync(listener: (time: number | null, price: number | null, sourceId: string) => void): void;
   syncCrosshair(time: number | null, price: number | null): void;
   onDrawingsChanged(listener: (drawings: readonly Drawing[]) => void): Unsubscribe;
   getDrawings(): readonly Drawing[];
+  /** Store-aware mutations that preserve the pane's undo history. */
+  mutateDrawing(id: string, patch: DrawingPatch): boolean;
+  removeDrawing(id: string): boolean;
+  toggleDrawingLock(id: string): boolean;
+  toggleDrawingHidden(id: string): boolean;
+  reorderDrawing(id: string, direction: ZOrderDirection): boolean;
+  cloneDrawing(id: string): Drawing | null;
   undo(): void;
   redo(): void;
   resize(width: number, height: number): void;

@@ -1,12 +1,14 @@
 import type { Bar, Drawing, Plot } from '../shared/types.js';
 import type { DrawContext, RenderSurface } from './canvas.js';
 import { EnvelopeCache, virtualColumnAt, type VirtualEnvelope } from './envelope.js';
-import { PriceMapper, type Rect } from './scales.js';
+import { makeRect, PriceMapper, type Rect } from './scales.js';
 import { THEME } from './theme.js';
 import {
-  displayBars, priceRect, timeRect, TimeMapper, visibleBarRange, volumeRect, type ViewportState,
+  displayBars, priceRect, timeRect, TimeMapper, visibleBarRange, volumeRect, VOLUME_LANE_RATIO,
+  type ViewportState,
 } from './viewport.js';
 import { renderDrawings, type DrawingView } from './drawings.js';
+import { studyPaneRects, type StudyPaneLayout } from '../indicators/panes.js';
 
 export interface CrosshairState {
   readonly x: number | null;
@@ -28,6 +30,20 @@ export interface RenderState {
   readonly showGrid?: boolean;
   /** View-only IANA zone used for time axis and crosshair labels. */
   readonly displayTimezone?: string;
+  /** Optional separate scaled oscillator lanes for `pane` indicator studies. */
+  readonly studyPanes?: StudyPaneLayout | null;
+}
+
+function formatPaneValue(value: number): string {
+  return Math.abs(value) >= 100 ? value.toFixed(1) : Math.abs(value) >= 1 ? value.toFixed(2) : value.toFixed(4);
+}
+
+/** Price plot rect after reserving stacked oscillator lanes (matches ChartControllerImpl.plotRect). */
+export function priceAreaWithStudyPanes(viewport: ViewportState, layout?: StudyPaneLayout | null): Rect {
+  const full = priceRect(viewport);
+  if (!layout || layout.panes.length === 0) return full;
+  const reserved = Math.min(0.8, layout.reservedFraction) * full.height;
+  return { ...full, height: Math.max(1, full.height - reserved) };
 }
 
 /** Own Canvas2D renderer: static history layer + interactive overlay layer. */
@@ -68,8 +84,16 @@ export class ChartRenderer {
   renderStatic(state: RenderState, clipLeft = 0): void {
     const ctx = this.history.context;
     const { viewport } = state;
-    const rect = priceRect(viewport);
-    const vol = volumeRect(viewport);
+    const hasStudyPanes = state.studyPanes !== undefined && state.studyPanes !== null && state.studyPanes.panes.length > 0;
+    const areas = hasStudyPanes && state.studyPanes
+      ? studyPaneRects(priceRect(viewport), state.studyPanes)
+      : null;
+    const full = priceRect(viewport);
+    const rect = areas ? makeRect(areas.price.left, areas.price.top, areas.price.width, areas.price.height) : full;
+    const volumeHeight = viewport.volume ? Math.max(36, Math.floor(rect.height * VOLUME_LANE_RATIO)) : 0;
+    const vol = hasStudyPanes
+      ? makeRect(rect.left, rect.bottom - volumeHeight, rect.width, volumeHeight)
+      : volumeRect(viewport);
     const time = timeRect(viewport);
     const mapper = new PriceMapper(rect, viewport.priceRange, viewport.priceScale);
     const bars = displayBars(viewport);
@@ -113,6 +137,81 @@ export class ChartRenderer {
     }
 
     this.drawAxes(ctx, rect, time, mapper, timeMapper, bars, viewport, clipLeft, state.displayTimezone);
+    if (areas) {
+      this.drawStudyPanes(
+        ctx,
+        areas.panes.map((entry) => ({
+          pane: entry.pane,
+          rect: makeRect(entry.rect.left, entry.rect.top, entry.rect.width, entry.rect.height),
+        })),
+        viewport, timeMapper, range, clipLeft, state.showGrid !== false,
+      );
+    }
+  }
+
+  /** Draws stacked oscillator lanes with independent normalized scaling and labels. */
+  private drawStudyPanes(
+    ctx: DrawContext,
+    panes: readonly { readonly pane: StudyPaneLayout['panes'][number]; readonly rect: Rect }[],
+    viewport: ViewportState,
+    timeMapper: TimeMapper,
+    range: { readonly start: number; readonly end: number },
+    clipLeft: number,
+    showGrid: boolean,
+  ): void {
+    const first = panes[0];
+    const axisLeft = first ? first.rect.left + first.rect.width : 0;
+    const axisWidth = Math.max(0, viewport.width - axisLeft);
+    for (const { pane, rect } of panes) {
+      ctx.save();
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = THEME.border;
+      ctx.lineWidth = 1;
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      ctx.moveTo(Math.max(rect.left, clipLeft), Math.round(rect.top) + 0.5);
+      ctx.lineTo(rect.left + rect.width, Math.round(rect.top) + 0.5);
+      ctx.stroke();
+      if (showGrid) {
+        ctx.strokeStyle = THEME.grid;
+        const mid = Math.round(rect.top + rect.height / 2) + 0.5;
+        ctx.beginPath();
+        ctx.moveTo(Math.max(rect.left, clipLeft), mid);
+        ctx.lineTo(rect.left + rect.width, mid);
+        ctx.stroke();
+      }
+      const mapper = new PriceMapper(
+        rect, { low: 0, high: 1, reference: 0 }, { mode: 'regular', auto: false, invert: false },
+      );
+      ctx.beginPath();
+      ctx.rect(rect.left, rect.top, rect.width, rect.height);
+      ctx.clip();
+      const plots: Plot[] = pane.plots.map((item) => ({
+        id: item.plot.id,
+        name: item.plot.name,
+        kind: item.plot.kind,
+        color: item.plot.color,
+        ...(item.plot.lineWidth === undefined ? {} : { lineWidth: item.plot.lineWidth }),
+        values: item.normalizedValues,
+        ...(item.normalizedValues2 === undefined ? {} : { values2: item.normalizedValues2 }),
+      }));
+      this.drawPlots(ctx, rect, mapper, timeMapper, plots, range, viewport.barSpacing, clipLeft);
+      ctx.restore();
+      if (axisWidth > 0) {
+        ctx.save();
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = THEME.muted;
+        ctx.font = THEME.font;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'top';
+        ctx.fillText(pane.name.slice(0, 16), axisLeft + 4, rect.top + 3);
+        ctx.textBaseline = 'bottom';
+        ctx.fillText(formatPaneValue(pane.high), axisLeft + 4, rect.top + rect.height - 2);
+        ctx.textBaseline = 'top';
+        ctx.fillText(formatPaneValue(pane.low), axisLeft + 4, rect.top + 14);
+        ctx.restore();
+      }
+    }
   }
 
   /** Draws crosshairs, synced crosshair and all drawing objects. */

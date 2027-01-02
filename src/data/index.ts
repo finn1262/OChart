@@ -8,7 +8,11 @@ import { LiveFeed } from './LiveFeed.js';
 import { BarCache } from './cache.js';
 
 export { BarCache, barCachePath, BAR_CACHE_VERSION } from './cache.js';
-export { parseTimeframe, tryParseTimeframe, formatTimeframe, timeframeMs, bucketOpenMs, bucketEndMs, bucketOpens, TIMEFRAME_PRESETS } from './timeframes.js';
+export {
+  parseTimeframe, tryParseTimeframe, formatTimeframe, timeframeMs, bucketOpenMs, bucketEndMs, bucketOpens,
+  TIMEFRAME_PRESETS, RANGE_BOUNDS, parseRangeTimeframe, formatRangeTimeframe,
+} from './timeframes.js';
+export type { RangeTimeframe } from './timeframes.js';
 export { aggregateTrades, aggregateBars, DataValidationError, validateBar, validateTrade } from './aggregation.js';
 export { SeriesStore, barsEqual } from './series.js';
 export { detectGaps, mergeBackfill } from './gap.js';

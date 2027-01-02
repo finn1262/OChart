@@ -3,6 +3,19 @@ import type {
   LatencyPercentiles, LatencyRecorder, LatencyStats, OChartBridge,
 } from '../shared/contracts.js';
 
+// Sandboxed preloads cannot require sibling CJS files; keep this literal identical to
+// ALERT_IPC_CHANNELS in src/shared/contracts.ts and bindAlertIpc in src/alerts/ipc.ts.
+const ALERT_CHANNEL_SET: ReadonlySet<string> = new Set([
+  'alerts:state',
+  'alerts:log',
+  'alerts:add-rule',
+  'alerts:remove-rule',
+  'alerts:set-enabled',
+  'alerts:rearm',
+  'alerts:set-secret',
+  'alerts:evaluate',
+]);
+
 const MAX_LATENCY_SAMPLES = 2000;
 const LATENCY_CLOCK = 'performance.timeOrigin + performance.now() (epoch-aligned main + renderer monotonic clocks)';
 const EXCHANGE_UNAVAILABLE = 'Venue event timestamps are not exposed to the renderer; Bar.time is bucket-open time, not exchange event time.';
@@ -96,6 +109,13 @@ const bridge: OChartBridge = {
   showOpenDialog: (filters) => ipcRenderer.invoke('dialog:open', filters),
   showSaveDialog: (defaultName) => ipcRenderer.invoke('dialog:save', defaultName),
   latencyStats,
+  readImportFile: (filePath) => ipcRenderer.invoke('import:read', filePath),
+  writeExportFile: (filePath, content) => ipcRenderer.invoke('export:write', filePath, content),
+  workspaceStatus: () => ipcRenderer.invoke('workspace:status'),
+  alertInvoke: (channel, ...args) => {
+    if (!ALERT_CHANNEL_SET.has(channel)) return Promise.reject(new Error('Unsupported alert IPC channel'));
+    return ipcRenderer.invoke(channel, ...args);
+  },
 };
 
 contextBridge.exposeInMainWorld('ochart', Object.freeze(bridge));

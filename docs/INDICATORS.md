@@ -134,3 +134,14 @@ Pyodide 314.0.8 (Python 3.14, MPL-2.0, kept as an unmodified separate package wi
 ## 6. Sandbox boundary (honest statement)
 
 QuickJS and Pyodide are **WASM capability sandboxes, not hardened OS isolation**. The worker hosting them must run in a Chromium-sandboxed Electron renderer (`sandbox: true`, `contextIsolation: true`, `nodeIntegration: false`, `webSecurity: true`, `connect-src 'self' ochart:` scoped to `ochart://renderer/` (bundled WASM assets only; `file://` and external hosts blocked), with `worker-src 'self'`. No `require`, `process`, `fetch`, `WebSocket`, `fs` or DOM globals are provided to scripts, and QuickJS prototype constructor chains are removed; the host passes only pure bar/input/style data and receives validated plot arrays. Adversarial scripts should still be considered a CPU/memory risk within the configured limits, and the host should terminate the worker if it exceeds them. Pyodide does not load third-party wheels or packages from the network; only the bundled standard library is available.
+
+## 7. Running-app shell integration (Phase 2E)
+
+`src/renderer/index.ts` calls `bootstrapIndicatorService()`, which probes the bundled Web Worker before selecting worker-backed QuickJS/Pyodide runtimes (main-thread sandbox fallback on failure) and awaits `restoreScripts()` so saved study plugin IDs resolve before the shell loads a workspace.
+
+The shell (`src/ui/shell.ts`) wires the plugin contract as follows:
+
+- **Descriptor-driven settings:** `openIndicatorDialog` (`src/ui/dialogs.ts`) renders `createIndicatorSettingsEditor` for the selected plugin using its declared `inputs` and `styles`; `openIndicatorSettingsDialog` edits existing studies from the Active tab. `resolveIndicatorConfiguration` / `normalizeIndicatorStyles` / `styleInputsFromStyles` produce validated `inputs`, `styles` and `style.<key>` compute inputs, so every declared input and plot colour reaches the executor (no hardcoded `{period, source, color}` payload).
+- **Error surfacing:** `applyStudies` calls `computeResult` when available and renders `result.error` or thrown `ScriptComputeError` through `formatScriptError(toScriptError(...))` in a visible `.ochart-form-error` alert; a failing study no longer silently drops its plots or corrupts other studies.
+- **Separate oscillator panes:** `computeStudyPanes` and `studyPaneRects` assign `pane: 'overlay'` plots to the price rect and `pane: 'pane'` studies to stacked normalized lanes with independent low/high scaling and axis labels. `ChartControllerImpl.setStudyPanes` propagates the layout to both the renderer and crosshair/drawing coordinate mapping.
+- **Script lifecycle:** the Active tab exposes Edit settings, Edit source code, Recompile script and Delete script for user studies. `getScriptSource`, `registerScript`, `persistScript` and `deleteScript` keep `scripts/<id>.<ext>` and `scripts/index.json` in sync with loaded studies; recompilation replaces the study atomically.

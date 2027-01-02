@@ -43,7 +43,7 @@ export const DEFAULT_DRAWING_STYLE: DrawingStyle = {
   opacity: 1,
 };
 
-const CHART_TYPES: readonly string[] = ['candles', 'bars', 'line', 'area', 'heikin-ashi'];
+const CHART_TYPES: readonly string[] = ['candles', 'hollow-candles', 'bars', 'line', 'area', 'heikin-ashi'];
 const SCALE_MODES: readonly string[] = ['regular', 'log', 'percent', 'indexed'];
 const LINE_STYLES: readonly string[] = ['solid', 'dashed', 'dotted'];
 const TIMEFRAME_UNITS: readonly string[] = ['ticks', 'seconds', 'minutes', 'hours', 'days', 'weeks', 'months'];

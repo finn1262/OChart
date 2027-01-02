@@ -35,7 +35,7 @@ export interface SymbolInfo {
 }
 
 export type FeedState = 'DEMO' | 'CONNECTING' | 'LIVE' | 'RECONNECTING' | 'STALE' | 'DELAYED' | 'OFFLINE' | 'ERROR';
-export type ChartType = 'candles' | 'bars' | 'line' | 'area' | 'heikin-ashi';
+export type ChartType = 'candles' | 'hollow-candles' | 'bars' | 'line' | 'area' | 'heikin-ashi';
 export type PriceScaleMode = 'regular' | 'log' | 'percent' | 'indexed';
 
 export interface PriceScale {

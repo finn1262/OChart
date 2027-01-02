@@ -1,10 +1,11 @@
 import type {
-  DrawingAnchor, DrawingStyle, PriceScaleMode, ScriptLanguage, StudyInstance,
+  DrawingAnchor, DrawingStyle, IndicatorPlugin, PriceScaleMode, ScriptLanguage, StudyInstance,
 } from '../shared/types.js';
 import type { ZOrderDirection } from '../chart/drawings.js';
 import type { ChartAppearance } from './settings.js';
 import { validateAppearance } from './settings.js';
 import { clearChildren, el, makeButton } from './dom.js';
+import { createIndicatorSettingsEditor } from './indicator-dialog.js';
 
 /** O-Chart modal dialogs: settings, studies/scripts and drawing properties. */
 
@@ -26,7 +27,7 @@ export class DialogLayer {
     return this.handles.size > 0;
   }
 
-  open(title: string, body: HTMLElement, wide = false): DialogHandle {
+  open(title: string, body: HTMLElement, wide = false, onClose?: () => void): DialogHandle {
     this.closeAll();
     const backdrop = el('div', 'ochart-dialog-backdrop');
     const card = el('div', wide ? 'ochart-dialog is-wide' : 'ochart-dialog');
@@ -46,11 +47,15 @@ export class DialogLayer {
       if (event.target === backdrop) handle.close();
     });
     this.element.appendChild(backdrop);
+    let closed = false;
     const handle: DialogHandle = {
       element: backdrop,
       close: () => {
+        if (closed) return;
+        closed = true;
         this.handles.delete(handle);
         backdrop.remove();
+        onClose?.();
       },
     };
     this.handles.add(handle);
@@ -121,6 +126,16 @@ export function openSettingsDialog(
   crosshairMode.value = appearance.crosshairMode;
   body.appendChild(field('Crosshair mode', crosshairMode));
 
+  const magnetMode = el('select');
+  magnetMode.setAttribute('aria-label', 'Magnet mode');
+  for (const [value, label] of [['off', 'Off'], ['weak', 'Weak'], ['strong', 'Strong']] as const) {
+    const option = el('option', '', label);
+    option.value = value;
+    magnetMode.appendChild(option);
+  }
+  magnetMode.value = appearance.magnetMode ?? 'off';
+  body.appendChild(field('Magnet mode', magnetMode));
+
   const scaleMode = el('select');
   for (const [value, label] of [
     ['regular', 'Regular'], ['log', 'Logarithmic'], ['percent', 'Percent'], ['indexed', 'Indexed'],
@@ -154,6 +169,12 @@ export function openSettingsDialog(
           scaleMode: scaleMode.value as PriceScaleMode,
           autoScale: autoScale.checked,
           invertScale: invertScale.checked,
+          ...(magnetMode.value === 'off' || magnetMode.value === 'weak' || magnetMode.value === 'strong'
+            ? {
+              magnetMode: magnetMode.value,
+              magnetStrength: magnetMode.value === 'off' ? 'weak' : magnetMode.value,
+            }
+            : {}),
         };
         const valid = validateAppearance(candidate);
         if (!valid) {
@@ -172,6 +193,8 @@ export function openSettingsDialog(
 export interface IndicatorDialogOptions {
   readonly plugins: readonly { id: string; name: string; pane: 'overlay' | 'pane' }[];
   readonly activeStudies: readonly StudyInstance[];
+  /** Optional live study list used by the Active tab after mutations. */
+  readonly getActiveStudies?: () => readonly StudyInstance[];
   readonly onAddStudy: (
     pluginId: string,
     inputs: Record<string, number | boolean | string>,
@@ -180,6 +203,12 @@ export interface IndicatorDialogOptions {
   readonly onToggleStudy: (studyId: string) => void;
   readonly onRemoveStudy: (studyId: string) => void;
   readonly onRegisterScript: (source: string, language: ScriptLanguage, name: string) => Promise<string | null>;
+  /** Resolves declared inputs and styles for descriptor-driven editing. */
+  readonly getPlugin?: (id: string) => IndicatorPlugin | undefined;
+  readonly onEditStudy?: (studyId: string) => void;
+  readonly onEditScriptSource?: (study: StudyInstance) => void;
+  readonly onDeleteScript?: (study: StudyInstance) => void;
+  readonly onRecompileScript?: (study: StudyInstance) => void;
 }
 
 export function openIndicatorDialog(layer: DialogLayer, options: IndicatorDialogOptions): DialogHandle {
@@ -213,50 +242,29 @@ export function openIndicatorDialog(layer: DialogLayer, options: IndicatorDialog
   const detail = el('div', 'ochart-study-form');
   studyPanel.append(pluginList, detail);
   let selectedPlugin: string | null = null;
-  const periodInput = el('input', 'ochart-input');
-  periodInput.type = 'number';
-  periodInput.min = '1';
-  periodInput.max = '1000';
-  periodInput.value = '14';
-  const sourceSelect = el('select', 'ochart-input');
-  for (const value of ['close', 'open', 'high', 'low']) {
-    const option = el('option', '', value);
-    option.value = value;
-    sourceSelect.appendChild(option);
-  }
-  const colorInput = el('input');
-  colorInput.type = 'color';
-  colorInput.value = '#4dd0c1';
   const studyError = el('div', 'ochart-form-error');
-  detail.append(
-    field('Period', periodInput),
-    field('Source', sourceSelect),
-    field('Plot colour', colorInput),
-    studyError,
-    footer([
-      makeButton({
-        className: 'ochart-btn ochart-btn-primary',
-        label: 'Add indicator',
-        title: 'Add selected indicator to the active chart',
-        onClick: () => {
-          if (!selectedPlugin) {
-            studyError.textContent = 'Choose an indicator first.';
-            return;
-          }
-          const period = Number(periodInput.value);
-          if (!Number.isInteger(period) || period < 1 || period > 1000) {
-            studyError.textContent = 'Period must be between 1 and 1000.';
-            return;
-          }
-          void options.onAddStudy(selectedPlugin, { period, source: sourceSelect.value }, { color: colorInput.value })
-            .then((error) => {
-              studyError.textContent = error ?? '';
-              if (!error) handle.close();
-            });
-        },
-      }),
-    ]),
-  );
+
+  function renderDetail(): void {
+    clearChildren(detail);
+    const plugin = selectedPlugin === null ? undefined : options.getPlugin?.(selectedPlugin);
+    if (!plugin) {
+      detail.appendChild(el('div', 'ochart-empty', 'Choose an indicator to edit its declared inputs and styles'));
+      return;
+    }
+    const editor = createIndicatorSettingsEditor({
+      plugin,
+      onSave: (inputs, styles) => {
+        void options.onAddStudy(plugin.id, inputs, styles).then((error) => {
+          studyError.textContent = error ?? '';
+          if (!error) handle.close();
+        });
+      },
+    });
+    // Preserve the documented Add indicator button title for existing running-app QA.
+    const submit = editor.element.querySelector<HTMLButtonElement>('.ochart-btn-primary');
+    if (submit) submit.title = 'Add selected indicator to the active chart';
+    detail.append(editor.element, studyError);
+  }
 
   function renderPlugins(): void {
     clearChildren(pluginList);
@@ -272,6 +280,7 @@ export function openIndicatorDialog(layer: DialogLayer, options: IndicatorDialog
         onClick: () => {
           selectedPlugin = plugin.id;
           renderPlugins();
+          renderDetail();
         },
       });
       row.appendChild(el('span', 'ochart-muted', plugin.pane));
@@ -284,11 +293,12 @@ export function openIndicatorDialog(layer: DialogLayer, options: IndicatorDialog
   // Active tab
   function renderActive(): void {
     clearChildren(activePanel);
-    if (options.activeStudies.length === 0) {
+    const studies = options.getActiveStudies?.() ?? options.activeStudies;
+    if (studies.length === 0) {
       activePanel.appendChild(el('div', 'ochart-empty', 'No active studies on this chart'));
       return;
     }
-    for (const study of options.activeStudies) {
+    for (const study of studies) {
       const row = el('div', 'ochart-object-row');
       row.append(el('span', 'ochart-object-name', study.pluginId));
       row.appendChild(makeButton({
@@ -300,6 +310,39 @@ export function openIndicatorDialog(layer: DialogLayer, options: IndicatorDialog
           renderActive();
         },
       }));
+      if (options.onEditStudy) {
+        row.appendChild(makeButton({
+          className: 'ochart-icon-btn',
+          iconName: 'sliders',
+          title: 'Edit indicator settings',
+          onClick: () => options.onEditStudy?.(study.id),
+        }));
+      }
+      const isScript = /^(script-|pine-|python-)/.test(study.pluginId);
+      if (isScript && options.onEditScriptSource) {
+        row.appendChild(makeButton({
+          className: 'ochart-icon-btn',
+          iconName: 'script',
+          title: 'Edit source code',
+          onClick: () => options.onEditScriptSource?.(study),
+        }));
+      }
+      if (isScript && options.onRecompileScript) {
+        row.appendChild(makeButton({
+          className: 'ochart-icon-btn',
+          iconName: 'refresh',
+          title: 'Recompile script',
+          onClick: () => options.onRecompileScript?.(study),
+        }));
+      }
+      if (isScript && options.onDeleteScript) {
+        row.appendChild(makeButton({
+          className: 'ochart-icon-btn',
+          iconName: 'close',
+          title: 'Delete script',
+          onClick: () => { void Promise.resolve(options.onDeleteScript?.(study)).then(renderActive); },
+        }));
+      }
       row.appendChild(makeButton({
         className: 'ochart-icon-btn',
         iconName: 'trash',
