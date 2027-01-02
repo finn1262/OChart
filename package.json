@@ -1,7 +1,7 @@
 {
   "name": "o-chart",
   "productName": "O-Chart",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Open-source, local-first cross-platform charting workstation",
   "license": "AGPL-3.0-only",
   "author": "O-Chart contributors <ochart@users.noreply.github.com>",
