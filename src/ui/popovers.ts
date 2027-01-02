@@ -8,7 +8,7 @@ import { icon } from './icons.js';
 import { clearChildren, el, makeButton } from './dom.js';
 import { DEFAULT_CATALOG } from './workspace.js';
 import { mergeCatalog, rankSymbols } from './symbol-search.js';
-import { TIMEFRAME_PRESETS, parseTimeframe } from './timeframes.js';
+import { TIMEFRAME_PRESETS, parseInterval } from './timeframes.js';
 
 /** Floating popovers: centered symbol search and anchored dropdown menus. */
 
@@ -222,7 +222,7 @@ export function openTimeframeMenu(
   }
   const custom = el('form', 'ochart-menu-custom');
   const input = el('input', 'ochart-input');
-  input.placeholder = 'Custom (e.g. 15m, 4H, 100T)';
+  input.placeholder = 'Custom (e.g. 15m, 4H, 100T, 10R)';
   input.setAttribute('aria-label', 'Custom interval');
   const apply = makeButton({ label: 'Apply', title: 'Apply custom interval', onClick: () => undefined });
   apply.type = 'submit';
@@ -230,9 +230,9 @@ export function openTimeframeMenu(
   custom.append(input, apply, error);
   custom.addEventListener('submit', (event) => {
     event.preventDefault();
-    const parsed = parseTimeframe(input.value);
+    const parsed = parseInterval(input.value);
     if (!parsed) {
-      error.textContent = 'Use a number followed by T, s, m, H, D, W or M.';
+      error.textContent = 'Use a number followed by T, s, m, H, D, W, M or R (range bars).';
       return;
     }
     onSelect(parsed);
@@ -294,6 +294,9 @@ export interface MoreMenuCallbacks {
   readonly replayActive: boolean;
   readonly showRightPanel: boolean;
   readonly showBottomPanel: boolean;
+  /** Current "stay in drawing mode" preference; omit to hide the row. */
+  readonly stayInDrawingMode?: boolean;
+  readonly onToggleStayMode?: () => void;
 }
 
 /** Grouped overflow menu for occasional tools and panel toggles. */
@@ -305,7 +308,7 @@ export function openMoreMenu(
   const card = el('div', 'ochart-menu-card ochart-more-menu');
   card.setAttribute('role', 'menu');
   card.setAttribute('aria-label', 'More tools');
-  const sections: readonly (readonly [string, readonly (readonly [string, string, (() => void) | undefined, boolean?])[]])[] = [
+  const sections: readonly (readonly [string, readonly (readonly [string, string, (() => void) | undefined, (boolean | undefined)?])[]])[] = [
     ['Intervals', [
       ['Favourite intervals', 'Favourite intervals', callbacks.onFavourites],
       ['Range bars (1R–1000R)', 'Range bars (1R–1000R)', callbacks.onRange],
@@ -315,6 +318,9 @@ export function openMoreMenu(
       ['Alerts', 'Alerts', callbacks.onAlerts],
       ['Bar replay', 'Bar replay', callbacks.onReplay, callbacks.replayActive],
     ]],
+    ['Drawing', [
+      ['Stay in drawing mode', 'Stay in drawing mode', callbacks.onToggleStayMode, callbacks.stayInDrawingMode],
+    ]],
     ['Panels', [
       ['Toggle right panel (Alt+1)', 'Toggle right panel', callbacks.onToggleRightPanel, callbacks.showRightPanel],
       ['Toggle bottom panel (Alt+2)', 'Toggle bottom panel', callbacks.onToggleBottomPanel, callbacks.showBottomPanel],
@@ -322,6 +328,8 @@ export function openMoreMenu(
   ];
   const rows: HTMLButtonElement[] = [];
   for (const [title, items] of sections) {
+    const visible = items.filter(([, , action]) => action !== undefined);
+    if (visible.length === 0) continue;
     card.appendChild(el('div', 'ochart-menu-title', title));
     for (const [label, menuTitle, action, checked] of items) {
       if (action === undefined) continue;

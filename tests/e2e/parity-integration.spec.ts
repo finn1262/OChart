@@ -242,10 +242,13 @@ test('import/export panel, quarantine warning, alerts, replay and layout links',
     const initial = (await status.textContent()) ?? '';
     const total = Number(/\/ (\d+) bars/.exec(initial)?.[1] ?? '0');
     expect(total).toBeGreaterThan(0);
-    await page.getByRole('button', { name: '▶' }).click();
-    await expect(status).toContainText(`1 / ${total} bars`);
+    // #239: replay opens at the latest closed bar with the full history visible.
+    await expect(status).toContainText(`${total} / ${total} bars · 100%`);
+    await expect(page.locator('.ochart-status-ohlc')).toContainText('O ');
     await page.getByRole('button', { name: '◀' }).click();
-    await expect(status).toContainText(`0 / ${total} bars`);
+    await expect(status).toContainText(`${total - 1} / ${total} bars`);
+    await page.getByRole('button', { name: '▶' }).click();
+    await expect(status).toContainText(`${total} / ${total} bars`);
     await page.getByRole('button', { name: 'Jump to realtime' }).click();
     await expect(page.locator('.ochart-dialog-backdrop')).toHaveCount(0);
     await expect(await moreRow(page, 'Bar replay')).toHaveAttribute('aria-checked', 'false');
@@ -331,11 +334,13 @@ test('replay dismissal via Escape, close button and backdrop restores live commi
     const closes = ['777.77', '888.88', '999.99'];
     for (let i = 0; i < dismissals.length; i++) {
       await viaMore(page, 'Bar replay');
-      // Cursor 0 has no revealed bar: status OHLC must not leak the live last bar.
-      await expect(page.locator('.ochart-status-ohlc')).toContainText('O —  H —');
-      await page.getByRole('button', { name: '▶' }).click();
+      // #239: replay opens at the latest closed bar with full history visible, then steps back one bar.
+      const openedOhlc = (await page.locator('.ochart-status-ohlc').textContent()) ?? '';
+      expect(openedOhlc).toContain('O ');
+      expect(openedOhlc).not.toContain('O —  H —');
+      await page.getByRole('button', { name: '◀' }).click();
       const replayOhlc = (await page.locator('.ochart-status-ohlc').textContent()) ?? '';
-      expect(replayOhlc).not.toBe(liveOhlc);
+      expect(replayOhlc).not.toBe(openedOhlc);
       expect(replayOhlc).not.toContain('O —  H —');
       await page.getByRole('button', { name: 'Play', exact: true }).click();
 

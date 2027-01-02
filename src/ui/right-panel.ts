@@ -130,31 +130,30 @@ export function createRightPanel(callbacks: RightPanelCallbacks): RightPanelCont
         const items = byGroup.get(group);
         if (!items || items.length === 0) continue;
         if (group !== 'other') {
-          const groupLabel = el('div', 'ochart-object-group', DRAWING_GROUP_LABELS[group]);
-          groupLabel.style.fontSize = '10px';
-          groupLabel.style.color = 'var(--muted)';
-          groupLabel.style.padding = '6px 8px 2px';
-          groupLabel.style.textTransform = 'uppercase';
-          groupLabel.style.letterSpacing = '0.06em';
-          list.appendChild(groupLabel);
+          list.appendChild(el('div', 'ochart-object-group', DRAWING_GROUP_LABELS[group]));
         }
         for (const drawing of items) {
           const row = el('div', drawing.id === state.selectedDrawingId ? 'ochart-object-row is-selected' : 'ochart-object-row');
           row.dataset.drawingId = drawing.id;
-          row.appendChild(makeButton({
+          // Line 1: full-width selectable name; line 2: compact action strip so long
+          // labels stay readable at the 268px panel width (#243).
+          const mainLine = el('div', 'ochart-object-line');
+          mainLine.appendChild(makeButton({
             className: 'ochart-object-main',
             iconName: drawingToolIcon(drawing.tool),
             label: drawingToolLabel(drawing.tool),
             title: drawing.style.text || drawingToolLabel(drawing.tool),
             onClick: () => callbacks.onSelectDrawing(drawing.id),
           }));
-          if (drawing.locked) row.appendChild(el('span', 'ochart-object-flag', 'L'));
-          if (drawing.hidden) row.appendChild(el('span', 'ochart-object-flag', 'H'));
-          if (drawing.zIndex !== undefined) row.appendChild(el('span', 'ochart-object-flag', String(drawing.zIndex)));
+          if (drawing.locked) mainLine.appendChild(el('span', 'ochart-object-flag', 'Locked'));
+          if (drawing.hidden) mainLine.appendChild(el('span', 'ochart-object-flag', 'Hidden'));
+          if (drawing.zIndex !== undefined) mainLine.appendChild(el('span', 'ochart-object-flag', `z${drawing.zIndex}`));
+          row.appendChild(mainLine);
           row.addEventListener('dblclick', () => callbacks.onPropertiesDrawing(drawing.id));
-  
+
+          const actions = el('div', 'ochart-object-actions');
           if (callbacks.onToggleLockDrawing) {
-            row.appendChild(makeButton({
+            actions.appendChild(makeButton({
               className: 'ochart-icon-btn',
               iconName: drawing.locked ? 'unlock' : 'lock',
               title: drawing.locked ? 'Unlock drawing' : 'Lock drawing',
@@ -162,7 +161,7 @@ export function createRightPanel(callbacks: RightPanelCallbacks): RightPanelCont
             }));
           }
           if (callbacks.onToggleHiddenDrawing) {
-            row.appendChild(makeButton({
+            actions.appendChild(makeButton({
               className: 'ochart-icon-btn',
               iconName: drawing.hidden ? 'eyeOff' : 'eye',
               title: drawing.hidden ? 'Show drawing' : 'Hide drawing',
@@ -170,13 +169,13 @@ export function createRightPanel(callbacks: RightPanelCallbacks): RightPanelCont
             }));
           }
           if (callbacks.onReorderDrawing) {
-            row.appendChild(makeButton({
+            actions.appendChild(makeButton({
               className: 'ochart-icon-btn',
               label: '↑',
               title: 'Bring drawing forward',
               onClick: () => callbacks.onReorderDrawing?.(drawing.id, 'forward'),
             }));
-            row.appendChild(makeButton({
+            actions.appendChild(makeButton({
               className: 'ochart-icon-btn',
               label: '↓',
               title: 'Send drawing backward',
@@ -184,25 +183,26 @@ export function createRightPanel(callbacks: RightPanelCallbacks): RightPanelCont
             }));
           }
           if (callbacks.onCloneDrawing) {
-            row.appendChild(makeButton({
+            actions.appendChild(makeButton({
               className: 'ochart-icon-btn',
               iconName: 'plus',
               title: 'Duplicate drawing',
               onClick: () => callbacks.onCloneDrawing?.(drawing.id),
             }));
           }
-          row.appendChild(makeButton({
+          actions.appendChild(makeButton({
             className: 'ochart-icon-btn',
             iconName: 'sliders',
             title: 'Drawing properties',
             onClick: () => callbacks.onPropertiesDrawing(drawing.id),
           }));
-          row.appendChild(makeButton({
-            className: 'ochart-icon-btn',
+          actions.appendChild(makeButton({
+            className: 'ochart-icon-btn ochart-object-danger',
             iconName: 'trash',
             title: 'Delete drawing',
             onClick: () => callbacks.onDeleteDrawing(drawing.id),
           }));
+          row.appendChild(actions);
           list.appendChild(row);
         }
       }
