@@ -309,8 +309,18 @@ export class ChartRenderer {
 
     for (let i = 0; i <= 5; i++) {
       const value = mapper.high - (i / 5) * (mapper.high - mapper.low);
-      const y = Math.round(rect.top + (i / 5) * rect.height);
-      ctx.fillText(mapper.formatTick(value), rect.left + rect.width + 6, y);
+      const x = rect.left + rect.width + 6;
+      if (i === 0) {
+        // Anchor the top/bottom labels inside the plot so the glyphs are never half-clipped.
+        ctx.textBaseline = 'top';
+        ctx.fillText(mapper.formatTick(value), x, rect.top + 2);
+      } else if (i === 5) {
+        ctx.textBaseline = 'bottom';
+        ctx.fillText(mapper.formatTick(value), x, rect.bottom - 2);
+      } else {
+        ctx.textBaseline = 'middle';
+        ctx.fillText(mapper.formatTick(value), x, Math.round(rect.top + (i / 5) * rect.height));
+      }
     }
     const step = Math.max(1, timeMapper.labelStep());
     const first = Math.max(0, Math.floor(viewport.firstVisibleIndex / step) * step);
@@ -426,7 +436,6 @@ export class ChartRenderer {
     clipLeft: number,
   ): void {
     const env = this.virtualEnvelope(viewport);
-    const offset = rect.left - viewport.firstVisibleIndex * viewport.barSpacing;
     const colStart = clippedColumnStart(rect.left, clipLeft);
     ctx.setLineDash([]);
     ctx.globalAlpha = 1;
@@ -439,8 +448,8 @@ export class ChartRenderer {
       ctx.beginPath();
       let started = false;
       for (let col = colStart; col < rect.width; col++) {
-        const v = virtualColumnAt(env, col, offset);
-        if (env.filled[v] !== 1) continue;
+        const v = virtualColumnAt(env, col, viewport.firstVisibleIndex);
+        if (v < 0) continue;
         const x = rect.left + col + 0.5;
         const y = mapper.map(env.high[v] ?? 0);
         if (!started) { ctx.moveTo(x, y); started = true; }
@@ -448,8 +457,8 @@ export class ChartRenderer {
       }
       if (started) {
         for (let col = rect.width - 1; col >= colStart; col--) {
-          const v = virtualColumnAt(env, col, offset);
-          if (env.filled[v] !== 1) continue;
+          const v = virtualColumnAt(env, col, viewport.firstVisibleIndex);
+          if (v < 0) continue;
           ctx.lineTo(rect.left + col + 0.5, mapper.map(env.low[v] ?? 0));
         }
         ctx.closePath();
@@ -458,8 +467,8 @@ export class ChartRenderer {
       ctx.beginPath();
       started = false;
       for (let col = colStart; col < rect.width; col++) {
-        const v = virtualColumnAt(env, col, offset);
-        if (env.filled[v] !== 1) continue;
+        const v = virtualColumnAt(env, col, viewport.firstVisibleIndex);
+        if (v < 0) continue;
         const x = rect.left + col + 0.5;
         const y = mapper.map(env.close[v] ?? 0);
         if (!started) { ctx.moveTo(x, y); started = true; }
@@ -469,8 +478,8 @@ export class ChartRenderer {
       return;
     }
     for (let col = colStart; col < rect.width; col++) {
-      const v = virtualColumnAt(env, col, offset);
-      if (env.filled[v] !== 1) continue;
+      const v = virtualColumnAt(env, col, viewport.firstVisibleIndex);
+      if (v < 0) continue;
       const x = rect.left + col + 0.5;
       const up = (env.close[v] ?? 0) >= (env.open[v] ?? 0);
       ctx.strokeStyle = up ? this.theme.up : this.theme.down;
@@ -531,10 +540,10 @@ export class ChartRenderer {
 
   private drawAggregatedVolume(ctx: DrawContext, vol: Rect, viewport: ViewportState, clipLeft: number): void {
     const env = this.virtualEnvelope(viewport);
-    const offset = vol.left - viewport.firstVisibleIndex * viewport.barSpacing;
     let max = 0;
     for (let col = 0; col < vol.width; col++) {
-      const v = virtualColumnAt(env, col, offset);
+      const v = virtualColumnAt(env, col, viewport.firstVisibleIndex);
+      if (v < 0) continue;
       const value = env.volume[v] ?? 0;
       if (value > max) max = value;
     }
@@ -542,8 +551,8 @@ export class ChartRenderer {
     ctx.setLineDash([]);
     ctx.globalAlpha = 1;
     for (let col = clippedColumnStart(vol.left, clipLeft); col < vol.width; col++) {
-      const v = virtualColumnAt(env, col, offset);
-      if (env.filled[v] !== 1) continue;
+      const v = virtualColumnAt(env, col, viewport.firstVisibleIndex);
+      if (v < 0) continue;
       const h = Math.max(1, (env.volume[v] ?? 0) * scale);
       const up = (env.close[v] ?? 0) >= (env.open[v] ?? 0);
       ctx.fillStyle = up ? this.theme.volumeUp : this.theme.volumeDown;
@@ -648,12 +657,13 @@ export class ChartRenderer {
       if (crosshair.time !== null && !dashed) {
         const label = TimeMapper.formatInZone(crosshair.time, true, displayTimezone);
         const w = Math.max(56, label.length * 7 + 12);
+        const labelX = time.width >= w ? Math.max(w / 2, Math.min(time.width - w / 2, x)) : x;
         ctx.setLineDash([]);
-        ctx.fillRect(x - w / 2, time.top + 2, w, time.height - 4);
+        ctx.fillRect(labelX - w / 2, time.top + 2, w, time.height - 4);
         ctx.fillStyle = this.theme.text;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
-        ctx.fillText(label, x, time.top + time.height / 2);
+        ctx.fillText(label, labelX, time.top + time.height / 2);
         ctx.fillStyle = this.theme.crosshairLabelBg;
       }
     }
@@ -667,11 +677,15 @@ export class ChartRenderer {
         const label = mapper.formatTick(mapper.toScale(crosshair.price));
         ctx.setLineDash([]);
         const x0 = rect.left + rect.width + 2;
-        ctx.fillRect(x0, y - 10, rect.width > 0 ? 64 : 0, 20);
+        // Keep the 20px-high price label fully inside the vertical canvas bounds.
+        const labelY = rect.height >= 20
+          ? Math.max(rect.top + 10, Math.min(rect.bottom - 10, y))
+          : (rect.top + rect.bottom) / 2;
+        ctx.fillRect(x0, labelY - 10, rect.width > 0 ? 64 : 0, 20);
         ctx.fillStyle = this.theme.text;
         ctx.textAlign = 'left';
         ctx.textBaseline = 'middle';
-        ctx.fillText(label, x0 + 5, y);
+        ctx.fillText(label, x0 + 5, labelY);
       }
     }
     ctx.restore();
