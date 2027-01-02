@@ -1,6 +1,6 @@
 import { BrowserWindow, app, dialog, ipcMain } from 'electron';
-import { createHash } from 'node:crypto';
-import { promises as fs, readdirSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import {
   MAX_SOCKET_MESSAGE_BYTES, MAX_SOCKETS_PER_WINDOW,
@@ -32,7 +32,15 @@ let socketSequence = 0;
 const IMPORT_EXTENSIONS: ReadonlySet<string> = new Set(['.csv', '.json', '.txt']);
 const EXPORT_EXTENSIONS: ReadonlySet<string> = new Set(['.csv', '.json']);
 const QUARANTINE_PREFIXES: readonly string[] = ['workspace.corrupt.', 'alerts.corrupt.'];
+const QUARANTINE_ARCHIVE_DIR = 'quarantine-archive';
+/** Atomic-write temp files older than this are safe to delete at startup/load. */
+export const STALE_TEMP_MAX_AGE_MS = 5 * 60_000;
+// Matches `${target}.${pid}.${timestamp}.${sequence}.tmp` and `${target}.${pid}.${timestamp}.tmp`.
+const TEMP_FILE_PATTERN = /\.\d+\.\d+(?:\.\d+)?\.tmp$/;
 const runtimeWorkspaceWarnings: string[] = [];
+const writeQueues = new Map<string, Promise<void>>();
+let writeSequence = 0;
+let quarantineSequence = 0;
 
 /** Validates an absolute file path chosen through the OS file dialog. */
 export function validateExternalFile(filePath: unknown, extensions: ReadonlySet<string>): string {
@@ -110,19 +118,204 @@ export function migrateWorkspaceDocument(raw: unknown): { document: WorkspaceDoc
   return { document: candidate, warnings };
 }
 
-/** Lists quarantined corrupt workspace/alert snapshots and runtime failures for a visible UI warning. */
-export function workspaceQuarantineWarnings(dir = workspaceDir()): readonly string[] {
-  const files: string[] = [];
+/**
+ * Loads and validates `workspace.json` from `dir`, quarantining corrupt snapshots
+ * under a unique name and removing the corrupt active file so the next launch is clean.
+ */
+export async function loadWorkspaceSnapshot(dir: string): Promise<WorkspaceDocument | null> {
+  // Historical quarantine files belong to previous sessions; archive them before this
+  // load so only fresh corruption in the current session is surfaced as a warning.
+  await archiveQuarantineFiles(dir).catch(() => undefined);
+  await cleanupStaleTempFiles(dir).catch(() => undefined);
+  const file = path.join(dir, 'workspace.json');
+  let raw: string | null = null;
+  let document: WorkspaceDocument;
+  let needsMigrationRewrite: boolean;
   try {
-    files.push(...readdirSync(dir)
-      .filter((name) => QUARANTINE_PREFIXES.some((prefix) => name.startsWith(prefix)) && name.endsWith('.json'))
-      .sort()
-      .slice(-8)
-      .map((name) => `A corrupt local file was quarantined as ${name}; the last valid state was loaded instead.`));
-  } catch {
-    // Directory may not exist yet.
+    raw = await fs.readFile(file, 'utf8');
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Invalid workspace envelope');
+    }
+    const envelope = parsed as { checksum?: unknown; document?: unknown };
+    if (typeof envelope.checksum !== 'string' || envelope.document === undefined
+      || envelope.checksum !== checksum(JSON.stringify(envelope.document))) {
+      throw new Error('Workspace checksum mismatch');
+    }
+    const migrated = migrateWorkspaceDocument(envelope.document);
+    if (migrated.document === null) throw new Error(migrated.warnings.join('; '));
+    document = migrated.document;
+    needsMigrationRewrite = migrated.warnings.length > 0;
+  } catch (error) {
+    if (raw !== null) {
+      try {
+        const name = await writeQuarantineFile(dir, 'workspace.corrupt.', raw);
+        await fs.rm(file, { force: true }).catch(() => undefined);
+        pushWorkspaceWarning(`Corrupt workspace quarantined as ${name}: ${sanitizeDetail(String(error))}`);
+      } catch (quarantineError) {
+        // Keep the original snapshot if it could not be preserved for inspection.
+        pushWorkspaceWarning(`Corrupt workspace could not be quarantined: ${sanitizeDetail(String(quarantineError))}`);
+      }
+    } else if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      pushWorkspaceWarning(`Could not read workspace snapshot: ${sanitizeDetail(String(error))}`);
+    }
+    return null;
   }
-  return [...files, ...runtimeWorkspaceWarnings, ...alertRuntimeWarnings()].slice(-16);
+  if (needsMigrationRewrite) {
+    try {
+      const updated = JSON.stringify({
+        version: 1, checksum: checksum(JSON.stringify(document)), document,
+      });
+      await atomicWrite(file, updated);
+    } catch {
+      // The migrated document is valid in memory; a failed rewrite must not quarantine it.
+    }
+  }
+  return document;
+}
+
+/**
+ * Warnings for fresh corruption and runtime failures recorded in this session.
+ * Historical quarantine files are archived by `workspace:load` and are intentionally
+ * not re-reported on every launch; only current-session recovery events surface.
+ */
+export function workspaceQuarantineWarnings(): readonly string[] {
+  return [...runtimeWorkspaceWarnings, ...alertRuntimeWarnings()].slice(-16);
+}
+
+/** Serializes async filesystem tasks per key so writes to the same target cannot interleave. */
+export function serializeWrite(key: string, task: () => Promise<void>): Promise<void> {
+  const previous = writeQueues.get(key) ?? Promise.resolve();
+  const next = previous.catch(() => undefined).then(task);
+  writeQueues.set(key, next);
+  // Consume the rejection before cleanup so .then() never creates a derived
+  // unhandled rejection when a write fails.
+  void next.then(() => undefined, () => undefined).then(() => {
+    if (writeQueues.get(key) === next) writeQueues.delete(key);
+  });
+  return next;
+}
+
+/** Writes via temp file + fsync + rename, removing the temp file if any step fails. */
+export function atomicWrite(target: string, content: string): Promise<void> {
+  return serializeWrite(target, async () => {
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    const temp = `${target}.${process.pid}.${Date.now()}.${++writeSequence}.tmp`;
+    try {
+      await fs.writeFile(temp, content, 'utf8');
+      const handle = await fs.open(temp, 'r+');
+      try {
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      await fs.rename(temp, target);
+    } catch (error) {
+      await fs.rm(temp, { force: true }).catch(() => undefined);
+      throw error;
+    }
+  });
+}
+
+/** Removes abandoned atomic-write temp files older than `maxAgeMs` below `dir`. */
+export async function cleanupStaleTempFiles(
+  dir: string,
+  options: { maxAgeMs?: number; now?: number } = {},
+): Promise<readonly string[]> {
+  const maxAgeMs = options.maxAgeMs ?? STALE_TEMP_MAX_AGE_MS;
+  const now = options.now ?? Date.now();
+  const removed: string[] = [];
+  const walk = async (current: string, depth: number): Promise<void> => {
+    if (depth > 8) return;
+    let entries;
+    try {
+      entries = await fs.readdir(current, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.name === QUARANTINE_ARCHIVE_DIR) continue;
+        await walk(full, depth + 1);
+        continue;
+      }
+      if (!entry.isFile() || !TEMP_FILE_PATTERN.test(entry.name)) continue;
+      try {
+        const stat = await fs.stat(full);
+        if (now - stat.mtimeMs < maxAgeMs) continue;
+        await fs.unlink(full);
+        removed.push(path.relative(dir, full));
+      } catch {
+        // Best effort; the next load retries.
+      }
+    }
+  };
+  await walk(dir, 0);
+  return removed;
+}
+
+/** Writes a corrupt snapshot under a collision-proof quarantine filename. */
+export async function writeQuarantineFile(dir: string, prefix: string, raw: string): Promise<string> {
+  await fs.mkdir(dir, { recursive: true });
+  for (let attempt = 0; attempt < 8; attempt++) {
+    quarantineSequence += 1;
+    const name = `${prefix}${Date.now()}.${process.pid}.${quarantineSequence}.${randomBytes(4).toString('hex')}.json`;
+    try {
+      await fs.writeFile(path.join(dir, name), raw, { encoding: 'utf8', flag: 'wx' });
+      return name;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    }
+  }
+  throw new Error('Could not allocate a unique quarantine filename');
+}
+
+async function pathExists(target: string): Promise<boolean> {
+  try {
+    await fs.access(target);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Moves previously quarantined snapshots into `quarantine-archive/` so the active
+ * workspace only reports corruption that happens in the current session.
+ */
+export async function archiveQuarantineFiles(dir: string): Promise<readonly string[]> {
+  let names: string[];
+  try {
+    names = await fs.readdir(dir);
+  } catch {
+    return [];
+  }
+  const quarantined = names.filter((name) => QUARANTINE_PREFIXES.some((prefix) => name.startsWith(prefix)) && name.endsWith('.json'));
+  if (quarantined.length === 0) return [];
+  const archiveDir = path.join(dir, QUARANTINE_ARCHIVE_DIR);
+  const moved: string[] = [];
+  try {
+    await fs.mkdir(archiveDir, { recursive: true });
+  } catch {
+    return [];
+  }
+  for (const name of quarantined.sort()) {
+    let destination = path.join(archiveDir, name);
+    if (await pathExists(destination)) {
+      const stem = name.endsWith('.json') ? name.slice(0, -'.json'.length) : name;
+      let suffix = 1;
+      while (await pathExists(path.join(archiveDir, `${stem}.${suffix}.json`))) suffix += 1;
+      destination = path.join(archiveDir, `${stem}.${suffix}.json`);
+    }
+    try {
+      await fs.rename(path.join(dir, name), destination);
+      moved.push(path.basename(destination));
+    } catch {
+      // Leave the file in place if another process holds it; it stays preserved.
+    }
+  }
+  return moved;
 }
 /** Epoch-aligned monotonic timestamp: comparable with `performance.timeOrigin + performance.now()` in the renderer. */
 function monotonicEpochMs(): number {
@@ -189,33 +382,6 @@ function assertSender(event: Electron.IpcMainInvokeEvent): Electron.WebContents 
 
 function checksum(content: string): string {
   return createHash('sha256').update(content).digest('hex');
-}
-
-const writeQueues = new Map<string, Promise<void>>();
-let writeSequence = 0;
-
-/** Serializes writes per target so rapid appearance changes cannot reorder or collide. */
-function atomicWrite(target: string, content: string): Promise<void> {
-  const previous = writeQueues.get(target) ?? Promise.resolve();
-  const next = previous.catch(() => undefined).then(async () => {
-    await fs.mkdir(path.dirname(target), { recursive: true });
-    const temp = `${target}.${process.pid}.${Date.now()}.${++writeSequence}.tmp`;
-    await fs.writeFile(temp, content, 'utf8');
-    const handle = await fs.open(temp, 'r+');
-    try {
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
-    await fs.rename(temp, target);
-  });
-  writeQueues.set(target, next);
-  // Consume the rejection before cleanup so .then() never creates a derived
-  // unhandled rejection when an atomic write fails.
-  void next.then(() => undefined, () => undefined).then(() => {
-    if (writeQueues.get(target) === next) writeQueues.delete(target);
-  });
-  return next;
 }
 
 function workspaceDir(): string {
@@ -348,38 +514,9 @@ export function registerIpc(): void {
 
   ipcMain.handle('workspace:load', async (event) => {
     assertSender(event);
-    const dir = workspaceDir();
-    const file = path.join(dir, 'workspace.json');
-    let raw: string | null = null;
-    try {
-      raw = await fs.readFile(file, 'utf8');
-      const parsed: unknown = JSON.parse(raw);
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        throw new Error('Invalid workspace envelope');
-      }
-      const envelope = parsed as { checksum?: unknown; document?: unknown };
-      if (typeof envelope.checksum !== 'string' || envelope.document === undefined
-        || envelope.checksum !== checksum(JSON.stringify(envelope.document))) {
-        throw new Error('Workspace checksum mismatch');
-      }
-      const migrated = migrateWorkspaceDocument(envelope.document);
-      if (migrated.document === null) throw new Error(migrated.warnings.join('; '));
-      if (migrated.warnings.length > 0) {
-        const updated = JSON.stringify({
-          version: 1, checksum: checksum(JSON.stringify(migrated.document)), document: migrated.document,
-        });
-        await atomicWrite(file, updated);
-      }
-      return migrated.document;
-    } catch (error) {
-      if (raw !== null) {
-        await fs.mkdir(dir, { recursive: true });
-        await fs.writeFile(path.join(dir, `workspace.corrupt.${Date.now()}.json`), raw);
-        pushWorkspaceWarning(`Corrupt workspace quarantined: ${String(error)}`);
-      }
-      return null;
-    }
-  });  ipcMain.handle('workspace:status', async (event) => {
+    return loadWorkspaceSnapshot(workspaceDir());
+  });
+  ipcMain.handle('workspace:status', async (event) => {
     assertSender(event);
     return { warnings: workspaceQuarantineWarnings() };
   });
@@ -406,14 +543,21 @@ export function registerIpc(): void {
     const dir = workspaceDir();
     await fs.mkdir(dir, { recursive: true });
     const payload = JSON.stringify({ version: 1, checksum: checksum(JSON.stringify(document)), document });
-    await fs.appendFile(path.join(dir, 'journal.jsonl'), `${JSON.stringify({ time: Date.now(), document })}\n`, 'utf8');
-    await atomicWrite(path.join(dir, 'workspace.json'), payload);
+    // Serialize the journal append and snapshot rename as one save so concurrent
+    // saves (debounced shell save + close flush) cannot reorder journal and snapshot.
+    await serializeWrite(`workspace-save:${path.resolve(dir)}`, async () => {
+      await fs.appendFile(path.join(dir, 'journal.jsonl'), `${JSON.stringify({ time: Date.now(), document })}\n`, 'utf8');
+      await atomicWrite(path.join(dir, 'workspace.json'), payload);
+    });
   });
 
   ipcMain.handle('workspace:journal', async (event, entry: unknown) => {
     assertSender(event);
-    await fs.mkdir(workspaceDir(), { recursive: true });
-    await fs.appendFile(path.join(workspaceDir(), 'journal.jsonl'), `${JSON.stringify({ time: Date.now(), entry })}\n`, 'utf8');
+    const journal = path.join(workspaceDir(), 'journal.jsonl');
+    await fs.mkdir(path.dirname(journal), { recursive: true });
+    await serializeWrite(journal, async () => {
+      await fs.appendFile(journal, `${JSON.stringify({ time: Date.now(), entry })}\n`, 'utf8');
+    });
   });
 
   ipcMain.handle('workspace:read', async (event, relative: string) => {

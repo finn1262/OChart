@@ -18,7 +18,7 @@ async function moreRow(page: Page, title: string) {
   return byTitle(page, title);
 }
 
-/** Resets the shared Electron userData workspace so each test starts from a clean default pane. */
+/** Resets the per-launch isolated userData workspace so each test starts from a clean default pane. */
 async function resetWorkspace(page: Page): Promise<void> {
   await page.evaluate(async () => {
     const doc = {

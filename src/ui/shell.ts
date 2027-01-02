@@ -62,6 +62,13 @@ import {
   parseInterval, sameTimeframe, saveFavouriteTimeframes, toggleFavouriteTimeframe,
 } from './timeframes.js';
 
+declare global {
+  interface Window {
+    /** Main-process close handshake: flushes a pending debounced workspace save. */
+    __ochartFlushBeforeClose?: () => Promise<boolean>;
+  }
+}
+
 /** Dependencies injected by the renderer composition root. */
 export interface ShellDeps {
   readonly createChart: () => ChartController;
@@ -143,6 +150,7 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
   let clockText = utcClock();
   let catalog: readonly SymbolInfo[] = DEFAULT_CATALOG;
   let saveTimer: number | undefined;
+  let saveInFlight: Promise<boolean> | null = null;
   let toastTimer: number | undefined;
   let destroyed = false;
   let splitterKind: LayoutKind | null = null;
@@ -240,9 +248,9 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
   const quarantineDismiss = el('button', 'ochart-quarantine-dismiss', 'Dismiss');
   quarantineDismiss.type = 'button';
   quarantineDismiss.title = 'Dismiss workspace warnings';
-  let quarantineDismissed = false;
+  let quarantineDismissedCount = 0;
   quarantineDismiss.addEventListener('click', () => {
-    quarantineDismissed = true;
+    quarantineDismissedCount = quarantineWarnings.length;
     quarantineEl.hidden = true;
   });
   quarantineEl.append(quarantineText, quarantineDismiss);
@@ -345,9 +353,11 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
 
   function refreshWarnings(): void {
     const count = quarantineWarnings.length;
-    quarantineEl.hidden = count === 0 || quarantineDismissed;
-    if (count === 0) {
-      quarantineText.textContent = '';
+    // Dismissing hides the warnings seen so far; a fresh corruption event later in
+    // the session raises the alert strip again instead of staying hidden.
+    quarantineEl.hidden = count === 0 || count <= quarantineDismissedCount;
+    if (quarantineEl.hidden) {
+      if (count === 0) quarantineText.textContent = '';
       return;
     }
     // Bounded summary: the strip caps at two lines in CSS so it never covers
@@ -415,19 +425,42 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       window.clearTimeout(saveTimer);
       saveTimer = undefined;
     }
-    try {
-      await window.ochart.saveWorkspace(doc);
-      return true;
-    } catch {
-      toast('Workspace save failed');
-      return false;
-    }
+    const run = (async () => {
+      try {
+        await window.ochart.saveWorkspace(doc);
+        return true;
+      } catch {
+        toast('Workspace save failed');
+        return false;
+      }
+    })();
+    saveInFlight = run;
+    void run.finally(() => {
+      if (saveInFlight === run) saveInFlight = null;
+    });
+    return run;
+  }
+
+  /** Flushes a queued or in-flight debounced save before the page/window goes away. */
+  function flushPendingSave(): Promise<boolean> {
+    if (saveTimer !== undefined) return persist();
+    if (saveInFlight !== null) return saveInFlight;
+    return Promise.resolve(true);
   }
 
   function scheduleSave(): void {
     if (saveTimer !== undefined) window.clearTimeout(saveTimer);
     saveTimer = window.setTimeout(() => void persist(), 300);
   }
+
+  const onPageHide = (): void => { void flushPendingSave(); };
+  const onVisibilityChange = (): void => {
+    if (document.visibilityState === 'hidden') void flushPendingSave();
+  };
+  const flushBeforeClose = (): Promise<boolean> => flushPendingSave();
+  window.addEventListener('pagehide', onPageHide);
+  document.addEventListener('visibilitychange', onVisibilityChange);
+  window.__ochartFlushBeforeClose = flushBeforeClose;
 
   function updatePricesFromBars(index: number): void {
     const state = paneState(index);
@@ -1933,12 +1966,15 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       replayActive = false;
       featureMode = null;
       featurePanel = null;
-      if (saveTimer !== undefined) window.clearTimeout(saveTimer);
+      void flushPendingSave();
       if (toastTimer !== undefined) window.clearTimeout(toastTimer);
       window.clearInterval(clockTimer);
       stopSocketClock();
       document.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('resize', applyGrid);
+      window.removeEventListener('pagehide', onPageHide);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      if (window.__ochartFlushBeforeClose === flushBeforeClose) delete window.__ochartFlushBeforeClose;
       observer?.disconnect();
       popovers.closeAll();
       dialogs.closeAll();

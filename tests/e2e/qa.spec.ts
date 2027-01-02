@@ -1,12 +1,8 @@
-import { _electron as electron, expect, test, type ElectronApplication, type Page } from '@playwright/test';
+import { expect, test, type ElectronApplication, type Page } from '@playwright/test';
+import { launchOChart } from './launch.js';
 
 async function launchApp(): Promise<{ app: ElectronApplication; page: Page }> {
-  const exe = process.env.OCHART_E2E_EXE;
-  const app = await electron.launch(exe
-    ? { executablePath: exe, args: ['--disable-gpu'] }
-    : { args: ['.', '--disable-gpu'] });
-  const page = await app.firstWindow();
-  await page.waitForLoadState('domcontentloaded');
+  const { app, page } = await launchOChart();
   await page.waitForFunction(() => typeof window.ochart === 'object');
   await page.locator('canvas').first().waitFor();
   return { app, page };

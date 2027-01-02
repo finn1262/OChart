@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import type { Bar } from '../shared/types.js';
@@ -23,6 +24,7 @@ const ALERT_STATE_FILE = 'alerts.json';
 const ALERT_QUARANTINE_PREFIX = 'alerts.corrupt.';
 const MAX_RUNTIME_WARNINGS = 16;
 const runtimeWarnings: string[] = [];
+let alertWriteSequence = 0;
 
 function pushWarning(warning: string): void {
   runtimeWarnings.push(warning);
@@ -47,16 +49,21 @@ export function loadAlertStateFromDisk(dir: string): AlertDiskLoadResult {
     AlertEngine.fromJSON(raw);
     return { initialStateJson: raw, warnings: [] };
   } catch {
-    const name = `${ALERT_QUARANTINE_PREFIX}${Date.now()}.json`;
+    // Timestamp + pid + sequence + random suffix prevents same-millisecond collisions.
+    const name = `${ALERT_QUARANTINE_PREFIX}${Date.now()}.${process.pid}.${++alertWriteSequence}.${randomBytes(4).toString('hex')}.json`;
     const quarantine = path.join(dir, name);
+    let quarantined = false;
     try {
       mkdirSync(dir, { recursive: true });
-      writeFileSync(quarantine, raw, 'utf8');
+      writeFileSync(quarantine, raw, { encoding: 'utf8', flag: 'wx' });
+      quarantined = true;
       unlinkSync(file);
     } catch {
       // Leaving the original file is safe: the next load quarantines it again.
     }
-    const warning = `Corrupt alert state was quarantined as ${name}; alerts started empty.`;
+    const warning = quarantined
+      ? `Corrupt alert state was quarantined as ${name}; alerts started empty.`
+      : 'Corrupt alert state could not be quarantined; alerts started empty.';
     pushWarning(warning);
     return { initialStateJson: null, warnings: [warning] };
   }
@@ -66,12 +73,17 @@ export function loadAlertStateFromDisk(dir: string): AlertDiskLoadResult {
 export function createAlertDiskPersister(dir: string): (json: string) => void {
   return (json: string): void => {
     const target = path.join(dir, ALERT_STATE_FILE);
-    const temp = `${target}.${process.pid}.${Date.now()}.tmp`;
+    const temp = `${target}.${process.pid}.${Date.now()}.${++alertWriteSequence}.tmp`;
     try {
       mkdirSync(dir, { recursive: true });
       writeFileSync(temp, json, 'utf8');
       renameSync(temp, target);
     } catch (error) {
+      try {
+        unlinkSync(temp);
+      } catch {
+        // Temp file may not exist if mkdir/write itself failed.
+      }
       pushWarning(`Failed to persist alert state: ${sanitizeDetail(String(error))}`);
     }
   };
