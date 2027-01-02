@@ -27,7 +27,7 @@ export class DialogLayer {
     return this.handles.size > 0;
   }
 
-  open(title: string, body: HTMLElement, wide = false): DialogHandle {
+  open(title: string, body: HTMLElement, wide = false, onClose?: () => void): DialogHandle {
     this.closeAll();
     const backdrop = el('div', 'ochart-dialog-backdrop');
     const card = el('div', wide ? 'ochart-dialog is-wide' : 'ochart-dialog');
@@ -47,11 +47,15 @@ export class DialogLayer {
       if (event.target === backdrop) handle.close();
     });
     this.element.appendChild(backdrop);
+    let closed = false;
     const handle: DialogHandle = {
       element: backdrop,
       close: () => {
+        if (closed) return;
+        closed = true;
         this.handles.delete(handle);
         backdrop.remove();
+        onClose?.();
       },
     };
     this.handles.add(handle);
@@ -122,6 +126,16 @@ export function openSettingsDialog(
   crosshairMode.value = appearance.crosshairMode;
   body.appendChild(field('Crosshair mode', crosshairMode));
 
+  const magnetMode = el('select');
+  magnetMode.setAttribute('aria-label', 'Magnet mode');
+  for (const [value, label] of [['off', 'Off'], ['weak', 'Weak'], ['strong', 'Strong']] as const) {
+    const option = el('option', '', label);
+    option.value = value;
+    magnetMode.appendChild(option);
+  }
+  magnetMode.value = appearance.magnetMode ?? 'off';
+  body.appendChild(field('Magnet mode', magnetMode));
+
   const scaleMode = el('select');
   for (const [value, label] of [
     ['regular', 'Regular'], ['log', 'Logarithmic'], ['percent', 'Percent'], ['indexed', 'Indexed'],
@@ -155,6 +169,12 @@ export function openSettingsDialog(
           scaleMode: scaleMode.value as PriceScaleMode,
           autoScale: autoScale.checked,
           invertScale: invertScale.checked,
+          ...(magnetMode.value === 'off' || magnetMode.value === 'weak' || magnetMode.value === 'strong'
+            ? {
+              magnetMode: magnetMode.value,
+              magnetStrength: magnetMode.value === 'off' ? 'weak' : magnetMode.value,
+            }
+            : {}),
         };
         const valid = validateAppearance(candidate);
         if (!valid) {

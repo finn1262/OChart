@@ -58,7 +58,7 @@ import {
 } from './feature-dialogs.js';
 import {
   RANGE_PRESETS, formatInterval, loadFavouriteTimeframes,
-  parseInterval, saveFavouriteTimeframes, toggleFavouriteTimeframe,
+  parseInterval, sameTimeframe, saveFavouriteTimeframes, toggleFavouriteTimeframe,
 } from './timeframes.js';
 
 /** Dependencies injected by the renderer composition root. */
@@ -445,27 +445,43 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     if (!runtime || destroyed) return;
     if (replayScheduler === null) {
       runtime.controller.setBars(runtime.bars);
+      if (index === activePane) statusOhlc = formatOhlc(runtime.bars[runtime.bars.length - 1]);
       void applyStudies(index, loadGeneration.get(index) ?? 0);
       return;
     }
     const view = replayScheduler.view(runtime.bars.filter((bar) => bar.forming !== true));
     const revealed = view.bars();
     runtime.controller.setBars(revealed);
+    if (index === activePane) statusOhlc = formatOhlc(revealed[revealed.length - 1]);
     void applyStudies(index, loadGeneration.get(index) ?? 0, revealed);
     replayActive = true;
     refreshUI();
   }
 
-  function stopReplay(): void {
-    if (replayTimer !== undefined) {
-      window.clearInterval(replayTimer);
-      replayTimer = undefined;
+  let tearingDownReplay = false;
+
+  /** Tears down every replay resource and restores live bars/OHLC on any dismissal path. */
+  function teardownReplay(): void {
+    if (tearingDownReplay) return;
+    tearingDownReplay = true;
+    try {
+      if (replayTimer !== undefined) {
+        window.clearInterval(replayTimer);
+        replayTimer = undefined;
+      }
+      replayScheduler = null;
+      replayActive = false;
+      featureMode = null;
+      featurePanel = null;
+      applyReplayView();
+      refreshUI();
+    } finally {
+      tearingDownReplay = false;
     }
-    replayScheduler = null;
-    replayActive = false;
+  }
+
+  function stopReplay(): void {
     closeFeaturePanel();
-    applyReplayView();
-    refreshUI();
   }
 
   async function loadPaneData(index: number): Promise<void> {
@@ -489,10 +505,12 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       const last = runtime.bars[runtime.bars.length - 1];
       runtime.lastClosedBarTime = last && last.forming !== true ? last.time : 0;
       updatePricesFromBars(index);
-      if (index === activePane) statusOhlc = formatOhlc(runtime.bars[runtime.bars.length - 1]);
+      if (replayScheduler === null && index === activePane) {
+        statusOhlc = formatOhlc(runtime.bars[runtime.bars.length - 1]);
+      }
       refreshUI();
     } catch {
-      if (index === activePane) statusOhlc = 'O —  H —  L —  C —';
+      if (replayScheduler === null && index === activePane) statusOhlc = 'O —  H —  L —  C —';
       refreshUI();
     }
     if (destroyed || loadGeneration.get(index) !== generation) return;
@@ -571,7 +589,9 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       evaluateClosedBars(index, runtime.bars);
     }
     updatePricesFromBars(index);
-    if (index === activePane) statusOhlc = formatOhlc(runtime.bars[runtime.bars.length - 1]);
+    if (replayScheduler === null && index === activePane) {
+      statusOhlc = formatOhlc(runtime.bars[runtime.bars.length - 1]);
+    }
     rightPanel.updatePrices(prices);
     refreshStatus();
     const receivedAt = pendingReceivedAt;
@@ -587,8 +607,12 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     if (index !== activePane || time === null) return;
     const bars = panes[index]?.bars;
     if (!bars || bars.length === 0) return;
+    // During replay, hover must never reveal bars beyond the replay cursor.
+    const limit = replayScheduler === null
+      ? bars.length
+      : replayScheduler.view(bars.filter((bar) => bar.forming !== true)).len;
     let candidate: Bar | undefined;
-    for (let i = bars.length - 1; i >= 0; i--) {
+    for (let i = limit - 1; i >= 0; i--) {
       const bar = bars[i];
       if (bar && bar.time <= time) {
         candidate = bar;
@@ -792,6 +816,9 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
   }
 
   function changeSymbol(index: number, symbol: SymbolInfo): void {
+    // Snapshot full venue+symbol identity before applying link policy; reload only panes
+    // whose identity actually changed (never a same-symbol/different-venue collision).
+    const before = currentLayout().panes.map((pane) => pane.symbol);
     const sourceId = paneState(index)?.id;
     if (sourceId !== undefined) {
       updateLayoutOfActive((layout) => applyLinkedSymbol(layout, sourceId, symbol, layoutLinks));
@@ -802,12 +829,17 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     rebuildPaneHeaders();
     refreshUI();
     scheduleSave();
-    for (let paneIndex = 0; paneIndex < currentLayout().panes.length; paneIndex++) {
-      if (paneState(paneIndex)?.symbol.symbol === symbol.symbol) void loadPaneData(paneIndex);
+    const panes = currentLayout().panes;
+    for (let paneIndex = 0; paneIndex < panes.length; paneIndex++) {
+      const previous = before[paneIndex];
+      const current = panes[paneIndex]?.symbol;
+      if (!previous || !current || symbolKey(previous) === symbolKey(current)) continue;
+      void loadPaneData(paneIndex);
     }
   }
 
   function changeTimeframe(index: number, timeframe: Timeframe): void {
+    const before = currentLayout().panes.map((pane) => pane.timeframe);
     const sourceId = paneState(index)?.id;
     if (sourceId !== undefined) {
       updateLayoutOfActive((layout) => applyLinkedTimeframe(layout, sourceId, timeframe, layoutLinks));
@@ -817,9 +849,12 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     rebuildPaneHeaders();
     refreshUI();
     scheduleSave();
-    for (let paneIndex = 0; paneIndex < currentLayout().panes.length; paneIndex++) {
-      const tf = paneState(paneIndex)?.timeframe;
-      if (tf && tf.value === timeframe.value && tf.unit === timeframe.unit) void loadPaneData(paneIndex);
+    const panes = currentLayout().panes;
+    for (let paneIndex = 0; paneIndex < panes.length; paneIndex++) {
+      const previous = before[paneIndex];
+      const current = panes[paneIndex]?.timeframe;
+      if (!previous || !current || sameTimeframe(previous, current)) continue;
+      void loadPaneData(paneIndex);
     }
   }
 
@@ -1008,15 +1043,18 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     if (paneState(activePane)) {
       doc = updatePane(doc, activePane, (pane) => ({ ...pane, priceScale: scale }));
     }
+    if (next.magnetMode !== undefined) magnet = next.magnetMode;
     for (const runtime of panes) {
       runtime.controller.setAppearance(next);
       runtime.controller.setPriceScale(scale);
       runtime.controller.setMagnet(magnet);
     }
-    setSyncCrosshair(next.syncCrosshair ?? true, false);
+    // The active layout's syncCrosshair is the source of truth; appearance only overrides
+    // it when explicitly supplied (Settings dialog), and setSyncCrosshair keeps both in sync.
+    setSyncCrosshair(next.syncCrosshair ?? currentLayout().syncCrosshair, false);
     refreshUI();
     scheduleSave();
-    void window.ochart.writeWorkspaceFile('appearance.json', JSON.stringify(next)).catch(() => undefined);
+    void window.ochart.writeWorkspaceFile('appearance.json', JSON.stringify(appearance)).catch(() => undefined);
   }
 
   function setSyncCrosshair(enabled: boolean, persist = true): void {
@@ -1025,15 +1063,23 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       layouts: doc.layouts.map((layout) =>
         layout.id === doc.activeLayoutId ? { ...layout, syncCrosshair: enabled } : layout),
     };
+    appearance = { ...appearance, syncCrosshair: enabled };
     for (const runtime of panes) runtime.controller.setSyncCrosshair(enabled);
     shell.style.setProperty('--sync-crosshair', enabled ? '1' : '0');
     refreshUI();
-    if (persist) scheduleSave();
+    if (persist) {
+      scheduleSave();
+      void window.ochart.writeWorkspaceFile('appearance.json', JSON.stringify(appearance)).catch(() => undefined);
+    }
   }
 
   function setMagnet(mode: MagnetMode): void {
     magnet = mode;
-    if (mode !== 'off') appearance = { ...appearance, magnetStrength: mode };
+    appearance = {
+      ...appearance,
+      magnetMode: mode,
+      magnetStrength: mode === 'off' ? 'weak' : mode,
+    };
     for (const [key, value] of Object.entries(appearanceToCssVars(appearance))) {
       shell.style.setProperty(key, value);
     }
@@ -1042,9 +1088,7 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       runtime.controller.setMagnet(mode);
     }
     refreshUI();
-    if (mode !== 'off') {
-      void window.ochart.writeWorkspaceFile('appearance.json', JSON.stringify(appearance)).catch(() => undefined);
-    }
+    void window.ochart.writeWorkspaceFile('appearance.json', JSON.stringify(appearance)).catch(() => undefined);
   }
 
   function contextMenuCallbacks(index: number): ChartContextMenuCallbacks {
@@ -1058,9 +1102,9 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
         syncCrosshair: currentLayout().syncCrosshair,
         displayTimezone: appearance.displayTimezone ?? 'UTC',
         barSpacing: runtime?.controller.getBarSpacing() ?? appearance.barSpacing ?? DEFAULT_BAR_SPACING,
-        ...(magnet === 'off'
-          ? (appearance.magnetStrength === undefined ? {} : { magnetStrength: appearance.magnetStrength })
-          : { magnetStrength: magnet }),
+        // Context menu has Weak/Strong checkboxes only: read the live magnet state,
+        // treating 'off' as the unchecked weak group instead of a stale appearance value.
+        magnetStrength: magnet === 'off' ? 'weak' : magnet,
         ...(state === undefined ? {} : { volume: state.volume }),
         drawingId: selectedDrawingId,
       }),
@@ -1138,7 +1182,12 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       if (destroyed) return;
       try {
         const parsed = validateAppearance(JSON.parse(text) as unknown);
-        if (parsed) applyAppearance(parsed);
+        if (parsed) {
+          // Layout syncCrosshair wins on startup; magnetMode (including 'off') is restored.
+          applyAppearance({ ...parsed, syncCrosshair: currentLayout().syncCrosshair });
+          // magnetMode is explicit; legacy magnetStrength alone must not enable snapping.
+          setMagnet(parsed.magnetMode ?? 'off');
+        }
       } catch {
         // Corrupt appearance settings fall back to the built-in dark palette.
       }
@@ -1279,6 +1328,32 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     }
   }
 
+  /** Recomputes plots in every active-layout pane that uses `pluginId`. */
+  function recomputeScriptPanes(pluginId: string): void {
+    const layout = currentLayout();
+    for (let index = 0; index < layout.panes.length; index++) {
+      if (layout.panes[index]?.studies.some((study) => study.pluginId === pluginId)) {
+        void applyStudies(index, loadGeneration.get(index) ?? 0);
+      }
+    }
+  }
+
+  /** Rewrites all study references to a script across every layout, avoiding dangling IDs. */
+  function rewriteScriptStudies(oldId: string, newId: string): void {
+    doc = {
+      ...doc,
+      layouts: doc.layouts.map((layout) => ({
+        ...layout,
+        panes: layout.panes.map((pane) => ({
+          ...pane,
+          studies: pane.studies.some((study) => study.pluginId === oldId)
+            ? pane.studies.map((study) => study.pluginId === oldId ? { ...study, pluginId: newId } : study)
+            : pane.studies,
+        })),
+      })),
+    };
+    recomputeScriptPanes(newId);
+  }
   function openScriptSourceDialog(study: StudyInstance): void {
     const service = indicatorApi();
     const source = service?.getScriptSource?.(study.pluginId);
@@ -1316,15 +1391,8 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
               return;
             }
             const nextId = result.id;
-            // Replace the study atomically so the Active list never observes a gap during recompile.
-            doc = updatePane(doc, activePane, (pane) => ({
-              ...pane,
-              studies: [
-                ...pane.studies.filter((item) => item.pluginId !== study.pluginId),
-                { ...study, pluginId: nextId },
-              ],
-            }));
-            void applyStudies(activePane, loadGeneration.get(activePane) ?? 0);
+            // Replace references in every pane/layout atomically so no dangling old ID remains.
+            rewriteScriptStudies(study.pluginId, nextId);
             await service.persistScript?.(nextId, window.ochart);
             refreshUI();
             scheduleSave();
@@ -1347,22 +1415,27 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       toast('Script deletion unavailable');
       return;
     }
-    const result = await service.deleteScript(study.pluginId, window.ochart);
+    const oldId = study.pluginId;
+    const result = await service.deleteScript(oldId, window.ochart);
     if (!result.ok) {
       toast(result.error ?? 'Script deletion failed');
       return;
     }
+    const affected = new Set<number>();
+    currentLayout().panes.forEach((pane, index) => {
+      if (pane.studies.some((item) => item.pluginId === oldId)) affected.add(index);
+    });
     doc = {
       ...doc,
       layouts: doc.layouts.map((layout) => ({
         ...layout,
         panes: layout.panes.map((pane) => ({
           ...pane,
-          studies: pane.studies.filter((item) => item.pluginId !== study.pluginId),
+          studies: pane.studies.filter((item) => item.pluginId !== oldId),
         })),
       })),
     };
-    void applyStudies(activePane, loadGeneration.get(activePane) ?? 0);
+    for (const index of affected) void applyStudies(index, loadGeneration.get(index) ?? 0);
     refreshUI();
     scheduleSave();
     toast('Script deleted');
@@ -1381,8 +1454,9 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       setIndicatorError(activePane, result.error);
       return;
     }
-    await service.persistScript?.(study.pluginId, window.ochart);
-    void applyStudies(activePane, loadGeneration.get(activePane) ?? 0);
+    if (result.id && result.id !== study.pluginId) rewriteScriptStudies(study.pluginId, result.id);
+    else recomputeScriptPanes(study.pluginId);
+    await service.persistScript?.(result.id ?? study.pluginId, window.ochart);
     toast('Script recompiled');
   }
 
@@ -1469,6 +1543,7 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
   function onKeyDown(event: KeyboardEvent): void {
     if (event.key === 'Escape' && (popovers.hasOpen || dialogs.hasOpen)) {
       event.preventDefault();
+      if (featureMode === 'replay' || replayScheduler !== null) stopReplay();
       popovers.closeAll();
       dialogs.closeAll();
       return;
@@ -1492,9 +1567,23 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
   }, 1000);
 
   function closeFeaturePanel(): void {
-    featurePanel?.close();
+    const panel = featurePanel;
+    const wasReplay = featureMode === 'replay' || replayScheduler !== null || replayTimer !== undefined;
     featurePanel = null;
     featureMode = null;
+    panel?.close();
+    if (wasReplay) teardownReplay();
+    else refreshUI();
+  }
+
+  /** Called by DialogLayer on every close path (×, backdrop, closeAll, Escape). */
+  function onDialogClosed(): void {
+    if (featureMode === 'replay' || replayScheduler !== null || replayTimer !== undefined) {
+      teardownReplay();
+    } else {
+      featureMode = null;
+      featurePanel = null;
+    }
   }
 
   /** Mounts the Phase 2D import/export, alerts or bar-replay panel inside the dialog layer. */
@@ -1592,7 +1681,8 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
         handle.refresh?.();
       }, 100);
     }
-    const dialogHandle = dialogs.open(title, handle.element);
+    if (mode === 'replay') applyReplayView();
+    const dialogHandle = dialogs.open(title, handle.element, false, onDialogClosed);
     featureMode = mode;
     featurePanel = {
       element: handle.element,
@@ -1729,9 +1819,13 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     openSymbolSearch: () => openSearch('pane'),
     destroy() {
       destroyed = true;
-      if (replayTimer !== undefined) window.clearInterval(replayTimer);
-      replayScheduler = null;
       closeFeaturePanel();
+      if (replayTimer !== undefined) window.clearInterval(replayTimer);
+      replayTimer = undefined;
+      replayScheduler = null;
+      replayActive = false;
+      featureMode = null;
+      featurePanel = null;
       if (saveTimer !== undefined) window.clearTimeout(saveTimer);
       if (toastTimer !== undefined) window.clearTimeout(toastTimer);
       window.clearInterval(clockTimer);
