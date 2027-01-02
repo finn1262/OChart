@@ -16,12 +16,17 @@ win:
   target:
     - target: nsis
       arch: [x64]
+    - target: portable
+      arch: [x64]
   artifactName: O-Chart-${version}-win-${arch}.${ext}
 nsis:
   oneClick: false
   perMachine: false
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true
+  artifactName: O-Chart-${version}-win-${arch}.${ext}
+portable:
+  artifactName: O-Chart-${version}-win-${arch}-portable.${ext}
 mac:
   target:
     - target: dmg

@@ -236,6 +236,16 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
   const quarantineEl = el('div', 'ochart-quarantine-warning');
   quarantineEl.setAttribute('role', 'alert');
   quarantineEl.hidden = true;
+  const quarantineText = el('span', 'ochart-quarantine-text');
+  const quarantineDismiss = el('button', 'ochart-quarantine-dismiss', 'Dismiss');
+  quarantineDismiss.type = 'button';
+  quarantineDismiss.title = 'Dismiss workspace warnings';
+  let quarantineDismissed = false;
+  quarantineDismiss.addEventListener('click', () => {
+    quarantineDismissed = true;
+    quarantineEl.hidden = true;
+  });
+  quarantineEl.append(quarantineText, quarantineDismiss);
   const indicatorErrorEl = el('div', 'ochart-form-error');
   indicatorErrorEl.setAttribute('role', 'alert');
   indicatorErrorEl.hidden = true;
@@ -244,7 +254,7 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
   const popovers = new PopoverLayer(shell);
   const dialogs = new DialogLayer(shell);
   shell.append(
-    toolbar.element, body, bottomPanel.element, statusBar.element, quarantineEl, indicatorErrorEl,
+    toolbar.element, body, bottomPanel.element, quarantineEl, statusBar.element, indicatorErrorEl,
     popovers.element, dialogs.element, toastEl,
   );
 
@@ -334,8 +344,18 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
   }
 
   function refreshWarnings(): void {
-    quarantineEl.textContent = quarantineWarnings.join(' ');
-    quarantineEl.hidden = quarantineWarnings.length === 0;
+    const count = quarantineWarnings.length;
+    quarantineEl.hidden = count === 0 || quarantineDismissed;
+    if (count === 0) {
+      quarantineText.textContent = '';
+      return;
+    }
+    // Bounded summary: the strip caps at two lines in CSS so it never covers
+    // the status bar or spills outside the window at 1366x768.
+    const first = quarantineWarnings[0] ?? '';
+    quarantineText.textContent = count === 1
+      ? first
+      : `${count} workspace warnings — corrupt local files were quarantined; last valid state loaded. ${first}`;
   }
 
   function refreshStatus(): void {
@@ -1163,16 +1183,18 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
   }
 
   function contextMenuCallbacks(index: number): ChartContextMenuCallbacks {
-    const runtime = panes[index];
+    // Resolve the pane lazily: this callback object is built before panes[index] is pushed.
+    const controller = (): ChartController | undefined => panes[index]?.controller;
     const state = paneState(index);
     return {
+      hitTest: (x, y) => panes[index]?.controller.hitTestAt(x, y) ?? null,
       getState: (): ChartContextMenuState => ({
         chartType: state?.chartType ?? 'candles',
         showGrid: appearance.showGrid,
         crosshairMode: appearance.crosshairMode,
         syncCrosshair: currentLayout().syncCrosshair,
         displayTimezone: appearance.displayTimezone ?? 'UTC',
-        barSpacing: runtime?.controller.getBarSpacing() ?? appearance.barSpacing ?? DEFAULT_BAR_SPACING,
+        barSpacing: controller()?.getBarSpacing() ?? appearance.barSpacing ?? DEFAULT_BAR_SPACING,
         // Context menu has Weak/Strong checkboxes only: read the live magnet state,
         // treating 'off' as the unchecked weak group instead of a stale appearance value.
         magnetStrength: magnet === 'off' ? 'weak' : magnet,
@@ -1199,11 +1221,11 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
         if (!current) return;
         const scale: PriceScale = { ...current.priceScale, auto: true };
         doc = updatePane(doc, index, (pane) => ({ ...pane, priceScale: scale }));
-        runtime?.controller.setPriceScale(scale);
+        controller()?.setPriceScale(scale);
         scheduleSave();
       },
-      onResetPriceScale: () => runtime?.controller.resetPriceScale(),
-      onResetTimeScale: () => runtime?.controller.resetTimeScale(),
+      onResetPriceScale: () => controller()?.resetPriceScale(),
+      onResetTimeScale: () => controller()?.resetTimeScale(),
       onAddDrawing: () => {
         rightTab = 'objects';
         refreshUI();
@@ -1217,17 +1239,17 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
         openDrawingProperties();
       },
       onDuplicateDrawing: (id) => {
-        runtime?.controller.cloneDrawing(id);
+        controller()?.cloneDrawing(id);
         refreshUI();
         scheduleSave();
       },
       onToggleDrawingLock: (id) => {
-        runtime?.controller.toggleDrawingLock(id);
+        controller()?.toggleDrawingLock(id);
         refreshUI();
         scheduleSave();
       },
       onToggleDrawingHidden: (id) => {
-        runtime?.controller.toggleDrawingHidden(id);
+        controller()?.toggleDrawingHidden(id);
         refreshUI();
         scheduleSave();
       },

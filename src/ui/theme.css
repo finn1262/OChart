@@ -108,6 +108,12 @@ input[type='checkbox'] { width: 15px; height: 15px; accent-color: var(--accent);
 .ochart-empty, .ochart-muted { color: var(--muted); }
 .ochart-empty { padding: 16px 10px; text-align: center; }
 
+/* Bounded quarantine warning strip (above status bar, never overflows) */
+.ochart-quarantine-warning { flex: 0 0 auto; display: flex; align-items: center; gap: 8px; min-height: 26px; max-height: 40px; padding: 3px 10px; background: rgba(251, 191, 36, 0.1); border-top: 1px solid #fbbf24; color: #fbbf24; font-size: 11px; line-height: 1.25; overflow: hidden; }
+.ochart-quarantine-warning[hidden] { display: none; }
+.ochart-quarantine-text { flex: 1 1 auto; min-width: 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; text-overflow: ellipsis; word-break: break-word; }
+.ochart-quarantine-dismiss { flex: 0 0 auto; height: 22px; padding: 1px 8px; font-size: 11px; color: #fbbf24; border-color: rgba(251, 191, 36, 0.45); background: transparent; }
+
 /* Bottom status strip */
 .ochart-status { height: 26px; flex: 0 0 26px; background: var(--panel); border-top: 1px solid var(--border); color: var(--muted); display: flex; align-items: center; padding: 0 12px; gap: 16px; font-size: 11px; font-family: var(--mono); }
 .ochart-status-spacer { flex: 1 1 auto; }

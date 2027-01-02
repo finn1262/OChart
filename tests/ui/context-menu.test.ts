@@ -249,6 +249,43 @@ describe('chart context menus', () => {
     menu.destroy();
   });
 
+  it('uses canvas hitTest results for locked drawings, studies and empty chart areas', () => {
+    installDom();
+    const root = new FakeElement('div');
+    const layer = new PopoverLayer(root as unknown as HTMLElement);
+    const target = new FakeElement('div');
+    const base = makeCallbacks({ ...baseState, drawingLocked: false });
+    const callbacks: ChartContextMenuCallbacks = {
+      ...base,
+      hitTest: (x, y) => {
+        if (x > 200 && x < 260) return { kind: 'drawing', id: 'd-lock', locked: true };
+        if (y > 450) return { kind: 'study', id: 'rsi-1' };
+        return null;
+      },
+    };
+    const menu = createChartContextMenu(layer, target as unknown as HTMLElement, callbacks);
+
+    expect(contextMenuTargetAt(230, 200, 1000, 600, callbacks.hitTest)).toEqual({ target: 'drawing', id: 'd-lock' });
+    expect(contextMenuTargetAt(300, 500, 1000, 600, callbacks.hitTest)).toEqual({ target: 'study', id: 'rsi-1' });
+    expect(contextMenuTargetAt(300, 200, 1000, 600, callbacks.hitTest)).toEqual({ target: 'chart', id: null });
+
+    target.dispatch('contextmenu', { clientX: 230, clientY: 200 });
+    expect(layer.element.descendants().find((node) => node.getAttribute('aria-label') === 'drawing context menu')).toBeDefined();
+    const unlock = layer.element.descendants().find((node) => node.dataset.action === 'toggle-drawing-lock');
+    expect(unlock?.textContent).toBe('Unlock');
+    unlock?.dispatch('click');
+    expect(base.calls).toContainEqual({ action: 'toggleDrawingLock', value: 'd-lock' });
+
+    target.dispatch('contextmenu', { clientX: 300, clientY: 500 });
+    expect(layer.element.descendants().find((node) => node.getAttribute('aria-label') === 'study context menu')).toBeDefined();
+    layer.element.descendants().find((node) => node.dataset.action === 'remove-study')?.dispatch('click');
+    expect(base.calls).toContainEqual({ action: 'removeStudy', value: 'rsi-1' });
+
+    target.dispatch('contextmenu', { clientX: 300, clientY: 200 });
+    expect(layer.element.descendants().find((node) => node.getAttribute('aria-label') === 'chart context menu')).toBeDefined();
+    menu.destroy();
+  });
+
   it('keeps the timezone submenu rendered at the right-click origin after parent detach', () => {
     installDom();
     const root = new FakeElement('div');
