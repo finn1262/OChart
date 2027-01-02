@@ -30,6 +30,10 @@ async function resetWorkspace(page: Page): Promise<void> {
     await window.ochart.writeWorkspaceFile('appearance.json', '{}');
     await window.ochart.writeWorkspaceFile('layout-links.json', '{}');
     await window.ochart.writeWorkspaceFile('scripts/index.json', '{"version":1,"entries":[]}');
+    for (const key of [
+      'cache/binance/btcusdt/1m.json', 'cache/binance/btcusdt/5m.json',
+      'cache/bybit/btcusdt/5m.json',
+    ]) await window.ochart.writeWorkspaceFile(key, '{}');
   });
   await page.reload();
   await page.waitForFunction(() => typeof window.ochartLatencyTest === 'object');
@@ -253,6 +257,237 @@ test('import/export panel, quarantine warning, alerts, replay and layout links',
     await page.evaluate(() => window.ochart.writeWorkspaceFile('workspace.json', '{corrupt'));
     await page.reload();
     await expect(page.locator('.ochart-quarantine-warning')).toContainText(/quarantined/i);
+    expect(errors).toEqual([]);
+  } finally {
+    await app.close();
+  }
+});
+test('replay dismissal via Escape, close button and backdrop restores live commits and OHLC', async () => {
+  const { app, page } = await launchLatencyApp();
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  try {
+    await resetWorkspace(page);
+    const liveOhlc = (await page.locator('.ochart-status-ohlc').textContent()) ?? '';
+    expect(liveOhlc).toContain('O ');
+    const emitForming = async (close: string, step: number): Promise<void> => {
+      const bucket = Math.floor(Date.now() / 60_000) * 60_000 + step * 60_000;
+      await page.evaluate(async ({ bucket, close }) => {
+        await window.ochartLatencyTest!.emitMockMessage(JSON.stringify({
+          e: 'kline',
+          k: { t: bucket, o: close, h: close, l: close, c: close, v: '10', x: false },
+        }));
+      }, { bucket, close });
+    };
+
+    let expectedLiveOhlc = liveOhlc;
+    const dismissals: readonly ('Escape' | 'close' | 'backdrop')[] = ['Escape', 'close', 'backdrop'];
+    const closes = ['777.77', '888.88', '999.99'];
+    for (let i = 0; i < dismissals.length; i++) {
+      await byTitle(page, 'Bar replay').click();
+      // Cursor 0 has no revealed bar: status OHLC must not leak the live last bar.
+      await expect(page.locator('.ochart-status-ohlc')).toContainText('O —  H —');
+      await page.getByRole('button', { name: '▶' }).click();
+      const replayOhlc = (await page.locator('.ochart-status-ohlc').textContent()) ?? '';
+      expect(replayOhlc).not.toBe(liveOhlc);
+      expect(replayOhlc).not.toContain('O —  H —');
+      await page.getByRole('button', { name: 'Play', exact: true }).click();
+
+      const dismissal = dismissals[i];
+      if (dismissal === 'Escape') await page.keyboard.press('Escape');
+      else if (dismissal === 'close') await byTitle(page, 'Close dialog').click();
+      else await page.locator('.ochart-dialog-backdrop').click({ position: { x: 4, y: 4 } });
+
+      await expect(page.locator('.ochart-dialog-backdrop')).toHaveCount(0);
+      await expect(byTitle(page, 'Bar replay')).toHaveAttribute('aria-pressed', 'false');
+      await expect(page.locator('.ochart-status-ohlc')).toHaveText(expectedLiveOhlc);
+      const close = closes[i]!;
+      await emitForming(close, i + 1);
+      const formatted = Number(close).toFixed(4);
+      expectedLiveOhlc = `O ${formatted}  H ${formatted}  L ${formatted}  C ${formatted} *`;
+      await expect(page.locator('.ochart-status-ohlc')).toHaveText(expectedLiveOhlc);
+    }
+    expect(errors).toEqual([]);
+  } finally {
+    await app.close();
+  }
+});
+
+test('syncCrosshair=false and magnet off persist across reloads', async () => {
+  const { app, page } = await launchLatencyApp();
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  try {
+    await resetWorkspace(page);
+    await page.keyboard.press('Control+Alt+Y');
+    await expect(page.locator('.ochart-shell')).toHaveCSS('--sync-crosshair', '0');
+    await page.keyboard.press('Control+s');
+    await page.waitForTimeout(350);
+    const saved = await page.evaluate(() => window.ochart.loadWorkspace());
+    expect(saved?.layouts[0]?.syncCrosshair).toBe(false);
+
+    await page.reload();
+    await page.waitForFunction(() => typeof window.ochartLatencyTest === 'object');
+    await page.locator('.ochart-pane-canvas').first().waitFor();
+    await expect(page.locator('.ochart-shell')).toHaveCSS('--sync-crosshair', '0');
+    await page.keyboard.press('Control+Alt+Y');
+    await expect(page.locator('.ochart-shell')).toHaveCSS('--sync-crosshair', '1');
+
+    const magnet = page.locator('[data-magnet-mode]').first();
+    await magnet.click(); // weak
+    await magnet.click(); // strong
+    await magnet.click(); // off
+    await expect(magnet).toHaveAttribute('data-magnet-mode', 'off');
+    const appearance = await page.evaluate(() => window.ochart.readWorkspaceFile('appearance.json'));
+    expect(JSON.parse(appearance).magnetMode).toBe('off');
+    await page.keyboard.press('Control+s');
+    await page.waitForTimeout(350);
+    await page.reload();
+    await page.waitForFunction(() => typeof window.ochartLatencyTest === 'object');
+    await page.locator('.ochart-pane-canvas').first().waitFor();
+    await expect(page.locator('[data-magnet-mode]').first()).toHaveAttribute('data-magnet-mode', 'off');
+
+    const box = await page.locator('.ochart-pane-canvas').first().boundingBox();
+    if (box) {
+      await page.mouse.click(box.x + box.width - 10, box.y + 100, { button: 'right' });
+      await expect(page.locator('[data-action="magnet-weak"]')).toHaveAttribute('aria-checked', 'true');
+      await expect(page.locator('[data-action="magnet-strong"]')).not.toHaveAttribute('aria-checked', 'true');
+      await page.getByRole('menuitem', { name: 'Strong magnet' }).click();
+    }
+    await expect(page.locator('[data-magnet-mode]').first()).toHaveAttribute('data-magnet-mode', 'strong');
+    await byTitle(page, 'Chart settings').click();
+    await expect(page.getByLabel('Magnet mode')).toHaveValue('strong');
+    await page.getByLabel('Magnet mode').selectOption('off');
+    await byTitle(page, 'Apply settings').click();
+    await expect(page.locator('[data-magnet-mode]').first()).toHaveAttribute('data-magnet-mode', 'off');
+    expect(errors).toEqual([]);
+  } finally {
+    await app.close();
+  }
+});
+
+test('unchanged panes do not reload or fetch on symbol/timeframe changes', async () => {
+  const { app, page } = await launchLatencyApp();
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  try {
+    await page.addInitScript(() => {
+      const probe = { fetches: 0 };
+      (window as unknown as { __fetchProbe?: typeof probe }).__fetchProbe = probe;
+      const original = JSON.parse;
+      JSON.parse = function patched(text: string, reviver?: (this: unknown, key: string, value: unknown) => unknown): unknown {
+        const value = original.call(JSON, text, reviver);
+        if (Array.isArray(value) && value.length > 0 && Array.isArray(value[0])) probe.fetches++;
+        else if (value && typeof value === 'object' && !Array.isArray(value)
+          && Array.isArray((value as { bars?: unknown }).bars)) probe.fetches++;
+        return value;
+      };
+    });
+    await resetWorkspace(page);
+    const fetches = (): Promise<number> => page.evaluate(() =>
+      (window as unknown as { __fetchProbe?: { fetches: number } }).__fetchProbe?.fetches ?? -1);
+    const resetFetches = (): Promise<void> => page.evaluate(() => {
+      const probe = (window as unknown as { __fetchProbe?: { fetches: number } }).__fetchProbe;
+      if (probe) probe.fetches = 0;
+    });
+
+    await byTitle(page, 'Layouts').click();
+    await byTitle(page, '4 charts · grid').click();
+    await expect(page.locator('.ochart-pane-canvas')).toHaveCount(4);
+    await page.waitForFunction(() =>
+      ((window as unknown as { __fetchProbe?: { fetches: number } }).__fetchProbe?.fetches ?? 0) >= 4);
+    await resetFetches();
+
+    // Selecting the identical venue+symbol on pane 0 must not reload any pane.
+    await page.keyboard.press('Control+k');
+    await page.getByLabel('Symbol search').fill('BTCUSDT');
+    await page.getByRole('option', { name: /BTCUSDT.*BINANCE/ }).first().click();
+    await page.waitForTimeout(400);
+    expect(await fetches()).toBe(0);
+
+    // With linking off, only the source pane reloads; other BTCUSDT@BINANCE panes stay untouched.
+    await byTitle(page, 'Change interval').click();
+    await byTitle(page, 'Set interval 5m').click();
+    await page.waitForTimeout(400);
+    expect(await fetches()).toBe(1);
+
+    await resetFetches();
+    // Same symbol at a different venue is a different identity: only pane 0 reloads.
+    await page.keyboard.press('Control+k');
+    await page.getByLabel('Symbol search').fill('BTCUSDT');
+    await page.getByRole('option', { name: /BTCUSDT.*BYBIT/ }).first().click();
+    await page.waitForTimeout(400);
+    // Bybit's mock response is not a kline array, so the Binance kline probe stays 0;
+    // the Bybit cache proves only the source pane loaded the new venue.
+    expect(await fetches()).toBe(0);
+    const bybitCache = await page.evaluate(() =>
+      window.ochart.readWorkspaceFile('cache/bybit/btcusdt/5m.json').then(() => true, () => false));
+    expect(bybitCache).toBe(true);
+    expect(errors).toEqual([]);
+  } finally {
+    await app.close();
+  }
+});
+
+test('script source edit and deletion update every pane referencing the script', async () => {
+  const { app, page } = await launchLatencyApp();
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  try {
+    await resetWorkspace(page);
+    await byTitle(page, 'Layouts').click();
+    await byTitle(page, '2 charts · vertical').click();
+    await expect(page.locator('.ochart-pane-canvas')).toHaveCount(2);
+
+    const sourceV1 = "defineStudy({ name: 'Shared MA', pane: 'overlay', inputs: [], styles: [{ key: 'line', label: 'Color', default: '#2dd4bf' }] });\nplot('Shared MA', bars.map((b) => b.close));";
+    await byTitle(page, 'Indicators and scripts (/)').click();
+    await page.getByRole('button', { name: 'Script editor', exact: true }).click();
+    await page.getByLabel('Script name').fill('Shared MA');
+    await page.getByLabel('Script source').fill(sourceV1);
+    await byTitle(page, 'Compile script and add to the chart').click();
+    await expect(page.locator('.ochart-dialog-backdrop')).toHaveCount(0);
+    await page.keyboard.press('Control+s');
+    await page.waitForTimeout(350);
+    const firstId = (await page.evaluate(() => window.ochart.loadWorkspace()))?.layouts[0]?.panes[0]?.studies[0]?.pluginId ?? '';
+    expect(firstId).toMatch(/^script-javascript-/);
+
+    // Add the same compiled script to pane 1.
+    await page.locator('.ochart-pane-canvas').nth(1).click();
+    await byTitle(page, 'Indicators and scripts (/)').click();
+    await page.getByLabel('Filter indicators').fill('Shared MA');
+    await page.locator('.ochart-picker-list button', { hasText: 'Shared MA' }).first().click();
+    await byTitle(page, 'Add selected indicator to the active chart').click();
+    await expect(page.locator('.ochart-dialog-backdrop')).toHaveCount(0);
+    await page.keyboard.press('Control+s');
+    await page.waitForTimeout(350);
+    const twoPanes = await page.evaluate(() => window.ochart.loadWorkspace());
+    expect(twoPanes?.layouts[0]?.panes[1]?.studies[0]?.pluginId).toBe(firstId);
+
+    // Edit source from pane 0; pane 1 must switch to the new ID with no dangling old ID.
+    await page.locator('.ochart-pane-canvas').first().click();
+    await byTitle(page, 'Indicators and scripts (/)').click();
+    await page.getByRole('button', { name: 'Active', exact: true }).click();
+    await byTitle(page, 'Edit source code').click();
+    await page.getByRole('textbox', { name: 'Script source', exact: true }).fill(`${sourceV1}\n// v2`);
+    await byTitle(page, 'Save and recompile source').click();
+    await expect(page.locator('.ochart-dialog-backdrop')).toHaveCount(0);
+    await page.keyboard.press('Control+s');
+    await page.waitForTimeout(350);
+    const edited = await page.evaluate(() => window.ochart.loadWorkspace());
+    expect(edited?.layouts[0]?.panes[0]?.studies[0]?.pluginId).not.toBe(firstId);
+    expect(edited?.layouts[0]?.panes[1]?.studies[0]?.pluginId).toBe(edited?.layouts[0]?.panes[0]?.studies[0]?.pluginId);
+
+    // Delete from pane 0; both panes must lose the study.
+    await byTitle(page, 'Indicators and scripts (/)').click();
+    await page.getByRole('button', { name: 'Active', exact: true }).click();
+    await byTitle(page, 'Delete script').click();
+    await byTitle(page, 'Close dialog').click();
+    await expect(page.locator('.ochart-dialog-backdrop')).toHaveCount(0);
+    await page.keyboard.press('Control+s');
+    await page.waitForTimeout(350);
+    const deleted = await page.evaluate(() => window.ochart.loadWorkspace());
+    expect(deleted?.layouts[0]?.panes[0]?.studies).toEqual([]);
+    expect(deleted?.layouts[0]?.panes[1]?.studies).toEqual([]);
     expect(errors).toEqual([]);
   } finally {
     await app.close();
