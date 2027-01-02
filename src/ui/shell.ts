@@ -1112,16 +1112,18 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
   }
 
   function contextMenuCallbacks(index: number): ChartContextMenuCallbacks {
-    const runtime = panes[index];
+    // Resolve the pane lazily: this callback object is built before panes[index] is pushed.
+    const controller = (): ChartController | undefined => panes[index]?.controller;
     const state = paneState(index);
     return {
+      hitTest: (x, y) => panes[index]?.controller.hitTestAt(x, y) ?? null,
       getState: (): ChartContextMenuState => ({
         chartType: state?.chartType ?? 'candles',
         showGrid: appearance.showGrid,
         crosshairMode: appearance.crosshairMode,
         syncCrosshair: currentLayout().syncCrosshair,
         displayTimezone: appearance.displayTimezone ?? 'UTC',
-        barSpacing: runtime?.controller.getBarSpacing() ?? appearance.barSpacing ?? DEFAULT_BAR_SPACING,
+        barSpacing: controller()?.getBarSpacing() ?? appearance.barSpacing ?? DEFAULT_BAR_SPACING,
         // Context menu has Weak/Strong checkboxes only: read the live magnet state,
         // treating 'off' as the unchecked weak group instead of a stale appearance value.
         magnetStrength: magnet === 'off' ? 'weak' : magnet,
@@ -1148,11 +1150,11 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
         if (!current) return;
         const scale: PriceScale = { ...current.priceScale, auto: true };
         doc = updatePane(doc, index, (pane) => ({ ...pane, priceScale: scale }));
-        runtime?.controller.setPriceScale(scale);
+        controller()?.setPriceScale(scale);
         scheduleSave();
       },
-      onResetPriceScale: () => runtime?.controller.resetPriceScale(),
-      onResetTimeScale: () => runtime?.controller.resetTimeScale(),
+      onResetPriceScale: () => controller()?.resetPriceScale(),
+      onResetTimeScale: () => controller()?.resetTimeScale(),
       onAddDrawing: () => {
         rightTab = 'objects';
         refreshUI();
@@ -1166,17 +1168,17 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
         openDrawingProperties();
       },
       onDuplicateDrawing: (id) => {
-        runtime?.controller.cloneDrawing(id);
+        controller()?.cloneDrawing(id);
         refreshUI();
         scheduleSave();
       },
       onToggleDrawingLock: (id) => {
-        runtime?.controller.toggleDrawingLock(id);
+        controller()?.toggleDrawingLock(id);
         refreshUI();
         scheduleSave();
       },
       onToggleDrawingHidden: (id) => {
-        runtime?.controller.toggleDrawingHidden(id);
+        controller()?.toggleDrawingHidden(id);
         refreshUI();
         scheduleSave();
       },
