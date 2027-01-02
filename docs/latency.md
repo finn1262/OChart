@@ -89,5 +89,13 @@ Limitations: the **first message may be an ack/heartbeat, not a candle**; this s
 - **Exchange-to-screen is NOT measured** (reported as unavailable). Real exchange event timestamps are not parsed or propagated; the live probe above does not establish exchange event time.
 - **Hardware paint / compositor presentation is NOT measured.** The end timestamp is the rAF frame commit after `controller.setBars` and DOM updates; `--disable-gpu` avoids GPU variance, and Chromium `DrawFrame`/`PresentFrame` tracing was not used.
 - **Synthetic payloads only in E2E:** 10,000 identical-shape Binance kline events per timeframe (1s/1m/5m), one venue, one pane. Real mixed-venue traffic, >=100k-bar stress and live-app venue matrix remain unverified.
-- **AC5 (#181/#182 shell wiring is not in this PR):** PRs #188/#189 are now on `main`, but this branch does not wire their cache/incremental-commit APIs into `src/ui/shell.ts`; the integrator will do that after this PR merges. The numbers above therefore reflect the existing shell commit path.
+- **AC5 (#181/#182 shell wiring completed in PR #198):** `src/ui/shell.ts` passes cached bars as `startLive` preload and uses `updateFormingBar`/`createFrameCoalescer` for forming commits with full `setBars` fallback. The final main numbers below reflect this wired path.
 - Clock skew between main and renderer `performance.timeOrigin` is assumed sub-millisecond on the same host; a future cross-process calibration would tighten sub-ms accuracy.
+
+## Final packaged-app live verification (2027-01-02, `main` @ `9342b963`)
+
+- `npm run check`: lint clean, typecheck clean, Vitest **51 files / 381 tests passed**, licence audit 359/0, advisories 0, secret scan 228 files / 0 hits, build OK.
+- `npm run test:e2e`: **19 passed** (mock E2E latency p95 `1s=70.06 ms`, `1m=65.77 ms`, `5m=65.41 ms` at ~10,600-11,000 bars; packaged `.exe` run: `68.83 / 66.92 / 62.33 ms`); `fullArrayCopies=1` vs 60 pre-#198.
+- `npm run package:win` + `./scripts/smoke-win.ps1`: installer built, `OCHART_PACKAGED_SMOKE_OK pid=16468`; 19/19 E2E passed against `release/win-unpacked/O-Chart.exe`.
+- `node bench/latency/live-probe.mjs`: **7/7 venues** received a first WebSocket message (first-message 443.52-1820.24 ms).
+- **Real live end-to-end:** packaged `O-Chart.exe` configured via workspace to Binance `BTCUSDT` 1m reached `FEED · LIVE` with 501 bars; `window.ochart.latencyStats()` recorded **11 real WebSocket message-to-screen samples, p50 17.84 ms, p95 19.05 ms, p99 19.05 ms, max 19.05 ms** (`exchangeToScreen` still unavailable: venue event timestamps are not exposed to the renderer). Visible quarantine warning banner also confirmed from a corrupt local workspace file.

@@ -270,3 +270,5 @@ independent review and green gates before merge. The first four Phase 1 issues a
 
 Phase 2 follows: core interactions and context menus -> drawing catalogue and editing -> indicator
 inputs/styles/panes/script persistence -> timeframes/import/alerts/replay.
+
+**Completion status (2027-01-02):** all 15 Phase 0/1/2 issues (#178, #180-#187, #192, #193, #200, #202, #204, #206) are closed through 15 merged PRs (#179, #188-#191, #194-#199, #201, #203, #205, #207); 0 open issues, 0 open PRs and 0 stray topic branches. See [latency.md](latency.md) for final measured numbers and §4.8 above for the honest remaining gaps. The charting-engine recommendation to keep O-Chart's own Canvas2D renderer stands.
