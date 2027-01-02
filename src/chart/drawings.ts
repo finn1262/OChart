@@ -192,13 +192,15 @@ function pointOf(anchor: DrawingAnchor, view: DrawingView): Point {
 
 function timeAtX(x: number, view: DrawingView): number {
   const { timeMapper, bars } = view;
-  if (bars.length === 0) return 0;
+  // Without bars there is no time axis; use wall-clock time so shifted pointers never
+  // produce a zero/epoch anchor (matches the controller's pre-history fallback).
+  if (bars.length === 0) return Date.now();
   const fractional = timeMapper.indexAtX(x);
   const i0 = Math.max(0, Math.min(bars.length - 1, Math.floor(fractional)));
   const i1 = Math.max(0, Math.min(bars.length - 1, i0 + 1));
   const b0 = bars[i0];
   const b1 = bars[i1];
-  if (!b0) return 0;
+  if (!b0) return Date.now();
   if (!b1 || i0 === i1) return b0.time;
   const t = Math.max(0, Math.min(1, fractional - i0));
   return b0.time + (b1.time - b0.time) * t;
@@ -263,7 +265,9 @@ export function applyShiftConstraint(
   tool: string,
   view: DrawingView,
 ): DrawingAnchor {
-  if (SINGLE_ANCHOR_TOOLS.has(tool)) return { time: anchor.time, price: anchor.price };
+  if (SINGLE_ANCHOR_TOOLS.has(tool) || view.bars.length === 0) {
+    return { time: anchor.time, price: anchor.price };
+  }
   const a = pointOf(origin, view);
   const p = pointOf(anchor, view);
   const dx = p.x - a.x;

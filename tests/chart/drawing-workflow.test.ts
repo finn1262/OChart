@@ -568,4 +568,56 @@ describe('Drawing workflow controller contract (#231)', () => {
     }
     controller.destroy();
   });
+
+  it('keeps Shift-constrained drawing anchors finite and non-zero before history loads', () => {
+    const empty = installDom();
+    const bare = createChartController();
+    bare.attach(empty);
+    bare.setMagnet('off');
+    const overlay = empty.children[1]!;
+    const before = Date.now();
+    bare.setActiveTool('trendline');
+    fire(overlay, 'pointerdown', pointer(120, 140, { shiftKey: true }));
+    fire(overlay, 'pointermove', pointer(260, 220, { shiftKey: true }));
+    fire(overlay, 'pointerup', pointer(260, 220, { shiftKey: true }));
+    expect(bare.getDrawings()).toHaveLength(1);
+    const drawing = bare.getDrawings()[0]!;
+    expect(drawing.anchors).toHaveLength(2);
+    for (const anchor of drawing.anchors) {
+      expect(Number.isFinite(anchor.time)).toBe(true);
+      expect(anchor.time).toBeGreaterThan(before - 1000);
+      expect(Number.isFinite(anchor.price)).toBe(true);
+    }
+    // Horizontal drag keeps its shape through the nominal fallback interval instead of
+    // collapsing both anchors onto the same wall-clock instant.
+    expect(drawing.anchors[1]!.time - drawing.anchors[0]!.time).toBeGreaterThan(60_000);
+    bare.destroy();
+  });
+
+  it('pointercancel aborts a draft or drag preview instead of committing it', () => {
+    const harness = setup();
+    const { controller, overlay } = harness;
+    controller.setActiveTool('trendline');
+    fire(overlay, 'pointerdown', pointer(140, 150));
+    fire(overlay, 'pointermove', pointer(300, 240));
+    fire(overlay, 'pointercancel', pointer(300, 240));
+    expect(controller.getDrawings()).toHaveLength(0);
+    // Tool remains armed, and a later pointerup cannot revive the cancelled draft.
+    fire(overlay, 'pointerup', pointer(300, 240));
+    expect(controller.getDrawings()).toHaveLength(0);
+    fire(overlay, 'pointerdown', pointer(140, 160));
+    fire(overlay, 'pointermove', pointer(240, 210));
+    fire(overlay, 'pointerup', pointer(240, 210));
+    expect(controller.getDrawings()).toHaveLength(1);
+    const anchors = controller.getDrawings()[0]!.anchors.map((a) => ({ ...a }));
+
+    // A cancelled body-move preview leaves the drawing untouched and adds no undo step.
+    fire(overlay, 'pointerdown', pointer(190, 185));
+    fire(overlay, 'pointermove', pointer(230, 205));
+    fire(overlay, 'pointercancel', pointer(230, 205));
+    expect(controller.getDrawings()[0]!.anchors).toEqual(anchors);
+    controller.undo();
+    expect(controller.getDrawings()).toHaveLength(0);
+    controller.destroy();
+  });
 });

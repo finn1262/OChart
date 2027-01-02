@@ -45,6 +45,9 @@ interface DragPreview {
 
 let nextControllerId = 1;
 
+/** Nominal bar interval used only to keep pre-history drag geometry finite. */
+const NOMINAL_FALLBACK_BAR_MS = 60_000;
+
 function clamp(value: number, low: number, high: number): number {
   return Math.max(low, Math.min(high, value));
 }
@@ -144,7 +147,7 @@ export class ChartControllerImpl implements ChartController {
     overlay.addEventListener('pointerdown', this.onPointerDown);
     overlay.addEventListener('pointermove', this.onPointerMove);
     overlay.addEventListener('pointerup', this.onPointerUp);
-    overlay.addEventListener('pointercancel', this.onPointerUp);
+    overlay.addEventListener('pointercancel', this.onPointerCancel);
     overlay.addEventListener('pointerleave', this.onPointerLeave);
     overlay.addEventListener('dblclick', this.onDoubleClick);
     overlay.addEventListener('wheel', this.onWheel);
@@ -522,7 +525,7 @@ export class ChartControllerImpl implements ChartController {
       this.overlayCanvas.removeEventListener('pointerdown', this.onPointerDown);
       this.overlayCanvas.removeEventListener('pointermove', this.onPointerMove);
       this.overlayCanvas.removeEventListener('pointerup', this.onPointerUp);
-      this.overlayCanvas.removeEventListener('pointercancel', this.onPointerUp);
+      this.overlayCanvas.removeEventListener('pointercancel', this.onPointerCancel);
       this.overlayCanvas.removeEventListener('pointerleave', this.onPointerLeave);
       this.overlayCanvas.removeEventListener('dblclick', this.onDoubleClick);
       this.overlayCanvas.removeEventListener('wheel', this.onWheel);
@@ -588,14 +591,18 @@ export class ChartControllerImpl implements ChartController {
   private timeAtX(x: number, timeMapper: TimeMapper): number {
     const bars = this.viewport.bars;
     // Before history arrives, anchor against wall-clock time so drawings never get zero/
-    // NaN anchors (they land near live bars once history loads). */
-    if (bars.length === 0) return Date.now();
+    // NaN anchors (they land near live bars once history loads). Horizontal position adds
+    // a nominal 1-minute bar offset so a drag drawn before data loads keeps its shape.
+    if (bars.length === 0) {
+      const spacing = Math.max(0.002, this.viewport.barSpacing);
+      return Date.now() + ((x - this.plotRect().left) / spacing) * NOMINAL_FALLBACK_BAR_MS;
+    }
     const fractional = timeMapper.indexAtX(x);
     const i0 = clamp(Math.floor(fractional), 0, bars.length - 1);
     const i1 = clamp(i0 + 1, 0, bars.length - 1);
     const b0 = bars[i0];
     const b1 = bars[i1];
-    if (!b0) return 0;
+    if (!b0) return Date.now();
     if (!b1 || i0 === i1) return b0.time;
     const t = clamp(fractional - i0, 0, 1);
     return b0.time + (b1.time - b0.time) * t;
@@ -896,6 +903,19 @@ export class ChartControllerImpl implements ChartController {
     } else {
       this.dragPreview = null;
     }
+    this.drag = { kind: 'none' };
+    this.render();
+  };
+
+  /** A cancelled pointer (touch/pen/OS interrupt) aborts the draft/preview instead of committing it. */
+  private readonly onPointerCancel = (event: PointerEvent): void => {
+    if (this.overlayCanvas?.hasPointerCapture?.(event.pointerId)) {
+      this.overlayCanvas.releasePointerCapture?.(event.pointerId);
+    }
+    this.cancelDraft();
+    this.draftAnchors = [];
+    this.draftTool = null;
+    this.dragPreview = null;
     this.drag = { kind: 'none' };
     this.render();
   };

@@ -1,11 +1,11 @@
-import { _electron as electron, expect, test, type ElectronApplication, type Page } from '@playwright/test';
+import { expect, test, type ElectronApplication, type Page } from '@playwright/test';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { launchOChart } from './launch.js';
 
 /**
- * Running-app E2E for the #231 drawing workflow. Every test launches Electron with a
- * unique --user-data-dir under the OS temp directory (never the real %APPDATA%/O-Chart).
+ * Running-app E2E for the #231 drawing workflow. Every test launches through the shared
+ * isolated launcher (unique temp userData dir, never the real %APPDATA%/O-Chart).
  */
 
 const DEMO_ETH = {
@@ -16,23 +16,16 @@ const DEMO_ETH = {
   tickSize: 0.01,
 };
 
-async function launchIsolatedApp(): Promise<{ app: ElectronApplication; page: Page; userData: string }> {
-  const userData = fs.mkdtempSync(path.join(os.tmpdir(), 'ochart-e2e-231-'));
-  const app = await electron.launch({
-    args: ['.', '--disable-gpu', '--user-data-dir=' + userData],
-    cwd: process.cwd(),
-    env: { ...process.env },
-  });
-  const page = await app.firstWindow();
+async function launchIsolatedApp(): Promise<{ app: ElectronApplication; page: Page }> {
+  const { app, page } = await launchOChart();
   await page.setViewportSize({ width: 1280, height: 720 });
   await page.waitForFunction(() => typeof window.ochart === 'object');
   await page.locator('.ochart-pane-canvas').first().waitFor();
-  return { app, page, userData };
+  return { app, page };
 }
 
-async function closeIsolatedApp(app: ElectronApplication, userData: string): Promise<void> {
+async function closeIsolatedApp(app: ElectronApplication): Promise<void> {
   try { await app.close(); } catch { /* already closed */ }
-  try { fs.rmSync(userData, { recursive: true, force: true }); } catch { /* best effort */ }
 }
 
 async function waitChartReady(page: Page): Promise<void> {
@@ -207,7 +200,7 @@ test.describe('drawing workflow (#231)', () => {
 
   test('one-shot tool, selection sync, properties, lock/delete, undo/redo and note text', async () => {
     fs.mkdirSync(shotsDir, { recursive: true });
-    const { app, page, userData } = await launchIsolatedApp();
+    const { app, page } = await launchIsolatedApp();
     const errors: string[] = [];
     page.on('pageerror', (error) => errors.push(error.message));
     try {
@@ -306,13 +299,13 @@ test.describe('drawing workflow (#231)', () => {
       await page.screenshot({ path: path.join(shotsDir, '231-e2e-workflow.png') });
       expect(errors).toEqual([]);
     } finally {
-      await closeIsolatedApp(app, userData);
+      await closeIsolatedApp(app);
     }
   });
 
   test('Esc draft/tool cancel, Ctrl snap, move/resize single undo and anchors across zoom/timeframe/reload', async () => {
     fs.mkdirSync(shotsDir, { recursive: true });
-    const { app, page, userData } = await launchIsolatedApp();
+    const { app, page } = await launchIsolatedApp();
     const errors: string[] = [];
     page.on('pageerror', (error) => errors.push(error.message));
     try {
@@ -444,12 +437,12 @@ test.describe('drawing workflow (#231)', () => {
       await page.screenshot({ path: path.join(shotsDir, '231-e2e-after-reload.png') });
       expect(errors).toEqual([]);
     } finally {
-      await closeIsolatedApp(app, userData);
+      await closeIsolatedApp(app);
     }
   });
 
   test('applies the active drawing tool to newly active and rebuilt panes (#266)', async () => {
-    const { app, page, userData } = await launchIsolatedApp();
+    const { app, page } = await launchIsolatedApp();
     const errors: string[] = [];
     page.on('pageerror', (error) => errors.push(error.message));
     try {
@@ -501,7 +494,7 @@ test.describe('drawing workflow (#231)', () => {
       }
       expect(errors).toEqual([]);
     } finally {
-      await closeIsolatedApp(app, userData);
+      await closeIsolatedApp(app);
     }
   });
 });
