@@ -53,7 +53,7 @@ Playwright E2E launches and the packaged smoke script run against unique tempora
 
 See [SECURITY.md](../SECURITY.md) and [ADR 0005](adr/0005-script-sandbox.md). User scripts run inside WASM capability runtimes (QuickJS for JavaScript/TypeScript and the Pine subset; Pyodide for Python) in a Web Worker hosted by a sandboxed renderer, with no host filesystem or network functions exposed and bounded execution time. WASM is a capability boundary, not a hardened OS security boundary; this limitation is documented explicitly.
 
-The frozen `OChartBridge` is extended additively with `readImportFile` (`import:read`), `writeExportFile` (`export:write`), `workspaceStatus` (`workspace:status`) and `alertInvoke`. `alertInvoke` is restricted to exactly the eight `alerts:*` channels registered by `bindAlertIpc` (`ALERT_IPC_CHANNELS`); no arbitrary-channel invoker is exposed. All handlers keep `assertSender`, CSP and the host allowlist unchanged. Webhook secrets stay memory/env-only and delivery logs are redacted.
+The frozen `OChartBridge` is extended additively with `readImportFile` (`import:read`), `writeExportFile` (`export:write`), `workspaceStatus` (`workspace:status`) and `alertInvoke`. `alertInvoke` is restricted to exactly the eight `alerts:*` channels registered by `bindAlertIpc` (`ALERT_IPC_CHANNELS`); no arbitrary-channel invoker is exposed. All handlers keep `assertSender`, CSP and the host allowlist unchanged. `import:read` and `export:write` only accept absolute paths granted by a non-canceled file dialog in the current window (`DialogPathGrants`); grants are consumed on use and cleared on navigation/close. Webhook secrets stay memory/env-only and delivery logs are redacted.
 
 ## Performance strategy
 
