@@ -151,77 +151,89 @@ reduced or broken; **missing** = no code path. TradingView public docs give 20+ 
 timeframe presets + custom intervals + favourites, 110+ drawing tools, 400+ built-in indicators and
 strategies, Pine Script v5/v6 cloud runtime, multi-chart layouts, alerts and bar replay.
 
+> **Phase 2E integration update (2027-01-02, issue #204):** the tables below were refreshed from the
+> baseline audit after Phase 2A–2E landed. Baseline sections 1–3 and 5–6 are unchanged; line numbers
+> in the original evidence column referred to `970bdd2` and are replaced by module paths.
+
 ### 4.1 Chart types
 
 | Item | Status | Evidence |
 |---|---|---|
-| Candles, OHLC bars, Line, Area, Heikin Ashi | done | `src/chart/renderer.ts:211-282`, `heikin-ashi.ts:8-31`, `ui/popovers.ts:223-229` |
-| Hollow candles / updown bars / baseline / step / Renko / Kagi / P&F / volume profile | missing | `src/shared/types.ts:38` (5 chart-style union members) |
-| Volume lane | partial | `src/chart/renderer.ts:370-411`, fixed 20% height, no volume MA/scale |
-| Bar spacing | partial | `src/chart/viewport.ts:9-10,33-35`, default 8; no UI control or persistence |
+| Candles, hollow candles, OHLC bars, Line, Area, Heikin Ashi | done | `src/shared/types.ts` (`ChartType`), `src/ui/toolbar.ts` (`TYPE_LABELS`), `src/ui/workspace.ts` (`CHART_TYPES`), `src/chart/renderer.ts` |
+| Updown bars / baseline / step / Renko / Kagi / P&F / volume profile | missing | not implemented |
+| Volume lane | partial | `src/chart/renderer.ts`, fixed 20% height; no volume MA or dedicated scale |
+| Bar spacing | done | context-menu presets (4/8/12/20 px) and `appearance.json` persistence; `ChartControllerImpl.setBarSpacing` |
 
 ### 4.2 Timeframes
 
 | Item | Status | Evidence |
 |---|---|---|
-| Seconds, minutes, hours, days, weeks, months (30 presets) | done | `src/ui/timeframes.ts:5-35`, `src/data/timeframes.ts:8-36,64-107` |
-| Custom intervals | partial | UI allows <=1000 of any unit (`ui/timeframes.ts:47`), data caps 45s/45m/4h/365D/52W/12M (`data/timeframes.ts:8-16,51`) |
-| Tick (`1T`-`1000T`) | partial | history aggregation `data/aggregation.ts:105-134`; live drops trades (`adapters/demo.ts:123`, venues return null) |
-| Range bars (`1R`-`1000R`) | missing | no `range` unit or parser |
-| Favourites / starred intervals | missing | `src/ui/popovers.ts:176-221` |
-| Session alignment / timezone selector | missing | UTC-only `src/chart/viewport.ts:170-181` |
+| Seconds, minutes, hours, days, weeks, months (30 presets) | done | `src/ui/timeframes.ts`, `src/data/timeframes.ts` |
+| Custom intervals | partial | UI allows <=1000 of any unit; data caps 45s/45m/4h/365D/52W/12M |
+| Tick (`1T`-`1000T`) | partial | history aggregation in `src/data/aggregation.ts`; live trade-derived forming bars for supported venues |
+| Range bars (`1R`-`1000R`) | partial | `RangeTimeframe`, parser, presets, favourites and toolbar range menu exist, but **live trade-derived range aggregation is not wired** (menu shows an explicit unavailable notice) |
+| Favourites / starred intervals | done | `src/ui/timeframes.ts` (`loadFavouriteTimeframes`, `saveFavouriteTimeframes`, `toggleFavouriteTimeframe`) + toolbar ★ menu |
+| Session alignment / timezone selector | partial | view-only IANA timezone selector via context menu and status bar; no session alignment |
 
 ### 4.3 Toolbars and menus
 
 | Item | Status | Evidence |
 |---|---|---|
-| Top toolbar, dropdown menus, right watchlist/object tree, symbol search | done | `src/ui/toolbar.ts:42-132`, `popovers.ts:69-324`, `right-panel.ts:36-174` |
-| Left drawing rail | partial | `ui/drawing-rail.ts:15-29` exposes 13 IDs, 7 rejected by `chart/controller.ts:158-160` |
-| Chart settings dialog | partial | `ui/dialogs.ts:77-169`; `showGrid` emits `--grid-visible` which is never consumed (`ui/settings.ts:79`, `ui/theme.css:17`); `crosshairMode:'magnet'` unused (`ui/dialogs.ts:152`) |
-| Context menus (chart, axis, drawing, study, watchlist) | missing | no `contextmenu` handler in `src/` |
+| Top toolbar, dropdown menus, right watchlist/object tree, symbol search | done | `src/ui/toolbar.ts`, `popovers.ts`, `right-panel.ts` |
+| Left drawing rail | done | `src/ui/drawing-rail.ts` and `src/chart/drawings.ts` share the 24 canonical tool IDs |
+| Chart settings dialog | done | `showGrid`, `crosshairMode`, `scaleMode`, auto/invert applied across panes via `ChartControllerImpl.setAppearance` |
+| Context menus (chart, axis, drawing, study, watchlist) | partial | `createChartContextMenu` mounted per pane via `src/ui/shell.ts`; chart/price-axis/time-axis targets work, **canvas hit-testing for drawing/study targets is not wired** (those actions remain in the right panel and properties dialog) |
 
 ### 4.4 Core interactions
 
 | Item | Status | Evidence |
 |---|---|---|
-| Pan, cursor-anchored zoom, auto-scale, price scale modes (regular/log/percent/indexed/invert) | done | `chart/controller.ts:389-395,467-483`, `viewport.ts:74-106`, `scales.ts:30-63,143-197` |
-| Crosshair + axis labels + status OHLC | partial | `chart/controller.ts:310-333`, `renderer.ts:476-528`, `ui/status-bar.ts:20-40`; no hover tooltips |
-| OHLC snap / magnet mode | partial | Ctrl key only in `controller.ts:315-327`; settings and shell magnet toggle not wired |
-| Drag price/time scale, double-click reset | partial | keyboard/Ctrl+wheel only (`controller.ts:472-474,521-535`), no pointer drag on axes |
-| Synced crosshair / shortcuts | partial | `ui/shell.ts:469-476` flag has no UI toggle; tool shortcut IDs mismatched; Ctrl+Z double-fires |
+| Pan, cursor-anchored zoom, auto-scale, price scale modes (regular/log/percent/indexed/invert) | done | `src/chart/controller.ts`, `viewport.ts`, `scales.ts` |
+| Crosshair + axis labels + status OHLC | done | `ChartControllerImpl.setLocalHoverListener` drives status OHLC regardless of crosshair sync; no hover tooltips |
+| OHLC snap / magnet mode | done | 3-mode rail cycle (`off`/`weak`/`strong`) -> `setMagnet`, `constrainAnchor` for creation and drag, Shift constraint and crosshair magnet |
+| Drag price/time scale, double-click reset | done | pointer drags and double-click reset in `src/chart/controller.ts` |
+| Synced crosshair / shortcuts | done | `Ctrl+Alt+Y` and context-menu toggle; `reset-scales`, `toggle-grid`, `toggle-sync`, `crosshair-magnet` wired in `src/ui/shell.ts` |
 
 ### 4.5 Drawing tools
 
 | Item | Status | Evidence |
 |---|---|---|
-| Selectable, draggable, persistent data-space anchors + object tree | done | `chart/drawings.ts:83-115,179-269,435-501`, `ui/right-panel.ts:107-153`, `ui/shell.ts:485-496` |
-| Concrete engine tools (11 of ~110 TradingView / 102 legacy) | partial | `chart/drawings.ts:9-12`; rail uses mismatched IDs |
-| Style editing / delete / lock / hide | partial | `ui/dialogs.ts:366-439`, `ui/shell.ts:595-678`; edits via `setDrawings` wipe undo; per-object lock/hide not exposed |
-| Magnets / undo-redo | partial | `chart/drawings.ts:15,142-172,504-610`; shell magnet toggle dead; Ctrl+Z double-fire |
-| Groups, favourites toolbar, clone/copy/paste, Shift constraints, per-interval visibility | missing | no implementation in `src/` |
+| Selectable, draggable, persistent data-space anchors + object tree | done | `src/chart/drawings.ts`, `src/ui/right-panel.ts`, `src/ui/shell.ts` |
+| Concrete engine tools (24 of ~110 TradingView / 102 legacy) | partial | canonical 24-tool catalogue in `src/chart/drawings.ts`; remaining TradingView tools unimplemented |
+| Style editing / delete / lock / hide | done | `DrawingStore` mutations (`mutateDrawing`, `removeDrawing`, `toggleLock`, `toggleHidden`, `reorder`, `cloneDrawing`) exposed on `ChartController`, preserving undo |
+| Magnets / undo-redo | done | 3-mode magnet, Shift constraints and undo history survive store-aware edits |
+| Groups, favourites toolbar, clone/copy/paste, Shift constraints, per-interval visibility | partial | clone, Shift constraints and object group headers exist; drawing groups/favourites, paste and per-interval visibility unimplemented |
 
 ### 4.6 Built-in and custom indicators
 
 | Item | Status | Evidence |
 |---|---|---|
-| 9 built-ins (SMA, EMA, VWAP, Bollinger, RSI, MACD, ATR, Stochastic, Volume) | done | `src/indicators/builtins.ts:219-477` |
-| Editable inputs and styles | partial | UI hardcodes `{period,source,color}` for every plugin (`ui/dialogs.ts:215-258`); `style.<key>` not passed; MACD/Bollinger/Stochastic inputs and colours unreachable; no post-add edit |
-| Separate oscillator panes | missing | `addStudy` forces `'overlay'` (`ui/shell.ts:764`); renderer draws all plots on main price rect |
-| Custom API + WASM sandbox (JS/TS, Pine v5 subset, Python) | partial | Documented contract and runtime cores exist (`docs/INDICATORS.md`, `src/indicators/SUPPORTED.md`, `quickjs-core.ts`, `python-guard.ts`), but `src/renderer/index.ts:13` does not wire the Web Workers and no Python runtime is registered (`src/indicators/index.ts:50-51`) |
-| Script editor + active list | done | `ui/dialogs.ts:284-356`, `ui/shell.ts:803-816` |
-| Script persistence / reload / edit / error surfacing | missing | sources written to `scripts/` but never read at startup (`ui/shell.ts:877-898`); compute errors swallowed (`:269-275`) |
+| 9 built-ins (SMA, EMA, VWAP, Bollinger, RSI, MACD, ATR, Stochastic, Volume) | done | `src/indicators/builtins.ts` |
+| Editable inputs and styles | done | `createIndicatorSettingsEditor` + `resolveIndicatorConfiguration` / `normalizeIndicatorStyles`; `style.<key>` colours reach plots; post-add editing from Active tab |
+| Separate oscillator panes | done | `computeStudyPanes` / `studyPaneRects` + `ChartControllerImpl.setStudyPanes` and scaled lanes in `src/chart/renderer.ts` |
+| Custom API + WASM sandbox (JS/TS, Pine v5 subset, Python) | done | `bootstrapIndicatorService` probes the Web Worker and registers all runtimes, with main-thread sandbox fallback |
+| Script editor + active list | done | `src/ui/dialogs.ts`, `src/ui/shell.ts` |
+| Script persistence / reload / edit / error surfacing | done | `restoreScripts`, `persistScript`, `deleteScript`, `getScriptSource`, Active tab Edit source / Recompile / Delete; `computeResult` errors surfaced via `formatScriptError(toScriptError(...))` |
 
 ### 4.7 Layouts and saved settings
 
 | Item | Status | Evidence |
 |---|---|---|
-| 1/2-v/2-h/4 layouts, splitters, maximize, watchlist, workspace v1 journal + atomic snapshot | done | `ui/layout.ts:24-136`, `ui/shell.ts:366-457`, `main/ipc.ts:142-173`, `ui/workspace.ts:77-98` |
-| Linked crosshair | partial | flag default true, no UI toggle |
-| Linked symbols/timeframes, persisted split ratios | missing | `ui/shell.ts:526-541`, `ui/workspace.ts:340-353` |
-| Appearance preferences | partial | `appearance.json` saved/loaded; `showGrid`/`crosshairMode` unused; workspace preference flags unused |
-| Quarantine warning / migrations | partial | corrupt snapshot quarantined silently (`main/ipc.ts:148-156`), strict `version === 1` (`ui/workspace.ts:283`) |
-| CSV/JSON import + workspace import/export UI | partial | parsers + file dialog IPC exist, never wired in UI |
-| Alerts / signed webhooks / bar replay | missing | no types, engine or UI in `src/` (both present in `legacy-rust`) |
+| 1/2-v/2-h/4 layouts, splitters, maximize, watchlist, workspace v1 journal + atomic snapshot | done | `src/ui/layout.ts`, `src/ui/shell.ts`, `src/main/ipc.ts`, `src/ui/workspace.ts` |
+| Linked crosshair | done | `appearance.syncCrosshair` + `layout.syncCrosshair` toggle via shortcut and context menu |
+| Linked symbols/timeframes, persisted split ratios | done | `applyLinkedSymbol`, `applyLinkedTimeframe`, `normalizeSplitRatios`, `updateLayoutSplit` in `src/ui/feature-dialogs.ts`; `layout-links.json` sidecar |
+| Appearance preferences | partial | `appearance.json` applied across panes via `setAppearance`; workspace preference flags still unused |
+| Quarantine warning / migrations | done | v0->v1 migration and `workspace:status` quarantine warning surfaced in `.ochart-quarantine-warning` |
+| CSV/JSON import + workspace import/export UI | done | `createImportExportDialog` + additive `readImportFile` / `writeExportFile` bridge methods |
+| Alerts / signed webhooks / bar replay | done | `createAlertsDialog` with strict 8-channel `alertInvoke` allowlist; `alerts:evaluate` on closed bars with `{venue,symbol,timeframe}`; `createReplayDialog` + `ReplayScheduler` / `ReplayView` |
+
+### 4.8 Honest blocked / remaining gaps
+
+- Range-bar live aggregation: `1R`–`1000R` identities, parser and UI hooks exist, but no live trade stream builds range bars; selecting a range preset shows an explicit unavailable notice.
+- Context-menu drawing/study hit-testing: no canvas-space hit test is passed to `createChartContextMenu`; chart and axis targets work, drawing/study actions live in the right object tree and properties dialog.
+- Drawing groups/favourites, copy/paste and per-interval visibility; hover tooltips; volume MA; session alignment; additional chart styles (updown/baseline/step/Renko/Kagi/P&F/volume profile) remain unimplemented.
+- CSV/JSON parsing and script execution still run on the renderer UI thread / main-thread sandbox fallback where worker probing fails; full worker offload remains a performance follow-up.
+- Running-app GPU frame-time sign-off at 100k bars and the manual M9 checks listed in `AGENTS.md` remain owner-gated.
 
 ## 5. Charting engine recommendation
 
