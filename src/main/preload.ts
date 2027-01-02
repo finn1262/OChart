@@ -77,7 +77,7 @@ const mockHistory = (url: string): Promise<string> =>
 
 const bridge: OChartBridge = {
   platform: process.platform,
-  version: process.env.npm_package_version ?? '0.3.0',
+  version: process.env.npm_package_version ?? '0.3.1',
   fetchJson: testMode
     ? (url) => mockHistory(url)
     : (url, initJson) => ipcRenderer.invoke('net:fetch', url, initJson),

@@ -1,6 +1,11 @@
 # Changelog
 
-## 0.3.0 - Unreleased
+## 0.3.1
+
+- Bound Canvas2D rendering to the shared appearance token set (`chartThemeFromColors`); personalised background/up/down/grid/crosshair colours now update charts, volume and indicators consistently with DOM, persist across restarts, and are restored by a new **Reset to defaults** action in Chart settings (Closes #224).
+- Consumed `atomicWrite` rejection before per-target queue cleanup to prevent derived unhandled rejections (Closes #223).
+
+## 0.3.0
 
 - Added a Windows portable executable (`O-Chart-0.3.0-win-x64-portable.exe`) alongside the NSIS per-user installer (`O-Chart-0.3.0-win-x64.exe`); both are built on Windows CI, smoke-launched and uploaded as separate artifacts (Refs #214).
 - Running-app QA and feature work since 0.2.0: trade-derived forming candles, local disk bar cache, incremental live commits, range timeframes, import/export, alerts, replay, drawing catalogue, settings and oscillator indicator panes.
