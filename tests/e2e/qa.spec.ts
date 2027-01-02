@@ -113,9 +113,9 @@ test('workspace: symbol search, drawing, layouts and persistence', async () => {
     if (await grid.count()) await grid.click();
     await expect(page.locator('canvas').first()).toBeVisible();
     await page.keyboard.press('Control+s');
-    await page.waitForTimeout(400);
-    const saved = await page.evaluate(() => window.ochart.loadWorkspace());
-    expect(saved?.layouts[0]?.panes[0]?.drawings.length ?? 0).toBeGreaterThan(0);
+    await expect.poll(async () =>
+      (await page.evaluate(() => window.ochart.loadWorkspace()))?.layouts[0]?.panes[0]?.drawings.length ?? 0,
+    ).toBeGreaterThan(0);
     expect(errors).toEqual([]);
   } finally {
     await app.close();
