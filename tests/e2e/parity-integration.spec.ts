@@ -125,9 +125,9 @@ test('drawing undo, magnet cycle and store-aware object actions', async () => {
     await page.keyboard.press('Control+z');
     await expect(page.locator('.ochart-object-row')).toHaveCount(2);
     await page.keyboard.press('Control+s');
-    await page.waitForTimeout(300);
-    const saved = await page.evaluate(() => window.ochart.loadWorkspace());
-    expect(saved?.layouts[0]?.panes[0]?.drawings.length).toBe(2);
+    await expect.poll(async () =>
+      (await page.evaluate(() => window.ochart.loadWorkspace()))?.layouts[0]?.panes[0]?.drawings.length,
+    ).toBe(2);
     expect(errors).toEqual([]);
   } finally {
     await app.close();
@@ -147,9 +147,10 @@ test('indicator settings editor, separate oscillator pane and script reload acti
     await byTitle(page, 'Add selected indicator to the active chart').click();
     await expect(page.locator('.ochart-dialog-backdrop')).toHaveCount(0);
     await page.keyboard.press('Control+s');
-    await page.waitForTimeout(300);
+    await expect.poll(async () =>
+      (await page.evaluate(() => window.ochart.loadWorkspace()))?.layouts[0]?.panes[0]?.studies[0]?.pluginId,
+    ).toBe('rsi');
     const rsiDoc = await page.evaluate(() => window.ochart.loadWorkspace());
-    expect(rsiDoc?.layouts[0]?.panes[0]?.studies[0]?.pluginId).toBe('rsi');
     expect(rsiDoc?.layouts[0]?.panes[0]?.studies[0]?.pane).toBe(1);
 
     await byTitle(page, 'Indicators and scripts (/)').click();
