@@ -75,11 +75,17 @@ function parseNumberField(value: unknown): number | null {
   return null;
 }
 
-function splitCsvRows(text: string, delimiter: string): string[][] {
+function splitCsvRows(text: string, delimiter: string, maxRows: number): string[][] {
   const rows: string[][] = [];
   let row: string[] = [];
   let cell = '';
   let quoted = false;
+  const pushRow = (): void => {
+    if (!row.some((value) => value !== '')) return;
+    rows.push(row);
+    // Header + maxRows data rows allowed; stop before materializing millions of rows.
+    if (rows.length > maxRows + 1) throw new DataValidationError(`Import exceeds ${maxRows} row limit`);
+  };
   for (let i = 0; i < text.length; i++) {
     const ch = text[i] as string;
     if (quoted) {
@@ -91,20 +97,29 @@ function splitCsvRows(text: string, delimiter: string): string[][] {
     else if (ch === '\n' || ch === '\r') {
       if (ch === '\r' && text[i + 1] === '\n') i++;
       row.push(cell.trim());
-      if (row.some((value) => value !== '')) rows.push(row);
+      pushRow();
       row = [];
       cell = '';
     } else cell += ch;
   }
   row.push(cell.trim());
-  if (row.some((value) => value !== '')) rows.push(row);
+  pushRow();
   return rows;
 }
 
 function buildBars(records: readonly Record<string, unknown>[], options: ImportOptions): ImportResult {
   const maxRows = options.maxRows ?? 200_000;
   if (records.length > maxRows) throw new DataValidationError(`Import exceeds ${maxRows} row limit`);
-  const headers = records.length > 0 ? Object.keys(records[0] as Record<string, unknown>) : [];
+  // Collect keys from all non-empty records (bounded) so a leading null/{} or
+  // heterogeneous JSON objects do not hide valid alias columns.
+  const headerSet = new Set<string>();
+  for (const record of records) {
+    for (const key of Object.keys(record)) {
+      if (headerSet.size < 128) headerSet.add(key);
+    }
+    if (headerSet.size >= 128) break;
+  }
+  const headers = [...headerSet];
   const mapping = options.mapping !== undefined
     ? { ...inferColumnMapping(headers), ...options.mapping }
     : inferColumnMapping(headers);
@@ -120,7 +135,11 @@ function buildBars(records: readonly Record<string, unknown>[], options: ImportO
     const high = parseNumberField(record[mapping.high]);
     const low = parseNumberField(record[mapping.low]);
     const close = parseNumberField(record[mapping.close]);
-    const volume = parseNumberField(record[mapping.volume]) ?? 0;
+    const rawVolume = record[mapping.volume];
+    const volume = rawVolume === undefined || rawVolume === null
+      || (typeof rawVolume === 'string' && rawVolume.trim() === '')
+      ? 0
+      : parseNumberField(rawVolume);
     if (time === null || open === null || high === null || low === null || close === null || volume === null) {
       skipped++;
       if (warnings.length < 20) warnings.push(`Row ${i + 1}: missing or non-numeric fields`);
@@ -149,8 +168,10 @@ function buildBars(records: readonly Record<string, unknown>[], options: ImportO
 export function parseCsvImport(text: string, options: ImportOptions = {}): ImportResult {
   if (text.length > 32 * 1024 * 1024) throw new DataValidationError('CSV too large');
   const delimiter = options.delimiter ?? ',';
-  const rows = splitCsvRows(text, delimiter);
+  const maxRows = options.maxRows ?? 200_000;
+  const rows = splitCsvRows(text, delimiter, maxRows);
   if (rows.length < 2) return { bars: [], skipped: 0, warnings: ['CSV has no header or data rows'] };
+  if (rows.length - 1 > maxRows) throw new DataValidationError(`Import exceeds ${maxRows} row limit`);
   const header = rows[0] as string[];
   const records = rows.slice(1).map((cells) => Object.fromEntries(header.map((key, i) => [key, cells[i] ?? ''])));
   return buildBars(records, options);
@@ -173,6 +194,8 @@ export function parseJsonImport(text: string, options: ImportOptions = {}): Impo
     : root !== null && Array.isArray(root.bars) ? root.bars
       : root !== null && Array.isArray(root.data) ? root.data : null;
   if (list === null) return { bars: [], skipped: 0, warnings: ['JSON does not contain a bar array'] };
+  const maxRows = options.maxRows ?? 200_000;
+  if (list.length > maxRows) throw new DataValidationError(`Import exceeds ${maxRows} row limit`);
 
   const objects = list.map((entry) => {
     if (entry !== null && typeof entry === 'object' && !Array.isArray(entry)) {

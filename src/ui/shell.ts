@@ -1972,10 +1972,18 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
           doc = result.document;
           maximized = null;
           selectedDrawingId = null;
+          // The imported document owns panel visibility/height preferences; sync the
+          // separate local UI state before rebuilding panes so the layout matches.
+          showRightPanel = doc.preferences.showRightPanel ?? true;
+          showBottomPanel = doc.preferences.showBottomPanel ?? false;
+          bottomPanelHeight = doc.preferences.bottomPanelHeight ?? 180;
           rebuildPanes();
+          applyPanelVisibility();
           refreshUI();
           scheduleSave();
-          toast('Workspace imported');
+          toast(result.warnings.length > 0
+            ? `Workspace imported with warnings: ${result.warnings.join('; ').slice(0, 160)}`
+            : 'Workspace imported');
         },
       });
     } else if (mode === 'alerts') {

@@ -10,6 +10,10 @@ const ALLOWED_SERIES_KEYS: ReadonlySet<string> = new Set(['venue', 'symbol', 'ti
 const SAFE_ID = /^[A-Za-z0-9._:-]{1,64}$/;
 const SAFE_SERIES_PART = /^[A-Za-z0-9._:/+-]{1,64}$/;
 const TIMEFRAME_CODE = /^([1-9]\d*)([TsmhDWMH])$/;
+// Mirrors src/data/timeframes.ts TIMEFRAME_BOUNDS without crossing module boundaries.
+const TIMEFRAME_MAX: Readonly<Record<string, number>> = Object.freeze({
+  T: 1000, s: 45, m: 45, h: 4, H: 4, D: 365, W: 52, M: 12,
+});
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -43,7 +47,9 @@ export function parseAlertSeriesKey(raw: unknown): AlertSeriesKey {
   if (typeof raw.symbol !== 'string' || !SAFE_SERIES_PART.test(raw.symbol.trim())) throw new Error('Invalid alert series symbol');
   if (typeof raw.timeframe !== 'string' || !TIMEFRAME_CODE.test(raw.timeframe.trim())) throw new Error('Invalid alert series timeframe');
   const parsed = TIMEFRAME_CODE.exec(raw.timeframe.trim());
-  if (!parsed || Number(parsed[1]) > 1000) throw new Error('Invalid alert series timeframe');
+  if (!parsed) throw new Error('Invalid alert series timeframe');
+  const max = TIMEFRAME_MAX[parsed[2] as string];
+  if (max === undefined || Number(parsed[1]) > max) throw new Error('Invalid alert series timeframe');
   return {
     venue: raw.venue.trim(),
     symbol: raw.symbol.trim(),
