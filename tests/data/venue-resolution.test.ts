@@ -104,6 +104,18 @@ describe('data engine venue resolution (#208)', () => {
     expect(found.some((s) => s.venue !== 'demo')).toBe(true);
   });
 
+  it('does not trigger venue discovery REST calls for a local symbol hit', async () => {
+    const urls: string[] = [];
+    const bridge = stubBridge();
+    bridge.fetchJson = async (url: string) => {
+      urls.push(url);
+      return '[]';
+    };
+    const engine = createDataEngine(bridge);
+    expect((await engine.searchSymbols('BTCUSDT', 20)).length).toBeGreaterThan(0);
+    expect(urls).toEqual([]);
+  });
+
   it('does not replay stale preloaded bars when setVenue restarts a venue-agnostic feed', () => {
     const urls: string[] = [];
     const bridge = stubBridge();

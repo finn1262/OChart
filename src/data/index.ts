@@ -106,14 +106,17 @@ export function createDataEngine(bridge?: OChartBridge): DataEngine {
       // (default 'demo') would hide discovered live symbols behind synthetic hits.
       // Discover full venue symbol lists lazily on the first real query (once per
       // venue), rather than firing seven REST calls on every app launch.
-      if (query.trim().length > 0) {
+      const local = catalog.search(query, limit);
+      // Discover full venue lists only when the curated local catalogue has no
+      // match, so ordinary symbol switches never fire seven REST discovery calls.
+      if (query.trim().length > 0 && local.length === 0) {
         for (const id of VENUE_IDS) {
           if (id === 'demo' || discoveredVenues.has(id)) continue;
           discoveredVenues.add(id);
           void catalog.refresh(adapters.get(id) as DataAdapter).catch(() => undefined);
         }
       }
-      return catalog.search(query, limit);
+      return local;
     },
     async refreshCatalog(): Promise<void> {
       // Discover symbols from every keyless live venue, never from the synthetic
