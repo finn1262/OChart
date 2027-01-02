@@ -210,7 +210,9 @@ function atomicWrite(target: string, content: string): Promise<void> {
     await fs.rename(temp, target);
   });
   writeQueues.set(target, next);
-  void next.finally(() => {
+  // Consume the rejection before cleanup so .then() never creates a derived
+  // unhandled rejection when an atomic write fails.
+  void next.then(() => undefined, () => undefined).then(() => {
     if (writeQueues.get(target) === next) writeQueues.delete(target);
   });
   return next;
