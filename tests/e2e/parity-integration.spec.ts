@@ -338,8 +338,11 @@ test('syncCrosshair=false and magnet off persist across reloads', async () => {
     await magnet.click(); // strong
     await magnet.click(); // off
     await expect(magnet).toHaveAttribute('data-magnet-mode', 'off');
-    const appearance = await page.evaluate(() => window.ochart.readWorkspaceFile('appearance.json'));
-    expect(JSON.parse(appearance).magnetMode).toBe('off');
+    // setMagnet writes appearance.json asynchronously; poll until the persisted file reflects the click.
+    await expect.poll(async () => {
+      const appearance = await page.evaluate(() => window.ochart.readWorkspaceFile('appearance.json'));
+      return JSON.parse(appearance).magnetMode;
+    }).toBe('off');
     await page.keyboard.press('Control+s');
     await page.waitForTimeout(350);
     await page.reload();
