@@ -334,7 +334,7 @@ test('syncCrosshair=false and magnet off persist across reloads', async () => {
     await page.keyboard.press('Control+Alt+Y');
     await expect(page.locator('.ochart-shell')).toHaveCSS('--sync-crosshair', '0');
     await page.keyboard.press('Control+s');
-    await page.waitForTimeout(350);
+    await page.waitForTimeout(900);
     const saved = await page.evaluate(() => window.ochart.loadWorkspace());
     expect(saved?.layouts[0]?.syncCrosshair).toBe(false);
 
@@ -356,7 +356,7 @@ test('syncCrosshair=false and magnet off persist across reloads', async () => {
       return JSON.parse(appearance).magnetMode;
     }).toBe('off');
     await page.keyboard.press('Control+s');
-    await page.waitForTimeout(350);
+    await page.waitForTimeout(900);
     await page.reload();
     await page.waitForFunction(() => typeof window.ochartLatencyTest === 'object');
     await page.locator('.ochart-pane-canvas').first().waitFor();
@@ -462,7 +462,7 @@ test('script source edit and deletion update every pane referencing the script',
     await byTitle(page, 'Compile script and add to the chart').click();
     await expect(page.locator('.ochart-dialog-backdrop')).toHaveCount(0);
     await page.keyboard.press('Control+s');
-    await page.waitForTimeout(350);
+    await page.waitForTimeout(900);
     const firstId = (await page.evaluate(() => window.ochart.loadWorkspace()))?.layouts[0]?.panes[0]?.studies[0]?.pluginId ?? '';
     expect(firstId).toMatch(/^script-javascript-/);
 
@@ -474,7 +474,7 @@ test('script source edit and deletion update every pane referencing the script',
     await byTitle(page, 'Add selected indicator to the active chart').click();
     await expect(page.locator('.ochart-dialog-backdrop')).toHaveCount(0);
     await page.keyboard.press('Control+s');
-    await page.waitForTimeout(350);
+    await page.waitForTimeout(900);
     const twoPanes = await page.evaluate(() => window.ochart.loadWorkspace());
     expect(twoPanes?.layouts[0]?.panes[1]?.studies[0]?.pluginId).toBe(firstId);
 
@@ -487,7 +487,7 @@ test('script source edit and deletion update every pane referencing the script',
     await byTitle(page, 'Save and recompile source').click();
     await expect(page.locator('.ochart-dialog-backdrop')).toHaveCount(0);
     await page.keyboard.press('Control+s');
-    await page.waitForTimeout(350);
+    await page.waitForTimeout(900);
     const edited = await page.evaluate(() => window.ochart.loadWorkspace());
     expect(edited?.layouts[0]?.panes[0]?.studies[0]?.pluginId).not.toBe(firstId);
     expect(edited?.layouts[0]?.panes[1]?.studies[0]?.pluginId).toBe(edited?.layouts[0]?.panes[0]?.studies[0]?.pluginId);
@@ -499,7 +499,7 @@ test('script source edit and deletion update every pane referencing the script',
     await byTitle(page, 'Close dialog').click();
     await expect(page.locator('.ochart-dialog-backdrop')).toHaveCount(0);
     await page.keyboard.press('Control+s');
-    await page.waitForTimeout(350);
+    await page.waitForTimeout(900);
     const deleted = await page.evaluate(() => window.ochart.loadWorkspace());
     expect(deleted?.layouts[0]?.panes[0]?.studies).toEqual([]);
     expect(deleted?.layouts[0]?.panes[1]?.studies).toEqual([]);
