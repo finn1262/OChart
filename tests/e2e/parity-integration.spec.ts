@@ -262,6 +262,39 @@ test('import/export panel, quarantine warning, alerts, replay and layout links',
     await app.close();
   }
 });
+
+test('quarantine warning strip is bounded, dismissible and never covers the status bar (#209)', async () => {
+  const { app, page } = await launchLatencyApp();
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  try {
+    await resetWorkspace(page);
+    await page.setViewportSize({ width: 1366, height: 768 });
+    // Create several quarantined corrupt files to exceed the baseline 951-character overflow.
+    for (let i = 0; i < 12; i++) {
+      await page.evaluate(() => window.ochart.writeWorkspaceFile('workspace.json', '{corrupt'));
+      await page.reload();
+      await page.locator('.ochart-pane-canvas').first().waitFor();
+    }
+    const warning = page.locator('.ochart-quarantine-warning');
+    await expect(warning).toContainText(/quarantined/i);
+    const warnBox = await warning.boundingBox();
+    const statusBox = await page.locator('.ochart-status').boundingBox();
+    expect(warnBox).not.toBeNull();
+    expect(statusBox).not.toBeNull();
+    if (warnBox && statusBox) {
+      expect(warnBox.height).toBeLessThanOrEqual(40);
+      expect(warnBox.y + warnBox.height).toBeLessThanOrEqual(statusBox.y + 1);
+      expect(statusBox.y + statusBox.height).toBeLessThanOrEqual(769);
+    }
+    await warning.getByRole('button', { name: 'Dismiss' }).click();
+    await expect(warning).toBeHidden();
+    await expect(page.locator('.ochart-status')).toBeVisible();
+    expect(errors).toEqual([]);
+  } finally {
+    await app.close();
+  }
+});
 test('replay dismissal via Escape, close button and backdrop restores live commits and OHLC', async () => {
   const { app, page } = await launchLatencyApp();
   const errors: string[] = [];
