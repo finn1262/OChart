@@ -27,6 +27,7 @@ export function createDataEngine(bridge?: OChartBridge): DataEngine {
   const adapters = new Map<string, DataAdapter>();
   let activeVenue = 'demo';
   let activeFeed: LiveFeed | null = null;
+  let lastLive: Parameters<DataEngine['startLive']> | null = null;
   const cache = bridge === undefined ? new BarCache() : new BarCache({ bridge });
 
   for (const id of VENUE_IDS) {
@@ -36,8 +37,14 @@ export function createDataEngine(bridge?: OChartBridge): DataEngine {
   }
 
   function adapterFor(symbol?: SymbolInfo): DataAdapter {
+    // A symbol's declared venue is authoritative: the default workspace symbol
+    // (Binance BTCUSDT) must never fall back to the demo adapter when activeVenue
+    // has not been set explicitly. activeVenue is used only when the symbol has
+    // no recognised venue.
     const requested = symbol?.venue.trim().toLowerCase();
-    const id = requested !== undefined && adapters.has(requested) ? requested : activeVenue;
+    const id = requested !== undefined && requested.length > 0 && adapters.has(requested)
+      ? requested
+      : activeVenue;
     return adapters.get(id) ?? (adapters.get('demo') as DataAdapter);
   }
 
@@ -63,6 +70,7 @@ export function createDataEngine(bridge?: OChartBridge): DataEngine {
       preload?: readonly Bar[] | StartLiveOptions,
     ): Unsubscribe {
       activeFeed?.stop();
+      lastLive = [symbol, timeframe, onBar, onState, preload];
       const adapter = adapterFor(symbol);
       const history = preload === undefined ? undefined
         : Array.isArray(preload) ? (preload as readonly Bar[])
@@ -74,14 +82,26 @@ export function createDataEngine(bridge?: OChartBridge): DataEngine {
       const id = venue.trim().toLowerCase();
       if (!adapters.has(id)) throw new Error(`Unknown venue: ${venue}`);
       activeVenue = id;
-      if (activeFeed !== null && activeFeed.isDemo !== (id === 'demo')) activeFeed.setAdapter(adapters.get(id) as DataAdapter);
+      // Restart the active stream if its symbol has no explicit venue; otherwise
+      // the symbol's declared venue remains authoritative and the feed is unchanged.
+      if (lastLive !== null) {
+        const [symbol, timeframe, onBar, onState, preload] = lastLive;
+        const declared = symbol.venue.trim().toLowerCase();
+        if (declared.length === 0 || !adapters.has(declared)) {
+          this.startLive(symbol, timeframe, onBar, onState, preload);
+        }
+      }
     },
     async searchSymbols(query: string, limit = 100): Promise<readonly SymbolInfo[]> {
       const local = catalog.search(query, limit, activeVenue);
       return local.length > 0 ? local : catalog.search(query, limit);
     },
     async refreshCatalog(): Promise<void> {
-      await catalog.refresh(adapterFor());
+      // Discover symbols from every keyless live venue, never from the synthetic
+      // DEMO adapter; one failing venue must not block the others.
+      await Promise.allSettled(
+        VENUE_IDS.filter((id) => id !== 'demo').map((id) => catalog.refresh(adapters.get(id) as DataAdapter)),
+      );
     },
   };
 }
