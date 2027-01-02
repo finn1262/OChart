@@ -206,3 +206,42 @@ test('Pine v5 subset and Python scripts execute in the running app sandbox', asy
     await app.close();
   }
 });
+test('personalised appearance colours apply to canvas, persist and reset (#224)', async () => {
+  const { app, page } = await launchApp();
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  try {
+    const bgHex = (): Promise<string> => page.evaluate(() => {
+      const canvas = document.querySelector('.ochart-pane-canvas canvas') as HTMLCanvasElement | null;
+      if (!canvas) return '';
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return '';
+      const data = ctx.getImageData(2, 2, 1, 1).data;
+      return '#' + [data[0], data[1], data[2]].map((v) => (v ?? 0).toString(16).padStart(2, '0')).join('');
+    });
+    await page.evaluate(() => window.ochart.writeWorkspaceFile('appearance.json', '{}'));
+    await page.reload();
+    await page.locator('.ochart-pane-canvas canvas').first().waitFor();
+    await expect.poll(bgHex).toBe('#0b0f14');
+
+    await page.locator('button[title="Chart settings"]').click();
+    await page.getByLabel('Chart background').fill('#123456');
+    await page.getByLabel('Rising bars').fill('#00ff88');
+    await page.locator('button[title="Apply settings"]').click();
+    await expect.poll(bgHex).toBe('#123456');
+    expect(await page.evaluate(() => getComputedStyle(document.querySelector('.ochart-shell')!).getPropertyValue('--up').trim())).toBe('#00ff88');
+
+    await page.waitForTimeout(500);
+    await page.reload();
+    await page.locator('.ochart-pane-canvas canvas').first().waitFor();
+    await expect.poll(bgHex).toBe('#123456');
+
+    await page.locator('button[title="Chart settings"]').click();
+    await page.locator('button[title="Reset to defaults"]').click();
+    await expect.poll(bgHex).toBe('#0b0f14');
+    expect(await page.evaluate(() => getComputedStyle(document.querySelector('.ochart-shell')!).getPropertyValue('--up').trim())).toBe('#34d399');
+    expect(errors).toEqual([]);
+  } finally {
+    await app.close();
+  }
+});

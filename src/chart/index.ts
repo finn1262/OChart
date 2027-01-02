@@ -24,7 +24,7 @@ export {
   type DrawingHit, type DrawingTool, type DrawingView, type MagnetMode,
 } from './drawings.js';
 export { DomRenderSurface, type DrawContext, type RenderSurface } from './canvas.js';
-export { THEME } from './theme.js';
+export { THEME, DEFAULT_CHART_THEME, chartThemeFromColors, type ChartColors, type ChartTheme } from './theme.js';
 export {
   TimeMapper, applyFormingBarToViewport, displayBars, formingTailDirtyX, nearestBarIndex,
   panHorizontal, priceRect, refitPrice, timeRect, visibleBarRange, volumeRect, zoomHorizontal,
