@@ -41,6 +41,7 @@ Builds are unsigned; published release assets are accompanied by `SHA256SUMS.txt
 - [PLAN.md](docs/PLAN.md) — rebuild plan, library evaluation, milestones and risks.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — issue/branch/PR workflow and engineering rules.
 - [THIRD-PARTY-NOTICES.md](docs/third-party-notices.md) — dependency licences.
+- [docs/research/](docs/research/README.md) — qualitative UX research, measured performance baseline, click counts and scaling evidence (issue #237).
 - [CHANGELOG.md](CHANGELOG.md) — release history.
 
 ## Privacy and licensing
