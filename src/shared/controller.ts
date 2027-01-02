@@ -6,6 +6,14 @@ import type { DrawingPatch, MagnetMode, ZOrderDirection } from '../chart/drawing
 import type { ChartAppearance } from '../ui/settings.js';
 import type { StudyPaneLayout } from '../indicators/panes.js';
 
+/** Result of a canvas-space hit test for drawing and study context menus. */
+export interface CanvasHitTest {
+  readonly kind: 'drawing' | 'study';
+  readonly id: string;
+  /** Locked drawings stay selectable but cannot be moved, edited or deleted. */
+  readonly locked?: boolean;
+}
+
 /** Public API of a single chart pane controller, shared by chart engine and UI shell. */
 export interface ChartController {
   attach(container: HTMLElement): void;
@@ -46,6 +54,8 @@ export interface ChartController {
   cloneDrawing(id: string): Drawing | null;
   undo(): void;
   redo(): void;
+  /** Hit-tests canvas-local coordinates for drawings and oscillator study panes. */
+  hitTestAt(x: number, y: number): CanvasHitTest | null;
   resize(width: number, height: number): void;
   destroy(): void;
 }

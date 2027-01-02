@@ -34,16 +34,25 @@ jobs:
         with: { node-version: 24, cache: npm }
       - run: npm ci
       - run: npm run package:win
-      - name: Packaged executable smoke
+      - name: Unpacked executable smoke
         shell: pwsh
         run: ./scripts/smoke-win.ps1
+      - name: Portable executable smoke
+        shell: pwsh
+        run: ./scripts/smoke-win-portable.ps1
       - name: Packaged app running QA
         shell: pwsh
         env:
           OCHART_E2E_EXE: ${{ github.workspace }}/release/win-unpacked/O-Chart.exe
         run: npm run test:e2e
       - uses: actions/upload-artifact@v4
-        with: { name: installer-win, path: release/* }
+        with:
+          name: installer-win
+          path: release/O-Chart-*-win-x64.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: portable-win
+          path: release/O-Chart-*-win-x64-portable.exe
 
   build-mac:
     name: build-mac

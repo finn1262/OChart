@@ -8,15 +8,23 @@ import {
   requiredAnchors, type DrawingPatch, type DrawingView, type MagnetMode, type ZOrderDirection,
 } from './drawings.js';
 import { ChartRenderer, priceAreaWithStudyPanes, type CrosshairState, type RenderState } from './renderer.js';
-import type { StudyPaneLayout } from '../indicators/panes.js';
+import { studyPaneRects, type StudyPaneLayout } from '../indicators/panes.js';
 import { DEFAULT_APPEARANCE_VARS, readAppearanceVars, type ChartAppearance, type ChartAppearanceVars } from '../ui/settings.js';
 import { PriceMapper } from './scales.js';
 import {
   applyFormingBarToViewport, DEFAULT_BAR_SPACING, formingTailDirtyX, isValidDisplayTimezone,
-  nearestBarIndex, panHorizontal, panPrice, refitPrice, resetPriceScale,
+  nearestBarIndex, panHorizontal, panPrice, priceRect, refitPrice, resetPriceScale,
   resetTimeScale, scalePrice, setAutoPriceScale, setBarSpacing, TimeMapper, timeRect,
   zoomHorizontal, type ExtendedChartType, type ViewportState,
 } from './viewport.js';
+
+/** Canvas-local hit result for target-specific chart context menus. */
+export interface CanvasHitTest {
+  readonly kind: 'drawing' | 'study';
+  readonly id: string;
+  /** Locked drawings stay selectable but cannot be moved, edited or deleted. */
+  readonly locked?: boolean;
+}
 
 type DragMode =
   | { readonly kind: 'none' }
@@ -545,6 +553,36 @@ export class ChartControllerImpl implements ChartController {
         return hit.handleIndex !== undefined
           ? { id: drawing.id, handleIndex: hit.handleIndex }
           : { id: drawing.id };
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Hit-tests canvas-local coordinates for a right-click context menu.
+   * Visible drawings take precedence in z-order (hidden are skipped, locked stay
+   * selectable), then oscillator study panes by their rendered rect. Returns null
+   * over axes, the volume lane and empty chart areas.
+   */
+  hitTestAt(x: number, y: number): CanvasHitTest | null {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+    const area = priceRect(this.viewport);
+    if (x < area.left || x > area.right || y < area.top || y > area.bottom) return null;
+    const hit = this.hitDrawing(x, y);
+    if (hit) {
+      const drawing = this.store.all.find((item) => item.id === hit.id);
+      return {
+        kind: 'drawing',
+        id: hit.id,
+        ...(drawing?.locked === true ? { locked: true } : {}),
+      };
+    }
+    if (this.studyPanes !== null && this.studyPanes.panes.length > 0) {
+      const { panes } = studyPaneRects(area, this.studyPanes);
+      for (const { pane, rect } of panes) {
+        if (x >= rect.left && x <= rect.left + rect.width && y >= rect.top && y <= rect.top + rect.height) {
+          return { kind: 'study', id: pane.studyId };
+        }
       }
     }
     return null;

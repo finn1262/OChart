@@ -182,7 +182,7 @@ strategies, Pine Script v5/v6 cloud runtime, multi-chart layouts, alerts and bar
 | Top toolbar, dropdown menus, right watchlist/object tree, symbol search | done | `src/ui/toolbar.ts`, `popovers.ts`, `right-panel.ts` |
 | Left drawing rail | done | `src/ui/drawing-rail.ts` and `src/chart/drawings.ts` share the 24 canonical tool IDs |
 | Chart settings dialog | done | `showGrid`, `crosshairMode`, `scaleMode`, auto/invert applied across panes via `ChartControllerImpl.setAppearance` |
-| Context menus (chart, axis, drawing, study, watchlist) | partial | `createChartContextMenu` mounted per pane via `src/ui/shell.ts`; chart/price-axis/time-axis targets work, **canvas hit-testing for drawing/study targets is not wired** (those actions remain in the right panel and properties dialog) |
+| Context menus (chart, axis, drawing, study, watchlist) | done | `createChartContextMenu` mounted per pane via `src/ui/shell.ts` with `hitTest` delegated to `ChartController.hitTestAt` (`src/chart/controller.ts`): visible drawings in z-order (hidden skipped, locked selectable) and oscillator study panes; chart/price-axis/time-axis targets and right-panel actions unchanged (#213) |
 
 ### 4.4 Core interactions
 
@@ -230,7 +230,7 @@ strategies, Pine Script v5/v6 cloud runtime, multi-chart layouts, alerts and bar
 ### 4.8 Honest blocked / remaining gaps
 
 - Range-bar live aggregation: resolved in #212 via `LiveRangeAggregator` fed by trade streams; trade-gap recovery after a disconnect remains a documented follow-up (bar history is not silently rewritten).
-- Context-menu drawing/study hit-testing: no canvas-space hit test is passed to `createChartContextMenu`; chart and axis targets work, drawing/study actions live in the right object tree and properties dialog.
+- Context-menu drawing/study hit-testing: resolved in #213 via `ChartController.hitTestAt` wired into `contextMenuCallbacks`; overlay study plot proximity is still scope-limited to study pane rects because `this.plots` lacks a plot-to-studyId mapping.
 - Drawing groups/favourites, copy/paste and per-interval visibility; hover tooltips; volume MA; session alignment; additional chart styles (updown/baseline/step/Renko/Kagi/P&F/volume profile) remain unimplemented.
 - CSV/JSON parsing and script execution still run on the renderer UI thread / main-thread sandbox fallback where worker probing fails; full worker offload remains a performance follow-up.
 - Running-app GPU frame-time sign-off at 100k bars and the manual M9 checks listed in `AGENTS.md` remain owner-gated.

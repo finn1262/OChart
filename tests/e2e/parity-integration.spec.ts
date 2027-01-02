@@ -125,9 +125,9 @@ test('drawing undo, magnet cycle and store-aware object actions', async () => {
     await page.keyboard.press('Control+z');
     await expect(page.locator('.ochart-object-row')).toHaveCount(2);
     await page.keyboard.press('Control+s');
-    await page.waitForTimeout(300);
-    const saved = await page.evaluate(() => window.ochart.loadWorkspace());
-    expect(saved?.layouts[0]?.panes[0]?.drawings.length).toBe(2);
+    await expect.poll(async () =>
+      (await page.evaluate(() => window.ochart.loadWorkspace()))?.layouts[0]?.panes[0]?.drawings.length,
+    ).toBe(2);
     expect(errors).toEqual([]);
   } finally {
     await app.close();
@@ -147,9 +147,10 @@ test('indicator settings editor, separate oscillator pane and script reload acti
     await byTitle(page, 'Add selected indicator to the active chart').click();
     await expect(page.locator('.ochart-dialog-backdrop')).toHaveCount(0);
     await page.keyboard.press('Control+s');
-    await page.waitForTimeout(300);
+    await expect.poll(async () =>
+      (await page.evaluate(() => window.ochart.loadWorkspace()))?.layouts[0]?.panes[0]?.studies[0]?.pluginId,
+    ).toBe('rsi');
     const rsiDoc = await page.evaluate(() => window.ochart.loadWorkspace());
-    expect(rsiDoc?.layouts[0]?.panes[0]?.studies[0]?.pluginId).toBe('rsi');
     expect(rsiDoc?.layouts[0]?.panes[0]?.studies[0]?.pane).toBe(1);
 
     await byTitle(page, 'Indicators and scripts (/)').click();
@@ -257,6 +258,39 @@ test('import/export panel, quarantine warning, alerts, replay and layout links',
     await page.evaluate(() => window.ochart.writeWorkspaceFile('workspace.json', '{corrupt'));
     await page.reload();
     await expect(page.locator('.ochart-quarantine-warning')).toContainText(/quarantined/i);
+    expect(errors).toEqual([]);
+  } finally {
+    await app.close();
+  }
+});
+
+test('quarantine warning strip is bounded, dismissible and never covers the status bar (#209)', async () => {
+  const { app, page } = await launchLatencyApp();
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  try {
+    await resetWorkspace(page);
+    await page.setViewportSize({ width: 1366, height: 768 });
+    // Create several quarantined corrupt files to exceed the baseline 951-character overflow.
+    for (let i = 0; i < 12; i++) {
+      await page.evaluate(() => window.ochart.writeWorkspaceFile('workspace.json', '{corrupt'));
+      await page.reload();
+      await page.locator('.ochart-pane-canvas').first().waitFor();
+    }
+    const warning = page.locator('.ochart-quarantine-warning');
+    await expect(warning).toContainText(/quarantined/i);
+    const warnBox = await warning.boundingBox();
+    const statusBox = await page.locator('.ochart-status').boundingBox();
+    expect(warnBox).not.toBeNull();
+    expect(statusBox).not.toBeNull();
+    if (warnBox && statusBox) {
+      expect(warnBox.height).toBeLessThanOrEqual(40);
+      expect(warnBox.y + warnBox.height).toBeLessThanOrEqual(statusBox.y + 1);
+      expect(statusBox.y + statusBox.height).toBeLessThanOrEqual(769);
+    }
+    await warning.getByRole('button', { name: 'Dismiss' }).click();
+    await expect(warning).toBeHidden();
+    await expect(page.locator('.ochart-status')).toBeVisible();
     expect(errors).toEqual([]);
   } finally {
     await app.close();
@@ -515,6 +549,49 @@ test('live range-bar presets select and persist trade-derived range timeframes (
     expect(saved?.layouts[0]?.panes[0]?.timeframe).toMatchObject({ id: '5R', value: 5, unit: 'ranges' });
     await page.reload();
     await expect(page.locator('.ochart-pane-title').first()).toContainText('5R');
+    expect(errors).toEqual([]);
+  } finally {
+    await app.close();
+  }
+});
+
+test('canvas hit-testing opens drawing and study context menus (#213)', async () => {
+  const { app, page } = await launchLatencyApp();
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  try {
+    await resetWorkspace(page);
+    const canvas = page.locator('.ochart-pane-canvas').first();
+    const box = await canvas.boundingBox();
+    expect(box).not.toBeNull();
+    if (!box) return;
+
+    await drawTrendline(page);
+    await page.keyboard.press('Control+s');
+    await page.waitForTimeout(250);
+    await page.mouse.click(box.x + 180, box.y + 170, { button: 'right' });
+    const menu = page.locator('.ochart-context-menu');
+    await expect(menu).toBeVisible();
+    await expect(menu).toContainText('Drawing');
+    await expect(menu.getByRole('menuitem', { name: 'Lock' })).toBeVisible();
+    await menu.getByRole('menuitem', { name: 'Lock' }).click();
+    await page.mouse.click(box.x + 180, box.y + 170, { button: 'right' });
+    await expect(menu.getByRole('menuitem', { name: 'Unlock' })).toBeVisible();
+    await menu.getByRole('menuitem', { name: 'Unlock' }).click();
+    await page.mouse.click(box.x + 180, box.y + 170, { button: 'right' });
+    await menu.getByRole('menuitem', { name: 'Delete' }).click();
+    await page.keyboard.press('Control+s');
+    await page.waitForTimeout(200);
+    expect((await page.evaluate(() => window.ochart.loadWorkspace()))?.layouts[0]?.panes[0]?.drawings).toEqual([]);
+
+    await page.locator('button[title="Indicators and scripts (/)"]').click();
+    await page.getByRole('button', { name: 'RSI', exact: false }).first().click();
+    await page.locator('button[title="Add selected indicator to the active chart"]').click();
+    await expect(page.locator('.ochart-dialog-backdrop')).toHaveCount(0);
+    await page.mouse.click(box.x + 180, box.y + Math.round(box.height * 0.68), { button: 'right' });
+    await expect(menu).toBeVisible();
+    await expect(menu).toContainText('Edit indicator…');
+    await expect(menu.getByRole('menuitem', { name: 'Remove indicator' })).toBeVisible();
     expect(errors).toEqual([]);
   } finally {
     await app.close();
