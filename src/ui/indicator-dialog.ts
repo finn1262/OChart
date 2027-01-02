@@ -6,7 +6,8 @@ import {
   STYLE_INPUT_PREFIX, styleInputsFromStyles, validateIndicatorInputs,
 } from '../indicators/settings.js';
 import {
-  buildPickerGroups, IndicatorPreferencesStore, type IndicatorPickerGroup, type IndicatorPickerPlugin,
+  buildPickerGroups, IndicatorPreferencesStore, isScriptPluginId,
+  type IndicatorPickerGroup, type IndicatorPickerPlugin,
 } from '../indicators/picker.js';
 import { clearChildren, el, makeButton } from './dom.js';
 
@@ -368,7 +369,9 @@ export function openIndicatorManagerDialog(
   studyPanel.appendChild(filter);
   const pluginList = el('div', 'ochart-picker-list');
   pluginList.id = 'ochart-indicator-picker-list';
-  pluginList.setAttribute('role', 'listbox');
+  // A list (not a listbox): each row holds two real buttons (select + favorite),
+  // and ARIA options must not contain focusable descendants.
+  pluginList.setAttribute('role', 'list');
   pluginList.setAttribute('aria-label', 'Indicators');
   const detail = el('div', 'ochart-study-form');
   studyPanel.append(pluginList, detail);
@@ -380,6 +383,9 @@ export function openIndicatorManagerDialog(
   let activeIndex = 0;
   let rows: PickerRow[] = [];
   let groups: IndicatorPickerGroup[] = [];
+  // Rows are only built after indicator-prefs.json has loaded (or failed to load),
+  // so async preference reads can never swap an option out from under a click.
+  let prefsReady = store.loaded;
 
   function pickerPlugins(): IndicatorPickerPlugin[] {
     return options.plugins.map((entry) => {
@@ -397,19 +403,16 @@ export function openIndicatorManagerDialog(
   function applyActive(): void {
     if (rows.length === 0) {
       activeIndex = -1;
-      filter.setAttribute('aria-activedescendant', '');
       return;
     }
     if (activeIndex < 0) activeIndex = 0;
     if (activeIndex >= rows.length) activeIndex = rows.length - 1;
     rows.forEach((entry, index) => {
       const active = index === activeIndex;
-      entry.row.setAttribute('aria-selected', String(active));
-      entry.row.classList.toggle('is-selected', active);
       entry.row.classList.toggle('is-active', active);
       entry.select.classList.toggle('is-active', active || entry.plugin.id === selectedPlugin);
+      entry.select.setAttribute('aria-current', active ? 'true' : 'false');
     });
-    filter.setAttribute('aria-activedescendant', rows[activeIndex]?.row.id ?? '');
   }
 
   function scrollActiveIntoView(): void {
@@ -434,9 +437,17 @@ export function openIndicatorManagerDialog(
   }
 
   async function toggleFavorite(pluginId: string): Promise<void> {
+    const activeId = activeIndex >= 0 ? rows[activeIndex]?.plugin.id : undefined;
     await store.toggleFavorite(pluginId);
     if (closed) return;
     renderPlugins();
+    if (activeId !== undefined) {
+      const index = rows.findIndex((candidate) => candidate.plugin.id === activeId);
+      if (index >= 0) {
+        activeIndex = index;
+        applyActive();
+      }
+    }
     const entry = rows.find((candidate) => candidate.plugin.id === pluginId);
     const target = entry?.star ?? entry?.select;
     target?.focus?.();
@@ -445,6 +456,10 @@ export function openIndicatorManagerDialog(
   function renderPlugins(): void {
     clearChildren(pluginList);
     rows = [];
+    if (!prefsReady) {
+      pluginList.appendChild(el('div', 'ochart-empty', 'Loading indicators…'));
+      return;
+    }
     const query = filter.value;
     groups = buildPickerGroups(pickerPlugins(), store.snapshot(), query);
     if (groups.length === 0) {
@@ -456,15 +471,16 @@ export function openIndicatorManagerDialog(
     }
     for (const group of groups) {
       const heading = el('div', 'ochart-menu-title', group.title);
-      heading.setAttribute('role', 'presentation');
+      heading.setAttribute('role', 'heading');
+      heading.setAttribute('aria-level', '3');
       heading.dataset.category = group.title;
       pluginList.appendChild(heading);
       for (const plugin of group.plugins) {
-        const row = el('div', 'ochart-object-row');
-        row.setAttribute('role', 'option');
+        const row = el('div', 'ochart-picker-row');
+        row.setAttribute('role', 'listitem');
         row.dataset.pluginId = plugin.id;
         row.dataset.pane = plugin.pane;
-        row.id = `ochart-picker-opt-${rows.length}`;
+        row.id = `ochart-picker-row-${rows.length}`;
         const select = makeButton({
           className: 'ochart-menu-row',
           label: plugin.name,
@@ -576,10 +592,14 @@ export function openIndicatorManagerDialog(
 
   renderPlugins();
   renderDetail();
-  void store.load().then(() => {
-    if (closed) return;
-    renderPlugins();
-  });
+  if (!prefsReady) {
+    void store.load().then(() => {
+      if (closed) return;
+      prefsReady = true;
+      activeIndex = 0;
+      renderPlugins();
+    });
+  }
 
   // Active studies tab
   function renderActive(): void {
@@ -615,7 +635,7 @@ export function openIndicatorManagerDialog(
           onClick: () => options.onEditStudy?.(study.id),
         }));
       }
-      const isScript = /^(script-|pine-|python-)/.test(study.pluginId);
+      const isScript = isScriptPluginId(study.pluginId);
       if (isScript && options.onEditScriptSource) {
         row.appendChild(makeButton({
           className: 'ochart-icon-btn',

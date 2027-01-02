@@ -406,6 +406,58 @@ describe('known vectors and analytic examples', () => {
   });
 });
 
+describe('warmup first-defined indexes match docs/INDICATORS.md', () => {
+  const firstDefined = (values: readonly (number | null)[]): number => values.findIndex((v) => v !== null);
+  const first = (id: string, plotId: string, key: 'values' | 'values2' = 'values'): number => {
+    const p = plot(id, bars160, plotId);
+    return firstDefined((key === 'values2' ? p.values2 : p.values) ?? []);
+  };
+  it('matches the documented warmup column for every default-input study', () => {
+    expect(first('sma', 'sma')).toBe(19);
+    expect(first('ema', 'ema')).toBe(19);
+    expect(first('wma', 'wma')).toBe(19);
+    expect(first('hma', 'hma')).toBe(22);
+    expect(first('vwma', 'vwma')).toBe(19);
+    // Fixture bar 0 has zero volume, so cumulative VWAP is null there and starts at bar 1;
+    // with a traded first bar both VWAPs are defined immediately.
+    expect(first('vwap', 'vwap')).toBe(1);
+    expect(first('session-vwap', 'session-vwap')).toBe(1);
+    const tradedFirst = bars160.map((b, i) => (i === 0 ? { ...b, volume: 10 } : b));
+    expect(firstDefined(plot('vwap', tradedFirst, 'vwap').values)).toBe(0);
+    expect(firstDefined(plot('session-vwap', tradedFirst, 'session-vwap').values)).toBe(0);
+    expect(first('bollinger', 'bollinger-basis')).toBe(19);
+    expect(first('bollinger', 'bollinger-band')).toBe(19);
+    expect(first('keltner', 'keltner-basis')).toBe(19);
+    expect(first('keltner', 'keltner-band')).toBe(19);
+    expect(first('donchian', 'donchian-band')).toBe(19);
+    expect(first('donchian', 'donchian-middle')).toBe(19);
+    expect(first('supertrend', 'supertrend-up')).toBe(9);
+    expect(first('ichimoku', 'ichimoku-conversion')).toBe(8);
+    expect(first('ichimoku', 'ichimoku-base')).toBe(25);
+    expect(first('ichimoku', 'ichimoku-cloud')).toBe(51);
+    expect(first('ichimoku', 'ichimoku-cloud', 'values2')).toBe(77);
+    expect(first('rsi', 'rsi')).toBe(14);
+    expect(first('macd', 'macd')).toBe(25);
+    expect(first('macd', 'macd-signal')).toBe(33);
+    expect(first('macd', 'macd-histogram')).toBe(33);
+    expect(first('stochastic', 'stochastic-k')).toBe(13);
+    expect(first('stochastic', 'stochastic-d')).toBe(15);
+    expect(first('stoch-rsi', 'stoch-rsi-k')).toBe(29);
+    expect(first('stoch-rsi', 'stoch-rsi-d')).toBe(31);
+    expect(first('cci', 'cci')).toBe(19);
+    expect(first('williams-r', 'williams-r')).toBe(13);
+    expect(first('roc', 'roc')).toBe(9);
+    expect(first('adx', 'adx-plus-di')).toBe(14);
+    expect(first('adx', 'adx-minus-di')).toBe(14);
+    expect(first('adx', 'adx')).toBe(27);
+    expect(first('atr', 'atr')).toBe(13);
+    expect(first('obv', 'obv')).toBe(0);
+    expect(first('mfi', 'mfi')).toBe(14);
+    const volumePlots = compute('volume', bars160);
+    expect(Math.min(...volumePlots.map((p) => firstDefined(p.values)))).toBe(0);
+  });
+});
+
 describe('edge cases: warmup, flat windows, zero volume, zero division, invalid bars', () => {
   it('empty and single-bar inputs never throw and stay index aligned', () => {
     for (const plugin of builtinPlugins()) {

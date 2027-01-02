@@ -70,11 +70,11 @@ Every built-in declares a category, pane placement, editable inputs and editable
 | `keltner` | Volatility | overlay | `period` 20, `multiplier` 2, `atrPeriod` 10 | `keltner-basis` line, `keltner-band` band | 19 (EMA) |
 | `donchian` | Volatility | overlay | `period` 20 | `donchian-band` band, `donchian-middle` line | 19 |
 | `supertrend` | Volatility | overlay | `atrPeriod` 10, `multiplier` 3 | `supertrend-up` line, `supertrend-down` line | 9 |
-| `ichimoku` | Trend | overlay | `conversionPeriod` 9, `basePeriod` 26, `spanBPeriod` 52, `displacement` 26 | `ichimoku-conversion` line, `ichimoku-base` line, `ichimoku-cloud` band | conversion 8, base 25, cloud 77 |
+| `ichimoku` | Trend | overlay | `conversionPeriod` 9, `basePeriod` 26, `spanBPeriod` 52, `displacement` 26 | `ichimoku-conversion` line, `ichimoku-base` line, `ichimoku-cloud` band | conversion 8, base 25, cloud Span A (upper) 51, Span B (lower) 77 |
 | `rsi` | Momentum | pane | `period` 14 | `rsi` line | 14 |
 | `macd` | Momentum | pane | `fast` 12, `slow` 26, `signal` 9 | `macd` line, `macd-signal` line, `macd-histogram` histogram | macd 25, signal 33, histogram 33 |
 | `stochastic` | Momentum | pane | `kPeriod` 14, `dPeriod` 3 | `stochastic-k` line, `stochastic-d` line | k 13, d 15 |
-| `stoch-rsi` | Momentum | pane | `rsiPeriod` 14, `stochPeriod` 14, `kSmooth` 3, `dSmooth` 3 | `stoch-rsi-k` line, `stoch-rsi-d` line | k 40, d 42 |
+| `stoch-rsi` | Momentum | pane | `rsiPeriod` 14, `stochPeriod` 14, `kSmooth` 3, `dSmooth` 3 | `stoch-rsi-k` line, `stoch-rsi-d` line | k 29, d 31 |
 | `cci` | Momentum | pane | `period` 20 | `cci` line | 19 |
 | `williams-r` | Momentum | pane | `period` 14 | `williams-r` line | 13 |
 | `roc` | Momentum | pane | `period` 9 | `roc` line | 9 |
@@ -114,6 +114,7 @@ Overlay studies draw on the price pane; `pane` studies get their own stacked, in
 
 - **Ichimoku Cloud(conversionPeriod, basePeriod, spanBPeriod, displacement)** — Conversion (`tenkan`) = midpoint of the conversion window's highest high and lowest low; Base (`kijun`) = midpoint of the base window; Leading Span A = `(conversion + base)/2` shifted forward by `displacement` bars; Leading Span B = midpoint of the span B window shifted forward by `displacement` bars. The cloud band plots Span A (upper-ish `values`) against Span B (`values2`).
   - *No lookahead:* the Lagging Span (Chikou, close shifted back by displacement) is intentionally **not** plotted because it would require future closes at bar `t`; forward-displaced spans at bar `t` depend only on bars up to `t - displacement`. No cloud values are projected beyond the last bar.
+  - *Warmup with defaults:* conversion first defined at index 8, base at 25, Span A (`cloud.values`, upper) at 25 + 26 = 51 and Span B (`cloud.values2`, lower) at 51 + 26 = 77; each band side is `null` independently until its own first bar.
 - **ADX / DMI(diLength, adxSmoothing)** — Wilder's directional system:
   - For bars `i >= 1`: `TR_i` as above; `+DM_i = upMove > downMove && upMove > 0 ? upMove : 0` with `upMove = high_i - high_{i-1}`; `-DM_i = downMove > upMove && downMove > 0 ? downMove : 0` with `downMove = low_{i-1} - low_i`. Bar 0 is excluded (all three series start null at index 0).
   - `+DI = 100 * RMA(+DM, diLength) / RMA(TR, diLength)`, `-DI = 100 * RMA(-DM, diLength) / RMA(TR, diLength)`; when smoothed TR is 0 both DIs are 0.
@@ -125,7 +126,7 @@ Overlay studies draw on the price pane; `pane` studies get their own stacked, in
 - **RSI(period)** — Wilder's RSI: deltas over closes, gains/losses smoothed with RMA(period); `RSI = 100 - 100 / (1 + avgGain/avgLoss)`; if average loss is 0 the RSI is 100 (or 50 when both averages are 0).
 - **MACD(fast, slow, signal)** — `macd = EMA(close, fast) - EMA(close, slow)` (null until both EMAs exist); `signal = EMA(macd, signal)` (seeded from the first `signal` non-null MACD values); `histogram = macd - signal`.
 - **Stochastic Oscillator(kPeriod, dPeriod)** — `rawK = (close - lowestLow(k)) / (highestHigh(k) - lowestLow(k)) * 100`; a flat window (high == low) yields 50 (neutral); `%K = rawK`, `%D = SMA(rawK, dPeriod)`. (This is the raw/fast %K plus slow %D; it is not additionally smoothed, so the plugin's existing output stays stable.)
-- **Stochastic RSI(rsiPeriod, stochPeriod, kSmooth, dSmooth)** — Wilder RSI(rsiPeriod), then `raw = (RSI - lowest(RSI, stochPeriod)) / (highest(RSI, stochPeriod) - lowest(RSI, stochPeriod)) * 100` (flat RSI window -> 50); `%K = SMA(raw, kSmooth)`, `%D = SMA(%K, dSmooth)`.
+- **Stochastic RSI(rsiPeriod, stochPeriod, kSmooth, dSmooth)** — Wilder RSI(rsiPeriod), then `raw = (RSI - lowest(RSI, stochPeriod)) / (highest(RSI, stochPeriod) - lowest(RSI, stochPeriod)) * 100` (flat RSI window -> 50); `%K = SMA(raw, kSmooth)`, `%D = SMA(%K, dSmooth)`. With defaults RSI(rsiPeriod 14) is first defined at index 14, the 14-bar RSI extrema at index 14 + 14 - 1 = 27, %K at 29 and %D at 31.
 - **CCI(period)** — `TP = (high + low + close)/3`; `SMA = SMA(TP, period)`; `meanDeviation = mean(|TP_j - SMA|)` over the window; `CCI = (TP - SMA) / (0.015 * meanDeviation)`, or 0 when meanDeviation is 0 (flat typical prices).
 - **Williams %R(period)** — `(highestHigh(period) - close) / (highestHigh(period) - lowestLow(period)) * -100`; flat window yields -50 (neutral midpoint).
 - **Rate of Change(period)** — `(close_t - close_{t-period}) / close_{t-period} * 100`; `null` when `close_{t-period}` is 0 (no Infinity).
@@ -168,7 +169,8 @@ The picker lives in `openIndicatorManagerDialog` (`src/ui/indicator-dialog.ts`),
 - **Categories:** `Moving Averages`, `Volatility`, `Momentum`, `Trend`, `Volume`; scripts always group under `Custom / Scripts`; unknown plugin categories fall before `Custom / Scripts`.
 - **Favorites and recents:** with an empty query, groups appear in order `Favorites`, `Recent` (excluding favorites), then categories (remaining plugins sorted by usage count descending, then name). Adding a study records usage (`usage[id] += 1`) and moves it to the front of `recent` (max 8). Each picker row has a star button (`aria-pressed`, ★/☆) that toggles the favorite.
 - **Overlay/pane badges:** every option row and Active row shows an `Overlay` or `Pane` badge from plugin metadata (`src/indicators/panes.ts` routes `Pane` studies to stacked oscillator lanes).
-- **Keyboard and accessibility:** options are `role="option"` inside `role="listbox"`, the search box keeps `aria-activedescendant` on the active option; ArrowDown/ArrowUp wrap, Home/End jump, Enter opens the active option's settings editor (focus moves to the first input), Escape closes the dialog from anywhere inside it. Star buttons announce "Add/Remove <name> to/from favorites".
+- **Keyboard and accessibility:** the search box is `role="searchbox"` with `aria-controls` pointing at the picker `role="list"`; category titles are `role="heading"` (`aria-level="3"`) and each `role="listitem"` row uses the distinct `ochart-picker-row` class (never the Active tab's `ochart-object-row`) and contains two sibling buttons: the select button and the favourite star. The active row carries `is-active` and its select button `aria-current="true"`; ArrowDown/ArrowUp wrap, Home/End jump, Enter opens the active option's settings editor (focus moves to the first input) and Escape closes the dialog from anywhere inside it. Star buttons announce "Add/Remove <name> to/from favorites" with `aria-pressed`.
+- **Loading gate:** rows are only built after `IndicatorPreferencesStore.load()` settles (a brief "Loading indicators…" placeholder is shown first), so an asynchronous preference read can never replace a row under the pointer or drop a star click; after toggling a favourite the active row/focus is preserved.
 - **Preferences persistence:** `IndicatorPreferencesStore` stores `indicator-prefs.json` in the workspace directory through `window.ochart.readWorkspaceFile/writeWorkspaceFile`:
 
 ```json

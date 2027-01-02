@@ -114,27 +114,34 @@ test('picker: search, categories, badges, keyboard add, edit inputs/styles and f
     const search = page.getByRole('searchbox', { name: 'Filter indicators' });
     await expect(search).toBeVisible();
     await expect(search).toBeFocused();
-    const list = page.getByRole('listbox', { name: 'Indicators' });
+    const list = page.getByRole('list', { name: 'Indicators' });
     await expect(list).toBeVisible();
+    // Rows mount once indicator-prefs.json has loaded; they never use the Active-tab row class.
+    await expect(list.locator('.ochart-picker-row').first()).toBeVisible();
+    expect(await list.locator('.ochart-object-row').count()).toBe(0);
     // Category headings in display order.
     const headings = await list.locator('.ochart-menu-title').allTextContents();
     expect(headings).toEqual(['Moving Averages', 'Volatility', 'Momentum', 'Trend', 'Volume']);
-    // Every option carries an Overlay/Pane badge matching its declared placement.
-    const overlayBadge = page.locator('[role="option"][data-plugin-id="keltner"]');
+    // Every row carries an Overlay/Pane badge matching its declared placement.
+    const overlayBadge = page.locator('.ochart-picker-row[data-plugin-id="keltner"]');
     await expect(overlayBadge).toContainText('Keltner Channels');
     await expect(overlayBadge).toContainText('Overlay');
-    const paneBadge = page.locator('[role="option"][data-plugin-id="rsi"]');
+    const paneBadge = page.locator('.ochart-picker-row[data-plugin-id="rsi"]');
     await expect(paneBadge).toContainText('Pane');
-    // Arrow navigation updates aria-activedescendant and selection.
-    const firstActive = await search.getAttribute('aria-activedescendant');
-    expect(firstActive).toBeTruthy();
+    // Arrow navigation moves the single is-active row and aria-current on the select button.
+    const activePlugin = (): Promise<string | null> => page.locator('.ochart-picker-row.is-active').getAttribute('data-plugin-id');
+    const firstActive = await activePlugin();
+    expect(firstActive).toBe('ema');
+    expect(await page.locator('.ochart-picker-row.is-active').count()).toBe(1);
     await search.press('ArrowDown');
-    await expect.poll(async () => search.getAttribute('aria-activedescendant')).not.toBe(firstActive);
+    await expect.poll(activePlugin).not.toBe(firstActive);
+    expect(await page.locator('.ochart-picker-row.is-active').count()).toBe(1);
 
-    // Search narrows to one option and Enter reveals its editor.
+    // Search narrows to one row and Enter reveals its editor.
     await search.fill('keltner');
-    await expect(page.locator('.ochart-picker-list [role="option"]')).toHaveCount(1);
-    await expect(page.locator('.ochart-picker-list [role="option"]')).toHaveAttribute('aria-selected', 'true');
+    await expect(page.locator('.ochart-picker-list .ochart-picker-row')).toHaveCount(1);
+    await expect(page.locator('.ochart-picker-row.is-active')).toHaveAttribute('data-plugin-id', 'keltner');
+    await expect(page.locator('.ochart-picker-row.is-active .ochart-menu-row')).toHaveAttribute('aria-current', 'true');
     await search.press('Enter');
     await expect(page.locator('.ochart-indicator-settings')).toContainText('Keltner Channels');
     await page.getByLabel('Length', { exact: true }).fill('21');
@@ -194,11 +201,12 @@ test('picker: search, categories, badges, keyboard add, edit inputs/styles and f
     expect(studies2[1]?.pane).toBe(1);
 
     await openIndicators(page2);
-    const list2 = page2.getByRole('listbox', { name: 'Indicators' });
+    const list2 = page2.getByRole('list', { name: 'Indicators' });
+    await expect(list2.locator('.ochart-picker-row').first()).toBeVisible();
     const headings2 = await list2.locator('.ochart-menu-title').allTextContents();
     expect(headings2[0]).toBe('Favorites');
     expect(headings2[1]).toBe('Recent');
-    const firstSection = list2.locator('[role="option"]').first();
+    const firstSection = list2.locator('.ochart-picker-row').first();
     await expect(firstSection).toHaveAttribute('data-plugin-id', 'keltner');
     await expect(page2.locator('button[title="Remove Keltner Channels from favorites"]')).toHaveAttribute('aria-pressed', 'true');
     // Unfavoriting removes the Favorites group and updates the persisted file.
@@ -261,9 +269,13 @@ test('active studies: edit settings, hide/show, remove and corrupt prefs recover
     await page.waitForFunction(() => typeof window.ochart === 'object');
     await page.locator('canvas').first().waitFor();
     await openIndicators(page);
-    await expect(page.locator('.ochart-picker-list [role="option"]')).toHaveCount(24);
+    await expect(page.locator('.ochart-picker-list .ochart-picker-row')).toHaveCount(24);
     await page.getByLabel('Filter indicators').fill('sma');
     await page.locator('button[title="Add Simple Moving Average to favorites"]').click();
+    // The star must flip before the persisted file is polled, so a lost click cannot hide behind the poll.
+    const removeStar = page.locator('button[title="Remove Simple Moving Average from favorites"]');
+    await expect(removeStar).toHaveAttribute('aria-pressed', 'true');
+    await expect(removeStar).toContainText('★');
     await expect.poll(async () => (await readPrefs(page))?.['favorites']).toEqual(['sma']);
     expect(errors).toEqual([]);
   } finally {
@@ -375,7 +387,7 @@ test('custom scripts: JS/TS/Pine/Python compile, edit, persist across reload, pa
     expect(afterReloadErrors).toEqual([]);
     await openIndicators(page);
     await page.getByLabel('Filter indicators').fill('e2e');
-    await expect(page.locator('.ochart-picker-list [role="option"]')).toHaveCount(4);
+    await expect(page.locator('.ochart-picker-list .ochart-picker-row')).toHaveCount(4);
     await expect(page.locator('.ochart-picker-list')).toContainText('Custom / Scripts');
     await expect(page.locator('.ochart-picker-list [data-plugin-id^="python-"]')).toContainText('Pane');
     await expect(page.locator('.ochart-picker-list [data-plugin-id^="pine-"]')).toContainText('Overlay');

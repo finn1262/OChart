@@ -169,9 +169,43 @@ function settingsEditor(root: FakeNode, pluginId: string): FakeNode {
 }
 
 function optionRow(root: FakeNode, pluginId: string): FakeNode {
-  const found = root.descendants((node) => node.getAttribute('role') === 'option' && node.dataset['pluginId'] === pluginId)[0];
+  const found = root.descendants((node) => node.classList.contains('ochart-picker-row') && node.dataset['pluginId'] === pluginId)[0];
   if (!found) throw new Error(`Missing picker option ${pluginId}`);
   return found;
+}
+
+function pickerRows(root: FakeNode): FakeNode[] {
+  return root.descendants((node) => node.classList.contains('ochart-picker-row'));
+}
+
+/** Resolves when the test manually releases a deferred preferences read. */
+function deferredBridge(initial: Record<string, string> = {}): {
+  readonly bridge: IndicatorPrefsBridge;
+  readonly files: Map<string, string>;
+  release(): void;
+} {
+  const files = new Map<string, string>(Object.entries(initial));
+  let releaseRead: (() => void) | undefined;
+  const gate = new Promise<void>((resolve) => { releaseRead = resolve; });
+  return {
+    files,
+    release: () => releaseRead?.(),
+    bridge: {
+      async readWorkspaceFile(path) {
+        await gate;
+        const value = files.get(path);
+        if (value === undefined) throw new Error(`ENOENT: ${path}`);
+        return value;
+      },
+      async writeWorkspaceFile(path, content) { files.set(path, content); },
+    },
+  };
+}
+
+function listOf(body: FakeNode): FakeNode {
+  const list = body.descendants((n) => n.getAttribute('role') === 'list')[0] as FakeNode;
+  if (!list) throw new Error('Missing picker list');
+  return list;
 }
 
 function memoryBridge(initial: Record<string, string> = {}): IndicatorPrefsBridge & { readonly files: Map<string, string> } {
@@ -195,7 +229,7 @@ const customScript: IndicatorPlugin = {
   styles: [{ key: 'line', label: 'Line color', default: '#2dd4bf' }],
 };
 
-function setup(overrides: Partial<IndicatorManagerOptions> = {}) {
+function setup(overrides: Partial<IndicatorManagerOptions> = {}, bridge: IndicatorPrefsBridge = memoryBridge()) {
   const plugins = [
     ...builtinPlugins().map((p) => ({ id: p.id, name: p.name, pane: p.pane })),
     { id: customScript.id, name: customScript.name, pane: customScript.pane },
@@ -223,7 +257,6 @@ function setup(overrides: Partial<IndicatorManagerOptions> = {}) {
       return { element: body, close: () => { state.closes++; } };
     },
   };
-  const bridge = memoryBridge();
   const store = new IndicatorPreferencesStore(bridge);
   const options: IndicatorManagerOptions = {
     plugins,
@@ -273,9 +306,10 @@ describe('indicator manager picker dialog', () => {
     const search = body.descendants((n) => n.getAttribute('aria-label') === 'Filter indicators')[0] as FakeNode;
     expect(search.getAttribute('role')).toBe('searchbox');
     expect(search.type).toBe('search');
-    const list = body.descendants((n) => n.getAttribute('role') === 'listbox')[0] as FakeNode;
-    expect(list).toBeDefined();
+    const list = listOf(body);
     expect(search.getAttribute('aria-controls')).toBe(list.id);
+    expect(list.getAttribute('role')).toBe('list');
+    expect(list.getAttribute('aria-label')).toBe('Indicators');
     expect(body.descendants((n) => n.getAttribute('role') === 'tab').length).toBe(0);
     for (const title of ['Moving Averages', 'Volatility', 'Momentum', 'Trend', 'Volume', 'Custom / Scripts']) {
       expect(list.descendants((n) => n.dataset['category'] === title).length, title).toBeGreaterThan(0);
@@ -283,8 +317,17 @@ describe('indicator manager picker dialog', () => {
     const headings = list.children.filter((n) => n.dataset['category'] !== undefined).map((n) => n.dataset['category']);
     expect(headings.indexOf('Moving Averages')).toBeLessThan(headings.indexOf('Volatility'));
     expect(headings.indexOf('Volume')).toBeLessThan(headings.indexOf('Custom / Scripts'));
-    const options = list.descendants((n) => n.getAttribute('role') === 'option');
+    // Headings are real headings; rows are list items with two sibling buttons (no nested interactive controls).
+    const firstHeading = list.children[0] as FakeNode;
+    expect(firstHeading.getAttribute('role')).toBe('heading');
+    expect(firstHeading.getAttribute('aria-level')).toBe('3');
+    const options = pickerRows(list);
     expect(options.length).toBe(pluginsCount());
+    for (const row of options) {
+      expect(row.getAttribute('role')).toBe('listitem');
+      expect(row.classList.contains('ochart-object-row')).toBe(false);
+      expect(row.children.every((child) => child.tagName === 'BUTTON')).toBe(true);
+    }
     const keltner = optionRow(list, 'keltner');
     const select = keltner.children[0] as FakeNode;
     expect(select.tagName).toBe('BUTTON');
@@ -297,9 +340,9 @@ describe('indicator manager picker dialog', () => {
     expect(star.getAttribute('aria-pressed')).toBe('false');
     expect(star.title).toBe('Add Keltner Channels to favorites');
     expect(star.fullText()).toBe('☆');
-    // First option is active by default and activedescendant points at it.
-    expect(options[0]?.getAttribute('aria-selected')).toBe('true');
-    expect(search.getAttribute('aria-activedescendant')).toBe(options[0]?.id);
+    // First option is highlighted by default via class + aria-current on its select button.
+    expect(options[0]?.classList.contains('is-active')).toBe(true);
+    expect(options[0]?.children[0]?.getAttribute('aria-current')).toBe('true');
     expect(state.closes).toBe(0);
   });
 
@@ -309,39 +352,43 @@ describe('indicator manager picker dialog', () => {
     await flush();
     const body = state.body;
     const search = body.descendants((n) => n.getAttribute('aria-label') === 'Filter indicators')[0] as FakeNode;
-    const list = body.descendants((n) => n.getAttribute('role') === 'listbox')[0] as FakeNode;
+    const list = body.descendants((n) => n.getAttribute('role') === 'list')[0] as FakeNode;
 
     typeInto(search, 'kel');
-    let rows = list.descendants((n) => n.getAttribute('role') === 'option');
+    let rows = pickerRows(list);
     expect(rows.map((n) => n.dataset['pluginId'])).toEqual(['keltner']);
     expect(list.descendants((n) => n.dataset['category'] === 'Volatility').length).toBe(1);
-    expect(search.getAttribute('aria-activedescendant')).toBe(rows[0]?.id);
+    expect(rows[0]?.classList.contains('is-active')).toBe(true);
 
     typeInto(search, 'zzz-nothing');
-    rows = list.descendants((n) => n.getAttribute('role') === 'option');
+    rows = pickerRows(list);
     expect(rows.length).toBe(0);
     expect(list.fullText()).toContain('No indicators match "zzz-nothing"');
-    expect(search.getAttribute('aria-activedescendant')).toBe('');
 
     typeInto(search, '');
-    rows = list.descendants((n) => n.getAttribute('role') === 'option');
+    rows = pickerRows(list);
     expect(rows.length).toBe(pluginsCount());
-    expect(rows[0]?.getAttribute('aria-selected')).toBe('true');
+    const activeId = (): string | undefined => rows.find((row) => row.classList.contains('is-active'))?.dataset['pluginId'];
+    expect(rows[0]?.classList.contains('is-active')).toBe(true);
+    expect(rows[0]?.children[0]?.getAttribute('aria-current')).toBe('true');
     fire(search, 'keydown', { key: 'ArrowDown' });
-    expect(rows[1]?.getAttribute('aria-selected')).toBe('true');
-    expect(search.getAttribute('aria-activedescendant')).toBe(rows[1]?.id);
+    expect(rows[1]?.classList.contains('is-active')).toBe(true);
+    expect(rows[1]?.children[0]?.getAttribute('aria-current')).toBe('true');
+    expect(rows[0]?.classList.contains('is-active')).toBe(false);
+    expect(rows.filter((row) => row.classList.contains('is-active')).length).toBe(1);
+    expect(activeId()).toBe(rows[1]?.dataset['pluginId']);
     fire(search, 'keydown', { key: 'End' });
-    expect(rows[rows.length - 1]?.getAttribute('aria-selected')).toBe('true');
+    expect(rows[rows.length - 1]?.classList.contains('is-active')).toBe(true);
     fire(search, 'keydown', { key: 'ArrowDown' });
-    expect(rows[0]?.getAttribute('aria-selected')).toBe('true');
+    expect(rows[0]?.classList.contains('is-active')).toBe(true);
     fire(search, 'keydown', { key: 'ArrowUp' });
-    expect(rows[rows.length - 1]?.getAttribute('aria-selected')).toBe('true');
+    expect(rows[rows.length - 1]?.classList.contains('is-active')).toBe(true);
     fire(search, 'keydown', { key: 'Home' });
-    expect(rows[0]?.getAttribute('aria-selected')).toBe('true');
+    expect(rows[0]?.classList.contains('is-active')).toBe(true);
 
     // Enter selects the active option and reveals its descriptor-driven editor.
     typeInto(search, 'adx');
-    const adxRows = list.descendants((n) => n.getAttribute('role') === 'option');
+    const adxRows = list.descendants((n) => n.classList.contains('ochart-picker-row'));
     expect(adxRows.map((n) => n.dataset['pluginId'])).toEqual(['adx']);
     fire(search, 'keydown', { key: 'Enter' });
     const editor = settingsEditor(body, 'adx');
@@ -362,7 +409,7 @@ describe('indicator manager picker dialog', () => {
     const body = state.body;
     const search = body.descendants((n) => n.getAttribute('aria-label') === 'Filter indicators')[0] as FakeNode;
     typeInto(search, 'weighted');
-    const pickerList = body.descendants((n) => n.getAttribute('role') === 'listbox')[0] as FakeNode;
+    const pickerList = body.descendants((n) => n.getAttribute('role') === 'list')[0] as FakeNode;
     const wmaRow = optionRow(pickerList, 'wma');
     expect(wmaRow.children[0]?.fullText()).toContain('Weighted Moving Average');
     click(wmaRow.children[0] as FakeNode);
@@ -397,10 +444,10 @@ describe('indicator manager picker dialog', () => {
     // Reopening (or restarting) ranks the recently added study first.
     const reopened = ctx.open();
     await flush();
-    const list = reopened.state.body.descendants((n) => n.getAttribute('role') === 'listbox')[0] as FakeNode;
+    const list = reopened.state.body.descendants((n) => n.getAttribute('role') === 'list')[0] as FakeNode;
     const headings = list.children.filter((n) => n.dataset['category'] !== undefined).map((n) => n.dataset['category']);
     expect(headings[0]).toBe('Recent');
-    const firstOption = list.descendants((n) => n.getAttribute('role') === 'option')[0] as FakeNode;
+    const firstOption = list.descendants((n) => n.classList.contains('ochart-picker-row'))[0] as FakeNode;
     expect(firstOption.dataset['pluginId']).toBe('wma');
   });
 
@@ -408,7 +455,7 @@ describe('indicator manager picker dialog', () => {
     const ctx = setup();
     const first = ctx.open();
     await flush();
-    const list = first.state.body.descendants((n) => n.getAttribute('role') === 'listbox')[0] as FakeNode;
+    const list = first.state.body.descendants((n) => n.getAttribute('role') === 'list')[0] as FakeNode;
     const starOf = (id: string): FakeNode => optionRow(list, id).children[1] as FakeNode;
     click(starOf('sma'));
     await flush();
@@ -429,7 +476,7 @@ describe('indicator manager picker dialog', () => {
     const second = setup({ preferences: restarted });
     const reopened = second.open();
     await flush();
-    const list2 = reopened.state.body.descendants((n) => n.getAttribute('role') === 'listbox')[0] as FakeNode;
+    const list2 = reopened.state.body.descendants((n) => n.getAttribute('role') === 'list')[0] as FakeNode;
     expect(list2.children[0]?.dataset['category']).toBe('Favorites');
     expect(list2.children[1]?.dataset['pluginId']).toBe('sma');
     const star2 = optionRow(list2, 'sma').children[1] as FakeNode;
@@ -446,8 +493,8 @@ describe('indicator manager picker dialog', () => {
     const third = setup({ preferences: corruptStore });
     const opened = third.open();
     await flush();
-    const list3 = opened.state.body.descendants((n) => n.getAttribute('role') === 'listbox')[0] as FakeNode;
-    expect(list3.descendants((n) => n.getAttribute('role') === 'option').length).toBe(pluginsCount());
+    const list3 = opened.state.body.descendants((n) => n.getAttribute('role') === 'list')[0] as FakeNode;
+    expect(list3.descendants((n) => n.classList.contains('ochart-picker-row')).length).toBe(pluginsCount());
     expect(list3.children[0]?.dataset['category']).toBe('Moving Averages');
   });
 
@@ -491,8 +538,8 @@ describe('indicator manager picker dialog', () => {
 
     // Returning to Indicators shows the picker again.
     click(byTitle(body, 'Indicators'));
-    const list = body.descendants((n) => n.getAttribute('role') === 'listbox')[0] as FakeNode;
-    expect(list.descendants((n) => n.getAttribute('role') === 'option').length).toBe(pluginsCount());
+    const list = body.descendants((n) => n.getAttribute('role') === 'list')[0] as FakeNode;
+    expect(list.descendants((n) => n.classList.contains('ochart-picker-row')).length).toBe(pluginsCount());
   });
 
   it('shows a script editor that validates input, compiles scripts and reports errors', async () => {
@@ -547,8 +594,8 @@ describe('indicator manager picker dialog', () => {
     const body = state.body;
     const search = body.descendants((n) => n.getAttribute('aria-label') === 'Filter indicators')[0] as FakeNode;
     typeInto(search, 'custom oscillator');
-    const list = body.descendants((n) => n.getAttribute('role') === 'listbox')[0] as FakeNode;
-    const rows = list.descendants((n) => n.getAttribute('role') === 'option');
+    const list = body.descendants((n) => n.getAttribute('role') === 'list')[0] as FakeNode;
+    const rows = list.descendants((n) => n.classList.contains('ochart-picker-row'));
     expect(rows.map((n) => n.dataset['pluginId'])).toEqual([customScript.id]);
     expect(list.children[0]?.dataset['category']).toBe('Custom / Scripts');
     fire(search, 'keydown', { key: 'Enter' });
@@ -561,3 +608,68 @@ describe('indicator manager picker dialog', () => {
 function pluginsCount(): number {
   return builtinPlugins().length + 1;
 }
+
+
+describe('preferences loading gate', () => {
+  it('does not render or enable rows until indicator-prefs.json has loaded, then applies loaded favorites', async () => {
+    const deferred = deferredBridge({
+      [INDICATOR_PREFS_FILE]: JSON.stringify({ version: 1, favorites: ['sma'], recent: [], usage: {} }),
+    });
+    const ctx = setup({}, deferred.bridge);
+    const { state } = ctx.open();
+    // Before the read resolves the picker shows a loading placeholder and no rows/buttons exist to click.
+    const list = listOf(state.body);
+    expect(list.fullText()).toContain('Loading indicators…');
+    expect(pickerRows(list).length).toBe(0);
+    const search = state.body.descendants((n) => n.getAttribute('aria-label') === 'Filter indicators')[0] as FakeNode;
+    // Typing during load is kept and applied once the rows mount.
+    typeInto(search, 'moving');
+    expect(pickerRows(list).length).toBe(0);
+    expect(state.body.descendants((n) => n.dataset['favoriteFor'] !== undefined).length).toBe(0);
+
+    deferred.release();
+    await flush();
+    expect(list.fullText()).not.toContain('Loading indicators…');
+    const rows = pickerRows(list);
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows.every((row) => row.dataset['pluginId'] !== 'keltner')).toBe(true);
+    // Loaded favorite state is rendered from the first paint of the rows.
+    typeInto(search, '');
+    const smaRow = optionRow(list, 'sma');
+    const star = smaRow.children[1] as FakeNode;
+    expect(star.getAttribute('aria-pressed')).toBe('true');
+    expect(star.title).toBe('Remove Simple Moving Average from favorites');
+    expect(list.children[0]?.dataset['category']).toBe('Favorites');
+  });
+
+  it('never loses a favorite toggle clicked right after a slow load resolves and preserves the active row', async () => {
+    const deferred = deferredBridge();
+    const ctx = setup({}, deferred.bridge);
+    const { state } = ctx.open();
+    const body = state.body;
+    const search = body.descendants((n) => n.getAttribute('aria-label') === 'Filter indicators')[0] as FakeNode;
+    deferred.release();
+    await flush();
+    const list = listOf(body);
+    typeInto(search, 'weighted');
+    const wmaRow = optionRow(list, 'wma');
+    // Position the active row on wma via keyboard before toggling its star.
+    const rows = pickerRows(list);
+    const wmaIndex = rows.findIndex((row) => row.dataset['pluginId'] === 'wma');
+    for (let i = 0; i <= wmaIndex; i++) fire(search, 'keydown', { key: 'ArrowDown' });
+    const activeBefore = rows.findIndex((row) => row.classList.contains('is-active'));
+    const star = wmaRow.children[1] as FakeNode;
+    expect(star.getAttribute('aria-pressed')).toBe('false');
+    click(star);
+    await flush();
+    const newRows = pickerRows(list);
+    const toggledStar = optionRow(list, 'wma').children[1] as FakeNode;
+    expect(toggledStar.getAttribute('aria-pressed')).toBe('true');
+    expect(toggledStar.title).toBe('Remove Weighted Moving Average from favorites');
+    expect(newRows.findIndex((row) => row.classList.contains('is-active'))).toBe(activeBefore);
+    expect(list.ownerDocument?.activeElement).toBe(toggledStar);
+    await ctx.store.flush();
+    expect(JSON.parse(deferred.files.get(INDICATOR_PREFS_FILE) ?? '{}')).toMatchObject({ favorites: ['wma'] });
+    expect(deferred.files.has(INDICATOR_PREFS_FILE)).toBe(true);
+  });
+});
