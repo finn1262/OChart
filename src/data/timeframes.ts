@@ -47,6 +47,14 @@ export interface RangeTimeframe {
   readonly unit: 'ranges';
 }
 
+/** Union of UTC/count-based `Timeframe` and trade-derived `RangeTimeframe`. */
+export type AnyTimeframe = Timeframe | RangeTimeframe;
+
+/** Narrows a timeframe to a trade-derived range timeframe. */
+export function isRangeTimeframe(timeframe: AnyTimeframe): timeframe is RangeTimeframe {
+  return timeframe.unit === 'ranges';
+}
+
 const FORMAT_UNIT: Record<TimeframeUnit, string> = {
   ticks: 'T',
   seconds: 's',
@@ -86,16 +94,19 @@ export function tryParseTimeframe(input: string): Timeframe | null {
 }
 
 /** Canonical display identifier, for example `15m`, `1D`, `100T`. */
-export function formatTimeframe(timeframe: Timeframe): string {
-  return `${timeframe.value}${FORMAT_UNIT[timeframe.unit]}`;
+export function formatTimeframe(timeframe: AnyTimeframe): string {
+  return isRangeTimeframe(timeframe)
+    ? formatRangeTimeframe(timeframe)
+    : `${timeframe.value}${FORMAT_UNIT[timeframe.unit]}`;
 }
 
 /**
  * Duration in milliseconds for fixed-duration timeframes.
  * Returns null for count-based units (ticks, ranges) and calendar months.
  */
-export function timeframeMs(timeframe: Timeframe): number | null {
+export function timeframeMs(timeframe: AnyTimeframe): number | null {
   switch (timeframe.unit) {
+    case 'ranges': return null;
     case 'seconds': return timeframe.value * 1000;
     case 'minutes': return timeframe.value * 60_000;
     case 'hours': return timeframe.value * 3_600_000;
@@ -116,8 +127,9 @@ function floorDiv(value: number, divisor: number): number {
  * months at the first day of the aligned calendar month in UTC.
  * Count-based units (ticks, ranges) have no UTC bucket and throw.
  */
-export function bucketOpenMs(time: number, timeframe: Timeframe): number {
+export function bucketOpenMs(time: number, timeframe: AnyTimeframe): number {
   if (!Number.isFinite(time)) throw new Error('Time must be finite');
+  if (isRangeTimeframe(timeframe)) throw new Error(`Timeframe ${formatRangeTimeframe(timeframe)} has no UTC-aligned bucket`);
   switch (timeframe.unit) {
     case 'ticks':
       throw new Error(`Timeframe ${formatTimeframe(timeframe)} has no UTC-aligned bucket`);
@@ -141,7 +153,7 @@ export function bucketOpenMs(time: number, timeframe: Timeframe): number {
 }
 
 /** Exclusive end of the bucket starting at `openMs` (epoch ms). */
-export function bucketEndMs(openMs: number, timeframe: Timeframe): number {
+export function bucketEndMs(openMs: number, timeframe: AnyTimeframe): number {
   const start = bucketOpenMs(openMs, timeframe);
   if (start !== openMs) throw new Error('Bucket open is not aligned');
   switch (timeframe.unit) {
@@ -160,11 +172,11 @@ export function bucketEndMs(openMs: number, timeframe: Timeframe): number {
 }
 
 /** Every UTC-aligned bucket open in `[startMs, endMs)`. */
-export function bucketOpens(startMs: number, endMs: number, timeframe: Timeframe, limit = 100_000): number[] {
+export function bucketOpens(startMs: number, endMs: number, timeframe: AnyTimeframe, limit = 100_000): number[] {
   if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs > endMs) {
     throw new Error('Invalid bucket range');
   }
-  if (timeframe.unit === 'ticks') {
+  if (timeframe.unit === 'ticks' || timeframe.unit === 'ranges') {
     throw new Error(`Timeframe ${formatTimeframe(timeframe)} has no UTC-aligned bucket`);
   }
   const opens: number[] = [];
