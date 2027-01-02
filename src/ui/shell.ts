@@ -1803,7 +1803,6 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
         rebuildPanes();
         refreshUI();
       });
-    void deps.data.refreshCatalog().catch(() => undefined);
     void deps.data.searchSymbols('', 100).then((found) => {
       if (!destroyed && found.length > 0) catalog = mergeCatalog(found, DEFAULT_CATALOG);
     }).catch(() => undefined);

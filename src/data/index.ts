@@ -28,6 +28,7 @@ export function createDataEngine(bridge?: OChartBridge): DataEngine {
   let activeVenue = 'demo';
   let activeFeed: LiveFeed | null = null;
   let lastLive: Parameters<DataEngine['startLive']> | null = null;
+  const discoveredVenues = new Set<string>();
   const cache = bridge === undefined ? new BarCache() : new BarCache({ bridge });
 
   for (const id of VENUE_IDS) {
@@ -103,6 +104,15 @@ export function createDataEngine(bridge?: OChartBridge): DataEngine {
     async searchSymbols(query: string, limit = 100): Promise<readonly SymbolInfo[]> {
       // Always search the full multi-venue catalogue: scoping to activeVenue
       // (default 'demo') would hide discovered live symbols behind synthetic hits.
+      // Discover full venue symbol lists lazily on the first real query (once per
+      // venue), rather than firing seven REST calls on every app launch.
+      if (query.trim().length > 0) {
+        for (const id of VENUE_IDS) {
+          if (id === 'demo' || discoveredVenues.has(id)) continue;
+          discoveredVenues.add(id);
+          void catalog.refresh(adapters.get(id) as DataAdapter).catch(() => undefined);
+        }
+      }
       return catalog.search(query, limit);
     },
     async refreshCatalog(): Promise<void> {
