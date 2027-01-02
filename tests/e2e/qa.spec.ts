@@ -239,7 +239,7 @@ test('personalised appearance colours apply to canvas, persist and reset (#224)'
     await page.locator('button[title="Chart settings"]').click();
     await page.locator('button[title="Reset to defaults"]').click();
     await expect.poll(bgHex).toBe('#0b0f14');
-    expect(await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--up').trim())).toBe('#34d399');
+    expect(await page.evaluate(() => getComputedStyle(document.querySelector('.ochart-shell')!).getPropertyValue('--up').trim())).toBe('#34d399');
     expect(errors).toEqual([]);
   } finally {
     await app.close();
