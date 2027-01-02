@@ -93,6 +93,9 @@ export function createDefaultWorkspace(): WorkspaceDocument {
     feedStateVisible: true,
     showWatchlist: true,
     showDrawingToolbar: true,
+    showRightPanel: true,
+    showBottomPanel: false,
+    bottomPanelHeight: 180,
   };
   return { version: WORKSPACE_VERSION, activeLayoutId: layout.id, layouts: [layout], watchlists: [watchlist], preferences };
 }
@@ -306,6 +309,12 @@ export function validateWorkspaceDocument(raw: unknown): WorkspaceDocument | nul
     feedStateVisible: preferences.feedStateVisible,
     showWatchlist: preferences.showWatchlist,
     showDrawingToolbar: preferences.showDrawingToolbar,
+    showRightPanel: typeof preferences.showRightPanel === 'boolean' ? preferences.showRightPanel : true,
+    showBottomPanel: typeof preferences.showBottomPanel === 'boolean' ? preferences.showBottomPanel : false,
+    bottomPanelHeight: typeof preferences.bottomPanelHeight === 'number' &&
+      Number.isFinite(preferences.bottomPanelHeight) &&
+      preferences.bottomPanelHeight >= 100 && preferences.bottomPanelHeight <= 360
+      ? preferences.bottomPanelHeight : 180,
   };
   return {
     version: WORKSPACE_VERSION,

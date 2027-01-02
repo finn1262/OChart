@@ -34,6 +34,8 @@ export type ShortcutAction =
   | 'toggle-grid'
   | 'toggle-sync'
   | 'crosshair-magnet'
+  | 'toggle-right-panel'
+  | 'toggle-bottom-panel'
   | 'tool-cursor'
   | 'tool-crossline'
   | 'tool-trendline'
@@ -91,6 +93,8 @@ const CORE_BINDINGS: Readonly<Record<CoreShortcutAction, readonly string[]>> = {
   'toggle-grid': ['Ctrl+Alt+G'],
   'toggle-sync': ['Ctrl+Alt+Y'],
   'crosshair-magnet': ['Ctrl+Alt+X'],
+  'toggle-right-panel': ['Alt+1'],
+  'toggle-bottom-panel': ['Alt+2'],
   'tool-cursor': ['Alt+Q'],
   'tool-crossline': ['Alt+C'],
 };

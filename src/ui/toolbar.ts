@@ -3,7 +3,7 @@ import { clearChildren, el, makeButton } from './dom.js';
 import { icon } from './icons.js';
 import { formatTimeframe } from './timeframes.js';
 
-/** Top O-Chart toolbar: brand, symbol, interval, chart style, studies, layouts and settings. */
+/** Top O-Chart toolbar: frequent chart actions visible, occasional tools grouped in More. */
 
 export interface ToolbarCallbacks {
   readonly onSymbolClick: () => void;
@@ -14,13 +14,9 @@ export interface ToolbarCallbacks {
   readonly onLayoutClick: () => void;
   readonly onSaveLayout: () => void;
   readonly onSettingsClick: () => void;
-  /** Phase 2D feature hooks; omitted until the shell mounts their dialogs. */
-  readonly onImportExportClick?: () => void;
-  readonly onAlertsClick?: () => void;
-  readonly onReplayClick?: () => void;
-  /** Favourite intervals and range-bar presets. */
-  readonly onFavouritesClick?: () => void;
-  readonly onRangeClick?: () => void;
+  readonly onMoreClick: () => void;
+  readonly onToggleRightPanel: () => void;
+  readonly onToggleBottomPanel: () => void;
 }
 
 export interface ToolbarState {
@@ -30,6 +26,8 @@ export interface ToolbarState {
   readonly chartType: ChartType;
   readonly volume: boolean;
   readonly layoutName: string;
+  readonly showRightPanel: boolean;
+  readonly showBottomPanel: boolean;
   readonly replayActive?: boolean;
 }
 
@@ -41,11 +39,9 @@ export interface ToolbarParts {
   readonly volumeButton: HTMLButtonElement;
   readonly indicatorsButton: HTMLButtonElement;
   readonly layoutButton: HTMLButtonElement;
-  readonly importButton: HTMLButtonElement | null;
-  readonly alertsButton: HTMLButtonElement | null;
-  readonly replayButton: HTMLButtonElement | null;
-  readonly favouritesButton: HTMLButtonElement | null;
-  readonly rangeButton: HTMLButtonElement | null;
+  readonly rightPanelButton: HTMLButtonElement;
+  readonly bottomPanelButton: HTMLButtonElement;
+  readonly moreButton: HTMLButtonElement;
 }
 
 const TYPE_LABELS: Readonly<Record<ChartType, string>> = {
@@ -92,58 +88,6 @@ export function createToolbar(callbacks: ToolbarCallbacks): ToolbarParts {
     onClick: callbacks.onIndicatorsClick,
   });
   group.append(symbolButton, timeframeButton, chartTypeButton, volumeButton, indicatorsButton);
-  let favouritesButton: HTMLButtonElement | null = null;
-  let rangeButton: HTMLButtonElement | null = null;
-  if (callbacks.onFavouritesClick !== undefined) {
-    favouritesButton = makeButton({
-      className: 'ochart-tool-btn',
-      label: '★',
-      title: 'Favourite intervals',
-      onClick: callbacks.onFavouritesClick,
-    });
-    group.appendChild(favouritesButton);
-  }
-  if (callbacks.onRangeClick !== undefined) {
-    rangeButton = makeButton({
-      className: 'ochart-tool-btn',
-      label: 'Range',
-      title: 'Range bars (1R–1000R)',
-      onClick: callbacks.onRangeClick,
-    });
-    group.appendChild(rangeButton);
-  }
-  let importButton: HTMLButtonElement | null = null;
-  let alertsButton: HTMLButtonElement | null = null;
-  let replayButton: HTMLButtonElement | null = null;
-  if (callbacks.onImportExportClick !== undefined) {
-    importButton = makeButton({
-      className: 'ochart-tool-btn',
-      title: 'Import / export CSV, JSON and workspace',
-      iconName: 'save',
-      onClick: callbacks.onImportExportClick,
-    });
-    group.appendChild(importButton);
-  }
-  if (callbacks.onAlertsClick !== undefined) {
-    alertsButton = makeButton({
-      className: 'ochart-tool-btn',
-      title: 'Alerts',
-      iconName: 'indicator',
-      label: 'Alerts',
-      onClick: callbacks.onAlertsClick,
-    });
-    group.appendChild(alertsButton);
-  }
-  if (callbacks.onReplayClick !== undefined) {
-    replayButton = makeButton({
-      className: 'ochart-tool-btn',
-      title: 'Bar replay',
-      iconName: 'clock',
-      label: 'Replay',
-      onClick: callbacks.onReplayClick,
-    });
-    group.appendChild(replayButton);
-  }
   element.appendChild(group);
 
   const spacer = el('div', 'ochart-topbar-spacer');
@@ -163,15 +107,39 @@ export function createToolbar(callbacks: ToolbarCallbacks): ToolbarParts {
     iconName: 'save',
     onClick: callbacks.onSaveLayout,
   });
+  const rightPanelButton = makeButton({
+    className: 'ochart-icon-btn',
+    iconName: 'watchlist',
+    title: 'Toggle right panel (Alt+1)',
+    pressed: true,
+    onClick: callbacks.onToggleRightPanel,
+  });
+  const bottomPanelButton = makeButton({
+    className: 'ochart-icon-btn',
+    iconName: 'sliders',
+    title: 'Toggle bottom panel (Alt+2)',
+    pressed: false,
+    onClick: callbacks.onToggleBottomPanel,
+  });
   const settingsButton = makeButton({
-    className: 'ochart-tool-btn',
-    title: 'Chart settings',
+    className: 'ochart-icon-btn',
     iconName: 'settings',
+    title: 'Chart settings',
     onClick: callbacks.onSettingsClick,
   });
-  right.append(layoutButton, saveButton, settingsButton);
+  const moreButton = makeButton({
+    className: 'ochart-tool-btn',
+    iconName: 'chevronDown',
+    label: 'More',
+    title: 'More tools',
+    onClick: callbacks.onMoreClick,
+  });
+  right.append(layoutButton, saveButton, rightPanelButton, bottomPanelButton, settingsButton, moreButton);
   element.appendChild(right);
-  return { element, symbolButton, timeframeButton, chartTypeButton, volumeButton, indicatorsButton, layoutButton, importButton, alertsButton, replayButton, favouritesButton, rangeButton };
+  return {
+    element, symbolButton, timeframeButton, chartTypeButton, volumeButton, indicatorsButton,
+    layoutButton, rightPanelButton, bottomPanelButton, moreButton,
+  };
 }
 
 export function updateToolbar(parts: ToolbarParts, state: ToolbarState): void {
@@ -191,11 +159,11 @@ export function updateToolbar(parts: ToolbarParts, state: ToolbarState): void {
 
   parts.volumeButton.classList.toggle('is-active', state.volume);
   parts.volumeButton.setAttribute('aria-pressed', String(state.volume));
+  parts.rightPanelButton.classList.toggle('is-active', state.showRightPanel);
+  parts.rightPanelButton.setAttribute('aria-pressed', String(state.showRightPanel));
+  parts.bottomPanelButton.classList.toggle('is-active', state.showBottomPanel);
+  parts.bottomPanelButton.setAttribute('aria-pressed', String(state.showBottomPanel));
 
   const layoutLabel = parts.layoutButton.querySelector('.ochart-btn-label');
   if (layoutLabel) layoutLabel.textContent = state.layoutName;
-  if (parts.replayButton !== null) {
-    parts.replayButton.classList.toggle('is-active', state.replayActive === true);
-    parts.replayButton.setAttribute('aria-pressed', String(state.replayActive === true));
-  }
 }

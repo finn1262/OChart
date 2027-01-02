@@ -283,6 +283,63 @@ const LAYOUT_OPTIONS: readonly { kind: LayoutKind; label: string; iconName: Icon
   { kind: '2x2', label: '4 charts · grid', iconName: 'grid2x2' },
 ];
 
+export interface MoreMenuCallbacks {
+  readonly onFavourites: () => void;
+  readonly onRange: () => void;
+  readonly onImportExport: () => void;
+  readonly onAlerts: () => void;
+  readonly onReplay: () => void;
+  readonly onToggleRightPanel: () => void;
+  readonly onToggleBottomPanel: () => void;
+  readonly replayActive: boolean;
+  readonly showRightPanel: boolean;
+  readonly showBottomPanel: boolean;
+}
+
+/** Grouped overflow menu for occasional tools and panel toggles. */
+export function openMoreMenu(
+  layer: PopoverLayer,
+  anchor: HTMLElement,
+  callbacks: MoreMenuCallbacks,
+): PopoverHandle {
+  const card = el('div', 'ochart-menu-card ochart-more-menu');
+  card.setAttribute('role', 'menu');
+  const sections: readonly (readonly [string, readonly (readonly [string, string, (() => void) | undefined, boolean?])[]])[] = [
+    ['Intervals', [
+      ['Favourite intervals', 'Favourite intervals', callbacks.onFavourites],
+      ['Range bars (1R–1000R)', 'Range bars (1R–1000R)', callbacks.onRange],
+    ]],
+    ['Tools', [
+      ['Import / export CSV, JSON and workspace', 'Import / export CSV, JSON and workspace', callbacks.onImportExport],
+      ['Alerts', 'Alerts', callbacks.onAlerts],
+      ['Bar replay', 'Bar replay', callbacks.onReplay, callbacks.replayActive],
+    ]],
+    ['Panels', [
+      ['Toggle right panel (Alt+1)', 'Toggle right panel', callbacks.onToggleRightPanel, callbacks.showRightPanel],
+      ['Toggle bottom panel (Alt+2)', 'Toggle bottom panel', callbacks.onToggleBottomPanel, callbacks.showBottomPanel],
+    ]],
+  ];
+  for (const [title, rows] of sections) {
+    card.appendChild(el('div', 'ochart-menu-title', title));
+    for (const [label, menuTitle, action, pressed] of rows) {
+      if (action === undefined) continue;
+      const row = makeButton({
+        className: pressed ? 'ochart-menu-row is-active' : 'ochart-menu-row',
+        label,
+        title: menuTitle,
+        onClick: () => {
+          layer.closeAll();
+          action();
+        },
+      });
+      row.setAttribute('role', 'menuitem');
+      if (pressed !== undefined) row.setAttribute('aria-pressed', String(pressed));
+      card.appendChild(row);
+    }
+  }
+  return layer.open(card, anchor);
+}
+
 export function openLayoutMenu(
   layer: PopoverLayer,
   anchor: HTMLElement | null,

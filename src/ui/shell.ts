@@ -3,7 +3,7 @@ import type { AlertIpcChannel, Unsubscribe } from '../shared/contracts.js';
 import type {
   Bar, ChartLayout, ChartType, FeedState, IndicatorInputs, IndicatorPlugin, IndicatorStyles,
   LayoutKind, Plot, PriceScale, ScriptLanguage, StudyInstance, SymbolInfo, Timeframe,
-  WorkspaceDocument,
+  WorkspaceDocument, WorkspacePreferences,
 } from '../shared/types.js';
 import type { AlertRule, AlertSeriesKey } from '../alerts/types.js';
 import type { IndicatorScriptApi } from '../indicators/index.js';
@@ -42,10 +42,11 @@ import { DEFAULT_APPEARANCE, appearanceToCssVars, validateAppearance, type Chart
 import { createToolbar, updateToolbar, type ToolbarParts } from './toolbar.js';
 import { createDrawingRail, type DrawingRailController } from './drawing-rail.js';
 import { createRightPanel, type RightPanelController, type RightPanelTab } from './right-panel.js';
+import { createBottomPanel, type BottomPanelController } from './bottom-panel.js';
 import { createStatusBar, type StatusBarController } from './status-bar.js';
 import { DialogLayer, openDrawingPropertiesDialog, openIndicatorDialog, openSettingsDialog } from './dialogs.js';
 import {
-  PopoverLayer, createChartContextMenu, openChartTypeMenu, openLayoutMenu,
+  PopoverLayer, createChartContextMenu, openChartTypeMenu, openLayoutMenu, openMoreMenu,
   openSymbolSearch, openTimeframeMenu, type ChartContextMenu,
   type ChartContextMenuCallbacks, type ChartContextMenuState,
 } from './popovers.js';
@@ -126,6 +127,10 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
   let layoutLinks: LayoutLinkSettings = DEFAULT_LAYOUT_LINKS;
   let favouriteIds: readonly string[] = loadFavouriteTimeframes();
   let quarantineWarnings: readonly string[] = [];
+  let activity: string[] = [];
+  let showRightPanel = true;
+  let showBottomPanel = false;
+  let bottomPanelHeight = 180;
   let indicatorError = '';
   let featureMode: FeatureMode | null = null;
   let featurePanel: (FeatureDialogHandle & { refresh?(): void }) | null = null;
@@ -172,11 +177,9 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     },
     onSaveLayout: () => void persist().then((ok) => { if (ok) toast('Layout saved'); }),
     onSettingsClick: () => openSettings(),
-    onImportExportClick: () => openFeaturePanel('import-export'),
-    onAlertsClick: () => openFeaturePanel('alerts'),
-    onReplayClick: () => openFeaturePanel('replay'),
-    onFavouritesClick: () => openFavouritesMenu(),
-    onRangeClick: () => openRangeMenu(),
+    onMoreClick: () => openMore(),
+    onToggleRightPanel: () => toggleRightPanel(),
+    onToggleBottomPanel: () => toggleBottomPanel(),
   });
 
   const rail: DrawingRailController = createDrawingRail({
@@ -224,6 +227,12 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
   body.appendChild(rightPanel.element);
 
   const statusBar: StatusBarController = createStatusBar();
+  const bottomPanel: BottomPanelController = createBottomPanel({
+    onCollapse: () => toggleBottomPanel(),
+    onHeightChange: (height) => { bottomPanelHeight = height; scheduleSave(); },
+  });
+  bottomPanel.setExpanded(showBottomPanel);
+  bottomPanel.setHeight(bottomPanelHeight);
   const quarantineEl = el('div', 'ochart-quarantine-warning');
   quarantineEl.setAttribute('role', 'alert');
   quarantineEl.hidden = true;
@@ -235,7 +244,7 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
   const popovers = new PopoverLayer(shell);
   const dialogs = new DialogLayer(shell);
   shell.append(
-    toolbar.element, body, statusBar.element, quarantineEl, indicatorErrorEl,
+    toolbar.element, body, bottomPanel.element, statusBar.element, quarantineEl, indicatorErrorEl,
     popovers.element, dialogs.element, toastEl,
   );
 
@@ -247,8 +256,67 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     return currentLayout().panes[index];
   }
 
+  function pushActivity(message: string): void {
+    activity.push(`[${utcClock()}] ${message}`);
+    if (activity.length > 40) activity = activity.slice(-40);
+    updateBottomPanel();
+  }
+
+  function updateBottomPanel(): void {
+    const state = paneState(activePane);
+    bottomPanel.update({
+      symbol: state?.symbol.symbol ?? '',
+      venue: (state?.symbol.venue ?? 'DEMO').toUpperCase(),
+      timeframe: state ? formatTimeframe(state.timeframe) : '',
+      feed,
+      ohlc: statusOhlc,
+      activity,
+    });
+  }
+
+  function applyPanelVisibility(): void {
+    rightPanel.element.hidden = !showRightPanel;
+    bottomPanel.setExpanded(showBottomPanel);
+    bottomPanel.setHeight(bottomPanelHeight);
+    applyGrid();
+    refreshUI();
+  }
+
+  function updatePreferences(patch: Partial<WorkspacePreferences>): void {
+    doc = { ...doc, preferences: { ...doc.preferences, ...patch } };
+    scheduleSave();
+  }
+
+  function toggleRightPanel(): void {
+    showRightPanel = !showRightPanel;
+    updatePreferences({ showRightPanel });
+    applyPanelVisibility();
+  }
+
+  function toggleBottomPanel(): void {
+    showBottomPanel = !showBottomPanel;
+    updatePreferences({ showBottomPanel });
+    applyPanelVisibility();
+  }
+
+  function openMore(): void {
+    openMoreMenu(popovers, toolbar.moreButton, {
+      onFavourites: () => openFavouritesMenu(),
+      onRange: () => openRangeMenu(),
+      onImportExport: () => openFeaturePanel('import-export'),
+      onAlerts: () => openFeaturePanel('alerts'),
+      onReplay: () => openFeaturePanel('replay'),
+      onToggleRightPanel: () => toggleRightPanel(),
+      onToggleBottomPanel: () => toggleBottomPanel(),
+      replayActive,
+      showRightPanel,
+      showBottomPanel,
+    });
+  }
+
   function toast(message: string): void {
     toastEl.textContent = message;
+    pushActivity(message);
     toastEl.hidden = false;
     if (toastTimer !== undefined) window.clearTimeout(toastTimer);
     toastTimer = window.setTimeout(() => { toastEl.hidden = true; }, 2600);
@@ -280,6 +348,7 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       ...(appearance.displayTimezone === undefined ? {} : { displayTimezone: appearance.displayTimezone }),
     });
     refreshWarnings();
+    updateBottomPanel();
   }
 
   function refreshUI(): void {
@@ -293,6 +362,8 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
         chartType: state.chartType,
         volume: state.volume,
         layoutName: layout.name,
+        showRightPanel,
+        showBottomPanel,
         replayActive,
       });
     }
@@ -1535,6 +1606,8 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
         });
         toast(appearance.crosshairMode === 'magnet' ? 'Magnet crosshair on' : 'Magnet crosshair off');
         return;
+      case 'toggle-right-panel': toggleRightPanel(); return;
+      case 'toggle-bottom-panel': toggleBottomPanel(); return;
     }
     const tool = SHORTCUT_TO_TOOL[action];
     if (tool) setActiveTool(tool);
@@ -1750,7 +1823,7 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       },
     }));
     card.append(chips, custom, current, error);
-    popovers.open(card, toolbar.favouritesButton);
+    popovers.open(card, toolbar.moreButton);
   }
 
   /** Range-bar preset menu; range bars are shown as an explicit unavailable live mode. */
@@ -1771,7 +1844,7 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       }));
     }
     card.appendChild(chips);
-    popovers.open(card, toolbar.rangeButton);
+    popovers.open(card, toolbar.moreButton);
   }
   function init(): void {
     void Promise.resolve()
@@ -1792,9 +1865,13 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
         favouriteIds = loadFavouriteTimeframes();
         const valid = raw ? validateWorkspaceDocument(raw) : null;
         doc = valid ?? createDefaultWorkspace();
+        showRightPanel = doc.preferences.showRightPanel ?? true;
+        showBottomPanel = doc.preferences.showBottomPanel ?? false;
+        bottomPanelHeight = doc.preferences.bottomPanelHeight ?? 180;
+        for (const warning of quarantineWarnings.slice(-20)) pushActivity(warning);
         split = { ...DEFAULT_SPLIT, ...(normalizeSplitRatios(layoutLinks.splits)[activeLayout(doc).id] ?? {}) };
         rebuildPanes();
-        refreshUI();
+        applyPanelVisibility();
         loadAppearance();
       })
       .catch(() => {
@@ -1803,7 +1880,6 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
         rebuildPanes();
         refreshUI();
       });
-    void deps.data.refreshCatalog().catch(() => undefined);
     void deps.data.searchSymbols('', 100).then((found) => {
       if (!destroyed && found.length > 0) catalog = mergeCatalog(found, DEFAULT_CATALOG);
     }).catch(() => undefined);

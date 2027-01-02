@@ -32,6 +32,23 @@ describe('workspace document validation and updates', () => {
     expect(validateWorkspaceDocument({ ...light, preferences: { ...light.preferences, theme: 'light' } })).toBeNull();
   });
 
+  it('validates optional collapsible panel preferences with safe defaults (#211)', () => {
+    const doc = createDefaultWorkspace();
+    expect(doc.preferences.showRightPanel).toBe(true);
+    expect(doc.preferences.showBottomPanel).toBe(false);
+    expect(doc.preferences.bottomPanelHeight).toBe(180);
+    const legacy = { ...doc, preferences: { theme: 'dark', feedStateVisible: true, showWatchlist: true, showDrawingToolbar: true } };
+    expect(validateWorkspaceDocument(legacy)?.preferences).toMatchObject({
+      showRightPanel: true, showBottomPanel: false, bottomPanelHeight: 180,
+    });
+    const custom = { ...doc, preferences: { ...doc.preferences, showRightPanel: false, showBottomPanel: true, bottomPanelHeight: 260 } };
+    expect(validateWorkspaceDocument(custom)?.preferences).toMatchObject({
+      showRightPanel: false, showBottomPanel: true, bottomPanelHeight: 260,
+    });
+    const invalid = { ...doc, preferences: { ...doc.preferences, bottomPanelHeight: 9999 } };
+    expect(validateWorkspaceDocument(invalid)?.preferences.bottomPanelHeight).toBe(180);
+  });
+
   it('preserves pane state when switching layouts and clones new panes', () => {
     const original = createDefaultWorkspace();
     const updated = updatePane(original, 0, (pane) => ({ ...pane, chartType: 'heikin-ashi', volume: false }));
