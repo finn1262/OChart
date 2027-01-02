@@ -1,5 +1,5 @@
-import type { Bar, Plot } from '../shared/types.js';
-import { toScale, type PriceRange } from './scales.js';
+import type { Bar, Plot, PriceScaleMode } from '../shared/types.js';
+import { finishPriceRange, toScale, type PriceRange } from './scales.js';
 
 /** Per-pixel aggregated OHLCV envelope used when more than one bar maps to a pixel. */
 export interface PixelEnvelope {
@@ -83,6 +83,14 @@ export interface EnvelopeLevel {
 type MutableLevel = { -readonly [K in keyof EnvelopeLevel]: EnvelopeLevel[K] };
 type MutableVirtual = { -readonly [K in keyof VirtualEnvelope]: VirtualEnvelope[K] };
 
+interface RangeAggregate {
+  readonly low: number;
+  readonly high: number;
+  readonly open: number;
+  readonly close: number;
+  readonly volume: number;
+}
+
 function copyFloats(source: Float64Array, capacity: number): Float64Array {
   const next = new Float64Array(capacity);
   next.set(source, 0);
@@ -112,10 +120,6 @@ function mergeCell(level: MutableLevel, previous: EnvelopeLevel, cell: number): 
   level.open[cell] = previous.open[left]!;
   level.close[cell] = hasRight ? previous.close[right]! : previous.close[left]!;
   level.volume[cell] = previous.volume[left]! + (hasRight ? previous.volume[right]! : 0);
-}
-
-function targetLevelForSpacing(spacing: number): number {
-  return Math.max(0, Math.min(20, Math.floor(Math.log2(1 / spacing))));
 }
 
 /** Builds level 0 (one cell per bar) or merges adjacent cells from the previous level. */
@@ -188,73 +192,79 @@ export function buildVirtualEnvelope(bars: readonly Bar[], barSpacing: number): 
   return { columns, capacity: columns, barSpacing, low, high, open, close, volume, filled };
 }
 
-/** Virtual column index corresponding to a screen pixel column. */
-export function virtualColumnAt(env: VirtualEnvelope, screenColumn: number, offset: number): number {
-  return Math.max(0, Math.min(env.columns - 1, Math.round(screenColumn - offset)));
+/**
+ * First bar index whose virtual column (floor(index * barSpacing)) is at least column.
+ * The linear estimate is corrected against the floating-point floor so grouping matches
+ * buildVirtualEnvelope exactly for every bar.
+ */
+function columnStartBar(column: number, spacing: number, length: number): number {
+  if (column <= 0 || length <= 0) return 0;
+  let index = Math.min(length, Math.max(0, Math.ceil(column / spacing)));
+  while (index > 0 && Math.floor((index - 1) * spacing) >= column) index--;
+  while (index < length && Math.floor(index * spacing) < column) index++;
+  return index;
 }
 
-type PriceRangeMode = Parameters<typeof toScale>[1];
-
-/** Fits a price range using the cached virtual envelope in O(visible pixels). */
-export function fitPriceRangeFromEnvelope(
+/**
+ * Virtual envelope column at a plot-relative pixel column, or -1 when that pixel has no
+ * aggregated data. Virtual column v holds bars whose floor(i * barSpacing) === v; sampling
+ * at the pixel centre keeps every aggregated column within half a pixel of TimeMapper.
+ * Out-of-range columns are never clamped to the last data column.
+ */
+export function virtualColumnAt(
   env: VirtualEnvelope,
-  offset: number,
+  plotColumn: number,
   firstVisibleIndex: number,
-  plotWidth: number,
+): number {
+  if (!Number.isFinite(plotColumn) || !Number.isFinite(firstVisibleIndex)) return -1;
+  const v = Math.floor(firstVisibleIndex * env.barSpacing + plotColumn + 0.5);
+  if (v < 0 || v >= env.columns) return -1;
+  return env.filled[v] === 1 ? v : -1;
+}
+
+/**
+ * Fits a price range from pre-aggregated bar extrema plus optional plots sampled at the
+ * same stride the renderer draws them. Shares finishPriceRange padding with fitPriceRange
+ * so envelope-mode autoscale equals direct fit for the same visible slice.
+ */
+export function fitPriceRangeFromExtrema(
+  lowPrice: number,
+  highPrice: number,
   reference: number,
-  mode: PriceRangeMode,
+  mode: PriceScaleMode,
   plots: readonly Plot[] = [],
+  startIndex = 0,
+  endIndex = Number.MAX_SAFE_INTEGER,
+  step = 1,
 ): PriceRange {
-  let min = Infinity;
-  let max = -Infinity;
-  const width = Math.min(Math.floor(plotWidth), env.columns);
-  const linear = mode === 'regular';
-  for (let col = 0; col < width; col++) {
-    const v = virtualColumnAt(env, col, offset);
-    if (env.filled[v] !== 1) continue;
-    const lo = linear ? env.low[v]! : toScale(env.low[v]!, mode, reference);
-    const hi = linear ? env.high[v]! : toScale(env.high[v]!, mode, reference);
-    if (lo < min) min = lo;
-    if (hi > max) max = hi;
-  }
-  if (plots.length > 0) {
-    const step = Math.max(1, Math.ceil(1 / env.barSpacing));
-    const start = Math.max(0, Math.floor(firstVisibleIndex));
-    const end = Math.ceil(firstVisibleIndex + plotWidth / env.barSpacing);
-    for (const plot of plots) {
-      for (let i = start; i <= Math.min(end, plot.values.length - 1); i += step) {
-        const val = plot.values[i];
-        if (val === null || val === undefined || !Number.isFinite(val)) continue;
-        const s = linear ? val : toScale(val, mode, reference);
-        if (s < min) min = s;
-        if (s > max) max = s;
-        const v2 = plot.values2?.[i];
-        if (v2 !== undefined && v2 !== null && Number.isFinite(v2)) {
-          const w = linear ? v2 : toScale(v2, mode, reference);
-          if (w < min) min = w;
-          if (w > max) max = w;
-        }
+  const hasBars = Number.isFinite(lowPrice) && Number.isFinite(highPrice);
+  let min = hasBars ? toScale(lowPrice, mode, reference) : Infinity;
+  let max = hasBars ? toScale(highPrice, mode, reference) : -Infinity;
+  const stride = Math.max(1, Math.floor(step));
+  const first = Math.max(0, startIndex);
+  for (const plot of plots) {
+    const limit = Math.min(endIndex, plot.values.length - 1);
+    for (let i = first; i <= limit; i += stride) {
+      const value = plot.values[i];
+      if (value === null || value === undefined || !Number.isFinite(value)) continue;
+      const s = toScale(value, mode, reference);
+      if (s < min) min = s;
+      if (s > max) max = s;
+      const v2 = plot.values2?.[i];
+      if (v2 !== undefined && v2 !== null && Number.isFinite(v2)) {
+        const w = toScale(v2, mode, reference);
+        if (w < min) min = w;
+        if (w > max) max = w;
       }
     }
   }
-  if (!Number.isFinite(min) || !Number.isFinite(max)) {
-    return { low: toScale(0, mode, reference), high: toScale(100, mode, reference), reference };
-  }
-  let span = max - min;
-  if (span < 1e-9) {
-    const pad = Math.max(Math.abs(min) * 0.001, 1e-4);
-    min -= pad;
-    max += pad;
-    span = max - min;
-  }
-  const pad = span * 0.08;
-  return { low: min - pad, high: max + pad, reference };
+  return finishPriceRange(min, max, mode, reference);
 }
 
 /**
  * Memoized envelope cache. For >1 bar/pixel, a built-once envelope pyramid lets
- * both pan and zoom rebuild per-pixel envelopes in O(visible pixels) instead of
- * rescanning all bars on every frame.
+ * both pan and zoom rebuild per-pixel envelopes in O(visible columns + pyramid cells)
+ * instead of rescanning all bars on every frame.
  */
 export class EnvelopeCache {
   private key = '';
@@ -295,19 +305,58 @@ export class EnvelopeCache {
     const close = canReuse ? reuse.close : new Float64Array(capacity);
     const volume = canReuse ? reuse.volume : new Float64Array(capacity);
     const filled = canReuse ? reuse.filled : new Uint8Array(capacity);
-    low.fill(Infinity, 0, columns);
-    high.fill(-Infinity, 0, columns);
-    open.fill(0, 0, columns);
-    close.fill(0, 0, columns);
-    volume.fill(0, 0, columns);
-    filled.fill(0, 0, columns);
 
-    const level = this.levelFor(bars, version, tag, spacing);
-    this.accumulateVirtualColumns(level, spacing, low, high, open, close, volume, filled, columns);
+    const length = bars.length;
+    if (length > 0) {
+      this.ensureLevels(bars, version, tag, maxLevelForSpacing(length, spacing));
+    }
+    let start = 0;
+    for (let col = 0; col < columns; col++) {
+      const end = columnStartBar(col + 1, spacing, length);
+      if (start < end) {
+        const agg = this.aggregateRange(start, end);
+        low[col] = agg!.low;
+        high[col] = agg!.high;
+        open[col] = agg!.open;
+        close[col] = agg!.close;
+        volume[col] = agg!.volume;
+        filled[col] = 1;
+      } else {
+        low[col] = Infinity;
+        high[col] = -Infinity;
+        open[col] = 0;
+        close[col] = 0;
+        volume[col] = 0;
+        filled[col] = 0;
+      }
+      start = end;
+    }
     const envelope: VirtualEnvelope = { columns, capacity, barSpacing: spacing, low, high, open, close, volume, filled };
     this.virtualCached = envelope;
     this.virtualKey = key;
     return envelope;
+  }
+
+  /**
+   * Exact raw-price extreme of bars in [startIndex, endIndex] from the pyramid in
+   * O(log bar range) cells, used by envelope-mode autoscale to fit the visible slice.
+   */
+  rangeExtrema(
+    bars: readonly Bar[],
+    version: number,
+    tag: string,
+    startIndex: number,
+    endIndex: number,
+  ): { readonly low: number; readonly high: number } {
+    const length = bars.length;
+    const start = Math.max(0, Math.min(length, Math.floor(startIndex)));
+    const endInclusive = Math.min(length - 1, Math.ceil(endIndex));
+    if (length === 0 || start > endInclusive) return { low: Infinity, high: -Infinity };
+    const endExclusive = endInclusive + 1;
+    const maxLevel = 31 - Math.clz32(endExclusive - start);
+    this.ensureLevels(bars, version, tag, maxLevel);
+    const agg = this.aggregateRange(start, endExclusive)!;
+    return { low: agg.low, high: agg.high };
   }
 
   /**
@@ -356,40 +405,35 @@ export class EnvelopeCache {
       const spacing = env.barSpacing;
       const neededColumns = Math.max(1, Math.ceil(bars.length * spacing) + 2);
       if (neededColumns > env.capacity) return false;
-      const level = this.pyramid[targetLevelForSpacing(spacing)];
-      if (!level) return false;
-      const mutable = env as MutableVirtual;
-      const cellsPerColumn = level.barsPerCell * spacing;
-      const maxColumn = neededColumns - 1;
-      const lastCellColumn = Math.max(0, Math.min(maxColumn, Math.floor((level.columns - 1) / cellsPerColumn)));
-      const firstColumn = Math.max(0, lastCellColumn - 2);
-      for (let col = firstColumn; col <= maxColumn; col++) {
-        env.low[col] = Infinity;
-        env.high[col] = -Infinity;
-        env.open[col] = 0;
-        env.close[col] = 0;
-        env.volume[col] = 0;
-        env.filled[col] = 0;
+      const length = bars.length;
+      const maxLevel = maxLevelForSpacing(length, spacing);
+      while (this.pyramid.length <= maxLevel) {
+        const previous = this.pyramid.length > 0 ? this.pyramid[this.pyramid.length - 1]! : undefined;
+        this.pyramid.push(buildEnvelopeLevel(bars, 1 << this.pyramid.length, previous) as MutableLevel);
       }
-      const firstCell = Math.max(0, Math.floor(firstColumn * cellsPerColumn) - 1);
-      for (let cell = firstCell; cell < level.columns; cell++) {
-        const col = Math.max(0, Math.min(maxColumn, Math.floor(cell / cellsPerColumn)));
-        if (col < firstColumn) continue;
-        const lo = level.low[cell]!;
-        const hi = level.high[cell]!;
-        if (env.filled[col] === 0) {
+      const mutable = env as MutableVirtual;
+      const lastDataColumn = Math.max(0, Math.floor((length - 1) * spacing));
+      const firstColumn = Math.max(0, Math.min(neededColumns - 1, lastDataColumn - 2));
+      let start = columnStartBar(firstColumn, spacing, length);
+      for (let col = firstColumn; col < neededColumns; col++) {
+        const end = columnStartBar(col + 1, spacing, length);
+        if (start < end) {
+          const agg = this.aggregateRange(start, end);
+          env.low[col] = agg!.low;
+          env.high[col] = agg!.high;
+          env.open[col] = agg!.open;
+          env.close[col] = agg!.close;
+          env.volume[col] = agg!.volume;
           env.filled[col] = 1;
-          env.low[col] = lo;
-          env.high[col] = hi;
-          env.open[col] = level.open[cell]!;
-          env.close[col] = level.close[cell]!;
-          env.volume[col] = level.volume[cell]!;
         } else {
-          if (lo < env.low[col]!) env.low[col] = lo;
-          if (hi > env.high[col]!) env.high[col] = hi;
-          env.close[col] = level.close[cell]!;
-          env.volume[col] = env.volume[col]! + level.volume[cell]!;
+          env.low[col] = Infinity;
+          env.high[col] = -Infinity;
+          env.open[col] = 0;
+          env.close[col] = 0;
+          env.volume[col] = 0;
+          env.filled[col] = 0;
         }
+        start = end;
       }
       mutable.columns = neededColumns;
       this.virtualKey = expectedKey;
@@ -418,50 +462,64 @@ export class EnvelopeCache {
     return `${version}|${tag}|${bars.length}|${barSpacing.toFixed(6)}|${bars[0]?.time ?? 0}|${bars[bars.length - 1]?.time ?? 0}`;
   }
 
-  private accumulateVirtualColumns(
-    level: EnvelopeLevel,
-    spacing: number,
-    low: Float64Array,
-    high: Float64Array,
-    open: Float64Array,
-    close: Float64Array,
-    volume: Float64Array,
-    filled: Uint8Array,
-    columns: number,
-  ): void {
-    const cellsPerColumn = level.barsPerCell * spacing;
-    const maxColumn = columns - 1;
-    for (let cell = 0; cell < level.columns; cell++) {
-      const col = Math.max(0, Math.min(maxColumn, Math.floor(cell / cellsPerColumn)));
+  /** Aggregates an arbitrary aligned range of bars into one ordered cell result. */
+  private aggregateRange(start: number, endExclusive: number): RangeAggregate | null {
+    if (start >= endExclusive || this.pyramid.length === 0) return null;
+    let low = Infinity;
+    let high = -Infinity;
+    let open = 0;
+    let close = 0;
+    let volume = 0;
+    let index = start;
+    while (index < endExclusive) {
+      let maxByAlign: number;
+      if (index === 0) {
+        maxByAlign = 30;
+      } else {
+        let bits = index;
+        maxByAlign = 0;
+        while ((bits & 1) === 0) {
+          bits >>>= 1;
+          maxByAlign++;
+        }
+      }
+      const remaining = endExclusive - index;
+      const maxByLength = 31 - Math.clz32(remaining);
+      const levelIndex = Math.min(maxByAlign, maxByLength, this.pyramid.length - 1);
+      const level = this.pyramid[levelIndex]!;
+      const cell = index >>> levelIndex;
       const lo = level.low[cell]!;
       const hi = level.high[cell]!;
-      if (filled[col] === 0) {
-        filled[col] = 1;
-        low[col] = lo;
-        high[col] = hi;
-        open[col] = level.open[cell]!;
-        close[col] = level.close[cell]!;
-        volume[col] = level.volume[cell]!;
+      if (index === start) {
+        low = lo;
+        high = hi;
+        open = level.open[cell]!;
       } else {
-        if (lo < low[col]!) low[col] = lo;
-        if (hi > high[col]!) high[col] = hi;
-        close[col] = level.close[cell]!;
-        volume[col] = volume[col]! + level.volume[cell]!;
+        if (lo < low) low = lo;
+        if (hi > high) high = hi;
       }
+      close = level.close[cell]!;
+      volume += level.volume[cell]!;
+      index += 1 << levelIndex;
     }
+    return { low, high, open, close, volume };
   }
 
-  private levelFor(bars: readonly Bar[], version: number, tag: string, spacing: number): EnvelopeLevel {
+  private ensureLevels(bars: readonly Bar[], version: number, tag: string, maxLevel: number): void {
     const pyramidKey = this.pyramidKeyOf(bars, version, tag);
     if (this.pyramidKey !== pyramidKey) {
       this.pyramid = [];
       this.pyramidKey = pyramidKey;
     }
-    const targetLevel = targetLevelForSpacing(spacing);
-    while (this.pyramid.length <= targetLevel) {
+    while (this.pyramid.length <= maxLevel) {
       const previous = this.pyramid.length > 0 ? this.pyramid[this.pyramid.length - 1] : undefined;
       this.pyramid.push(buildEnvelopeLevel(bars, 1 << this.pyramid.length, previous) as MutableLevel);
     }
-    return this.pyramid[targetLevel]!;
   }
+}
+
+/** Pyramid level needed to decompose one virtual column of bars with power-of-two cells. */
+function maxLevelForSpacing(length: number, spacing: number): number {
+  const maxBars = Math.min(length, Math.ceil(1 / spacing) + 1);
+  return maxBars > 0 ? 31 - Math.clz32(maxBars) : 0;
 }

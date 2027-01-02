@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildPixelEnvelope, EnvelopeCache } from '../../src/chart/envelope.js';
+import { buildPixelEnvelope, buildVirtualEnvelope, EnvelopeCache, virtualColumnAt } from '../../src/chart/envelope.js';
 import { makeBars } from './fixtures.js';
 
 describe('Per-pixel min/max envelope (100,000 bars)', () => {
@@ -84,5 +84,102 @@ describe('Per-pixel min/max envelope (100,000 bars)', () => {
     expect(cache.get({ ...params })).toBe(first);
     cache.clear();
     expect(cache.get(params)).not.toBe(first);
+  });
+});
+
+describe('Exact virtual envelope columns (#230)', () => {
+  const spacings = [0.9, 0.73, 0.5, 0.37, 0.2, 0.11, 0.05, 0.011, 0.004, 0.002];
+
+  for (const barSpacing of spacings) {
+    it(`matches the per-bar reference at barSpacing ${barSpacing}`, () => {
+      for (const count of [37, 200, 1200]) {
+        const bars = makeBars(count, { seed: 2305 + count });
+        const cache = new EnvelopeCache();
+        const env = cache.getVirtual(bars, barSpacing, 1, 'candles');
+        const exact = buildVirtualEnvelope(bars, barSpacing);
+        expect(env.columns).toBe(exact.columns);
+        for (const field of ['low', 'high', 'open', 'close', 'volume'] as const) {
+          expect(Array.from(env[field].slice(0, env.columns))).toEqual(Array.from(exact[field].slice(0, exact.columns)));
+        }
+        expect(Array.from(env.filled.slice(0, env.columns))).toEqual(Array.from(exact.filled.slice(0, exact.columns)));
+        const lastDataColumn = Math.floor((count - 1) * barSpacing);
+        expect(env.filled[lastDataColumn]).toBe(1);
+        for (let col = lastDataColumn + 1; col < env.columns; col++) {
+          expect(env.filled[col]).toBe(0);
+        }
+      }
+    });
+  }
+
+  it('maps plot pixels at the pixel centre and never clamps to the last column', () => {
+    const bars = makeBars(1200, { seed: 2306 });
+    const barSpacing = 0.011;
+    const cache = new EnvelopeCache();
+    const env = cache.getVirtual(bars, barSpacing, 1, 'candles');
+    const firstVisibleIndex = 500.3;
+    const phase = firstVisibleIndex * barSpacing;
+    for (let col = -10; col < 1400; col++) {
+      const v = virtualColumnAt(env, col, firstVisibleIndex);
+      const expected = Math.floor(phase + col + 0.5);
+      if (expected >= 0 && expected < env.columns && env.filled[expected] === 1) {
+        expect(v).toBe(expected);
+      } else {
+        expect(v).toBe(-1);
+      }
+    }
+    const pastData = Math.ceil((bars.length - 1) * barSpacing - phase) + 2;
+    expect(virtualColumnAt(env, pastData, firstVisibleIndex)).toBe(-1);
+    expect(virtualColumnAt(env, pastData + 500, firstVisibleIndex)).toBe(-1);
+    expect(virtualColumnAt(env, 4, 0)).toBe(4);
+    expect(virtualColumnAt(env, 20_000, 0)).toBe(-1);
+  });
+
+  it('updateTail stays exact through forming revisions and appends across spacing levels', () => {
+    for (const barSpacing of [0.5, 0.11, 0.011]) {
+      const bars = makeBars(400, { seed: 2307, });
+      const cache = new EnvelopeCache();
+      const initial = cache.getVirtual(bars, barSpacing, 1, 'candles');
+      const last = bars[bars.length - 1]!;
+      bars[bars.length - 1] = { ...last, close: last.close + 0.75, high: last.high + 0.75, volume: last.volume + 55, forming: true };
+      expect(cache.updateTail(bars, barSpacing, 1, 'candles')).toBe(true);
+      const revised = cache.getVirtual(bars, barSpacing, 1, 'candles');
+      expect(revised).toBe(initial);
+      const exactRevised = new EnvelopeCache().getVirtual(bars, barSpacing, 1, 'candles');
+      for (const field of ['low', 'high', 'open', 'close', 'volume'] as const) {
+        expect(Array.from(revised[field].slice(0, revised.columns))).toEqual(Array.from(exactRevised[field].slice(0, exactRevised.columns)));
+      }
+      expect(Array.from(revised.filled.slice(0, revised.columns))).toEqual(Array.from(exactRevised.filled.slice(0, exactRevised.columns)));
+
+      const tail = bars[bars.length - 1]!;
+      bars.push({
+        time: tail.time + 60_000, open: tail.close, high: tail.close + 2, low: tail.close - 1,
+        close: tail.close + 1, volume: 321, forming: true,
+      });
+      expect(cache.updateTail(bars, barSpacing, 1, 'candles')).toBe(true);
+      const appended = cache.getVirtual(bars, barSpacing, 1, 'candles');
+      const exactAppended = new EnvelopeCache().getVirtual(bars, barSpacing, 1, 'candles');
+      expect(appended.columns).toBe(exactAppended.columns);
+      for (const field of ['low', 'high', 'open', 'close', 'volume'] as const) {
+        expect(Array.from(appended[field].slice(0, appended.columns))).toEqual(Array.from(exactAppended[field].slice(0, exactAppended.columns)));
+      }
+      expect(Array.from(appended.filled.slice(0, appended.columns))).toEqual(Array.from(exactAppended.filled.slice(0, exactAppended.columns)));
+    }
+  });
+
+  it('rangeExtrema matches brute-force extrema over arbitrary bar slices', () => {
+    const bars = makeBars(1200, { seed: 2308 });
+    const cache = new EnvelopeCache();
+    cache.getVirtual(bars, 0.05, 3, 'candles');
+    for (const [start, end] of [[0, 0], [0, 9], [1, 63], [64, 127], [500, 560], [1194, 1199], [37, 1100]] as const) {
+      const extrema = cache.rangeExtrema(bars, 3, 'candles', start, end);
+      let lo = Infinity;
+      let hi = -Infinity;
+      for (let i = start; i <= end; i++) {
+        lo = Math.min(lo, bars[i]!.low);
+        hi = Math.max(hi, bars[i]!.high);
+      }
+      expect(extrema.low).toBe(lo);
+      expect(extrema.high).toBe(hi);
+    }
   });
 });

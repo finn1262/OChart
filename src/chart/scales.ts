@@ -98,19 +98,34 @@ export function fitPriceRange(
       }
     }
   }
-  if (!Number.isFinite(min) || !Number.isFinite(max)) {
-    min = toScale(0, scale.mode, reference);
-    max = toScale(100, scale.mode, reference);
+  return finishPriceRange(min, max, scale.mode, reference);
+}
+
+/**
+ * Applies the shared fallback, degenerate-span guard and 8% padding used by every
+ * autoscale path so envelope and direct fits produce identical ranges.
+ */
+export function finishPriceRange(
+  min: number,
+  max: number,
+  mode: PriceScaleMode,
+  reference: number,
+): PriceRange {
+  let lo = min;
+  let hi = max;
+  if (!Number.isFinite(lo) || !Number.isFinite(hi)) {
+    lo = toScale(0, mode, reference);
+    hi = toScale(100, mode, reference);
   }
-  let span = max - min;
+  let span = hi - lo;
   if (span < 1e-9) {
-    const pad = Math.max(Math.abs(min) * 0.001, 1e-4);
-    min -= pad;
-    max += pad;
-    span = max - min;
+    const pad = Math.max(Math.abs(lo) * 0.001, 1e-4);
+    lo -= pad;
+    hi += pad;
+    span = hi - lo;
   }
   const pad = span * 0.08;
-  return { low: min - pad, high: max + pad, reference };
+  return { low: lo - pad, high: hi + pad, reference };
 }
 
 /** Pans a price range by a pixel delta, honouring an inverted price axis. */

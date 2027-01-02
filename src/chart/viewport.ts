@@ -1,5 +1,5 @@
 import type { Bar, ChartType, Plot, PriceScale } from '../shared/types.js';
-import { EnvelopeCache, fitPriceRangeFromEnvelope } from './envelope.js';
+import { EnvelopeCache, fitPriceRangeFromExtrema } from './envelope.js';
 import {
   fitPriceRange, makeRect, panPriceRange, scaleReference, zoomPriceRange,
   type PriceRange, type Rect,
@@ -189,12 +189,12 @@ export function refitPrice(state: ViewportState, plots: readonly Plot[] = []): v
   if (!state.autoPrice) return;
   if (state.barSpacing < 1 && state.bars.length > 0 && state.envelopeCache) {
     const display = displayBars(state);
-    const env = state.envelopeCache.getVirtual(display, state.barSpacing, state.barsVersion, state.chartType);
-    const rect = priceRect(state);
-    const offset = rect.left - state.firstVisibleIndex * state.barSpacing;
-    state.priceRange = fitPriceRangeFromEnvelope(
-      env, offset, state.firstVisibleIndex, rect.width,
-      scaleReference(display, state.firstVisibleIndex), state.priceScale.mode, plots,
+    const { start, end } = visibleBarRange(state);
+    const reference = scaleReference(display, start);
+    const extrema = state.envelopeCache.rangeExtrema(display, state.barsVersion, state.chartType, start, end);
+    state.priceRange = fitPriceRangeFromExtrema(
+      extrema.low, extrema.high, reference, state.priceScale.mode,
+      plots, start, end, Math.max(1, Math.ceil(1 / state.barSpacing)),
     );
     return;
   }
