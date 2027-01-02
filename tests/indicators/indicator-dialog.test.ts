@@ -100,7 +100,7 @@ function clickButton(editor: ReturnType<typeof createIndicatorSettingsEditor>, l
 }
 
 describe('descriptor-driven indicator settings editor', () => {
-  it('renders every declared input and style for all nine built-ins', () => {
+  it('renders every declared input and style for all built-ins', () => {
     installDom();
     for (const plugin of builtinPlugins()) {
       const editor = createIndicatorSettingsEditor({ plugin, onSave: () => undefined });
@@ -208,7 +208,7 @@ describe('descriptor-driven indicator settings editor', () => {
     expect(control(editor, 'style.line').value).toBe('#ff0000');
     clickButton(editor, 'Save indicator');
     expect(saved).toMatchObject({ period: 9, 'style.line': '#ff0000' });
-    expect(styles).toEqual({ line: '#ff0000' });
+    expect(styles).toEqual({ line: '#ff0000', lineWidth: '2' });
     const plots = BUILTIN_EXECUTORS.find((e) => e.plugin.id === 'sma')?.compute(
       Array.from({ length: 12 }, (_, i) => ({
         time: 1_700_000_000_000 + i * 60_000,
@@ -217,6 +217,76 @@ describe('descriptor-driven indicator settings editor', () => {
       saved,
     ).plots ?? [];
     expect(plots[0]?.color).toBe('#ff0000');
+  });
+
+  it('renders line-width style controls without a colour picker and validates 1..6', () => {
+    installDom();
+    const plugin = builtinPlugins().find((p) => p.id === 'bollinger') as IndicatorPlugin;
+    let saved: IndicatorInputs = {};
+    let styles: IndicatorStyles = {};
+    const editor = createIndicatorSettingsEditor({ plugin, onSave: (i, s) => { saved = i; styles = s; } });
+    const widthRow = editor.element.descendants((n) => n.dataset['fieldKey'] === 'style.lineWidth')[0];
+    expect(widthRow).toBeDefined();
+    expect(widthRow?.descendants((n) => n.type === 'color').length).toBe(0);
+    const widthInput = control(editor, 'style.lineWidth');
+    expect(widthInput.type).toBe('number');
+    expect(widthInput.value).toBe('2');
+    expect(widthInput.min).toBe('1');
+    expect(widthInput.max).toBe('6');
+
+    widthInput.value = '9';
+    clickButton(editor, 'Save indicator');
+    expect(editor.element.descendants((n) => n.className === 'ochart-form-error')[0]?.textContent).toMatch(/whole number between 1 and 6/);
+    expect(Object.keys(saved)).toEqual([]);
+    widthInput.value = '2.5';
+    clickButton(editor, 'Save indicator');
+    expect(Object.keys(saved)).toEqual([]);
+    widthInput.value = '4';
+    pickerFor(editor, 'style.band').value = '#00ff88';
+    pickerFor(editor, 'style.band').input();
+    clickButton(editor, 'Save indicator');
+    expect(saved).toMatchObject({ period: 20, stdDev: 2, 'style.band': '#00ff88', 'style.lineWidth': '4' });
+    expect(styles).toEqual({ basis: '#f0b90b', band: '#00ff88', lineWidth: '4' });
+    const plots = BUILTIN_EXECUTORS.find((e) => e.plugin.id === 'bollinger')?.compute(
+      Array.from({ length: 30 }, (_, i) => ({
+        time: 1_700_000_000_000 + i * 60_000, open: 100 + i, high: 101 + i, low: 99 + i, close: 100 + i, volume: 10,
+      })),
+      saved,
+    ).plots ?? [];
+    expect(plots.every((p) => p.lineWidth === 4)).toBe(true);
+  });
+
+  it('renders and edits script-declared mixed inputs and styles including pane metadata', () => {
+    installDom();
+    const plugin: IndicatorPlugin = {
+      id: 'script-javascript-demo', name: 'Demo Script', pane: 'pane',
+      inputs: [
+        { key: 'period', label: 'Length', type: 'integer', default: 5, min: 1, max: 50 },
+        { key: 'smooth', label: 'Smooth', type: 'boolean', default: true },
+        { key: 'mode', label: 'Mode', type: 'string', default: 'close' },
+      ],
+      styles: [{ key: 'line', label: 'Line color', default: '#2dd4bf' }],
+    };
+    let savedInputs: IndicatorInputs = {};
+    let savedStyles: IndicatorStyles = {};
+    const editor = createIndicatorSettingsEditor({
+      plugin,
+      initialInputs: { period: 9, 'style.line': '#ff0000' },
+      onSave: (i, s) => { savedInputs = i; savedStyles = s; },
+    });
+    expect(editor.element.descendants((n) => n.className === 'ochart-muted' && n.textContent === 'Oscillator pane').length).toBe(1);
+    expect(control(editor, 'period').value).toBe('9');
+    expect(control(editor, 'period').step).toBe('1');
+    expect(control(editor, 'smooth').checked).toBe(true);
+    control(editor, 'smooth').checked = false;
+    control(editor, 'mode').value = 'hl2';
+    expect(editor.readInputs()).toMatchObject({ period: 9, smooth: false, mode: 'hl2', 'style.line': '#ff0000' });
+    control(editor, 'period').value = '51';
+    expect(editor.validate()).toMatch(/<= 50/);
+    control(editor, 'period').value = '12';
+    clickButton(editor, 'Save indicator');
+    expect(savedInputs).toMatchObject({ period: 12, smooth: false, mode: 'hl2', 'style.line': '#ff0000' });
+    expect(savedStyles).toEqual({ line: '#ff0000' });
   });
 
   it('opens inside a DialogLayer-compatible host and closes on save', () => {

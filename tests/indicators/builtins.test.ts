@@ -37,11 +37,12 @@ const near = (actual: readonly (number | null)[], expected: readonly (number | n
 };
 
 describe('built-in indicator golden values', () => {
-  it('registers exactly the nine documented built-ins with editable inputs and styles', () => {
+  it('registers the documented built-ins with editable inputs, styles and categories', () => {
     expect(builtinPlugins().map((p) => p.id)).toEqual([
-      'sma', 'ema', 'vwap', 'bollinger', 'rsi', 'macd', 'atr', 'stochastic', 'volume',
+      'sma', 'ema', 'wma', 'hma', 'vwma', 'vwap', 'session-vwap', 'bollinger', 'keltner', 'donchian', 'supertrend', 'ichimoku', 'rsi', 'macd', 'stochastic', 'stoch-rsi', 'cci', 'williams-r', 'roc', 'adx', 'atr', 'obv', 'mfi', 'volume',
     ]);
     expect(builtinPlugins().every((p) => p.styles.length > 0)).toBe(true);
+    expect(builtinPlugins().every((p) => typeof p.category === 'string' && p.category.length > 0)).toBe(true);
     expect(builtinPlugins().find((p) => p.id === 'sma')?.inputs[0]?.default).toBe(20);
   });
 
@@ -107,12 +108,15 @@ describe('built-in indicator golden values', () => {
   });
 });
 
+const longSeries = Array.from({ length: 140 }, (_, i) =>
+  bar(i, 100 + Math.sin(i / 5) * 8 + i * 0.15 + ((i * 7) % 5), 10 + ((i * 13) % 23), i % 3 === 0));
+
 describe('incremental equals batch within 1e-9', () => {
   for (const plugin of builtinPlugins()) {
     it(`${plugin.id}: appending one bar leaves prior values unchanged`, () => {
       const inputs = Object.fromEntries(plugin.inputs.map((input) => [input.key, input.default]));
-      const prefix = linear.slice(0, 5).map((b, i) => bar(i, wilderCloses[i] ?? b.close, i % 2 === 0 ? 10 : 7, i % 3 === 0));
-      const full = [...prefix, bar(5, 15, 11, true)];
+      const prefix = longSeries.slice(0, 110);
+      const full = [...prefix, ...longSeries.slice(110, 140)];
       const before = compute(plugin.id, prefix, inputs);
       const after = compute(plugin.id, full, inputs);
       expect(after.length).toBe(before.length);

@@ -1,10 +1,22 @@
 import type {
-  IndicatorInputDef, IndicatorInputType, IndicatorInputs, IndicatorPlugin, IndicatorStyles,
+  IndicatorInputDef, IndicatorInputType, IndicatorInputs, IndicatorPlugin, IndicatorStyleDef, IndicatorStyles,
 } from '../shared/types.js';
 /** Prefix used in IndicatorInputs to override a plugin's default style value. */
 export const STYLE_INPUT_PREFIX = 'style.';
 
 const MAX_STRING_LENGTH = 200;
+export const MIN_LINE_WIDTH = 1;
+export const MAX_LINE_WIDTH = 6;
+
+/** Parses an indicator line-width style value (whole number 1..6) or returns undefined. */
+export function parseLineWidth(value: unknown): number | undefined {
+  let parsed: number | undefined;
+  if (typeof value === 'number') parsed = value;
+  else if (typeof value === 'string' && value.trim().length > 0) parsed = Number(value.trim());
+  if (parsed === undefined || !Number.isFinite(parsed) || !Number.isInteger(parsed)) return undefined;
+  if (parsed < MIN_LINE_WIDTH || parsed > MAX_LINE_WIDTH) return undefined;
+  return parsed;
+}
 const NAMED_COLORS = new Set([
   'black', 'white', 'red', 'green', 'blue', 'gray', 'grey', 'silver', 'orange',
   'yellow', 'purple', 'aqua', 'teal', 'lime', 'navy', 'maroon', 'transparent',
@@ -57,6 +69,17 @@ export function validateIndicatorInput(def: IndicatorInputDef, raw: unknown): st
   return undefined;
 }
 
+function coerceStyle(def: IndicatorStyleDef, overrides?: IndicatorInputs | IndicatorStyles): string {
+  const bare = overrides?.[def.key];
+  const prefixed = overrides?.[STYLE_INPUT_PREFIX + def.key];
+  if (def.kind === 'width') {
+    const width = parseLineWidth(prefixed) ?? parseLineWidth(bare) ?? parseLineWidth(def.default) ?? 2;
+    return String(width);
+  }
+  const candidate = isValidColor(prefixed) ? prefixed : isValidColor(bare) ? bare : def.default;
+  return isValidColor(candidate) ? candidate.trim() : '#d1d4dc';
+}
+
 function coerceInput(def: IndicatorInputDef, raw: unknown): number | boolean | string {
   const fallback = def.default;
   if (def.type === 'boolean') {
@@ -104,10 +127,7 @@ export function normalizeIndicatorStyles(
 ): IndicatorStyles {
   const out: IndicatorStyles = {};
   for (const def of plugin.styles) {
-    const bare = overrides?.[def.key];
-    const prefixed = overrides?.[STYLE_INPUT_PREFIX + def.key];
-    const candidate = isValidColor(prefixed) ? prefixed : isValidColor(bare) ? bare : def.default;
-    out[def.key] = isValidColor(candidate) ? candidate.trim() : '#d1d4dc';
+    out[def.key] = coerceStyle(def, overrides);
   }
   return out;
 }
@@ -117,6 +137,7 @@ export function styleInputsFromStyles(styles: IndicatorStyles): IndicatorInputs 
   const out: IndicatorInputs = {};
   for (const [key, value] of Object.entries(styles)) {
     if (isValidColor(value)) out[STYLE_INPUT_PREFIX + key] = value.trim();
+    else if (parseLineWidth(value) !== undefined) out[STYLE_INPUT_PREFIX + key] = String(parseLineWidth(value));
   }
   return out;
 }
@@ -153,7 +174,14 @@ export function validateIndicatorInputs(
   }
   for (const def of plugin.styles) {
     const candidate = overrides[STYLE_INPUT_PREFIX + def.key] ?? overrides[def.key];
-    if (candidate !== undefined && !isValidColor(candidate)) return def.label + ' must be a valid colour';
+    if (candidate === undefined) continue;
+    if (def.kind === 'width') {
+      if (parseLineWidth(candidate) === undefined) {
+        return def.label + ' must be a whole number between ' + MIN_LINE_WIDTH + ' and ' + MAX_LINE_WIDTH;
+      }
+    } else if (!isValidColor(candidate)) {
+      return def.label + ' must be a valid colour';
+    }
   }
   return undefined;
 }

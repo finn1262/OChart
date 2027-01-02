@@ -1,11 +1,13 @@
 import type {
-  DrawingAnchor, DrawingStyle, IndicatorPlugin, PriceScaleMode, ScriptLanguage, StudyInstance,
+  DrawingAnchor, DrawingStyle, PriceScaleMode,
 } from '../shared/types.js';
 import type { ZOrderDirection } from '../chart/drawings.js';
 import type { ChartAppearance } from './settings.js';
 import { DEFAULT_APPEARANCE, validateAppearance } from './settings.js';
-import { clearChildren, el, makeButton } from './dom.js';
-import { createIndicatorSettingsEditor } from './indicator-dialog.js';
+import { el, makeButton } from './dom.js';
+import {
+  openIndicatorManagerDialog, type IndicatorManagerOptions,
+} from './indicator-dialog.js';
 
 /** O-Chart modal dialogs: settings, studies/scripts and drawing properties. */
 
@@ -206,221 +208,11 @@ export function openSettingsDialog(
   return handle;
 }
 
-export interface IndicatorDialogOptions {
-  readonly plugins: readonly { id: string; name: string; pane: 'overlay' | 'pane' }[];
-  readonly activeStudies: readonly StudyInstance[];
-  /** Optional live study list used by the Active tab after mutations. */
-  readonly getActiveStudies?: () => readonly StudyInstance[];
-  readonly onAddStudy: (
-    pluginId: string,
-    inputs: Record<string, number | boolean | string>,
-    styles: Record<string, string>,
-  ) => Promise<string | null>;
-  readonly onToggleStudy: (studyId: string) => void;
-  readonly onRemoveStudy: (studyId: string) => void;
-  readonly onRegisterScript: (source: string, language: ScriptLanguage, name: string) => Promise<string | null>;
-  /** Resolves declared inputs and styles for descriptor-driven editing. */
-  readonly getPlugin?: (id: string) => IndicatorPlugin | undefined;
-  readonly onEditStudy?: (studyId: string) => void;
-  readonly onEditScriptSource?: (study: StudyInstance) => void;
-  readonly onDeleteScript?: (study: StudyInstance) => void;
-  readonly onRecompileScript?: (study: StudyInstance) => void;
-}
+export type { IndicatorManagerOptions as IndicatorDialogOptions } from './indicator-dialog.js';
 
-export function openIndicatorDialog(layer: DialogLayer, options: IndicatorDialogOptions): DialogHandle {
-  const body = el('div', 'ochart-dialog-body');
-  const tabs = el('div', 'ochart-tabs');
-  const panels = el('div', 'ochart-tab-panels');
-  const studyPanel = el('div', 'ochart-tab-panel');
-  const activePanel = el('div', 'ochart-tab-panel');
-  const scriptPanel = el('div', 'ochart-tab-panel');
-  panels.append(studyPanel, activePanel, scriptPanel);
-
-  const activate = (name: 'studies' | 'active' | 'scripts'): void => {
-    studyPanel.hidden = name !== 'studies';
-    activePanel.hidden = name !== 'active';
-    scriptPanel.hidden = name !== 'scripts';
-    for (const [key, button] of tabButtons) button.classList.toggle('is-active', key === name);
-  };
-  const tabButtons = new Map<string, HTMLButtonElement>();
-  for (const [key, label] of [['studies', 'Indicators'], ['active', 'Active'], ['scripts', 'Script editor']] as const) {
-    const button = makeButton({ className: 'ochart-tab', label, title: label, onClick: () => activate(key) });
-    tabButtons.set(key, button);
-    tabs.appendChild(button);
-  }
-
-  // Studies tab
-  const filter = el('input', 'ochart-input');
-  filter.placeholder = 'Filter indicators…';
-  filter.setAttribute('aria-label', 'Filter indicators');
-  studyPanel.appendChild(filter);
-  const pluginList = el('div', 'ochart-picker-list');
-  const detail = el('div', 'ochart-study-form');
-  studyPanel.append(pluginList, detail);
-  let selectedPlugin: string | null = null;
-  const studyError = el('div', 'ochart-form-error');
-
-  function renderDetail(): void {
-    clearChildren(detail);
-    const plugin = selectedPlugin === null ? undefined : options.getPlugin?.(selectedPlugin);
-    if (!plugin) {
-      detail.appendChild(el('div', 'ochart-empty', 'Choose an indicator to edit its declared inputs and styles'));
-      return;
-    }
-    const editor = createIndicatorSettingsEditor({
-      plugin,
-      onSave: (inputs, styles) => {
-        void options.onAddStudy(plugin.id, inputs, styles).then((error) => {
-          studyError.textContent = error ?? '';
-          if (!error) handle.close();
-        });
-      },
-    });
-    // Preserve the documented Add indicator button title for existing running-app QA.
-    const submit = editor.element.querySelector<HTMLButtonElement>('.ochart-btn-primary');
-    if (submit) submit.title = 'Add selected indicator to the active chart';
-    detail.append(editor.element, studyError);
-  }
-
-  function renderPlugins(): void {
-    clearChildren(pluginList);
-    const query = filter.value.trim().toLowerCase();
-    const matches = options.plugins.filter((plugin) =>
-      plugin.name.toLowerCase().includes(query) || plugin.id.toLowerCase().includes(query));
-    if (matches.length === 0) pluginList.appendChild(el('div', 'ochart-empty', 'No indicators available'));
-    for (const plugin of matches.slice(0, 60)) {
-      const row = makeButton({
-        className: plugin.id === selectedPlugin ? 'ochart-menu-row is-active' : 'ochart-menu-row',
-        label: plugin.name,
-        title: plugin.id,
-        onClick: () => {
-          selectedPlugin = plugin.id;
-          renderPlugins();
-          renderDetail();
-        },
-      });
-      row.appendChild(el('span', 'ochart-muted', plugin.pane));
-      pluginList.appendChild(row);
-    }
-  }
-  filter.addEventListener('input', renderPlugins);
-  renderPlugins();
-
-  // Active tab
-  function renderActive(): void {
-    clearChildren(activePanel);
-    const studies = options.getActiveStudies?.() ?? options.activeStudies;
-    if (studies.length === 0) {
-      activePanel.appendChild(el('div', 'ochart-empty', 'No active studies on this chart'));
-      return;
-    }
-    for (const study of studies) {
-      const row = el('div', 'ochart-object-row');
-      row.append(el('span', 'ochart-object-name', study.pluginId));
-      row.appendChild(makeButton({
-        className: 'ochart-icon-btn',
-        iconName: study.visible ? 'eye' : 'eyeOff',
-        title: study.visible ? 'Hide study' : 'Show study',
-        onClick: () => {
-          options.onToggleStudy(study.id);
-          renderActive();
-        },
-      }));
-      if (options.onEditStudy) {
-        row.appendChild(makeButton({
-          className: 'ochart-icon-btn',
-          iconName: 'sliders',
-          title: 'Edit indicator settings',
-          onClick: () => options.onEditStudy?.(study.id),
-        }));
-      }
-      const isScript = /^(script-|pine-|python-)/.test(study.pluginId);
-      if (isScript && options.onEditScriptSource) {
-        row.appendChild(makeButton({
-          className: 'ochart-icon-btn',
-          iconName: 'script',
-          title: 'Edit source code',
-          onClick: () => options.onEditScriptSource?.(study),
-        }));
-      }
-      if (isScript && options.onRecompileScript) {
-        row.appendChild(makeButton({
-          className: 'ochart-icon-btn',
-          iconName: 'refresh',
-          title: 'Recompile script',
-          onClick: () => options.onRecompileScript?.(study),
-        }));
-      }
-      if (isScript && options.onDeleteScript) {
-        row.appendChild(makeButton({
-          className: 'ochart-icon-btn',
-          iconName: 'close',
-          title: 'Delete script',
-          onClick: () => { void Promise.resolve(options.onDeleteScript?.(study)).then(renderActive); },
-        }));
-      }
-      row.appendChild(makeButton({
-        className: 'ochart-icon-btn',
-        iconName: 'trash',
-        title: 'Remove study',
-        onClick: () => {
-          options.onRemoveStudy(study.id);
-          renderActive();
-        },
-      }));
-      activePanel.appendChild(row);
-    }
-  }
-  renderActive();
-
-  // Script editor tab
-  const nameInput = el('input', 'ochart-input');
-  nameInput.placeholder = 'Script name';
-  nameInput.setAttribute('aria-label', 'Script name');
-  const languageSelect = el('select', 'ochart-input');
-  for (const language of ['javascript', 'typescript', 'pine', 'python'] as const) {
-    const option = el('option', '', language);
-    option.value = language;
-    languageSelect.appendChild(option);
-  }
-  const sourceArea = el('textarea', 'ochart-code-area');
-  sourceArea.rows = 12;
-  sourceArea.spellcheck = false;
-  sourceArea.setAttribute('aria-label', 'Script source');
-  sourceArea.placeholder = '// Original O-Chart indicator script';
-  const scriptError = el('div', 'ochart-form-error');
-  scriptPanel.append(
-    field('Name', nameInput),
-    field('Language', languageSelect),
-    field('Source', sourceArea),
-    scriptError,
-    footer([
-      makeButton({
-        className: 'ochart-btn ochart-btn-primary',
-        label: 'Compile & add',
-        title: 'Compile script and add to the chart',
-        onClick: () => {
-          const source = sourceArea.value.trim();
-          if (source.length === 0) {
-            scriptError.textContent = 'Enter script source first.';
-            return;
-          }
-          void options.onRegisterScript(source, languageSelect.value as ScriptLanguage, nameInput.value.trim() || 'Untitled script')
-            .then((error) => {
-              scriptError.textContent = error ?? '';
-              if (!error) handle.close();
-            });
-        },
-      }),
-    ]),
-  );
-
-  body.append(tabs, panels, footer([
-    makeButton({ label: 'Close', title: 'Close', onClick: () => handle.close() }),
-  ]));
-  const handle = layer.open('Indicators & scripts', body, true);
-  activate('studies');
-  return handle;
+/** Opens the indicators & scripts manager (picker, active studies, script editor). */
+export function openIndicatorDialog(layer: DialogLayer, options: IndicatorManagerOptions): DialogHandle {
+  return openIndicatorManagerDialog(layer, options);
 }
 
 export interface DrawingPropertiesPatch {

@@ -6,7 +6,7 @@ import {
   styleInputsFromStyles, validateIndicatorInputs, validateIndicatorInput,
 } from '../../src/indicators/settings.js';
 
-function bars(count = 40): Bar[] {
+function bars(count = 160): Bar[] {
   return Array.from({ length: count }, (_, i) => {
     const close = 100 + Math.sin(i / 3) * 10 + i * 0.25;
     return {
@@ -43,7 +43,7 @@ function overriddenInputValue(plugin: IndicatorPlugin, key: string, def: Indicat
 }
 
 describe('descriptor-driven indicator settings', () => {
-  it('exposes every declared input of all nine built-ins and resolves overrides', () => {
+  it('exposes every declared input of all built-ins and resolves overrides', () => {
     for (const plugin of builtinPlugins()) {
       const defaults = resolveIndicatorInputs(plugin);
       expect(Object.keys(defaults).sort()).toEqual(plugin.inputs.map((i) => i.key).sort());
@@ -60,27 +60,31 @@ describe('descriptor-driven indicator settings', () => {
   it('changes computed values when any declared input of a built-in is edited', () => {
     for (const plugin of builtinPlugins()) {
       const defaults = resolveIndicatorInputs(plugin);
-      const baseline = compute(plugin.id, defaults).map((p) => p.values.slice());
+      const baseline = compute(plugin.id, defaults);
       for (const def of plugin.inputs) {
         const next = overriddenInputValue(plugin, def.key, def);
         if (typeof next !== 'number') continue;
         const updated = compute(plugin.id, { ...defaults, [def.key]: next });
-        const differs = updated.some((plot, p) =>
-          plot.values.some((v, i) => v !== baseline[p]?.[i]));
+        const differs = updated.some((plot, p) => plot.values.some((v, i) => v !== baseline[p]?.values[i])
+          || (plot.values2 ?? []).some((v, i) => v !== baseline[p]?.values2?.[i]));
         expect(differs, `${plugin.id}.${def.key} should affect plots`).toBe(true);
       }
     }
   });
 
-  it('routes every declared style override of all nine built-ins into plot colours', () => {
+  it('routes every declared style override of all built-ins into plot colours or line widths', () => {
     for (const plugin of builtinPlugins()) {
       const baseline = compute(plugin.id, resolveIndicatorInputs(plugin));
       for (const style of plugin.styles) {
-        const color = '#123456';
-        const plots = compute(plugin.id, { [`${STYLE_INPUT_PREFIX}${style.key}`]: color });
+        const plots = compute(plugin.id, { [`${STYLE_INPUT_PREFIX}${style.key}`]: style.kind === 'width' ? '5' : '#123456' });
         expect(plots.length).toBe(baseline.length);
-        expect(plots.some((p) => p.color === color), `${plugin.id} style ${style.key}`).toBe(true);
-        expect(normalizeIndicatorStyles(plugin, { [`${STYLE_INPUT_PREFIX}${style.key}`]: color })[style.key]).toBe(color);
+        if (style.kind === 'width') {
+          expect(plots.some((p) => p.lineWidth === 5 && p.kind !== 'histogram'), `${plugin.id} style ${style.key}`).toBe(true);
+          expect(normalizeIndicatorStyles(plugin, { [`${STYLE_INPUT_PREFIX}${style.key}`]: '5' })[style.key]).toBe('5');
+        } else {
+          expect(plots.some((p) => p.color === '#123456'), `${plugin.id} style ${style.key}`).toBe(true);
+          expect(normalizeIndicatorStyles(plugin, { [`${STYLE_INPUT_PREFIX}${style.key}`]: '#123456' })[style.key]).toBe('#123456');
+        }
       }
     }
   });
@@ -128,7 +132,12 @@ describe('descriptor-driven indicator settings', () => {
     expect(validateIndicatorInputs(plugin, { period: 20, stdDev: 2, 'style.band': 'url(evil)' })).toMatch(/colour/);
     expect(resolveIndicatorInputs(plugin, { period: Number.NaN, stdDev: Infinity })).toEqual({ period: 20, stdDev: 2 });
     expect(normalizeIndicatorStyles(plugin, { 'style.band': 'not-a-color' })).toEqual({
-      basis: '#f0b90b', band: '#4f9cff',
+      basis: '#f0b90b', band: '#4f9cff', lineWidth: '2',
+    });
+    expect(validateIndicatorInputs(plugin, { 'style.lineWidth': '9' })).toMatch(/whole number between 1 and 6/);
+    expect(validateIndicatorInputs(plugin, { 'style.lineWidth': '2.5' })).toMatch(/whole number/);
+    expect(normalizeIndicatorStyles(plugin, { 'style.lineWidth': '9' })).toEqual({
+      basis: '#f0b90b', band: '#4f9cff', lineWidth: '2',
     });
   });
 });

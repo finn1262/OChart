@@ -1486,9 +1486,13 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
               return;
             }
             const nextId = result.id;
+            const previousId = study.pluginId;
             // Replace references in every pane/layout atomically so no dangling old ID remains.
-            rewriteScriptStudies(study.pluginId, nextId);
+            rewriteScriptStudies(previousId, nextId);
             await service.persistScript?.(nextId, window.ochart);
+            // Editing source changes the deterministic ID; drop the superseded record so the
+            // manifest and picker do not keep an orphaned copy of the old script.
+            if (nextId !== previousId) await service.deleteScript?.(previousId, window.ochart);
             refreshUI();
             scheduleSave();
             handle.close();
@@ -1549,9 +1553,14 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       setIndicatorError(activePane, result.error);
       return;
     }
-    if (result.id && result.id !== study.pluginId) rewriteScriptStudies(study.pluginId, result.id);
-    else recomputeScriptPanes(study.pluginId);
-    await service.persistScript?.(result.id ?? study.pluginId, window.ochart);
+    const previousId = study.pluginId;
+    if (result.id && result.id !== previousId) rewriteScriptStudies(previousId, result.id);
+    await service.persistScript?.(result.id ?? previousId, window.ochart);
+    if (result.id && result.id !== previousId) {
+      await service.deleteScript?.(previousId, window.ochart);
+    } else {
+      recomputeScriptPanes(previousId);
+    }
     toast('Script recompiled');
   }
 

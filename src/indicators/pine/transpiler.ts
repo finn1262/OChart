@@ -7,6 +7,7 @@ import type {
   IndicatorInputDef,
   IndicatorInputs,
   IndicatorResult,
+  IndicatorStyleDef,
   Plot,
   ScriptCompileError,
   ScriptLanguage,
@@ -14,7 +15,7 @@ import type {
 } from '../../shared/types.js';
 import type { ScriptRuntime } from '../../shared/contracts.js';
 import { executeScript } from '../quickjs-core.js';
-import { resolveIndicatorInputs } from '../settings.js';
+import { normalizeIndicatorStyles, resolveIndicatorConfiguration } from '../settings.js';
 import { PINE_RUNTIME_SOURCE } from './runtime.js';
 
 export type PineCompileResult =
@@ -42,6 +43,7 @@ interface Context {
   readonly scalarVars: Set<string>;
   readonly seriesVars: Set<string>;
   readonly inputs: IndicatorInputDef[];
+  readonly styles: IndicatorStyleDef[];
   readonly hoisted: string[];
   readonly preDecls: string[];
   readonly preStatements: string[];
@@ -52,6 +54,35 @@ interface Context {
   inlineCount: number;
   plotCount: number;
   background: boolean;
+}
+
+/** Palette mirrors the sandboxed runtime's color.* map for static style metadata. */
+const PINE_COLOR_HEX: Readonly<Record<string, string>> = {
+  red: '#ef5350', green: '#26a69a', blue: '#42a5f5', orange: '#ff9800',
+  yellow: '#ffeb3b', purple: '#ab47bc', white: '#ffffff', gray: '#9e9e9e',
+  aqua: '#00bcd4', teal: '#009688', lime: '#cddc39', navy: '#1e3a5f',
+  maroon: '#8b0000', black: '#000000', silver: '#b0bec5',
+};
+
+/** Resolves a plot color expression to its static default hex when known at compile time. */
+function staticColorDefault(colorJs: string): string | undefined {
+  const literal = stringLiteral(colorJs);
+  if (literal !== undefined && /^#[0-9a-fA-F]{3,8}$/.test(literal)) return literal;
+  const named = /^__pine\.colors\[['"]([A-Za-z]+)['"]\]$/.exec(colorJs);
+  if (named?.[1]) return PINE_COLOR_HEX[named[1]];
+  return undefined;
+}
+
+/** Wraps a plot colour so an editable style override wins over the script literal. */
+function styledColor(styleKey: string, colorJs: string): string {
+  return `(typeof styles === 'object' && styles !== null && typeof styles[${jsString(styleKey)}] === 'string' ? styles[${jsString(styleKey)}] : ${colorJs})`;
+}
+
+function registerPineStyle(ctx: Context, id: string, title: string, colorJs: string): void {
+  const staticDefault = staticColorDefault(colorJs);
+  if (staticDefault === undefined) return;
+  const label = `${title} color`.slice(0, 80);
+  ctx.styles.push({ key: id, label, default: staticDefault });
 }
 
 const TA_FUNCS: Readonly<Record<string, number>> = {
@@ -582,9 +613,7 @@ function declareInput(name: string, text: string, ctx: Context, line: number): P
     type = 'color';
     const color = colorExpr(defval, ctx, line);
     if (isPineError(color)) return color;
-    def = typeof color === 'string' && color.startsWith('__pine.colors[')
-      ? (stringLiteral(color.slice(color.indexOf('[') + 1, -1)) ?? '#4f9cff')
-      : stringLiteral(defval) ?? '#4f9cff';
+    def = (typeof color === 'string' ? staticColorDefault(color) : undefined) ?? '#4f9cff';
   }
 
   const min = parsed['minval'] === undefined ? undefined : numericLiteral(parsed['minval'], line);
@@ -621,7 +650,8 @@ function emitPlotCall(text: string, ctx: Context, line: number): PineError | und
     const expr = compileScalarExpr(parsed['series'] ?? '', ctx, line);
     if (isPineError(expr)) return expr;
     const id = `p${ctx.plotCount++}`;
-    ctx.preStatements.push(`__plots.define(${jsString(id)}, ${jsString(title)}, 'line', ${color}, ${width});`);
+    registerPineStyle(ctx, id, title, color);
+    ctx.preStatements.push(`__plots.define(${jsString(id)}, ${jsString(title)}, 'line', ${styledColor(id, color)}, ${width});`);
     ctx.body.push(`__plots.push(${jsString(id)}, __i, ${expr});`);
     return undefined;
   }
@@ -639,7 +669,8 @@ function emitPlotCall(text: string, ctx: Context, line: number): PineError | und
     if (isPineError(expr)) return expr;
     const marker = location === 'abovebar' ? '__pine.at(__pine.p.high, __i)' : location === 'belowbar' ? '__pine.at(__pine.p.low, __i)' : '__pine.at(__pine.p.close, __i)';
     const id = `p${ctx.plotCount++}`;
-    ctx.preStatements.push(`__plots.define(${jsString(id)}, ${jsString(title)}, 'dots', ${color}, 2);`);
+    registerPineStyle(ctx, id, title, color);
+    ctx.preStatements.push(`__plots.define(${jsString(id)}, ${jsString(title)}, 'dots', ${styledColor(id, color)}, 2);`);
     ctx.body.push(`__plots.push(${jsString(id)}, __i, __pine.ops.truthy(${expr}) ? ${marker} : null);`);
     return undefined;
   }
@@ -663,7 +694,8 @@ function emitPlotCall(text: string, ctx: Context, line: number): PineError | und
     const color = parsed['color'] === undefined ? "'#9e9e9e'" : colorExpr(parsed['color'], ctx, line);
     if (isPineError(color)) return color;
     const id = `p${ctx.plotCount++}`;
-    ctx.preStatements.push(`__plots.define(${jsString(id)}, ${jsString(title)}, 'line', ${color}, 1);`);
+    registerPineStyle(ctx, id, title, color);
+    ctx.preStatements.push(`__plots.define(${jsString(id)}, ${jsString(title)}, 'line', ${styledColor(id, color)}, 1);`);
     ctx.preStatements.push(`__plots.fill(${jsString(id)}, ${priceJs});`);
     return undefined;
   }
@@ -859,6 +891,7 @@ export function transpilePine(source: string, name?: string): PineCompileResult 
     body: [],
     name: name ?? 'Pine Script',
     pane: 'pane',
+    styles: [],
     taCount: 0,
     inlineCount: 0,
     plotCount: 0,
@@ -906,7 +939,7 @@ export function transpilePine(source: string, name?: string): PineCompileResult 
     language: 'pine',
     name: moduleName,
     inputs: ctx.inputs,
-    styles: [],
+    styles: ctx.styles,
     pane: ctx.pane,
   };
 
@@ -943,8 +976,11 @@ export function createPineRuntime(): ScriptRuntime {
     async execute(module, bars: readonly Bar[], inputs: IndicatorInputs): Promise<IndicatorResult> {
       const code = compiled.get(module.id);
       if (!code) return { plots: [], error: { message: 'Pine script has not been compiled' } };
-      const resolved = resolveIndicatorInputs(module, inputs);
-      return executeScript({ source: code, language: 'javascript', bars, inputs: resolved });
+      const resolved = resolveIndicatorConfiguration(module, inputs);
+      return executeScript({
+        source: code, language: 'javascript', bars,
+        inputs: resolved.inputs, styles: resolved.styles,
+      });
     },
     dispose() {
       compiled.clear();
@@ -952,4 +988,5 @@ export function createPineRuntime(): ScriptRuntime {
   };
 }
 
+export { normalizeIndicatorStyles };
 export type { IndicatorInputs, Plot };

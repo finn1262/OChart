@@ -42,7 +42,7 @@ describe('oscillator pane assignment and normalization', () => {
     expect([...studyPaneIndex(studies, plugins).entries()]).toEqual([
       ['s1', 'overlay'], ['s2', 'overlay'], ['s3', 1], ['s4', 2], ['s5', 3], ['s6', 4],
     ]);
-    expect(plotsForStudy(plugins[5] as (typeof plugins)[number], plotsByStudy['s6'] ?? []).pane).toBe('pane');
+    expect(plotsForStudy(plugins.find((p) => p.id === 'stochastic') as (typeof plugins)[number], plotsByStudy['s6'] ?? []).pane).toBe('pane');
   });
 
   it('keeps overlay plots on the price pane and normalizes each oscillator pane independently', () => {
