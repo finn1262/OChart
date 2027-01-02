@@ -559,11 +559,28 @@ test('collapsible side and bottom panels persist and keep canvases valid (#211)'
     expect(canvasBox?.height ?? 0).toBeGreaterThan(200);
     await page.locator('button[title="Activity log"]').click();
     await expect(page.locator('.ochart-bottom-content')).toContainText(/No activity|quarantined|workspace/i);
-    await page.waitForTimeout(300);
+    // Resize the bottom panel by dragging its separator, then verify height persists.
+    const resizer = page.locator('.ochart-bottom-resizer');
+    const resizerBox = await resizer.boundingBox();
+    expect(resizerBox).not.toBeNull();
+    if (resizerBox) {
+      await page.mouse.move(resizerBox.x + resizerBox.width / 2, resizerBox.y + resizerBox.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(resizerBox.x + resizerBox.width / 2, resizerBox.y - 60, { steps: 5 });
+      await page.mouse.up();
+    }
+    const draggedHeight = await page.locator('.ochart-bottom-panel').evaluate((e) => e.getBoundingClientRect().height);
+    expect(draggedHeight).toBeGreaterThan(200);
+    await expect.poll(async () =>
+      (await page.evaluate(() => window.ochart.loadWorkspace()))?.preferences.bottomPanelHeight,
+    ).toBe(Math.round(draggedHeight));
     const saved = await page.evaluate(() => window.ochart.loadWorkspace());
     expect(saved?.preferences.showRightPanel).toBe(false);
     expect(saved?.preferences.showBottomPanel).toBe(true);
     await page.reload();
+    await expect.poll(async () =>
+      page.locator('.ochart-bottom-panel').evaluate((e) => e.getBoundingClientRect().height),
+    ).toBe(Math.round(draggedHeight));
     await expect(page.locator('.ochart-right-panel')).toBeHidden();
     await expect(page.locator('.ochart-bottom-panel')).toBeVisible();
     for (const [width, height] of [[1366, 768], [1920, 1080], [2560, 1440]] as const) {

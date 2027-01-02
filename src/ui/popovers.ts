@@ -335,7 +335,7 @@ export function openMoreMenu(
           action();
         },
       });
-      row.setAttribute('role', 'menuitem');
+      row.setAttribute('role', checked === undefined ? 'menuitem' : 'menuitemcheckbox');
       if (checked !== undefined) row.setAttribute('aria-checked', String(checked));
       card.appendChild(row);
       rows.push(row);

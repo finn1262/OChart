@@ -112,6 +112,7 @@ export function createBottomPanel(callbacks: BottomPanelCallbacks): BottomPanelC
     const onMove = (move: PointerEvent): void => {
       const height = Math.max(MIN_HEIGHT, Math.min(MAX_HEIGHT, Math.round(startHeight + startY - move.clientY)));
       element.style.height = `${height}px`;
+      resizer.setAttribute('aria-valuenow', String(height));
       callbacks.onHeightChange(height);
     };
     const onUp = (): void => {
