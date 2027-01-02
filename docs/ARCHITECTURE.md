@@ -44,4 +44,4 @@ The frozen `OChartBridge` is extended additively with `readImportFile` (`import:
 
 - Visible-range culling and cached min/max envelopes for 100,000 bars.
 - Coalesced live bar updates commit once per animation frame; in-place forming-bar updates avoid copying the full series.
-- Heavy parsing, aggregation and script execution are designed to run in main/worker contexts; script execution runs in Web Workers, and live-bar updates are coalesced to one animation-frame commit. Full worker offloading of CSV/JSON parsing is a follow-up.
+- User scripts execute in worker-probed QuickJS/Pyodide WASM Web Workers with a main-thread sandbox fallback; closed-history disk caching avoids duplicate REST history fetches, and forming-bar commits update only the tail bar/envelope/dirty column. Full worker offloading of CSV/JSON parsing and trade-derived forming-bar aggregation remains a follow-up.
