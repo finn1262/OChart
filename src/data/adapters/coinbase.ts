@@ -3,7 +3,7 @@ import type { HistoryRequest } from '../../shared/contracts.js';
 import { parseTimeframe, timeframeMs } from '../timeframes.js';
 import {
   asArray, asObject, chooseNativeInterval, field, num, str, toBar, toTrade, toVenueTrade, unmarkedBar,
-  type JsonValue, type NativeInterval, type SubscriptionEvent, type VenueSpec,
+  type HistoryPage, type JsonValue, type NativeInterval, type SubscriptionEvent, type VenueSpec,
 } from './support.js';
 
 const REST = 'https://api.coinbase.com';
@@ -167,7 +167,8 @@ export function parseTickerChannel(json: JsonValue): readonly Trade[] {
 
 export function coinbaseNativeInterval(timeframe: Timeframe): NativeInterval | null {
   if (timeframe.unit === 'seconds' || timeframe.unit === 'ticks') return null;
-  if (timeframe.unit === 'weeks' || timeframe.unit === 'months') return NATIVES[7] ?? null;
+  // Coinbase has no native weekly/monthly candles; aggregate from UTC-aligned daily candles.
+  if (timeframe.unit === 'weeks' || timeframe.unit === 'months' || timeframe.unit === 'days') return NATIVES[7] ?? null;
   const ms = timeframeMs(timeframe);
   return ms === null ? null : chooseNativeInterval(NATIVES, ms);
 }
@@ -179,11 +180,23 @@ export const coinbaseSpec: VenueSpec = {
   wsBase: WS,
   capabilities: { history: true, trades: true, bars: true, symbolDiscovery: true, maxHistoryBars: 350 },
   nativeInterval: coinbaseNativeInterval,
-  historyRequest: (symbol, native, request: HistoryRequest) => {
-    const query = new URLSearchParams({ granularity: native.code, limit: String(Math.min(request.limit, 350)) });
-    if (request.endTime !== undefined) query.set('end', new Date(request.endTime).toISOString());
+  historyPageLimit: 350,
+  historyRequest: (symbol, native, request: HistoryRequest, page?: HistoryPage) => {
+    const limit = Math.min(page?.limit ?? request.limit, 350);
+    const query = new URLSearchParams({ granularity: native.code, limit: String(limit) });
+    const endTime = page !== undefined ? page.endTime : request.endTime;
+    const nativeMs = timeframeMs(native.timeframe);
+    if (endTime !== undefined && nativeMs !== null && nativeMs > 0) {
+      // Coinbase Advanced Trade expects Unix seconds and aligns windows to candle boundaries.
+      const alignedEnd = Math.floor(endTime / nativeMs) * nativeMs;
+      const start = alignedEnd - (limit - 1) * nativeMs;
+      query.set('start', String(Math.floor(start / 1000)));
+      query.set('end', String(Math.floor(alignedEnd / 1000)));
+    }
     return { url: `${REST}/api/v3/brokerage/market/products/${encodeURIComponent(symbol)}/candles?${query.toString()}` };
   },
+  tradesPageLimit: 100,
+  tradesPaginated: false,
   tradesRequest: (symbol, limit) => ({
     url: `${REST}/api/v3/brokerage/market/products/${encodeURIComponent(symbol)}/trades?limit=${Math.min(limit, 100)}`,
   }),

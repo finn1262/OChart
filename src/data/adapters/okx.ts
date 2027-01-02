@@ -2,8 +2,8 @@ import type { Bar, SymbolInfo, Timeframe, Trade } from '../../shared/types.js';
 import type { HistoryRequest } from '../../shared/contracts.js';
 import { parseTimeframe, timeframeMs } from '../timeframes.js';
 import {
-  asArray, asObject, chooseNativeInterval, field, normalizeBars, normalizeTrades, num, str, toBar, toTrade, toVenueTrade,
-  type JsonValue, type NativeInterval, type SubscriptionEvent, type VenueSpec,
+  asArray, asObject, chooseNativeInterval, field, normalizeBars, num, str, toBar, toVenueTrade,
+  type HistoryPage, type JsonValue, type NativeInterval, type SubscriptionEvent, type TradePage, type VenueSpec,
 } from './support.js';
 
 const REST = 'https://www.okx.com';
@@ -24,6 +24,12 @@ const NATIVES: readonly { readonly code: string; readonly timeframe: Timeframe }
   { code: '1W', timeframe: parseTimeframe('1W') },
   { code: '1M', timeframe: parseTimeframe('1M') },
 ];
+
+function okxNative(code: string): NativeInterval {
+  const entry = NATIVES.find((item) => item.code === code);
+  if (entry === undefined) throw new Error(`Missing OKX native interval ${code}`);
+  return entry;
+}
 
 export const OKX_DEFAULTS: readonly SymbolInfo[] = [
   { symbol: 'BTC-USDT', description: 'BTC / USDT Spot', venue: 'okx', market: 'spot' },
@@ -69,9 +75,10 @@ export function parseTrades(json: JsonValue): readonly Trade[] {
     const price = num(field(obj, 'px'));
     const size = num(field(obj, 'sz'));
     if (time === null || price === null || size === null) continue;
-    trades.push(toTrade(time, price, size));
+    trades.push(toVenueTrade(time, price, size, str(field(obj, 'tradeId'))));
   }
-  return normalizeTrades(trades);
+  // Stable time sort without dropping distinct trades that share a millisecond.
+  return trades.sort((a, b) => a.time - b.time);
 }
 
 /** Parses OKX `/api/v5/public/instruments`. */
@@ -152,9 +159,10 @@ export function parseSubscriptionEvent(json: JsonValue): SubscriptionEvent | nul
 
 export function okxNativeInterval(timeframe: Timeframe): NativeInterval | null {
   if (timeframe.unit === 'ticks') return null;
-  if (timeframe.unit === 'seconds') return NATIVES[0] ?? null;
-  // OKX native weekly candles open Monday; aggregate from UTC daily bars instead.
-  if (timeframe.unit === 'weeks' || timeframe.unit === 'months') return NATIVES[9] ?? null;
+  // OKX daily/weekly/monthly candles open at 00:00 UTC+8 (16:00 UTC the previous day).
+  // Native 1W/1M match the exchange API; multi-month and multi-day targets aggregate from 1D.
+  if (timeframe.unit === 'months') return timeframe.value === 1 ? okxNative('1M') : okxNative('1D');
+  if (timeframe.unit === 'days') return okxNative('1D');
   const ms = timeframeMs(timeframe);
   return ms === null ? null : chooseNativeInterval(NATIVES, ms);
 }
@@ -166,16 +174,42 @@ export const okxSpec: VenueSpec = {
   wsBase: WS_PUBLIC,
   capabilities: { history: true, trades: true, bars: true, symbolDiscovery: true, maxHistoryBars: 300 },
   nativeInterval: okxNativeInterval,
-  historyRequest: (symbol, native, request: HistoryRequest) => {
-    const limit = Math.min(request.limit, 300);
-    const path = request.endTime !== undefined ? 'history-candles' : 'candles';
+  historyPageLimit: 300,
+  historyRequest: (symbol, native, request: HistoryRequest, page?: HistoryPage) => {
+    const limit = Math.min(page?.limit ?? request.limit, 300);
+    let path: 'candles' | 'history-candles';
+    let after: number | undefined;
+    if (page !== undefined) {
+      if (page.beforeMs !== undefined) {
+        path = 'history-candles';
+        after = page.beforeMs;
+      } else if (page.endTime !== undefined) {
+        path = 'history-candles';
+        after = page.endTime + 1;
+      } else {
+        path = 'candles';
+      }
+    } else if (request.endTime !== undefined) {
+      path = 'history-candles';
+      after = request.endTime + 1;
+    } else {
+      path = 'candles';
+    }
     const query = new URLSearchParams({ instId: symbol, bar: native.code, limit: String(limit) });
-    if (request.endTime !== undefined) query.set('after', String(request.endTime + 1));
+    if (after !== undefined) query.set('after', String(after));
     return { url: `${REST}/api/v5/market/${path}?${query.toString()}` };
   },
-  tradesRequest: (symbol, limit) => ({
-    url: `${REST}/api/v5/market/trades?instId=${encodeURIComponent(symbol)}&limit=${Math.min(limit, 100)}`,
-  }),
+  tradesPageLimit: 500,
+  tradesRequest: (symbol, limit, page?: TradePage) => {
+    if (page?.beforeId !== undefined) {
+      return {
+        url: `${REST}/api/v5/market/history-trades?instId=${encodeURIComponent(symbol)}&limit=${Math.min(limit, 100)}&after=${encodeURIComponent(page.beforeId)}`,
+      };
+    }
+    return {
+      url: `${REST}/api/v5/market/trades?instId=${encodeURIComponent(symbol)}&limit=${Math.min(limit, 500)}`,
+    };
+  },
   symbolsRequest: () => ({ url: `${REST}/api/v5/public/instruments?instType=SPOT` }),
   socketUrl: (_symbol, channel) => channel === 'bars' ? WS_BUSINESS : WS_PUBLIC,
   subscription: (symbol, channel, native) => {

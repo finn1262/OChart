@@ -3,7 +3,7 @@ import type { HistoryRequest } from '../../shared/contracts.js';
 import { parseTimeframe, timeframeMs } from '../timeframes.js';
 import {
   asArray, asObject, chooseNativeInterval, field, num, str, toBar, toVenueTrade, unmarkedBar,
-  type JsonValue, type NativeInterval, type SubscriptionEvent, type VenueSpec,
+  type HistoryPage, type JsonValue, type NativeInterval, type SubscriptionEvent, type VenueSpec,
 } from './support.js';
 
 const REST = 'https://api.hyperliquid.xyz';
@@ -125,7 +125,10 @@ export function parseSubscriptionEvent(json: JsonValue): SubscriptionEvent | nul
 
 export function hyperliquidNativeInterval(timeframe: Timeframe): NativeInterval | null {
   if (timeframe.unit === 'seconds' || timeframe.unit === 'ticks') return null;
-  if (timeframe.unit === 'weeks' || timeframe.unit === 'months') return NATIVES[8] ?? null;
+  // Hyperliquid's native 1w/1M snapshots use non-standard anchors (Thursday weeks and
+  // rolling month starts), so weekly/monthly candles aggregate from UTC daily candles:
+  // Monday 00:00 UTC weeks and calendar months.
+  if (timeframe.unit === 'weeks' || timeframe.unit === 'months' || timeframe.unit === 'days') return NATIVES[8] ?? null;
   const ms = timeframeMs(timeframe);
   return ms === null ? null : chooseNativeInterval(NATIVES, ms);
 }
@@ -137,9 +140,16 @@ export const hyperliquidSpec: VenueSpec = {
   wsBase: WS,
   capabilities: { history: true, trades: true, bars: true, symbolDiscovery: true, maxHistoryBars: 5000 },
   nativeInterval: hyperliquidNativeInterval,
-  historyRequest: (symbol, native, request: HistoryRequest) => {
-    const req: Record<string, unknown> = { coin: symbol, interval: native.code };
-    if (request.endTime !== undefined) req.endTime = request.endTime;
+  historyPageLimit: 5000,
+  historyRequest: (symbol, native, request: HistoryRequest, page?: HistoryPage) => {
+    // candleSnapshot requires BOTH startTime and endTime and returns at most the most
+    // recent 5000 candles inside the inclusive window.
+    const nativeMs = timeframeMs(native.timeframe) ?? 86_400_000;
+    const limit = Math.max(1, Math.min(page?.limit ?? request.limit, 5000));
+    const rawEnd = page?.endTime ?? request.endTime ?? Date.now();
+    const endTime = Math.floor(rawEnd / nativeMs) * nativeMs;
+    const startTime = endTime - (limit - 1) * nativeMs;
+    const req: Record<string, unknown> = { coin: symbol, interval: native.code, startTime, endTime };
     return postBody({ type: 'candleSnapshot', req });
   },
   symbolsRequest: () => postBody({ type: 'meta' }),

@@ -690,9 +690,10 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
           }
           coalescer.schedule();
         },
-        (nextFeed) => {
+        (nextFeed, detail) => {
           if (destroyed) return;
           feed = nextFeed;
+          if (detail !== undefined && detail.length > 0) pushActivity(`Feed ${nextFeed}: ${detail}`);
           refreshStatus();
         },
         bars,

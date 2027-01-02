@@ -2,8 +2,8 @@ import type { Bar, SymbolInfo, Timeframe, Trade } from '../../shared/types.js';
 import type { HistoryRequest } from '../../shared/contracts.js';
 import { parseTimeframe, timeframeMs } from '../timeframes.js';
 import {
-  asArray, asObject, bool, chooseNativeInterval, field, normalizeBars, normalizeTrades, num, str, toBar, toTrade, toVenueTrade,
-  type JsonValue, type NativeInterval, type SubscriptionEvent, type VenueSpec,
+  asArray, asObject, bool, chooseNativeInterval, field, normalizeBars, num, str, toBar, toVenueTrade,
+  type HistoryPage, type JsonValue, type NativeInterval, type SubscriptionEvent, type VenueSpec,
 } from './support.js';
 
 const REST = 'https://api.bybit.com';
@@ -19,7 +19,15 @@ const NATIVES: readonly { readonly code: string; readonly timeframe: Timeframe }
   { code: '120', timeframe: parseTimeframe('2h') },
   { code: '240', timeframe: parseTimeframe('4h') },
   { code: 'D', timeframe: parseTimeframe('1D') },
+  { code: 'W', timeframe: parseTimeframe('1W') },
+  { code: 'M', timeframe: parseTimeframe('1M') },
 ];
+
+function bybitNative(code: string): NativeInterval {
+  const entry = NATIVES.find((item) => item.code === code);
+  if (entry === undefined) throw new Error(`Missing Bybit native interval ${code}`);
+  return entry;
+}
 
 export const BYBIT_DEFAULTS: readonly SymbolInfo[] = [
   { symbol: 'BTCUSDT', description: 'BTC / USDT Spot', venue: 'bybit', market: 'spot' },
@@ -53,7 +61,11 @@ export function parseKlineResponse(json: JsonValue): readonly Bar[] {
   return normalizeBars(bars);
 }
 
-/** Parses Bybit `/v5/market/recent-trade` rows. */
+/**
+ * Parses Bybit `/v5/market/recent-trade` rows. The REST endpoint returns
+ * `time`/`price`/`size`/`execId`; older fixtures and WS-shaped rows use
+ * `T`/`p`/`v`/`i`, so both forms are accepted.
+ */
 export function parseRecentTrades(json: JsonValue): readonly Trade[] {
   if (!success(json)) return [];
   const rows = asArray(field(asObject(field(asObject(json) ?? {}, 'result') ?? {}) ?? {}, 'list'));
@@ -62,13 +74,15 @@ export function parseRecentTrades(json: JsonValue): readonly Trade[] {
   for (const row of rows) {
     const obj = asObject(row);
     if (obj === null) continue;
-    const time = num(field(obj, 'T'));
-    const price = num(field(obj, 'p'));
-    const size = num(field(obj, 'v'));
+    const time = num(field(obj, 'time')) ?? num(field(obj, 'T'));
+    const price = num(field(obj, 'price')) ?? num(field(obj, 'p'));
+    const size = num(field(obj, 'size')) ?? num(field(obj, 'v'));
     if (time === null || price === null || size === null) continue;
-    trades.push(toTrade(time, price, size));
+    const execId = str(field(obj, 'execId')) ?? str(field(obj, 'i'));
+    trades.push(toVenueTrade(time, price, size, execId));
   }
-  return normalizeTrades(trades);
+  // Stable time sort without dropping distinct trades that share a millisecond.
+  return trades.sort((a, b) => a.time - b.time);
 }
 
 /** Parses Bybit `/v5/market/instruments-info`. */
@@ -165,7 +179,9 @@ export function parseSubscriptionEvent(json: JsonValue): SubscriptionEvent | nul
 
 export function bybitNativeInterval(timeframe: Timeframe): NativeInterval | null {
   if (timeframe.unit === 'seconds' || timeframe.unit === 'ticks') return null;
-  if (timeframe.unit === 'months') return NATIVES[8] ?? null;
+  // Bybit spot klines support native weekly (W) and monthly (M) intervals.
+  if (timeframe.unit === 'months') return timeframe.value === 1 ? bybitNative('M') : bybitNative('D');
+  if (timeframe.unit === 'days') return bybitNative('D');
   const ms = timeframeMs(timeframe);
   return ms === null ? null : chooseNativeInterval(NATIVES, ms);
 }
@@ -177,11 +193,16 @@ export const bybitSpec: VenueSpec = {
   wsBase: WS,
   capabilities: { history: true, trades: true, bars: true, symbolDiscovery: true, maxHistoryBars: 1000 },
   nativeInterval: bybitNativeInterval,
-  historyRequest: (symbol, native, request: HistoryRequest) => {
-    const query = new URLSearchParams({ category: 'spot', symbol, interval: native.code, limit: String(Math.min(request.limit, 1000)) });
-    if (request.endTime !== undefined) query.set('end', String(request.endTime));
+  historyPageLimit: 1000,
+  historyRequest: (symbol, native, request: HistoryRequest, page?: HistoryPage) => {
+    const limit = Math.min(page?.limit ?? request.limit, 1000);
+    const query = new URLSearchParams({ category: 'spot', symbol, interval: native.code, limit: String(limit) });
+    const endTime = page?.endTime ?? request.endTime;
+    if (endTime !== undefined) query.set('end', String(endTime));
     return { url: `${REST}/v5/market/kline?${query.toString()}` };
   },
+  tradesPageLimit: 1000,
+  tradesPaginated: false,
   tradesRequest: (symbol, limit) => ({
     url: `${REST}/v5/market/recent-trade?category=spot&symbol=${encodeURIComponent(symbol)}&limit=${Math.min(limit, 1000)}`,
   }),

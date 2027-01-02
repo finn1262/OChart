@@ -2,8 +2,8 @@ import type { Bar, SymbolInfo, Timeframe, Trade } from '../../shared/types.js';
 import type { HistoryRequest } from '../../shared/contracts.js';
 import { parseTimeframe, timeframeMs } from '../timeframes.js';
 import {
-  asArray, asObject, field, num, str, toBar, toTrade, toVenueTrade, unmarkedBar,
-  type JsonValue, type NativeInterval, type SubscriptionEvent, type VenueSpec,
+  asArray, asObject, field, num, str, toBar, toVenueTrade, unmarkedBar,
+  type HistoryPage, type JsonValue, type NativeInterval, type SubscriptionEvent, type TradePage, type VenueSpec,
 } from './support.js';
 
 const REST = 'https://www.deribit.com';
@@ -18,9 +18,14 @@ const NATIVES: readonly { readonly code: string; readonly minutes: number; reado
   { code: '30', minutes: 30, timeframe: parseTimeframe('30m') },
   { code: '60', minutes: 60, timeframe: parseTimeframe('1h') },
   { code: '120', minutes: 120, timeframe: parseTimeframe('2h') },
-  { code: '180', minutes: 180, timeframe: parseTimeframe('3h') },
   { code: '1D', minutes: 1440, timeframe: parseTimeframe('1D') },
 ];
+
+function deribitNative(code: string): NativeInterval {
+  const entry = NATIVES.find((item) => item.code === code);
+  if (entry === undefined) throw new Error(`Missing Deribit native interval ${code}`);
+  return entry;
+}
 
 export const DERIBIT_DEFAULTS: readonly SymbolInfo[] = [
   { symbol: 'BTC-PERPETUAL', description: 'BTC / USD Perpetual', venue: 'deribit', market: 'perp' },
@@ -91,23 +96,28 @@ export function parseTrades(json: JsonValue): readonly Trade[] {
     const price = num(field(obj, 'price'));
     const size = num(field(obj, 'amount'));
     if (time === null || price === null || size === null) continue;
-    trades.push(toTrade(time, price, size));
+    const seq = num(field(obj, 'trade_seq'));
+    trades.push(toVenueTrade(time, price, size, seq === null ? str(field(obj, 'trade_seq')) : String(seq)));
   }
   return trades;
 }
 
-/** Parses Deribit WS `chart.trades.<instrument>.<resolution>` subscription data. */
+/**
+ * Parses Deribit WS `chart.trades.<instrument>.<resolution>` subscription data.
+ * Live frames deliver one object in `params.data` with `tick` as the bucket-open
+ * timestamp; fixtures and batched frames deliver arrays using `t`/`timestamp`.
+ */
 export function parseChartTrades(json: JsonValue): readonly Bar[] {
   const params = asObject(field(asObject(json) ?? {}, 'params'));
   const channel = str(field(params ?? {}, 'channel')) ?? '';
   if (!channel.startsWith('chart.trades.')) return [];
-  const rows = asArray(field(params ?? {}, 'data'));
-  if (rows === null) return [];
+  const data = field(params ?? {}, 'data');
+  const rows = Array.isArray(data) ? data : data === undefined ? [] : [data];
   const bars: Bar[] = [];
   for (const row of rows) {
     const obj = asObject(row);
     if (obj === null) continue;
-    const time = num(field(obj, 't')) ?? num(field(obj, 'timestamp'));
+    const time = num(field(obj, 't')) ?? num(field(obj, 'tick')) ?? num(field(obj, 'timestamp'));
     const open = num(field(obj, 'o')) ?? num(field(obj, 'open'));
     const high = num(field(obj, 'h')) ?? num(field(obj, 'high'));
     const low = num(field(obj, 'l')) ?? num(field(obj, 'low'));
@@ -156,7 +166,11 @@ export function parseSubscriptionEvent(json: JsonValue): SubscriptionEvent | nul
 
 export function deribitNativeInterval(timeframe: Timeframe): NativeInterval | null {
   if (timeframe.unit === 'seconds' || timeframe.unit === 'ticks') return null;
-  if (timeframe.unit === 'weeks' || timeframe.unit === 'months') return NATIVES[9] ?? null;
+  // Deribit has no native weekly/monthly resolution and its daily candles open at 08:00 UTC,
+  // which cannot be aligned to Monday 00:00 UTC weeks or UTC calendar months. Weekly and
+  // monthly targets therefore aggregate from UTC-aligned 2h candles; day targets use 1D.
+  if (timeframe.unit === 'weeks' || timeframe.unit === 'months') return deribitNative('120');
+  if (timeframe.unit === 'days') return deribitNative('1D');
   const ms = timeframeMs(timeframe);
   if (ms === null) return null;
   const targetMinutes = ms / 60_000;
@@ -176,14 +190,34 @@ export const deribitSpec: VenueSpec = {
   wsBase: WS,
   capabilities: { history: true, trades: true, bars: true, symbolDiscovery: true, maxHistoryBars: 1000 },
   nativeInterval: deribitNativeInterval,
-  historyRequest: (symbol, native, request: HistoryRequest) => {
-    const query = new URLSearchParams({ instrument_name: symbol, resolution: native.code });
-    if (request.endTime !== undefined) query.set('end_timestamp', String(request.endTime));
+  historyPageLimit: 5000,
+  historyRequest: (symbol, native, request: HistoryRequest, page?: HistoryPage) => {
+    // get_tradingview_chart_data requires BOTH start_timestamp and end_timestamp (ms),
+    // returns at most ~5000 points per call, and opens daily candles at 08:00 UTC.
+    const nativeMs = timeframeMs(native.timeframe) ?? 86_400_000;
+    const limit = Math.max(1, Math.min(page?.limit ?? request.limit, 5000));
+    const dayOffset = native.timeframe.unit === 'days' ? 8 * 3_600_000 : 0;
+    const rawEnd = page?.endTime ?? request.endTime ?? Date.now();
+    const end = Math.floor((rawEnd - dayOffset) / nativeMs) * nativeMs + dayOffset;
+    const start = end - (limit - 1) * nativeMs;
+    const query = new URLSearchParams({
+      instrument_name: symbol,
+      resolution: native.code,
+      start_timestamp: String(start),
+      end_timestamp: String(end),
+    });
     return { url: `${REST}/api/v2/public/get_tradingview_chart_data?${query.toString()}` };
   },
-  tradesRequest: (symbol, limit) => ({
-    url: `${REST}/api/v2/public/get_last_trades_by_instrument?instrument_name=${encodeURIComponent(symbol)}&count=${Math.min(limit, 1000)}&sorting=desc`,
-  }),
+  tradesPageLimit: 1000,
+  tradesRequest: (symbol, limit, page?: TradePage) => {
+    const query = new URLSearchParams({
+      instrument_name: symbol,
+      count: String(Math.min(limit, 1000)),
+      sorting: 'desc',
+    });
+    if (page?.beforeTime !== undefined) query.set('end_timestamp', String(page.beforeTime));
+    return { url: `${REST}/api/v2/public/get_last_trades_by_instrument?${query.toString()}` };
+  },
   symbolsRequest: () => ({ url: `${REST}/api/v2/public/get_instruments?currency=BTC&kind=future&expired=false` }),
   socketUrl: () => WS,
   subscription: (symbol, channel, native) => {

@@ -4,6 +4,7 @@ import { aggregateRangeBars, LiveRangeAggregator } from './aggregation.js';
 import { detectGaps, mergeBackfill, type ConflictPolicy } from './gap.js';
 import { SeriesStore } from './series.js';
 import { bucketEndMs, bucketOpenMs, isRangeTimeframe, timeframeMs, type AnyTimeframe, type RangeTimeframe } from './timeframes.js';
+import { venueBucketAnchor } from './adapters/anchors.js';
 
 /** Minimum price tick used to size range bars for a symbol, defaulting to 1. */
 export function rangeMinTick(symbol: SymbolInfo): number | undefined {
@@ -57,8 +58,9 @@ export class LiveFeed {
   private rangeSkipReplay = false;
   private lastAcceptedTrade: Trade | null = null;
   private onBar: ((bar: Bar) => void) | null = null;
-  private onState: ((state: FeedState) => void) | null = null;
+  private onState: ((state: FeedState, detail?: string) => void) | null = null;
   private state: FeedState = 'OFFLINE';
+  private lastDetail: string | undefined;
   private unsubscribeFeed: Unsubscribe | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
@@ -117,7 +119,7 @@ export class LiveFeed {
     symbol: SymbolInfo,
     timeframe: AnyTimeframe,
     onBar: (bar: Bar) => void,
-    onState: (state: FeedState) => void,
+    onState: (state: FeedState, detail?: string) => void,
     options: LiveFeedStartOptions | readonly Bar[] = {},
   ): Unsubscribe {
     this.stop();
@@ -173,10 +175,11 @@ export class LiveFeed {
 
   /** True when cached history ends before the current bucket and needs a parallel gap fill. */
   private shouldBackfill(timeframe: AnyTimeframe): boolean {
-    if (this.isDemo || isRangeTimeframe(timeframe) || timeframeMs(timeframe) === null) return false;
+    if (this.isDemo || isRangeTimeframe(timeframe) || timeframe.unit === 'ticks') return false;
     const last = this.store.closed[this.store.closed.length - 1];
     if (last === undefined) return true;
-    return bucketOpenMs(this.clock(), timeframe) > bucketEndMs(last.time, timeframe);
+    const anchor = venueBucketAnchor(this.adapter.id, timeframe);
+    return bucketOpenMs(this.clock(), timeframe, anchor) > bucketEndMs(last.time, timeframe, anchor);
   }
 
   /** Legacy startup path: one REST history fetch followed by WebSocket connect. */
@@ -192,9 +195,10 @@ export class LiveFeed {
       for (const bar of history) onBar(bar);
       if (this.isDemo) this.setState('DEMO');
       this.connect();
-    } catch {
+    } catch (error) {
       if (this.stopped || token !== this.bootToken) return;
-      this.setState('ERROR');
+      const detail = error instanceof Error ? error.message : String(error);
+      this.setState('ERROR', detail.replace(/\s+/g, ' ').trim().slice(0, 300));
     }
   }
 
@@ -223,10 +227,12 @@ export class LiveFeed {
     if (this.heartbeatTimer !== null) { clearInterval(this.heartbeatTimer); this.heartbeatTimer = null; }
   }
 
-  private setState(next: FeedState): void {
-    if (this.stopped || this.state === next) return;
+  private setState(next: FeedState, detail?: string): void {
+    if (this.stopped) return;
+    if (this.state === next && this.lastDetail === detail) return;
     this.state = next;
-    this.onState?.(next);
+    this.lastDetail = detail;
+    this.onState?.(next, detail);
   }
 
   private connect(): void {
@@ -244,10 +250,12 @@ export class LiveFeed {
         this.setState(this.isDemo ? 'DEMO' : 'LIVE');
         if (detail !== undefined && detail.length > 0) this.checkStale();
       } else if (statusValue === 'RECONNECTING') {
+        this.setState('RECONNECTING', detail);
         this.scheduleReconnect();
       } else if (statusValue === 'STALE') {
-        this.setState('STALE');
+        this.setState('STALE', detail);
       } else {
+        this.setState('ERROR', detail);
         this.scheduleReconnect();
       }
     };
@@ -299,10 +307,10 @@ export class LiveFeed {
     }
     this.reconnectAttempts++;
     if (this.reconnectAttempts > this.options.maxReconnects) {
-      this.setState('OFFLINE');
+      this.setState('OFFLINE', 'Reconnect attempts exhausted');
       return;
     }
-    this.setState('RECONNECTING');
+    this.setState('RECONNECTING', this.lastDetail ?? `Reconnect attempt ${this.reconnectAttempts}`);
     if (this.rangeAggregator !== null) this.rangeSkipReplay = true;
     if (this.unsubscribeFeed !== null) {
       this.unsubscribeFeed();
@@ -389,10 +397,11 @@ export class LiveFeed {
 
   /** Refetches recent history after reconnect or staleness and fills detected gaps. */
   async refetchGaps(symbol: SymbolInfo, timeframe: AnyTimeframe): Promise<void> {
-    // Range bars are trade-derived with no UTC buckets; reconnect keeps the same
-    // in-memory aggregator and never rewrites closed history from REST candles.
-    if (isRangeTimeframe(timeframe)) return;
+    // Range and tick bars are trade-derived with no UTC buckets; reconnect keeps the
+    // same in-memory aggregator and never rewrites closed history from REST candles.
+    if (isRangeTimeframe(timeframe) || timeframe.unit === 'ticks') return;
     const token = this.bootToken;
+    const anchor = venueBucketAnchor(this.adapter.id, timeframe);
     try {
       const recent = await this.adapter.fetchHistory({
         symbol: symbol.symbol,
@@ -402,7 +411,7 @@ export class LiveFeed {
       });
       if (this.stopped || token !== this.bootToken) return;
       this.applyBackfill(recent.filter((b) => !b.forming));
-      const gaps = detectGaps(this.store.closed, timeframe, this.clock());
+      const gaps = detectGaps(this.store.closed, timeframe, this.clock(), anchor);
       for (const gap of gaps.slice(0, 5)) {
         if (this.stopped || token !== this.bootToken) return;
         const filling = await this.adapter.fetchHistory({
