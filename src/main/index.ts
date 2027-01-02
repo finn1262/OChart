@@ -1,8 +1,7 @@
 import { app, BrowserWindow, protocol, session, shell } from 'electron';
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import path from 'node:path';
-import { CSP, WEB_PREFERENCES } from './security.js';
+import { CSP, WEB_PREFERENCES, resolveRendererRequestPath } from './security.js';
 import { bindIpcOwner, registerIpc } from './ipc.js';
 
 protocol.registerSchemesAsPrivileged([{
@@ -103,13 +102,8 @@ app.whenReady().then(() => {
     let url: URL;
     try { url = new URL(request.url); } catch { callback({ error: -6 }); return; }
     if (url.hostname !== 'renderer') { callback({ error: -6 }); return; }
-    const rel = decodeURIComponent(url.pathname).replace(/^\/+/, '') || 'index.html';
-    if (rel.includes('\\') || rel.split('/').includes('..')) { callback({ error: -6 }); return; }
-    const target = path.resolve(rendererDir, rel);
-    if (!target.startsWith(path.resolve(rendererDir) + path.sep) && target !== path.resolve(rendererDir)) {
-      callback({ error: -6 });
-      return;
-    }
+    const target = resolveRendererRequestPath(url.pathname, rendererDir);
+    if (target === null) { callback({ error: -6 }); return; }
     callback({ path: target });
   });
   session.defaultSession.webRequest.onHeadersReceived((details, callback) => {

@@ -98,7 +98,11 @@ export class AlertEngine {
       if (!ids.has(ruleId) || !record(value)) continue;
       let series: AlertSeriesKey;
       try {
-        series = parseAlertSeriesKey(key.slice(separator + 1));
+        // Canonical status keys store `venue|SYMBOL|timeframe`; rebuild the object
+        // shape expected by parseAlertSeriesKey so statuses survive restarts.
+        const parts = key.slice(separator + 1).split('|');
+        if (parts.length !== 3) continue;
+        series = parseAlertSeriesKey({ venue: parts[0], symbol: parts[1], timeframe: parts[2] });
       } catch {
         continue;
       }

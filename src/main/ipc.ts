@@ -3,7 +3,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import {
-  MAX_SOCKET_MESSAGE_BYTES, MAX_SOCKETS_PER_WINDOW,
+  DialogPathGrants, MAX_SOCKET_MESSAGE_BYTES, MAX_SOCKETS_PER_WINDOW,
   sanitizeRelativePath, validateOutboundUrl,
 } from './security.js';
 import type { WorkspaceDocument } from '../shared/types.js';
@@ -41,6 +41,8 @@ const runtimeWorkspaceWarnings: string[] = [];
 const writeQueues = new Map<string, Promise<void>>();
 let writeSequence = 0;
 let quarantineSequence = 0;
+const openDialogGrants = new DialogPathGrants();
+const saveDialogGrants = new DialogPathGrants();
 
 /** Validates an absolute file path chosen through the OS file dialog. */
 export function validateExternalFile(filePath: unknown, extensions: ReadonlySet<string>): string {
@@ -60,10 +62,16 @@ function pushWorkspaceWarning(warning: string): void {
 
 function validateWorkspaceDocumentAndTimeframes(document: WorkspaceDocument): void {
   validateWorkspaceDocument(document);
+  if (!document.layouts.some((layout) => layout.id === document.activeLayoutId)) {
+    throw new Error('Workspace activeLayoutId does not match any layout');
+  }
   for (const layout of document.layouts) {
     for (const pane of layout.panes) {
       const tf = pane.timeframe;
-      const bounds = tf.unit === 'ranges' ? RANGE_BOUNDS : TIMEFRAME_BOUNDS[tf.unit as TimeframeUnit];
+      const unit = tf.unit as string;
+      const bounds = unit === 'ranges'
+        ? RANGE_BOUNDS
+        : (typeof unit === 'string' && Object.hasOwn(TIMEFRAME_BOUNDS, unit) ? TIMEFRAME_BOUNDS[unit as TimeframeUnit] : undefined);
       if (!bounds || !Number.isInteger(tf.value) || tf.value < bounds.min || tf.value > bounds.max) {
         throw new Error(`Workspace timeframe ${tf.id} is outside supported bounds`);
       }
@@ -90,11 +98,23 @@ export function migrateWorkspaceDocument(raw: unknown): { document: WorkspaceDoc
     }
     const prefs = d.preferences && typeof d.preferences === 'object' && !Array.isArray(d.preferences)
       ? d.preferences as Record<string, unknown> : {};
+    const layouts = d.layouts as WorkspaceDocument['layouts'];
+    const requestedLayoutId = typeof d.activeLayoutId === 'string' && d.activeLayoutId.length > 0 ? d.activeLayoutId : '';
+    const layoutIds = new Set<string>();
+    for (const layout of layouts) {
+      if (layout && typeof layout === 'object' && typeof (layout as { id?: unknown }).id === 'string') {
+        layoutIds.add((layout as { id: string }).id);
+      }
+    }
+    const first = layouts[0] as { id?: unknown } | undefined;
+    const firstLayoutId = first && typeof first === 'object' && typeof first.id === 'string' ? first.id : '';
+    // Prefer an explicit valid id, otherwise fall back to the first layout so the
+    // migrated document stays valid in the renderer instead of being silently reset.
+    const activeLayoutId = layoutIds.has(requestedLayoutId) ? requestedLayoutId : firstLayoutId;
     candidate = {
       version: 1,
-      activeLayoutId: typeof d.activeLayoutId === 'string' && d.activeLayoutId.length > 0
-        ? d.activeLayoutId : 'layout-imported',
-      layouts: d.layouts as WorkspaceDocument['layouts'],
+      activeLayoutId,
+      layouts,
       watchlists: Array.isArray(d.watchlists) ? d.watchlists as WorkspaceDocument['watchlists'] : [],
       preferences: {
         theme: 'dark',
@@ -357,6 +377,8 @@ export function bindIpcOwner(win: BrowserWindow): void {
   ownerWebContentsId = contentsId;
   win.webContents.on('did-navigate', () => {
     expectedFrameUrl = win.webContents.getURL();
+    openDialogGrants.clear();
+    saveDialogGrants.clear();
   });
   win.on('closed', () => {
     for (const [id, entry] of sockets) {
@@ -367,6 +389,8 @@ export function bindIpcOwner(win: BrowserWindow): void {
     }
     ownerWebContentsId = -1;
     expectedFrameUrl = '';
+    openDialogGrants.clear();
+    saveDialogGrants.clear();
     mockBuckets.delete(contentsId);
   });
 }
@@ -524,6 +548,7 @@ export function registerIpc(): void {
   ipcMain.handle('import:read', async (event, filePath: string) => {
     assertSender(event);
     const target = validateExternalFile(filePath, IMPORT_EXTENSIONS);
+    if (!openDialogGrants.consume(target)) throw new Error('File was not selected through the file dialog');
     const stat = await fs.stat(target);
     if (stat.size > MAX_FILE_BYTES) throw new Error('File exceeds limit');
     return fs.readFile(target, 'utf8');
@@ -533,6 +558,7 @@ export function registerIpc(): void {
     assertSender(event);
     if (typeof content !== 'string') throw new Error('Invalid content');
     const target = validateExternalFile(filePath, EXPORT_EXTENSIONS);
+    if (!saveDialogGrants.consume(target)) throw new Error('File was not selected through the file dialog');
     if (Buffer.byteLength(content) > MAX_FILE_BYTES) throw new Error('Content exceeds limit');
     await atomicWrite(target, content);
   });
@@ -582,12 +608,16 @@ export function registerIpc(): void {
       properties: ['openFile'],
       ...(filters ? { filters: filters.map((f) => ({ name: f.name, extensions: [...f.extensions] })) } : {}),
     });
+    if (!result.canceled) {
+      for (const filePath of result.filePaths) openDialogGrants.grant(filePath);
+    }
     return { canceled: result.canceled, filePaths: result.filePaths };
   });
 
   ipcMain.handle('dialog:save', async (event, defaultName?: string) => {
     assertSender(event);
     const result = await dialog.showSaveDialog(defaultName ? { defaultPath: defaultName } : {});
+    if (!result.canceled) saveDialogGrants.grant(result.filePath);
     return { canceled: result.canceled, filePath: result.filePath };
   });
 }

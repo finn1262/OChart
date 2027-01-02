@@ -48,6 +48,10 @@ describe('closed-bar alert engine', () => {
     expect(engine.evaluateClosed(bar(60_000, 101), SERIES)).toEqual([]);
     expect(engine.evaluateClosed(bar(120_000, 102), SERIES)).toEqual([]);
     const restored = AlertEngine.fromJSON(engine.toJSON());
+    expect(Object.keys(JSON.parse(restored.toJSON()).statuses)).toEqual(['r1@binance|BTCUSDT|1m']);
+    expect(JSON.parse(restored.toJSON()).statuses['r1@binance|BTCUSDT|1m']).toMatchObject({ onceTriggered: true, lastBarTime: 120_000, lastClose: 102 });
+    expect(restored.evaluateClosed(bar(150_000, 99), SERIES)).toEqual([]);
+    // A new cross after restart must still be suppressed while once-mode remains triggered.
     expect(restored.evaluateClosed(bar(180_000, 103), SERIES)).toEqual([]);
     restored.rearmRule('r1');
     expect(restored.evaluateClosed(bar(240_000, 100), SERIES)).toEqual([]); // back to level, no cross
@@ -98,6 +102,12 @@ describe('closed-bar alert engine', () => {
   it('whitelists and bounds rule fields on import', () => {
     expect(() => engineAddWithExtra()).toThrow(/Disallowed rule field/);
     expect(() => new AlertEngine().addRule(rule({ id: 'bad id!' }))).toThrow(/Invalid alert rule id/);
+    for (const timeframe of ['1000m', '999s', '1000M', '1000D', '5h', '46m', '13M']) {
+      expect(() => new AlertEngine().addRule(rule({ series: { ...SERIES, timeframe } })), timeframe).toThrow(/Invalid alert series timeframe/);
+    }
+    for (const timeframe of ['1000T', '45s', '45m', '4H', '4h', '365D', '52W', '12M']) {
+      expect(() => new AlertEngine().addRule(rule({ id: `ok-${timeframe}`, series: { ...SERIES, timeframe } })), timeframe).not.toThrow();
+    }
   });
 });
 

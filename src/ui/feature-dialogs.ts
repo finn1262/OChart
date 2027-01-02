@@ -1,13 +1,13 @@
-import type { AnyTimeframe, Bar, ChartLayout, ChartPaneState, LayoutKind, SymbolInfo, WorkspaceDocument } from '../shared/types.js';
+import type { AnyTimeframe, Bar, ChartLayout, SymbolInfo, WorkspaceDocument } from '../shared/types.js';
 import type { OChartBridge } from '../shared/contracts.js';
 import { parseCsvImport, parseJsonImport } from '../data/adapters/catalog.js';
 import type { ImportOptions, ImportResult } from '../data/adapters/catalog.js';
 import { validateBar } from '../data/aggregation.js';
-import { formatTimeframe, RANGE_BOUNDS, TIMEFRAME_BOUNDS, tryParseTimeframe } from '../data/timeframes.js';
+import { RANGE_BOUNDS, TIMEFRAME_BOUNDS, tryParseTimeframe } from '../data/timeframes.js';
 import type { TimeframeUnit } from '../shared/types.js';
 import { clampSplit, isLayoutKind, paneCount } from './layout.js';
 import type { Split } from './layout.js';
-import { createDefaultWorkspace } from './workspace.js';
+import { createDefaultWorkspace, validateWorkspaceDocument } from './workspace.js';
 import { clearChildren } from './dom.js';
 import { cursorProgress, REPLAY_SPEEDS } from '../replay/index.js';
 import type { ReplayCursor, ReplaySpeed } from '../replay/index.js';
@@ -116,85 +116,98 @@ function cloneDefaultWorkspace(): WorkspaceDocument {
  * Validates a v1 workspace document and normalizes known fields. Malformed
  * records are quarantined (returns null + warning) rather than crashing.
  */
+function validateImportedTimeframes(rawLayouts: readonly unknown[]): string | null {
+  for (const layout of rawLayouts) {
+    if (!isRecord(layout) || !Array.isArray(layout.panes)) continue;
+    for (const pane of layout.panes) {
+      if (!isRecord(pane) || !isRecord(pane.timeframe)) continue;
+      const tf = pane.timeframe;
+      const unit = tf.unit;
+      const value = tf.value;
+      if (unit === 'ranges' && Number.isInteger(value)) {
+        if ((value as number) < RANGE_BOUNDS.min || (value as number) > RANGE_BOUNDS.max) {
+          return 'Workspace range timeframe is outside supported bounds; quarantined';
+        }
+        if (typeof tf.id === 'string' && tf.id.length > 0 && tf.id !== `${value}R`) {
+          return 'Workspace range timeframe id conflicts with its value; quarantined';
+        }
+      } else if (typeof unit !== 'string' || !TIMEFRAME_UNITS.has(unit) || !Number.isInteger(value)) {
+        return 'Workspace contains an invalid timeframe unit or value; quarantined';
+      } else {
+        const bounds = TIMEFRAME_BOUNDS[unit as TimeframeUnit];
+        if ((value as number) < bounds.min || (value as number) > bounds.max) {
+          return 'Workspace timeframe is outside supported bounds; quarantined';
+        }
+        if (typeof tf.id === 'string' && tf.id.length > 0) {
+          const parsedId = tryParseTimeframe(tf.id);
+          if (parsedId === null || parsedId.value !== value || parsedId.unit !== unit) {
+            return 'Workspace timeframe id conflicts with its value and unit; quarantined';
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+
 export function normalizeWorkspaceDocument(raw: unknown): WorkspaceImportResult {
   if (!isRecord(raw)) return { document: null, warnings: ['Workspace is not a JSON object'] };
   const version = raw.version === undefined ? 0 : raw.version;
   if (version === 0) return migrateWorkspaceV0(raw);
   if (version !== 1) return { document: null, warnings: [`Unsupported workspace version ${String(version)}`] };
   const defaults = cloneDefaultWorkspace();
+  const defaultLayout = defaults.layouts[0] as ChartLayout;
   const warnings: string[] = [];
   if (!Array.isArray(raw.layouts) || raw.layouts.length === 0 || raw.layouts.length > 32) {
     return { document: null, warnings: ['Workspace layouts are missing or invalid'] };
   }
+  const timeframeError = validateImportedTimeframes(raw.layouts);
+  if (timeframeError !== null) return { document: null, warnings: [timeframeError] };
+
+  let preferences = defaults.preferences;
+  if (raw.preferences !== undefined) {
+    const prefDoc = validateWorkspaceDocument({
+      version: 1, activeLayoutId: defaultLayout.id, layouts: [defaultLayout], watchlists: [], preferences: raw.preferences,
+    });
+    if (prefDoc !== null) preferences = prefDoc.preferences;
+    else warnings.push('Dropped invalid workspace preferences');
+  }
+  let watchlists = defaults.watchlists;
+  if (raw.watchlists !== undefined) {
+    const watchlistDoc = validateWorkspaceDocument({
+      version: 1, activeLayoutId: defaultLayout.id, layouts: [defaultLayout], watchlists: raw.watchlists,
+      preferences: defaults.preferences,
+    });
+    if (watchlistDoc !== null) watchlists = watchlistDoc.watchlists;
+    else warnings.push('Dropped invalid watchlists');
+  }
+
   const layouts: ChartLayout[] = [];
   for (const item of raw.layouts) {
-    if (!isRecord(item) || typeof item.id !== 'string' || !isLayoutKind(item.kind)
-      || !Array.isArray(item.panes) || item.panes.length !== paneCount(item.kind)) {
+    if (!isRecord(item) || typeof item.id !== 'string' || item.id.length === 0 || item.id.length > 128
+      || !isLayoutKind(item.kind) || !Array.isArray(item.panes) || item.panes.length !== paneCount(item.kind)) {
       warnings.push('Dropped an invalid layout record');
       continue;
     }
-    const panes: ChartPaneState[] = [];
-    for (const pane of item.panes) {
-      if (!isRecord(pane) || !isRecord(pane.symbol) || !isRecord(pane.timeframe)
-        || typeof pane.symbol.symbol !== 'string' || pane.symbol.symbol.length === 0
-        || typeof pane.symbol.venue !== 'string' || pane.symbol.venue.length === 0) {
-        warnings.push('Dropped an invalid pane in layout');
-        continue;
-      }
-      const tf = pane.timeframe;
-      const unit = tf.unit;
-      const value = tf.value;
-      let canonicalId: string;
-      if (unit === 'ranges' && Number.isInteger(value)) {
-        canonicalId = `${value}R`;
-        if ((value as number) < RANGE_BOUNDS.min || (value as number) > RANGE_BOUNDS.max) {
-          return { document: null, warnings: ['Workspace range timeframe is outside supported bounds; quarantined'] };
-        }
-        if (typeof tf.id === 'string' && tf.id.length > 0 && tf.id !== `${value}R`) {
-          return { document: null, warnings: ['Workspace range timeframe id conflicts with its value; quarantined'] };
-        }
-      } else if (typeof unit !== 'string' || !TIMEFRAME_UNITS.has(unit as TimeframeUnit)
-        || !Number.isInteger(value)) {
-        return { document: null, warnings: ['Workspace contains an invalid timeframe unit or value; quarantined'] };
-      } else {
-        const bounds = TIMEFRAME_BOUNDS[unit as TimeframeUnit];
-        if ((value as number) < bounds.min || (value as number) > bounds.max) {
-          return { document: null, warnings: ['Workspace timeframe is outside supported bounds; quarantined'] };
-        }
-        canonicalId = formatTimeframe({ id: '', value: value as number, unit: unit as TimeframeUnit });
-        if (typeof tf.id === 'string' && tf.id.length > 0) {
-          const parsedId = tryParseTimeframe(tf.id);
-          if (parsedId === null || parsedId.value !== value || parsedId.unit !== unit) {
-            return { document: null, warnings: ['Workspace timeframe id conflicts with its value and unit; quarantined'] };
-          }
-        }
-      }
-      const base = defaults.layouts[0]?.panes[0];
-      if (base === undefined) break;
-      panes.push({
-        ...base,
-        id: typeof pane.id === 'string' ? pane.id.slice(0, 64) : `pane-${panes.length + 1}`,
-        symbol: { ...base.symbol, symbol: pane.symbol.symbol.slice(0, 64), venue: pane.symbol.venue.slice(0, 40) },
-        timeframe: { id: canonicalId, value: value as number, unit: unit as TimeframeUnit },
-      });
-    }
-    if (panes.length === 0) {
-      warnings.push('Dropped a layout with no valid panes');
+    const candidate = validateWorkspaceDocument({
+      version: 1, activeLayoutId: item.id, layouts: [item], watchlists: [], preferences: defaults.preferences,
+    });
+    const layout = candidate?.layouts[0];
+    if (!layout) {
+      warnings.push('Dropped an invalid layout record');
       continue;
     }
-    layouts.push({
-      id: item.id.slice(0, 64),
-      name: typeof item.name === 'string' ? item.name.slice(0, 80) : 'Imported layout',
-      kind: item.kind as LayoutKind,
-      panes: panes.slice(0, paneCount(item.kind as LayoutKind)),
-      syncCrosshair: item.syncCrosshair === true,
-    });
+    if (layouts.some((existing) => existing.id === layout.id)) {
+      warnings.push('Dropped a duplicate layout id');
+      continue;
+    }
+    layouts.push(layout);
   }
   if (layouts.length === 0) return { document: null, warnings: [...warnings, 'No valid layouts in workspace'] };
   const activeLayoutId = typeof raw.activeLayoutId === 'string' && layouts.some((l) => l.id === raw.activeLayoutId)
     ? raw.activeLayoutId : (layouts[0] as ChartLayout).id;
   return {
-    document: { ...defaults, activeLayoutId, layouts, watchlists: Array.isArray(raw.watchlists) ? defaults.watchlists : [] },
+    document: { version: 1, activeLayoutId, layouts, watchlists, preferences },
     warnings,
   };
 }
@@ -204,7 +217,7 @@ export function migrateWorkspaceV0(raw: Record<string, unknown>): WorkspaceImpor
   const defaults = cloneDefaultWorkspace();
   const normalized = normalizeWorkspaceDocument({
     ...raw, version: 1, layouts: Array.isArray(raw.layouts) ? raw.layouts : defaults.layouts,
-    activeLayoutId: raw.activeLayoutId ?? 'layout-imported',
+    activeLayoutId: raw.activeLayoutId,
   });
   if (normalized.document === null) {
     return { document: defaults, warnings: ['Legacy workspace was corrupt; loaded a fresh default workspace'] };
@@ -437,6 +450,35 @@ export interface FeatureDialogHandle {
   close(): void;
 }
 
+export interface BarImportOutcome {
+  readonly apply: boolean;
+  readonly message: string;
+  readonly error: boolean;
+}
+
+/** Decides whether a parsed bar import should replace the chart; empty/failed imports never clear it. */
+export function barImportOutcome(result: ImportResult): BarImportOutcome {
+  const warnings = result.warnings.length > 0 ? ` (${result.warnings.length} warnings)` : '';
+  if (result.bars.length === 0) {
+    return {
+      apply: false,
+      error: true,
+      message: `No valid bars imported; chart unchanged. Quarantined ${result.skipped}${warnings}`,
+    };
+  }
+  return {
+    apply: true,
+    error: false,
+    message: `Imported ${result.bars.length} bars, quarantined ${result.skipped}${warnings}`,
+  };
+}
+
+/** Strips Electron's IPC wrapper so alert errors are readable in the dialog. */
+export function formatAlertError(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  return raw.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, '');
+}
+
 /** Modal-free import/export panel; integrator mounts its `element` in the shell. */
 export function createImportExportDialog(
   bridge: ImportExportBridge,
@@ -462,9 +504,9 @@ export function createImportExportDialog(
     button('Import CSV / JSON bars', () => void run(async () => {
       const picked = await pickAndImportBars(bridge);
       if (picked === null) return;
-      callbacks.onBarsImported(picked.result, picked.filePath);
-      const warnings = picked.result.warnings.length > 0 ? ` (${picked.result.warnings.length} warnings)` : '';
-      report(`Imported ${picked.result.bars.length} bars, quarantined ${picked.result.skipped}${warnings}`);
+      const outcome = barImportOutcome(picked.result);
+      if (outcome.apply) callbacks.onBarsImported(picked.result, picked.filePath);
+      report(outcome.message, outcome.error);
     })),
     button('Export bars CSV', () => void run(async () => {
       const path = await pickAndExportBars(bridge, callbacks.getBars(), 'ochart-bars', 'csv');
@@ -632,10 +674,17 @@ export function createAlertsDialog(callbacks: AlertsDialogCallbacks): FeatureDia
         error.textContent = '';
         await refresh();
       } catch (err) {
-        error.textContent = err instanceof Error ? err.message : String(err);
+        error.textContent = formatAlertError(err);
       }
     })();
   });
+
+  function runRuleAction(task: () => Promise<void>): void {
+    error.textContent = '';
+    void task().then(refresh).catch((err) => {
+      error.textContent = formatAlertError(err);
+    });
+  }
 
   async function refresh(): Promise<void> {
     try {
@@ -647,9 +696,9 @@ export function createAlertsDialog(callbacks: AlertsDialogCallbacks): FeatureDia
         const item = node('div', 'ochart-menu-section');
         item.appendChild(node('div', '', `${rule.id} · ${rule.condition} ${rule.level} (${rule.frequency})`));
         const actions = row(
-          button(rule.enabled ? 'Disable' : 'Enable', () => void callbacks.setEnabled(rule.id, !rule.enabled).then(refresh)),
-          button('Rearm', () => void callbacks.rearm(rule.id).then(refresh)),
-          button('Remove', () => void callbacks.removeRule(rule.id).then(refresh), 'ochart-btn ochart-btn-danger'),
+          button(rule.enabled ? 'Disable' : 'Enable', () => runRuleAction(() => callbacks.setEnabled(rule.id, !rule.enabled))),
+          button('Rearm', () => runRuleAction(() => callbacks.rearm(rule.id))),
+          button('Remove', () => runRuleAction(() => callbacks.removeRule(rule.id)), 'ochart-btn ochart-btn-danger'),
         );
         item.appendChild(actions);
         list.appendChild(item);
@@ -662,7 +711,7 @@ export function createAlertsDialog(callbacks: AlertsDialogCallbacks): FeatureDia
         log.appendChild(node('div', '', `${entry.kind} · ${entry.ruleId} · bar ${entry.barTime ?? '-'}`));
       }
     } catch (err) {
-      error.textContent = err instanceof Error ? err.message : String(err);
+      error.textContent = formatAlertError(err);
     }
   }
   card.append(form, error, list, log);

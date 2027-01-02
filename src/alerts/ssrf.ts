@@ -113,6 +113,12 @@ export function isBlockedIp(ip: string): boolean {
   if (ipv6 === 1n) return true;                                    // ::1 loopback
   if ((ipv6 >> 121n) === 0x7en) return true;                       // fc00::/7 unique local
   if ((ipv6 >> 118n) === 0x3fan) return true;                      // fe80::/10 link-local
+  if ((ipv6 >> 118n) === 0x3fbn) return true;                      // fec0::/10 deprecated site-local
+  if ((ipv6 >> 80n) === 0x64ff9b0001n) return true;                // 64:ff9b:1::/48 local-use NAT64 (RFC 8215)
+  if ((ipv6 >> 80n) === 0x200100020000n) return true;              // 2001:2::/48 benchmarking
+  if ((ipv6 >> 100n) === 0x2001001n) return true;                  // 2001:10::/28 ORCHID
+  if ((ipv6 >> 100n) === 0x2001002n) return true;                  // 2001:20::/28 ORCHIDv2
+  if ((ipv6 >> 96n) === 0x20010000n) return true;                  // 2001::/32 Teredo
   if ((ipv6 >> 120n) === 0xffn) return true;                       // ff00::/8 multicast
   if ((ipv6 >> 96n) === 0x20010db8n) return true;                  // 2001:db8::/32 documentation
   if ((ipv6 >> 112n) === 0x100n && (ipv6 & 0xffffffffffffffffn) === 0n) return true;   // 100::/64 discard

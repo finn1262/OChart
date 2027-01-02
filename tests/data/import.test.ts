@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import type { Bar, ChartLayout, ChartPaneState, SymbolInfo, Timeframe } from '../../src/shared/types.js';
+import type { Bar, ChartLayout, ChartPaneState, SymbolInfo, Timeframe, WorkspaceDocument } from '../../src/shared/types.js';
 import type { OChartBridge } from '../../src/shared/contracts.js';
 import { createDefaultWorkspace } from '../../src/ui/workspace.js';
 import { MAX_SPLIT } from '../../src/ui/layout.js';
 import {
-  applyLinkedSymbol, applyLinkedTimeframe, DEFAULT_LAYOUT_LINKS, detectImportFormat,
-  loadLayoutLinkSettings, parseImportText, parseLayoutLinks, parseWorkspaceImport,
+  applyLinkedSymbol, applyLinkedTimeframe, barImportOutcome, DEFAULT_LAYOUT_LINKS, detectImportFormat,
+  formatAlertError, loadLayoutLinkSettings, parseImportText, parseLayoutLinks, parseWorkspaceImport,
   saveLayoutLinkSettings, serializeBars, serializeWorkspace, updateLayoutSplit, validateImportExportPath,
 } from '../../src/ui/feature-dialogs.js';
 import type { LayoutLinkSettings } from '../../src/ui/feature-dialogs.js';
@@ -217,5 +217,110 @@ describe('hardened import/export validation', () => {
     const large = 'é'.repeat(17 * 1024 * 1024);
     expect(large.length).toBeLessThan(32 * 1024 * 1024);
     expect(parseWorkspaceImport(large)).toMatchObject({ document: null });
+  });
+});
+
+describe('workspace import round-trip and bar import hardening', () => {
+  it('round-trips drawings, studies, chart type, watchlists and preferences through export/import', () => {
+    const doc = createDefaultWorkspace();
+    const base = doc.layouts[0]?.panes[0] as ChartPaneState;
+    const rich: WorkspaceDocument = {
+      ...doc,
+      watchlists: [{
+        id: 'watchlist-default',
+        name: 'Watchlist',
+        entries: [
+          ...(doc.watchlists[0]?.entries ?? []),
+          { symbol: { symbol: 'BTC-USD', description: 'Bitcoin / US Dollar', venue: 'COINBASE', market: 'spot', tickSize: 0.01 } },
+        ],
+      }],
+      preferences: { ...doc.preferences, showRightPanel: false, showBottomPanel: true, bottomPanelHeight: 260 },
+      layouts: [{
+        ...(doc.layouts[0] as ChartLayout),
+        syncCrosshair: false,
+        panes: [{
+          ...base,
+          chartType: 'heikin-ashi',
+          volume: false,
+          priceScale: { mode: 'log', auto: false, invert: true },
+          drawings: [{
+            id: 'd1', tool: 'trendline',
+            anchors: [{ time: 1000, price: 100 }, { time: 2000, price: 110 }],
+            style: { color: '#f0a948', lineWidth: 2, lineStyle: 'solid', opacity: 1 },
+          }],
+          studies: [{
+            id: 's1', pluginId: 'sma', pane: 'overlay',
+            inputs: { period: 20 }, styles: { line: '#2dd4bf' }, visible: true,
+          }],
+        }],
+      }],
+    };
+    const imported = parseWorkspaceImport(serializeWorkspace(rich));
+    expect(imported.warnings).toEqual([]);
+    expect(imported.document).toEqual(rich);
+  });
+
+  it('drops layouts whose pane count or pane fields are invalid after validation', () => {
+    const doc = createDefaultWorkspace();
+    const layout = doc.layouts[0] as ChartLayout;
+    const wrongKind = parseWorkspaceImport(JSON.stringify({ ...doc, layouts: [{ ...layout, kind: '2-v' }] }));
+    expect(wrongKind.document).toBeNull();
+    const mixed = parseWorkspaceImport(JSON.stringify({
+      ...doc,
+      layouts: [
+        layout,
+        {
+          ...layout, id: 'bad', kind: '2-v',
+          panes: [layout.panes[0], { ...(layout.panes[0] as ChartPaneState), symbol: { symbol: '', venue: 'BINANCE' } }],
+        },
+      ],
+    }));
+    expect(mixed.document?.layouts.map((item) => item.id)).toEqual(['layout-default']);
+    expect(mixed.warnings.some((warning) => warning.includes('Dropped an invalid layout'))).toBe(true);
+  });
+
+  it('does not apply empty/failed bar imports over the current chart', () => {
+    const failed = barImportOutcome({ bars: [], skipped: 3, warnings: ['Row 1'] });
+    expect(failed).toMatchObject({ apply: false, error: true });
+    expect(failed.message).toContain('No valid bars imported');
+    const ok = barImportOutcome({
+      bars: [{ time: 1, open: 1, high: 1, low: 1, close: 1, volume: 0 }], skipped: 0, warnings: [],
+    });
+    expect(ok).toMatchObject({ apply: true, error: false, message: 'Imported 1 bars, quarantined 0' });
+  });
+
+  it('strips the Electron IPC prefix from alert dialog errors', () => {
+    expect(formatAlertError(new Error("Error invoking remote method 'alerts:add-rule': Error: Invalid or duplicate alert rule id")))
+      .toBe('Invalid or duplicate alert rule id');
+    expect(formatAlertError('plain')).toBe('plain');
+  });
+
+  it('quarantines non-numeric volume but defaults empty volume to zero', () => {
+    const bad = parseCsvImport('time,open,high,low,close,volume\n1672531200000,100,102,99,101,oops');
+    expect(bad.bars).toHaveLength(0);
+    expect(bad.skipped).toBe(1);
+    const empty = parseCsvImport('time,open,high,low,close,volume\n1672531200000,100,102,99,101,');
+    expect(empty.bars).toHaveLength(1);
+    expect(empty.bars[0]?.volume).toBe(0);
+    const blank = parseCsvImport('time,open,high,low,close,volume\n1672531200000,100,102,99,101,   ');
+    expect(blank.bars[0]?.volume).toBe(0);
+  });
+
+  it('enforces maxRows before materializing records for CSV and JSON', () => {
+    const csv = 'time,open,high,low,close,volume\n' + [1, 2, 3]
+      .map((i) => `${1672531200000 + i * 60000},1,2,0.5,1.5,1`).join('\n');
+    expect(() => parseCsvImport(csv, { maxRows: 2 })).toThrow(/exceeds 2 row limit/);
+    expect(parseCsvImport(csv, { maxRows: 3 }).bars).toHaveLength(3);
+    const json = JSON.stringify([1, 2, 3].map((i) => ({
+      time: 1672531200000 + i * 60000, open: 1, high: 2, low: 0.5, close: 1.5, volume: 1,
+    })));
+    expect(() => parseJsonImport(json, { maxRows: 2 })).toThrow(/exceeds 2 row limit/);
+  });
+
+  it('infers JSON column mapping when leading entries are empty', () => {
+    const result = parseJsonImport(JSON.stringify([null, { timestamp: 1672531200000, o: 100, h: 102, l: 99, c: 101, v: 10 }]));
+    expect(result.bars).toHaveLength(1);
+    expect(result.skipped).toBe(1);
+    expect(result.bars[0]).toMatchObject({ open: 100, close: 101, volume: 10 });
   });
 });
