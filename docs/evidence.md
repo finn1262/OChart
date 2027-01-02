@@ -8,7 +8,7 @@ Run date: 2027-01-02. All numbers are real command outputs from this machine unl
 - **Heuristic review of the baseline screenshot** (`bench/out/baseline-1366.png`, packaged 0.2.0 at 1366x768): 13 visible top-bar buttons, a fixed right panel with no bottom strip, a quarantine warning block overflowing below the viewport and covering the status bar, and synthetic DEMO prices (~97) displayed under a `BTCUSDT · BINANCE` label with `FEED · LIVE`.
 - **TradingView comparison**: kept familiar interaction patterns (toolbar, left drawing rail, right object tree, price/time scales, crosshair, candle countdown, grouped menus, keyboard shortcuts) without copying code, assets or branding; fixed the misleading feed state before adding UI depth.
 - **Fidelity Active Trader Pro reference**: borrowed only dense dark multi-panel organisation (46 px top bar, 42 px drawing rail, resizable 1/2/4 chart grid, collapsible 268 px right panel, collapsible 180 px bottom activity strip, 26 px status bar). No order entry, account or news features. Full token/type/state contract in `docs/DESIGN.md`.
-- **Autonomous decisions recorded in `docs/DESIGN.md`**: D-P3-1 dark-only and own branding; D-P3-2 bottom panel defaults collapsed (right expanded), both persisted; D-P3-3 frequent actions visible, occasional tools grouped in one More menu; D-P3-4 shared up/down semantics and categorical indicator palette. DOM↔Canvas token unification remains a documented Phase 3 target (baseline divergence stated honestly).
+- **Autonomous decisions recorded in `docs/DESIGN.md`**: D-P3-1 dark-only and own branding; D-P3-2 bottom panel defaults collapsed (right expanded), both persisted; D-P3-3 frequent actions visible, occasional tools grouped in one More menu; D-P3-4 shared up/down semantics and categorical indicator palette. DOM↔Canvas token unification was completed in #224 via `chartThemeFromColors` (baseline divergence and resolution documented in `docs/DESIGN.md`).
 
 ## 2. Quantitative before/after
 
@@ -71,4 +71,5 @@ Canvas widths above exclude the 268 px right panel (measured with the bottom pan
 
 - Windows 125%/150% OS display scaling, multi-monitor mixed DPI, GPU-synced frame-time budgets and clean-VM installer checks remain owner-gated manual M9 items.
 - Hardware compositor presentation latency for live updates and pan/zoom is unmeasured (only CPU draw-call submission and receipt→commit rAF frame are measured).
-- Trade-gap recovery after a disconnect for range bars, overlay study plot proximity hit-testing, and DOM↔Canvas appearance token unification are documented follow-ups.
+- Trade-gap recovery after a disconnect for range bars and overlay study plot proximity hit-testing remain documented follow-ups.
+- DOM↔Canvas token binding (#224): E2E verifies a custom chart background (`#123456`) appears in the Canvas2D pixel buffer, persists across reload, and returns to `#0b0f14` via Reset to defaults; volume alpha roles derive from the up/down colours in `chartThemeFromColors`.

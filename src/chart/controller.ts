@@ -17,6 +17,7 @@ import {
   resetTimeScale, scalePrice, setAutoPriceScale, setBarSpacing, TimeMapper, timeRect,
   zoomHorizontal, type ExtendedChartType, type ViewportState,
 } from './viewport.js';
+import type { ChartTheme } from './theme.js';
 
 /** Canvas-local hit result for target-specific chart context menus. */
 export interface CanvasHitTest {
@@ -195,6 +196,11 @@ export class ChartControllerImpl implements ChartController {
   }
 
   /** Applies appearance properties directly (used when the shell does not set CSS vars). */
+  setTheme(theme: ChartTheme): void {
+    this.renderer?.setTheme(theme);
+    this.render();
+  }
+
   setAppearance(next: Partial<ChartAppearance>): void {
     if (next.showGrid !== undefined) this.appearanceOverrides.showGrid = next.showGrid;
     if (next.crosshairMode !== undefined) this.appearanceOverrides.crosshairMode = next.crosshairMode;

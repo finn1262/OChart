@@ -14,7 +14,7 @@
 | Find a symbol | Smart search popup existed but lacked source/market filters | one ticker popup with query ranking plus venue and market filters, keyboard first |
 | Understand warnings and status | Quarantine banner stacked up to 16 long sentences and covered the status bar (#209) | bounded 2-line warning strip with dismiss and count; status bar always visible |
 | Personalise the chart | Appearance colours, grid, candle style and layouts persisted, but no reset button in settings and no design token contract | documented roles + Reset to default action + consistent CSS variables across canvas and DOM |
-| Read data consistently | Up/down colours on candles/volume (Canvas2D `chart/theme.ts` `THEME`) and watchlist (DOM `appearanceToCssVars`) came from separate constants | target: one semantic role set shared by DOM and Canvas2D; tracked as a Phase 3 follow-up (see §3, §10) |
+| Read data consistently | Up/down colours on candles/volume (Canvas2D `chart/theme.ts` `THEME`) and watchlist (DOM `appearanceToCssVars`) came from separate constants | one semantic role set shared by DOM and Canvas2D via `chartThemeFromColors` (#224; see §3, §10) |
 
 ## 2. Options considered (design thinking)
 
@@ -49,7 +49,7 @@ Decisions recorded autonomously:
 | Grid | `--grid` | `#1a2431` | Chart gridlines (suppressed by `--grid-visible: 0`) |
 | Crosshair | `--crosshair` | `#7b8ea5` | Crosshair lines and axis labels |
 
-These 14 roles are declared in `src/ui/theme.css`. `appearanceToCssVars` (`src/ui/settings.ts`) persists and applies **seven** appearance colours (`--bg`, `--panel`, `--up`, `--down`, `--grid`, `--crosshair`, `--text`) to the DOM shell; the remaining surface/border/accent roles are static CSS tokens. **Baseline divergence:** `src/chart/renderer.ts` reads the hardcoded `THEME` in `src/chart/theme.ts`, whose values are not read back from `appearanceToCssVars`, so canvas and DOM appearance are not yet synchronised. Unifying them behind one token contract is a **Phase 3 target**, not an implemented feature. Warning colours (amber `#fbbf24`) are reserved for non-fatal feed states; severity is never conveyed by colour alone (explicit text such as `FEED · STALE` and `role="alert"`).
+These 14 roles are declared in `src/ui/theme.css`. `appearanceToCssVars` (`src/ui/settings.ts`) persists and applies **seven** appearance colours (`--bg`, `--panel`, `--up`, `--down`, `--grid`, `--crosshair`, `--text`) to the DOM shell; the remaining surface/border/accent roles are static CSS tokens. **Resolved in #224:** `chartThemeFromColors(colors)` in `src/chart/theme.ts` derives the full Canvas2D `ChartTheme` (background, panel, grid, up, down, 38%-alpha volume roles, crosshair, muted, selection) from the same persisted appearance colours that feed `appearanceToCssVars`; the shell applies the derived theme to every pane, invalidating cached static layers. Warning colours (amber `#fbbf24`) are reserved for non-fatal feed states; severity is never conveyed by colour alone (explicit text such as `FEED · STALE` and `role="alert"`).
 
 ## 4. Type scale
 
@@ -106,11 +106,11 @@ Icons: inline SVG from `src/ui/icon-names.ts` (own 16/22 px glyphs, `stroke="cur
 - **Top bar groups (implemented in #211):** brand | symbol + venue tag, interval, chart style, volume, indicators | flexible spacer | layouts, save, right/bottom panel toggles, settings, More menu (Favourites, Range, Import/Export, Alerts, Replay). Baseline v0.2.0 exposed all 13 actions directly; the grouped More menu reduces visible top-bar buttons to 11.
 - **Smart ticker search:** one popup triggered by the ticker button or `Ctrl+K`; input ranks exact/prefix/contains matches and supports keyboard Up/Down/Enter/Escape. **Target:** venue and market filter chips (spot/perp/futures); baseline popup shows venue badges and ranking without filter chips. Startup `refreshCatalog()` was removed to avoid seven REST discovery calls on every launch; full venue discovery now runs lazily once per venue on the first local search miss (explicit `refreshCatalog()` remains available), and results merge with the offline fallback.
 - **Popovers:** anchored to their trigger and clamped to the shell viewport (8 px margin); single-open policy (`PopoverLayer.closeAll`); Escape, outside pointerdown and trigger toggle all close predictably. Menus cap at `70vh` with internal scrolling, never spilling off screen.
-- **Settings dialog:** tabbed (Appearance, Chart, Timezone) with two-column `.ochart-settings-grid`, explicit labels and persisted `appearance.json`. **Target:** a prominent Reset to default action; baseline has per-field defaults via validation rather than a one-click reset.
+- **Settings dialog:** tabbed (Appearance, Chart, Timezone) with two-column `.ochart-settings-grid`, explicit labels and persisted `appearance.json`. Includes a **Reset to defaults** action that restores `DEFAULT_APPEARANCE` in both DOM and Canvas2D (#224).
 
 ## 8. Data visualisation semantics
 
-**Target semantics:** candles, hollow candles, OHLC bars, Heikin Ashi, lines, area and volume all read one shared up/down role set; volume lane bars match candle direction at reduced opacity; watchlist change values use the same roles; indicator plots use categorical hues (`#f0a948`, `#60a5fa`, `#c084fc`, `#38bdf8`, `#fbbf24`) distinct from up/down so overlays remain legible. Shape also encodes meaning: candle body direction, triangle markers for alerts, dashed lines for crosshair/snap guides. **Baseline:** DOM uses `--up`/`--down` from `appearance.json` while Canvas2D uses `chart/theme.ts` `THEME`; both default to `#34d399` / `#fb7185`, but customising appearance currently updates DOM only until the token binding is unified.
+Candles, hollow candles, OHLC bars, Heikin Ashi, lines, area and volume all read one shared up/down role set; volume lane bars match candle direction at reduced opacity; watchlist change values use the same roles; indicator plots use categorical hues (`#f0a948`, `#60a5fa`, `#c084fc`, `#38bdf8`, `#fbbf24`) distinct from up/down so overlays remain legible. Shape also encodes meaning: candle body direction, triangle markers for alerts, dashed lines for crosshair/snap guides. Volume bars use the candle's up/down colour at 38% opacity derived by `chartThemeFromColors`, so DOM and Canvas2D stay synchronised after customisation or reset (#224).
 
 ## 9. Responsive verification matrix
 
@@ -126,4 +126,4 @@ Resize checks: dragging the window through each size and toggling panels must ke
 
 ## 10. Architecture alignment
 
-No change to the process model in `docs/ARCHITECTURE.md`: Electron main owns networking, validated IPC and atomic storage; the sandboxed renderer owns UI, chart Canvas2D rendering and data/indicator orchestration. DOM design tokens live in `src/ui/theme.css` and `src/ui/settings.ts` (`appearanceToCssVars`, `readAppearanceVars`); Canvas2D reads `src/chart/theme.ts` `THEME`. Binding canvas rendering to the CSS/appearance token contract is a documented Phase 3 follow-up, not current behaviour.
+No change to the process model in `docs/ARCHITECTURE.md`: Electron main owns networking, validated IPC and atomic storage; the sandboxed renderer owns UI, chart Canvas2D rendering and data/indicator orchestration. DOM design tokens live in `src/ui/theme.css` and `src/ui/settings.ts` (`appearanceToCssVars`, `readAppearanceVars`); Canvas2D reads `ChartTheme` from `src/chart/theme.ts` derived by `chartThemeFromColors` from the same appearance record (#224).

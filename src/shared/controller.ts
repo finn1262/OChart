@@ -4,6 +4,7 @@ import type {
 import type { Unsubscribe } from './contracts.js';
 import type { DrawingPatch, MagnetMode, ZOrderDirection } from '../chart/drawings.js';
 import type { ChartAppearance } from '../ui/settings.js';
+import type { ChartTheme } from '../chart/theme.js';
 import type { StudyPaneLayout } from '../indicators/panes.js';
 
 /** Result of a canvas-space hit test for drawing and study context menus. */
@@ -30,6 +31,8 @@ export interface ChartController {
   setMagnet(mode: MagnetMode): void;
   /** Applies chart appearance behaviour properties across panes. */
   setAppearance(next: Partial<ChartAppearance>): void;
+  /** Applies the shared Canvas2D colour theme derived from appearance. */
+  setTheme(theme: ChartTheme): void;
   /** Supplies separate scaled oscillator lanes for `pane` studies. */
   setStudyPanes(layout: StudyPaneLayout | null): void;
   /** Local hover listener independent of cross-pane crosshair sync. */

@@ -14,6 +14,7 @@ import {
 import { formatScriptError, toScriptError } from '../indicators/errors.js';
 import { DEFAULT_BASE_INTERVAL_MS, ReplayScheduler } from '../replay/index.js';
 import { clampBarSpacing, DEFAULT_BAR_SPACING } from '../chart/viewport.js';
+import { chartThemeFromColors } from '../chart/theme.js';
 import type { MagnetMode, ZOrderDirection } from '../chart/drawings.js';
 import { clearChildren, el, isTypingTarget, makeButton } from './dom.js';
 import { icon } from './icons.js';
@@ -1134,7 +1135,9 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       doc = updatePane(doc, activePane, (pane) => ({ ...pane, priceScale: scale }));
     }
     if (next.magnetMode !== undefined) magnet = next.magnetMode;
+    const theme = chartThemeFromColors(next);
     for (const runtime of panes) {
+      runtime.controller.setTheme(theme);
       runtime.controller.setAppearance(next);
       runtime.controller.setPriceScale(scale);
       runtime.controller.setMagnet(magnet);

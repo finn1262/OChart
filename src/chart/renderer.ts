@@ -2,7 +2,7 @@ import type { Bar, Drawing, Plot } from '../shared/types.js';
 import type { DrawContext, RenderSurface } from './canvas.js';
 import { EnvelopeCache, virtualColumnAt, type VirtualEnvelope } from './envelope.js';
 import { makeRect, PriceMapper, type Rect } from './scales.js';
-import { THEME } from './theme.js';
+import { DEFAULT_CHART_THEME, type ChartTheme } from './theme.js';
 import {
   displayBars, priceRect, timeRect, TimeMapper, visibleBarRange, volumeRect, VOLUME_LANE_RATIO,
   type ViewportState,
@@ -51,6 +51,7 @@ export class ChartRenderer {
   private readonly history: RenderSurface;
   private readonly overlay: RenderSurface;
   private readonly localEnvelopes = new EnvelopeCache();
+  private theme: ChartTheme = DEFAULT_CHART_THEME;
 
   constructor(history: RenderSurface, overlay: RenderSurface) {
     this.history = history;
@@ -59,6 +60,12 @@ export class ChartRenderer {
 
   invalidateCache(): void {
     this.localEnvelopes.clear();
+  }
+
+  /** Applies the shared appearance palette to all Canvas2D drawing and invalidates cached layers. */
+  setTheme(theme: ChartTheme): void {
+    this.theme = theme;
+    this.invalidateCache();
   }
 
   render(state: RenderState): void {
@@ -103,13 +110,13 @@ export class ChartRenderer {
 
     ctx.save();
     ctx.globalAlpha = 1;
-    ctx.fillStyle = THEME.background;
+    ctx.fillStyle = this.theme.background;
     ctx.fillRect(0, 0, viewport.width, viewport.height);
-    ctx.fillStyle = THEME.panel;
+    ctx.fillStyle = this.theme.panel;
     ctx.fillRect(rect.left + rect.width, 0, viewport.width - rect.left - rect.width, viewport.height - time.height);
     ctx.fillRect(0, time.top, viewport.width, time.height);
     if (viewport.volume) {
-      ctx.fillStyle = THEME.grid;
+      ctx.fillStyle = this.theme.grid;
       ctx.fillRect(vol.left, vol.top, vol.width, 1);
     }
 
@@ -165,7 +172,7 @@ export class ChartRenderer {
     for (const { pane, rect } of panes) {
       ctx.save();
       ctx.globalAlpha = 1;
-      ctx.strokeStyle = THEME.border;
+      ctx.strokeStyle = this.theme.border;
       ctx.lineWidth = 1;
       ctx.setLineDash([]);
       ctx.beginPath();
@@ -173,7 +180,7 @@ export class ChartRenderer {
       ctx.lineTo(rect.left + rect.width, Math.round(rect.top) + 0.5);
       ctx.stroke();
       if (showGrid) {
-        ctx.strokeStyle = THEME.grid;
+        ctx.strokeStyle = this.theme.grid;
         const mid = Math.round(rect.top + rect.height / 2) + 0.5;
         ctx.beginPath();
         ctx.moveTo(Math.max(rect.left, clipLeft), mid);
@@ -200,8 +207,8 @@ export class ChartRenderer {
       if (axisWidth > 0) {
         ctx.save();
         ctx.globalAlpha = 1;
-        ctx.fillStyle = THEME.muted;
-        ctx.font = THEME.font;
+        ctx.fillStyle = this.theme.muted;
+        ctx.font = this.theme.font;
         ctx.textAlign = 'left';
         ctx.textBaseline = 'top';
         ctx.fillText(pane.name.slice(0, 16), axisLeft + 4, rect.top + 3);
@@ -226,10 +233,10 @@ export class ChartRenderer {
 
     ctx.clearRect(0, 0, viewport.width, viewport.height);
     if (state.syncedCrosshair) {
-      this.drawCrosshair(ctx, state.syncedCrosshair, rect, time, mapper, THEME.crosshairSync, true, state.displayTimezone);
+      this.drawCrosshair(ctx, state.syncedCrosshair, rect, time, mapper, this.theme.crosshairSync, true, state.displayTimezone);
     }
     if (state.crosshair) {
-      this.drawCrosshair(ctx, state.crosshair, rect, time, mapper, THEME.crosshair, false, state.displayTimezone);
+      this.drawCrosshair(ctx, state.crosshair, rect, time, mapper, this.theme.crosshair, false, state.displayTimezone);
     }
     const view: DrawingView = { timeMapper, priceMapper: mapper, bounds: rect, bars };
     renderDrawings(ctx, state.drawings, view, {
@@ -248,7 +255,7 @@ export class ChartRenderer {
     viewport: ViewportState,
     clipLeft: number,
   ): void {
-    ctx.strokeStyle = THEME.grid;
+    ctx.strokeStyle = this.theme.grid;
     ctx.lineWidth = 1;
     ctx.setLineDash([]);
     ctx.globalAlpha = 1;
@@ -286,11 +293,11 @@ export class ChartRenderer {
     displayTimezone?: string,
   ): void {
     ctx.globalAlpha = 1;
-    ctx.fillStyle = THEME.muted;
-    ctx.strokeStyle = THEME.border;
+    ctx.fillStyle = this.theme.muted;
+    ctx.strokeStyle = this.theme.border;
     ctx.setLineDash([]);
     ctx.lineWidth = 1;
-    ctx.font = THEME.font;
+    ctx.font = this.theme.font;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
     ctx.beginPath();
@@ -354,7 +361,7 @@ export class ChartRenderer {
       }
       ctx.beginPath();
       let started = false;
-      ctx.strokeStyle = THEME.up;
+      ctx.strokeStyle = this.theme.up;
       ctx.lineWidth = Math.max(1, Math.min(2, viewport.barSpacing * 0.4));
       ctx.setLineDash([]);
       ctx.globalAlpha = 1;
@@ -378,7 +385,7 @@ export class ChartRenderer {
       if (!bar) continue;
       const x = Math.round(timeMapper.xOfIndex(i)) + 0.5;
       const up = bar.close >= bar.open;
-      const color = up ? THEME.up : THEME.down;
+      const color = up ? this.theme.up : this.theme.down;
       const yHigh = mapper.map(bar.high);
       const yLow = mapper.map(bar.low);
       const yOpen = mapper.map(bar.open);
@@ -427,7 +434,7 @@ export class ChartRenderer {
     const isLineOrArea = viewport.chartType === 'line' || viewport.chartType === 'area';
     if (isLineOrArea) {
       ctx.fillStyle = 'rgba(41, 98, 255, 0.18)';
-      ctx.strokeStyle = THEME.up;
+      ctx.strokeStyle = this.theme.up;
       ctx.lineWidth = 1;
       ctx.beginPath();
       let started = false;
@@ -466,8 +473,8 @@ export class ChartRenderer {
       if (env.filled[v] !== 1) continue;
       const x = rect.left + col + 0.5;
       const up = (env.close[v] ?? 0) >= (env.open[v] ?? 0);
-      ctx.strokeStyle = up ? THEME.up : THEME.down;
-      ctx.fillStyle = up ? THEME.up : THEME.down;
+      ctx.strokeStyle = up ? this.theme.up : this.theme.down;
+      ctx.fillStyle = up ? this.theme.up : this.theme.down;
       ctx.beginPath();
       ctx.moveTo(x, mapper.map(env.high[v] ?? 0));
       ctx.lineTo(x, mapper.map(env.low[v] ?? 0));
@@ -517,7 +524,7 @@ export class ChartRenderer {
       const bar = bars[i];
       if (!bar || bar.volume <= 0) continue;
       const h = Math.max(1, (bar.volume / max) * vol.height);
-      ctx.fillStyle = bar.close >= bar.open ? THEME.volumeUp : THEME.volumeDown;
+      ctx.fillStyle = bar.close >= bar.open ? this.theme.volumeUp : this.theme.volumeDown;
       ctx.fillRect(Math.round(timeMapper.xOfIndex(i) - width / 2), vol.bottom - h, width, h);
     }
   }
@@ -539,7 +546,7 @@ export class ChartRenderer {
       if (env.filled[v] !== 1) continue;
       const h = Math.max(1, (env.volume[v] ?? 0) * scale);
       const up = (env.close[v] ?? 0) >= (env.open[v] ?? 0);
-      ctx.fillStyle = up ? THEME.volumeUp : THEME.volumeDown;
+      ctx.fillStyle = up ? this.theme.volumeUp : this.theme.volumeDown;
       ctx.fillRect(vol.left + col, vol.bottom - h, 1, h);
     }
   }
@@ -628,9 +635,9 @@ export class ChartRenderer {
     ctx.save();
     ctx.globalAlpha = 1;
     ctx.strokeStyle = color;
-    ctx.fillStyle = THEME.crosshairLabelBg;
+    ctx.fillStyle = this.theme.crosshairLabelBg;
     ctx.lineWidth = 1;
-    ctx.font = THEME.font;
+    ctx.font = this.theme.font;
     ctx.setLineDash(dashed ? [4, 4] : [4, 3]);
     if (crosshair.x !== null && crosshair.x >= rect.left && crosshair.x <= rect.left + rect.width) {
       const x = Math.round(crosshair.x) + 0.5;
@@ -643,11 +650,11 @@ export class ChartRenderer {
         const w = Math.max(56, label.length * 7 + 12);
         ctx.setLineDash([]);
         ctx.fillRect(x - w / 2, time.top + 2, w, time.height - 4);
-        ctx.fillStyle = THEME.text;
+        ctx.fillStyle = this.theme.text;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.fillText(label, x, time.top + time.height / 2);
-        ctx.fillStyle = THEME.crosshairLabelBg;
+        ctx.fillStyle = this.theme.crosshairLabelBg;
       }
     }
     if (crosshair.y !== null && crosshair.y >= rect.top && crosshair.y <= rect.bottom) {
@@ -661,7 +668,7 @@ export class ChartRenderer {
         ctx.setLineDash([]);
         const x0 = rect.left + rect.width + 2;
         ctx.fillRect(x0, y - 10, rect.width > 0 ? 64 : 0, 20);
-        ctx.fillStyle = THEME.text;
+        ctx.fillStyle = this.theme.text;
         ctx.textAlign = 'left';
         ctx.textBaseline = 'middle';
         ctx.fillText(label, x0 + 5, y);

@@ -3,7 +3,7 @@ import type {
 } from '../shared/types.js';
 import type { ZOrderDirection } from '../chart/drawings.js';
 import type { ChartAppearance } from './settings.js';
-import { validateAppearance } from './settings.js';
+import { DEFAULT_APPEARANCE, validateAppearance } from './settings.js';
 import { clearChildren, el, makeButton } from './dom.js';
 import { createIndicatorSettingsEditor } from './indicator-dialog.js';
 
@@ -149,6 +149,22 @@ export function openSettingsDialog(
 
   const error = el('div', 'ochart-form-error');
   body.append(error, footer([
+    makeButton({
+      label: 'Reset to defaults',
+      title: 'Reset to defaults',
+      onClick: () => {
+        for (const [key, input] of colorInputs) input.value = DEFAULT_APPEARANCE[key as 'background' | 'panel' | 'up' | 'down' | 'grid' | 'crosshair' | 'text'];
+        showGrid.checked = DEFAULT_APPEARANCE.showGrid;
+        autoScale.checked = DEFAULT_APPEARANCE.autoScale;
+        invertScale.checked = DEFAULT_APPEARANCE.invertScale;
+        crosshairMode.value = DEFAULT_APPEARANCE.crosshairMode;
+        magnetMode.value = DEFAULT_APPEARANCE.magnetMode ?? 'off';
+        scaleMode.value = DEFAULT_APPEARANCE.scaleMode;
+        error.textContent = '';
+        onApply(DEFAULT_APPEARANCE);
+        handle.close();
+      },
+    }),
     makeButton({ label: 'Cancel', title: 'Cancel', onClick: () => handle.close() }),
     makeButton({
       className: 'ochart-btn ochart-btn-primary',
