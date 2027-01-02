@@ -1,8 +1,8 @@
 import type { ChartController, DataEngine, IndicatorService } from '../shared/controller.js';
 import type { AlertIpcChannel, Unsubscribe } from '../shared/contracts.js';
 import type {
-  Bar, ChartLayout, ChartType, FeedState, IndicatorInputs, IndicatorPlugin, IndicatorStyles,
-  LayoutKind, Plot, PriceScale, ScriptLanguage, StudyInstance, SymbolInfo, Timeframe,
+  AnyTimeframe, Bar, ChartLayout, ChartType, FeedState, IndicatorInputs, IndicatorPlugin, IndicatorStyles,
+  LayoutKind, Plot, PriceScale, ScriptLanguage, StudyInstance, SymbolInfo,
   WorkspaceDocument,
 } from '../shared/types.js';
 import type { AlertRule, AlertSeriesKey } from '../alerts/types.js';
@@ -30,7 +30,6 @@ import {
   canRedo, canUndo, createDrawingHistory, recordDrawingChange, sameDrawings,
   stepRedo, stepUndo, type DrawingHistory,
 } from './history.js';
-import { formatTimeframe } from './timeframes.js';
 import {
   SHORTCUT_TO_TOOL, resolveAction, type ShortcutAction,
 } from './shortcuts.js';
@@ -227,6 +226,16 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
   const quarantineEl = el('div', 'ochart-quarantine-warning');
   quarantineEl.setAttribute('role', 'alert');
   quarantineEl.hidden = true;
+  const quarantineText = el('span', 'ochart-quarantine-text');
+  const quarantineDismiss = el('button', 'ochart-quarantine-dismiss', 'Dismiss');
+  quarantineDismiss.type = 'button';
+  quarantineDismiss.title = 'Dismiss workspace warnings';
+  let quarantineDismissed = false;
+  quarantineDismiss.addEventListener('click', () => {
+    quarantineDismissed = true;
+    quarantineEl.hidden = true;
+  });
+  quarantineEl.append(quarantineText, quarantineDismiss);
   const indicatorErrorEl = el('div', 'ochart-form-error');
   indicatorErrorEl.setAttribute('role', 'alert');
   indicatorErrorEl.hidden = true;
@@ -235,7 +244,7 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
   const popovers = new PopoverLayer(shell);
   const dialogs = new DialogLayer(shell);
   shell.append(
-    toolbar.element, body, statusBar.element, quarantineEl, indicatorErrorEl,
+    toolbar.element, body, quarantineEl, statusBar.element, indicatorErrorEl,
     popovers.element, dialogs.element, toastEl,
   );
 
@@ -266,8 +275,18 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
   }
 
   function refreshWarnings(): void {
-    quarantineEl.textContent = quarantineWarnings.join(' ');
-    quarantineEl.hidden = quarantineWarnings.length === 0;
+    const count = quarantineWarnings.length;
+    quarantineEl.hidden = count === 0 || quarantineDismissed;
+    if (count === 0) {
+      quarantineText.textContent = '';
+      return;
+    }
+    // Bounded summary: the strip caps at two lines in CSS so it never covers
+    // the status bar or spills outside the window at 1366x768.
+    const first = quarantineWarnings[0] ?? '';
+    quarantineText.textContent = count === 1
+      ? first
+      : `${count} workspace warnings — corrupt local files were quarantined; last valid state loaded. ${first}`;
   }
 
   function refreshStatus(): void {
@@ -289,7 +308,7 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       updateToolbar(toolbar, {
         symbol: state.symbol.symbol,
         venue: state.symbol.venue,
-        timeframe: formatTimeframe(state.timeframe),
+        timeframe: formatInterval(state.timeframe),
         chartType: state.chartType,
         volume: state.volume,
         layoutName: layout.name,
@@ -410,7 +429,7 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     return {
       venue: (state?.symbol.venue ?? 'DEMO').toUpperCase(),
       symbol: (state?.symbol.symbol ?? 'BTCUSDT').toUpperCase(),
-      timeframe: formatTimeframe(state?.timeframe ?? DEFAULT_TIMEFRAME),
+      timeframe: formatInterval(state?.timeframe ?? DEFAULT_TIMEFRAME),
     };
   }
 
@@ -717,7 +736,7 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       const header = el('div', 'ochart-pane-header');
       const title = el('button', 'ochart-pane-title');
       title.type = 'button';
-      title.textContent = `${state.symbol.symbol} · ${formatTimeframe(state.timeframe)}`;
+      title.textContent = `${state.symbol.symbol} · ${formatInterval(state.timeframe)}`;
       title.addEventListener('click', () => {
         activePane = index;
         refreshUI();
@@ -798,7 +817,7 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       const state = layout.panes[index];
       if (!state) return;
       const title = runtime.element.querySelector('.ochart-pane-title');
-      if (title) title.textContent = `${state.symbol.symbol} · ${formatTimeframe(state.timeframe)}`;
+      if (title) title.textContent = `${state.symbol.symbol} · ${formatInterval(state.timeframe)}`;
       const maxButton = runtime.element.querySelector<HTMLButtonElement>('.ochart-icon-btn');
       if (maxButton) {
         maxButton.innerHTML = icon(maximized === index ? 'restore' : 'maximize');
@@ -838,7 +857,7 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     }
   }
 
-  function changeTimeframe(index: number, timeframe: Timeframe): void {
+  function changeTimeframe(index: number, timeframe: AnyTimeframe): void {
     const before = currentLayout().panes.map((pane) => pane.timeframe);
     const sourceId = paneState(index)?.id;
     if (sourceId !== undefined) {
@@ -1092,16 +1111,18 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
   }
 
   function contextMenuCallbacks(index: number): ChartContextMenuCallbacks {
-    const runtime = panes[index];
+    // Resolve the pane lazily: this callback object is built before panes[index] is pushed.
+    const controller = (): ChartController | undefined => panes[index]?.controller;
     const state = paneState(index);
     return {
+      hitTest: (x, y) => panes[index]?.controller.hitTestAt(x, y) ?? null,
       getState: (): ChartContextMenuState => ({
         chartType: state?.chartType ?? 'candles',
         showGrid: appearance.showGrid,
         crosshairMode: appearance.crosshairMode,
         syncCrosshair: currentLayout().syncCrosshair,
         displayTimezone: appearance.displayTimezone ?? 'UTC',
-        barSpacing: runtime?.controller.getBarSpacing() ?? appearance.barSpacing ?? DEFAULT_BAR_SPACING,
+        barSpacing: controller()?.getBarSpacing() ?? appearance.barSpacing ?? DEFAULT_BAR_SPACING,
         // Context menu has Weak/Strong checkboxes only: read the live magnet state,
         // treating 'off' as the unchecked weak group instead of a stale appearance value.
         magnetStrength: magnet === 'off' ? 'weak' : magnet,
@@ -1128,11 +1149,11 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
         if (!current) return;
         const scale: PriceScale = { ...current.priceScale, auto: true };
         doc = updatePane(doc, index, (pane) => ({ ...pane, priceScale: scale }));
-        runtime?.controller.setPriceScale(scale);
+        controller()?.setPriceScale(scale);
         scheduleSave();
       },
-      onResetPriceScale: () => runtime?.controller.resetPriceScale(),
-      onResetTimeScale: () => runtime?.controller.resetTimeScale(),
+      onResetPriceScale: () => controller()?.resetPriceScale(),
+      onResetTimeScale: () => controller()?.resetTimeScale(),
       onAddDrawing: () => {
         rightTab = 'objects';
         refreshUI();
@@ -1146,17 +1167,17 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
         openDrawingProperties();
       },
       onDuplicateDrawing: (id) => {
-        runtime?.controller.cloneDrawing(id);
+        controller()?.cloneDrawing(id);
         refreshUI();
         scheduleSave();
       },
       onToggleDrawingLock: (id) => {
-        runtime?.controller.toggleDrawingLock(id);
+        controller()?.toggleDrawingLock(id);
         refreshUI();
         scheduleSave();
       },
       onToggleDrawingHidden: (id) => {
-        runtime?.controller.toggleDrawingHidden(id);
+        controller()?.toggleDrawingHidden(id);
         refreshUI();
         scheduleSave();
       },
@@ -1708,8 +1729,7 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
           title: `Set interval ${id}`,
           onClick: () => {
             const parsed = parseInterval(id);
-            if (parsed && parsed.unit !== 'ranges') changeTimeframe(activePane, parsed);
-            else toast(`Range interval ${id} requires trade-derived aggregation`);
+            if (parsed) changeTimeframe(activePane, parsed);
             popovers.closeAll();
           },
         }));
@@ -1738,13 +1758,13 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     });
     const current = el('div', 'ochart-menu-section');
     current.appendChild(makeButton({
-      label: favouriteIds.includes(formatTimeframe(paneState(activePane)?.timeframe ?? DEFAULT_TIMEFRAME))
+      label: favouriteIds.includes(formatInterval(paneState(activePane)?.timeframe ?? DEFAULT_TIMEFRAME))
         ? 'Unstar current interval'
         : 'Star current interval',
       title: 'Toggle current interval in favourites',
       onClick: () => {
         favouriteIds = saveFavouriteTimeframes(toggleFavouriteTimeframe(
-          favouriteIds, formatTimeframe(paneState(activePane)?.timeframe ?? DEFAULT_TIMEFRAME),
+          favouriteIds, formatInterval(paneState(activePane)?.timeframe ?? DEFAULT_TIMEFRAME),
         ));
         popovers.closeAll();
       },
@@ -1753,11 +1773,10 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     popovers.open(card, toolbar.favouritesButton);
   }
 
-  /** Range-bar preset menu; range bars are shown as an explicit unavailable live mode. */
+  /** Range-bar preset menu backed by live trade-derived range aggregation. */
   function openRangeMenu(): void {
     const card = el('div', 'ochart-menu-card');
     card.appendChild(el('div', 'ochart-menu-title', 'Range bars (1R–1000R)'));
-    card.appendChild(el('div', 'ochart-muted', 'Trade-derived range aggregation is not wired to live feeds yet.'));
     const chips = el('div', 'ochart-menu-chips');
     for (const preset of RANGE_PRESETS) {
       chips.appendChild(makeButton({
@@ -1765,7 +1784,7 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
         label: preset.id,
         title: `Range ${preset.id}`,
         onClick: () => {
-          toast(`Range ${preset.id} selected: live range-bar aggregation is not available yet`);
+          changeTimeframe(activePane, preset);
           popovers.closeAll();
         },
       }));

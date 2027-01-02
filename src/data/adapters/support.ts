@@ -1,9 +1,10 @@
 import type { Bar, SymbolInfo, Timeframe, Trade } from '../../shared/types.js';
+import { loadRangeHistory } from '../LiveFeed.js';
 import type {
   AdapterCapabilities, DataAdapter, FeedStatusListener, HistoryRequest, OChartBridge, Unsubscribe,
 } from '../../shared/contracts.js';
-import { aggregateBars, aggregateTrades, DataValidationError, LiveBarAggregator, validateBar } from '../aggregation.js';
-import { bucketEndMs, bucketOpenMs, formatTimeframe, timeframeMs } from '../timeframes.js';
+import { aggregateBars, aggregateTrades, DataValidationError, LiveBarAggregator, LiveRangeAggregator, validateBar } from '../aggregation.js';
+import { bucketEndMs, bucketOpenMs, formatTimeframe, isRangeTimeframe, timeframeMs, type AnyTimeframe, type RangeTimeframe } from '../timeframes.js';
 import { FormingBarBuilder, KlineReconciler, type FormingTrade } from '../forming.js';
 
 /** Safe JSON value representation for untrusted provider payloads. */
@@ -315,24 +316,29 @@ export class BridgeVenueAdapter implements DataAdapter {
   async fetchHistory(request: HistoryRequest, signal?: AbortSignal): Promise<Bar[]> {
     throwIfAborted(signal);
     if (request.limit <= 0) return [];
-    const native = this.spec.nativeInterval(request.timeframe);
+    const requested = request.timeframe;
+    if (isRangeTimeframe(requested)) {
+      throwIfAborted(signal);
+      return [...(await loadRangeHistory(this, request.symbol, requested, request.limit, request.minTick))];
+    }
+    const native = this.spec.nativeInterval(requested);
     if (native === null) {
-      throw new DataValidationError(`${this.name} cannot serve ${formatTimeframe(request.timeframe)} history`);
+      throw new DataValidationError(`${this.name} cannot serve ${formatTimeframe(requested)} history`);
     }
     const req = this.spec.historyRequest(request.symbol, native, request);
     const raw = await this.bridge.fetchJson(req.url, req.initJson);
     throwIfAborted(signal);
-    const parsed = normalizeBars(this.spec.parsers.history(parseJson(raw), request.timeframe, native));
+    const parsed = normalizeBars(this.spec.parsers.history(parseJson(raw), requested, native));
     let bars = parsed;
-    if (native.timeframe.id !== request.timeframe.id) {
-      const aggregated = aggregateBars(parsed, request.timeframe, {
+    if (native.timeframe.id !== requested.id) {
+      const aggregated = aggregateBars(parsed, requested, {
         sourceTimeframe: native.timeframe,
         now: Number.POSITIVE_INFINITY,
       });
       bars = [...aggregated.closed, ...(aggregated.forming === null ? [] : [aggregated.forming])];
     }
     const sliced = bars.slice(-request.limit);
-    return markHistoryForming(sliced, request.timeframe);
+    return markHistoryForming(sliced, requested);
   }
 
   async fetchTrades(symbol: string, limit: number, signal?: AbortSignal): Promise<Trade[]> {
@@ -368,7 +374,8 @@ export class BridgeVenueAdapter implements DataAdapter {
    * downstream consumers finalise T0 with the authoritative kline OHLCV rather
    * than the provisional trade snapshot.
    */
-  subscribeBars(symbol: string, timeframe: Timeframe, onBar: (bar: Bar) => void, onStatus: FeedStatusListener): Unsubscribe {
+  subscribeBars(symbol: string, timeframe: AnyTimeframe, onBar: (bar: Bar) => void, onStatus: FeedStatusListener): Unsubscribe {
+    if (isRangeTimeframe(timeframe)) return this.subscribeRangeBars(symbol, timeframe, onBar, onStatus);
     const native = this.capabilities.bars ? this.spec.nativeInterval(timeframe) : null;
     if (native === null) {
       return this.aggregateFromTrades(symbol, timeframe, onBar, onStatus);
@@ -520,6 +527,27 @@ export class BridgeVenueAdapter implements DataAdapter {
       // Discovery is best-effort: fall back to curated synthetic defaults when unavailable.
     }
     return [...this.spec.defaultSymbols];
+  }
+
+  /** Trade-derived range bars (1R..1000R); never uses kline channels or UTC buckets. */
+  private subscribeRangeBars(
+    symbol: string,
+    timeframe: RangeTimeframe,
+    onBar: (bar: Bar) => void,
+    onStatus: FeedStatusListener,
+  ): Unsubscribe {
+    const builder = new LiveRangeAggregator(timeframe);
+    let lastEmitted: Bar | null = null;
+    const emit = (bar: Bar): void => {
+      if (lastEmitted !== null && (bar.time < lastEmitted.time || sameBar(lastEmitted, bar))) return;
+      lastEmitted = bar;
+      onBar(bar);
+    };
+    return this.subscribeTrades(symbol, (trade) => {
+      for (const closed of builder.pushTrade(trade)) emit(closed);
+      const forming = builder.forming;
+      if (forming !== null) emit(forming);
+    }, onStatus);
   }
 
   /** Kline-only fallback for venues that do not expose a public trade channel. */

@@ -1,4 +1,4 @@
-import type { LayoutKind, SymbolInfo, Timeframe, WorkspaceDocument } from '../shared/types.js';
+import type { AnyTimeframe, LayoutKind, SymbolInfo, WorkspaceDocument } from '../shared/types.js';
 import {
   clampBarSpacing, DISPLAY_TIMEZONES, isValidDisplayTimezone, RIGHT_AXIS_WIDTH, TIME_AXIS_HEIGHT,
   type ExtendedChartType,
@@ -192,8 +192,8 @@ export function openSymbolSearch(layer: PopoverLayer, options: SymbolSearchOptio
 export function openTimeframeMenu(
   layer: PopoverLayer,
   anchor: HTMLElement | null,
-  current: Timeframe,
-  onSelect: (timeframe: Timeframe) => void,
+  current: AnyTimeframe,
+  onSelect: (timeframe: AnyTimeframe) => void,
 ): PopoverHandle {
   const card = el('div', 'ochart-menu-card');
   const groups: readonly ['ticks' | 'seconds' | 'minutes' | 'hours' | 'higher', string][] = [
@@ -459,9 +459,16 @@ export interface ChartContextMenuState {
   readonly studyVisible?: boolean;
 }
 
+/** Canvas hit result supplied to context menus; optional flags refine item state. */
+export interface ContextMenuHit {
+  readonly kind: 'drawing' | 'study';
+  readonly id: string;
+  readonly locked?: boolean;
+}
+
 export interface ChartContextMenuCallbacks {
   readonly getState: () => ChartContextMenuState;
-  readonly hitTest?: (x: number, y: number) => { readonly kind: 'drawing' | 'study'; readonly id: string } | null;
+  readonly hitTest?: (x: number, y: number) => ContextMenuHit | null;
   readonly onChartType: (type: ExtendedChartType) => void;
   readonly onToggleGrid: () => void;
   readonly onToggleCrosshairMagnet: () => void;
@@ -504,7 +511,7 @@ export function contextMenuTargetAt(
   y: number,
   width: number,
   height: number,
-  hitTest?: (x: number, y: number) => { readonly kind: 'drawing' | 'study'; readonly id: string } | null,
+  hitTest?: (x: number, y: number) => ContextMenuHit | null,
 ): { readonly target: ContextMenuTarget; readonly id: string | null } {
   const plotWidth = Math.max(1, width - RIGHT_AXIS_WIDTH);
   const plotHeight = Math.max(1, height - TIME_AXIS_HEIGHT);
@@ -676,8 +683,18 @@ export function createChartContextMenu(
       x: event.clientX - (layerRect?.left ?? 0),
       y: event.clientY - (layerRect?.top ?? 0),
     };
-    const state = callbacks.getState();
-    const hit = contextMenuTargetAt(x, y, width, height, callbacks.hitTest);
+    const baseState = callbacks.getState();
+    const canvasHit = callbacks.hitTest?.(x, y) ?? null;
+    const hit = contextMenuTargetAt(x, y, width, height, () => canvasHit);
+    // A locked drawing is still selectable from the canvas; reflect its lock flag in the menu.
+    const state: ChartContextMenuState = {
+      ...baseState,
+      ...(hit.target === 'drawing' && hit.id !== null ? {
+        drawingId: hit.id,
+        ...(canvasHit?.locked !== undefined ? { drawingLocked: canvasHit.locked } : {}),
+      } : {}),
+      ...(hit.target === 'study' && hit.id !== null ? { studyId: hit.id } : {}),
+    };
     const items = buildContextMenu(state, hit.target, hit.id);
     const card = el('div', 'ochart-menu-card ochart-context-menu');
     card.setAttribute('role', 'menu');

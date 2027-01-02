@@ -263,69 +263,106 @@ export class LiveBarAggregator {
     return out;
   }
 }
+export interface RangeAggregateOptions {
+  readonly minTick?: number | undefined;
+}
+
 /**
- * Builds deterministic range bars (1R..1000R) from raw trades.
+ * Stateful trade-derived range aggregator (1R..1000R).
  *
- * A range bar opens at the first trade price (`reference`) and closes as soon as
- * a trade reaches or crosses `timeframe.value * minTick` above or below that
+ * A bar opens at the first trade price (`reference`) and closes as soon as a
+ * trade reaches or crosses `timeframe.value * minTick` above or below that
  * reference (relative tolerance 1e-9 absorbs decimal rounding). The triggering
  * trade is included in the closing bar and becomes the open of the next bar.
- * Range bars are never synthesized from candles.
- *
- * Because closed bar timestamps must be strictly ascending and unique, a bar
- * whose first trade shares the millisecond of the previous closed bar's open
- * time has its stored open time nudged forward by one millisecond.
+ * Range bars are never synthesized from candles. Because closed bar timestamps
+ * must be strictly ascending and unique, a bar whose first trade shares the
+ * millisecond of the previous closed bar's open time has its stored open time
+ * nudged forward by one millisecond.
+ */
+export class LiveRangeAggregator {
+  private current: BucketAccumulator | null = null;
+  private lastClosedTime = -1;
+  private lastTradeTime = -1;
+  private readonly threshold: number;
+
+  constructor(private readonly target: RangeTimeframe, options: RangeAggregateOptions = {}) {
+    if (target.unit !== 'ranges') {
+      throw new DataValidationError(`LiveRangeAggregator requires a range timeframe, got ${target.id}`);
+    }
+    const minTick = options.minTick ?? 1;
+    if (!Number.isFinite(minTick) || minTick <= 0) {
+      throw new DataValidationError('minTick must be finite and positive');
+    }
+    this.threshold = target.value * minTick;
+    if (!Number.isFinite(this.threshold) || this.threshold <= 0) {
+      throw new DataValidationError('Range threshold must be finite and positive');
+    }
+  }
+
+  /** Seeds the active forming bar from preloaded trade-derived history. */
+  seedForming(bar: Bar, lastClosedTime = -1): void {
+    validateBar(bar, 0);
+    if (!bar.forming) throw new DataValidationError('seedForming requires a forming bar');
+    if (bar.time <= lastClosedTime) throw new DataValidationError('Forming bar must be newer than closed history');
+    this.current = { time: bar.time, open: bar.open, high: bar.high, low: bar.low, close: bar.close, volume: bar.volume };
+    this.lastClosedTime = lastClosedTime;
+    // Allow a same-millisecond predecessor to a nudged forming bar, drop older trades.
+    this.lastTradeTime = bar.time - 1;
+  }
+
+  /** Provisional current range bar; never included in closed history. */
+  get forming(): Bar | null {
+    return this.current === null ? null : toBar(this.current, true);
+  }
+
+  get lastClosedBarTime(): number { return this.lastClosedTime; }
+
+  /**
+   * Consumes one trade and returns zero or one newly closed range bar.
+   * The triggering trade is included in the closing bar and opens the next bar.
+   * Trades older than the last accepted trade are dropped so closed history cannot be rewritten.
+   */
+  pushTrade(trade: Trade): Bar[] {
+    validateTrade(trade, 0);
+    if (trade.time < this.lastTradeTime) return [];
+    this.lastTradeTime = trade.time;
+    const reference = this.current?.open ?? trade.price;
+    const tolerance = 1e-9 * Math.max(Math.abs(trade.price), Math.abs(reference), this.threshold);
+    const reached = Math.abs(trade.price - reference) + tolerance >= this.threshold;
+    if (this.current === null) {
+      const time = trade.time <= this.lastClosedTime ? this.lastClosedTime + 1 : trade.time;
+      this.current = { time, open: trade.price, high: trade.price, low: trade.price, close: trade.price, volume: trade.size };
+      return [];
+    }
+    appendToBucket(this.current, trade.price, trade.size);
+    if (!Number.isFinite(this.current.volume)) throw new DataValidationError('Range bar volume overflow');
+    if (!reached) return [];
+    const finished = toBar(this.current, false);
+    validateBar(finished, 0);
+    this.lastClosedTime = finished.time;
+    const nextTime = trade.time <= this.lastClosedTime ? this.lastClosedTime + 1 : trade.time;
+    this.current = { time: nextTime, open: trade.price, high: trade.price, low: trade.price, close: trade.price, volume: trade.size };
+    return [finished];
+  }
+}
+
+/**
+ * Builds deterministic range bars (1R..1000R) from raw trades.
+ * Uses the same state machine as `LiveRangeAggregator` so batch and streaming
+ * results agree exactly.
  */
 export function aggregateRangeBars(
   trades: readonly Trade[],
   timeframe: RangeTimeframe,
-  options: { readonly minTick?: number } = {},
+  options: RangeAggregateOptions = {},
 ): AggregationResult {
   for (let i = 0; i < trades.length; i++) validateTrade(trades[i] as Trade, i);
   // Several trades can share one millisecond on a fast venue; output bar times are nudged to stay unique.
   assertAscending(trades.map((t) => t.time), 'Trade', false);
-  if (trades.length === 0) return Object.freeze({ closed: [], forming: null });
-
-  const minTick = options.minTick ?? 1;
-  if (!Number.isFinite(minTick) || minTick <= 0) {
-    throw new DataValidationError('minTick must be finite and positive');
-  }
-  const threshold = timeframe.value * minTick;
-  if (!Number.isFinite(threshold) || threshold <= 0) {
-    throw new DataValidationError('Range threshold must be finite and positive');
-  }
-
-  const reached = (price: number, reference: number): boolean => {
-    const move = Math.max(price - reference, reference - price);
-    const tolerance = 1e-9 * Math.max(Math.abs(price), Math.abs(reference), threshold);
-    return move + tolerance >= threshold;
-  };
-
+  const aggregator = new LiveRangeAggregator(timeframe, options);
   const closed: Bar[] = [];
-  let current: BucketAccumulator | null = null;
-  let lastClosedTime = -1;
-  for (const trade of trades) {
-    if (current === null) {
-      const time = trade.time <= lastClosedTime ? lastClosedTime + 1 : trade.time;
-      current = { time, open: trade.price, high: trade.price, low: trade.price, close: trade.price, volume: trade.size };
-    } else if (reached(trade.price, current.open)) {
-      appendToBucket(current, trade.price, trade.size);
-      if (!Number.isFinite(current.volume)) throw new DataValidationError('Range bar volume overflow');
-      const finished = toBar(current, false);
-      validateBar(finished, closed.length);
-      closed.push(finished);
-      lastClosedTime = finished.time;
-      const nextTime = trade.time <= lastClosedTime ? lastClosedTime + 1 : trade.time;
-      current = { time: nextTime, open: trade.price, high: trade.price, low: trade.price, close: trade.price, volume: trade.size };
-    } else {
-      appendToBucket(current, trade.price, trade.size);
-      if (!Number.isFinite(current.volume)) throw new DataValidationError('Range bar volume overflow');
-    }
-  }
-  if (current === null) return Object.freeze({ closed: [], forming: null });
-  const forming = toBar(current, true);
-  validateBar(forming, closed.length);
-  return { closed, forming };
+  for (const trade of trades) closed.push(...aggregator.pushTrade(trade));
+  return { closed, forming: aggregator.forming };
 }
 
 /** Stateful tick-count aggregator for streaming trades into 1T..1000T bars. */

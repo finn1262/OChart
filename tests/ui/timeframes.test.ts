@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { TIMEFRAME_PRESETS, formatTimeframe, parseTimeframe, sameTimeframe } from '../../src/ui/timeframes.js';
+import { TIMEFRAME_PRESETS, formatInterval, formatTimeframe, parseInterval, parseTimeframe, sameTimeframe } from '../../src/ui/timeframes.js';
 
 describe('timeframe presets and parsing', () => {
   it('provides tick, second, minute, hour and higher presets', () => {
@@ -32,5 +32,15 @@ describe('timeframe presets and parsing', () => {
   it('compares timeframe value and unit', () => {
     expect(sameTimeframe({ id: 'a', value: 5, unit: 'minutes' }, { id: 'b', value: 5, unit: 'minutes' })).toBe(true);
     expect(sameTimeframe({ id: 'a', value: 5, unit: 'minutes' }, { id: 'b', value: 5, unit: 'hours' })).toBe(false);
+    expect(sameTimeframe({ id: '10R', value: 10, unit: 'ranges' }, { id: '10R', value: 10, unit: 'ranges' })).toBe(true);
+    expect(sameTimeframe({ id: '10R', value: 10, unit: 'ranges' }, { id: '10T', value: 10, unit: 'ticks' })).toBe(false);
+  });
+
+  it('parses and formats range intervals alongside standard ones', () => {
+    expect(parseInterval('10R')).toEqual({ id: '10R', value: 10, unit: 'ranges' });
+    expect(parseInterval('1000R')).toEqual({ id: '1000R', value: 1000, unit: 'ranges' });
+    expect(parseInterval('1001R')).toBeNull();
+    expect(formatInterval(parseInterval('25R') as never)).toBe('25R');
+    expect(formatInterval(parseTimeframe('1m') as never)).toBe('1m');
   });
 });

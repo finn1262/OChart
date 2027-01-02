@@ -1,10 +1,18 @@
 import type {
-  Bar, ChartType, Drawing, FeedState, Plot, PriceScale, SymbolInfo, Timeframe,
+  AnyTimeframe, Bar, ChartType, Drawing, FeedState, Plot, PriceScale, SymbolInfo,
 } from './types.js';
 import type { Unsubscribe } from './contracts.js';
 import type { DrawingPatch, MagnetMode, ZOrderDirection } from '../chart/drawings.js';
 import type { ChartAppearance } from '../ui/settings.js';
 import type { StudyPaneLayout } from '../indicators/panes.js';
+
+/** Result of a canvas-space hit test for drawing and study context menus. */
+export interface CanvasHitTest {
+  readonly kind: 'drawing' | 'study';
+  readonly id: string;
+  /** Locked drawings stay selectable but cannot be moved, edited or deleted. */
+  readonly locked?: boolean;
+}
 
 /** Public API of a single chart pane controller, shared by chart engine and UI shell. */
 export interface ChartController {
@@ -46,6 +54,8 @@ export interface ChartController {
   cloneDrawing(id: string): Drawing | null;
   undo(): void;
   redo(): void;
+  /** Hit-tests canvas-local coordinates for drawings and oscillator study panes. */
+  hitTestAt(x: number, y: number): CanvasHitTest | null;
   resize(width: number, height: number): void;
   destroy(): void;
 }
@@ -57,10 +67,10 @@ export interface StartLiveOptions {
 
 /** Public API of the data engine used by the renderer shell. */
 export interface DataEngine {
-  loadHistory(symbol: SymbolInfo, timeframe: Timeframe, limit?: number): Promise<readonly Bar[]>;
+  loadHistory(symbol: SymbolInfo, timeframe: AnyTimeframe, limit?: number): Promise<readonly Bar[]>;
   startLive(
     symbol: SymbolInfo,
-    timeframe: Timeframe,
+    timeframe: AnyTimeframe,
     onBar: (bar: Bar) => void,
     onState: (state: FeedState) => void,
     preload?: readonly Bar[] | StartLiveOptions,
