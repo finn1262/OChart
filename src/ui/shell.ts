@@ -850,8 +850,7 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       title.type = 'button';
       title.textContent = `${state.symbol.symbol} · ${formatInterval(state.timeframe)}`;
       title.addEventListener('click', () => {
-        activePane = index;
-        refreshUI();
+        activatePane(index);
       });
       const actions = el('div', 'ochart-pane-actions');
       actions.appendChild(makeButton({
@@ -877,6 +876,7 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       controller.setAppearance(appearance);
       controller.setMagnet(magnet);
       controller.setStayInDrawingMode?.(stayInDrawing());
+      controller.setActiveTool(index === activePane ? activeTool : null);
       controller.setDrawings(state.drawings);
       controller.setCrosshairSync((time, price) => {
         if (currentLayout().syncCrosshair) {
@@ -916,8 +916,10 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       runtime.stopDrawings = stopDrawings;
       runtime.stopSelection = controller.onSelectionChange?.((id) => {
         if (destroyed) return;
-        if (index !== activePane && id === null) return;
-        if (index !== activePane) activePane = index;
+        if (index !== activePane) {
+          if (id === null) return;
+          activatePane(index);
+        }
         selectedDrawingId = id;
         refreshUI();
       }) ?? null;
@@ -932,12 +934,11 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
         if (!stayInDrawing() && activeTool !== null) setActiveTool(null);
         else refreshUI();
       }) ?? null;
+      // Capture phase: activate the pane and apply the global tool before the controller's
+      // own pointerdown listener runs so a drag in a non-active pane draws with the rail tool (#266).
       canvas.addEventListener('pointerdown', () => {
-        if (activePane !== index) {
-          activePane = index;
-          refreshUI();
-        }
-      });
+        if (activePane !== index) activatePane(index);
+      }, { capture: true });
       panes.push(runtime);
       void loadPaneData(index);
     });
@@ -1061,6 +1062,22 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
   function setActiveTool(tool: string | null): void {
     activeTool = tool;
     panes[activePane]?.controller.setActiveTool(tool);
+    refreshUI();
+  }
+
+  /**
+   * Switches the active pane and moves the global drawing tool/selection with it so the
+   * rail's pressed tool always applies to the controller that receives the next gesture (#266).
+   */
+  function activatePane(index: number): void {
+    if (index === activePane || index < 0 || index >= panes.length) return;
+    const previous = panes[activePane];
+    const next = panes[index];
+    previous?.controller.setActiveTool(null);
+    previous?.controller.setSelectedDrawing?.(null);
+    activePane = index;
+    selectedDrawingId = null;
+    next?.controller.setActiveTool(activeTool);
     refreshUI();
   }
 

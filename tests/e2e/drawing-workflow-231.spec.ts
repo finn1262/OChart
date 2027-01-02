@@ -151,6 +151,13 @@ async function readWorkspace(page: Page): Promise<{
   });
 }
 
+async function readPaneDrawingTools(page: Page): Promise<string[][]> {
+  return page.evaluate(async () => {
+    const doc = await window.ochart.loadWorkspace();
+    return (doc?.layouts?.[0]?.panes ?? []).map((pane) => (pane.drawings ?? []).map((d) => d.tool));
+  });
+}
+
 async function persistNow(page: Page): Promise<void> {
   await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.());
   await page.keyboard.press('Control+s');
@@ -435,6 +442,63 @@ test.describe('drawing workflow (#231)', () => {
       await page.locator('.ochart-object-row .ochart-object-main').last().click();
       expect(await overlayAmberPixels(page)).toBeGreaterThan(0);
       await page.screenshot({ path: path.join(shotsDir, '231-e2e-after-reload.png') });
+      expect(errors).toEqual([]);
+    } finally {
+      await closeIsolatedApp(app, userData);
+    }
+  });
+
+  test('applies the active drawing tool to newly active and rebuilt panes (#266)', async () => {
+    const { app, page, userData } = await launchIsolatedApp();
+    const errors: string[] = [];
+    page.on('pageerror', (error) => errors.push(error.message));
+    try {
+      await resetDemoWorkspace(page);
+      // Rebuild into a 2-chart layout, select Rectangle, then drag directly in pane 2.
+      await byTitle(page, 'Layouts').click();
+      await page.locator('button[title^="2 charts"]').first().click();
+      await expect(page.locator('.ochart-pane-canvas')).toHaveCount(2);
+      const second = await page.locator('.ochart-pane-canvas').nth(1).boundingBox();
+      expect(second).not.toBeNull();
+      if (second) {
+        await railTool(page, 'Rectangle').click();
+        await expect(railTool(page, 'Rectangle')).toHaveAttribute('aria-pressed', 'true');
+        await drag(page, { x: second.x + 120, y: second.y + 100 }, { x: second.x + 260, y: second.y + 190 });
+        await expect(railTool(page, 'Cursor')).toHaveAttribute('aria-pressed', 'true');
+        await persistNow(page);
+        let tools = await readPaneDrawingTools(page);
+        expect(tools[0]).toEqual([]);
+        expect(tools[1]).toEqual(['rectangle']);
+
+        // Selecting a tool then switching to pane 1 via its header applies the tool there.
+        await railTool(page, 'Trend line').click();
+        await page.locator('.ochart-pane-title').first().click();
+        const first = await page.locator('.ochart-pane-canvas').nth(0).boundingBox();
+        expect(first).not.toBeNull();
+        if (first) {
+          await drag(page, { x: first.x + 120, y: first.y + 110 }, { x: first.x + 270, y: first.y + 180 });
+          await expect(railTool(page, 'Cursor')).toHaveAttribute('aria-pressed', 'true');
+          await persistNow(page);
+          tools = await readPaneDrawingTools(page);
+          expect(tools[0]).toEqual(['trendline']);
+          expect(tools[1]).toEqual(['rectangle']);
+        }
+
+        // A tool selected before a layout rebuild is applied to the rebuilt active pane.
+        await railTool(page, 'Horizontal line').click();
+        await byTitle(page, 'Layouts').click();
+        await page.locator('button[title="Single chart"]').first().click();
+        await expect(page.locator('.ochart-pane-canvas')).toHaveCount(1);
+        const single = await page.locator('.ochart-pane-canvas').first().boundingBox();
+        expect(single).not.toBeNull();
+        if (single) {
+          await drag(page, { x: single.x + 180, y: single.y + 150 }, { x: single.x + 340, y: single.y + 150 });
+          await expect(railTool(page, 'Cursor')).toHaveAttribute('aria-pressed', 'true');
+          await persistNow(page);
+          tools = await readPaneDrawingTools(page);
+          expect(tools[0]).toEqual(['trendline', 'horizontal-line']);
+        }
+      }
       expect(errors).toEqual([]);
     } finally {
       await closeIsolatedApp(app, userData);
