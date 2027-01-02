@@ -368,9 +368,9 @@ test('syncCrosshair=false and magnet off persist across reloads', async () => {
     await page.keyboard.press('Control+Alt+Y');
     await expect(page.locator('.ochart-shell')).toHaveCSS('--sync-crosshair', '0');
     await page.keyboard.press('Control+s');
-    await page.waitForTimeout(900);
-    const saved = await page.evaluate(() => window.ochart.loadWorkspace());
-    expect(saved?.layouts[0]?.syncCrosshair).toBe(false);
+    await expect.poll(async () =>
+      (await page.evaluate(() => window.ochart.loadWorkspace()))?.layouts[0]?.syncCrosshair,
+    ).toBe(false);
 
     await page.reload();
     await page.waitForFunction(() => typeof window.ochartLatencyTest === 'object');
@@ -643,8 +643,9 @@ test('canvas hit-testing opens drawing and study context menus (#213)', async ()
     await page.mouse.click(box.x + 180, box.y + 170, { button: 'right' });
     await menu.getByRole('menuitem', { name: 'Delete' }).click();
     await page.keyboard.press('Control+s');
-    await page.waitForTimeout(200);
-    expect((await page.evaluate(() => window.ochart.loadWorkspace()))?.layouts[0]?.panes[0]?.drawings).toEqual([]);
+    await expect.poll(async () =>
+      (await page.evaluate(() => window.ochart.loadWorkspace()))?.layouts[0]?.panes[0]?.drawings,
+    ).toEqual([]);
 
     await page.locator('button[title="Indicators and scripts (/)"]').click();
     await page.getByRole('button', { name: 'RSI', exact: false }).first().click();
