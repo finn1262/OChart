@@ -14,7 +14,7 @@
 | Find a symbol | Smart search popup existed but lacked source/market filters | one ticker popup with query ranking plus venue and market filters, keyboard first |
 | Understand warnings and status | Quarantine banner stacked up to 16 long sentences and covered the status bar (#209) | bounded 2-line warning strip with dismiss and count; status bar always visible |
 | Personalise the chart | Appearance colours, grid, candle style and layouts persisted, but no reset button in settings and no design token contract | documented roles + Reset to default action + consistent CSS variables across canvas and DOM |
-| Read data consistently | Up/down colours on candles, volume, watchlist and indicators came from separate constants | single semantic role set driven by `appearanceToCssVars` and shared `chart/theme.ts` |
+| Read data consistently | Up/down colours on candles/volume (Canvas2D `chart/theme.ts` `THEME`) and watchlist (DOM `appearanceToCssVars`) came from separate constants | target: one semantic role set shared by DOM and Canvas2D; tracked as a Phase 3 follow-up (see §3, §10) |
 
 ## 2. Options considered (design thinking)
 
@@ -49,7 +49,7 @@ Decisions recorded autonomously:
 | Grid | `--grid` | `#1a2431` | Chart gridlines (suppressed by `--grid-visible: 0`) |
 | Crosshair | `--crosshair` | `#7b8ea5` | Crosshair lines and axis labels |
 
-All colour roles are persisted in `appearance.json` and applied through `appearanceToCssVars` so DOM and Canvas2D stay synchronised. Warning colours (amber `#fbbf24`) are reserved for non-fatal feed states; severity is never conveyed by colour alone (explicit text such as `FEED · STALE` and `role="alert"`).
+These 14 roles are declared in `src/ui/theme.css`. `appearanceToCssVars` (`src/ui/settings.ts`) persists and applies **seven** appearance colours (`--bg`, `--panel`, `--up`, `--down`, `--grid`, `--crosshair`, `--text`) to the DOM shell; the remaining surface/border/accent roles are static CSS tokens. **Baseline divergence:** `src/chart/renderer.ts` reads the hardcoded `THEME` in `src/chart/theme.ts`, whose values are not read back from `appearanceToCssVars`, so canvas and DOM appearance are not yet synchronised. Unifying them behind one token contract is a **Phase 3 target**, not an implemented feature. Warning colours (amber `#fbbf24`) are reserved for non-fatal feed states; severity is never conveyed by colour alone (explicit text such as `FEED · STALE` and `role="alert"`).
 
 ## 4. Type scale
 
@@ -61,6 +61,9 @@ All colour roles are persisted in `appearance.json` and applied through `appeara
 | Pane title | 13 px | 600 | `--font` | Symbol · interval header |
 | Small / meta | 11 px | 400 | `--font` / `--mono` | Hints, badges, status bar, axis labels |
 | Numeric data | 11–13 px | 400–600 | `--mono` (`Cascadia Mono`, `Consolas`) | OHLC, quotes, prices, times |
+| Search input | 14 px | 400 | `--font` | `.ochart-search-input` |
+| Menu chips / bottom tabs / bottom grid | 12 px | 400 | `--font` | `.ochart-chip`, `.ochart-bottom-tab`, `.ochart-bottom-grid` |
+| Object flags | 10 px | 400 | `--font` | `.ochart-object-flag` |
 
 Font stack: `'Segoe UI', system-ui, -apple-system, sans-serif`; numeric stack: `'Cascadia Mono', 'Consolas', monospace`. Line-height 1.2 for dense data rows, 1.4 for prose.
 
@@ -76,7 +79,8 @@ Font stack: `'Segoe UI', system-ui, -apple-system, sans-serif`; numeric stack: `
 | Right panel width | 268 px (collapsible) |
 | Bottom panel height | 180 px default, resizable 100–360 px (collapsible) |
 | Status bar height | 26 px |
-| Standard button / input height | 30 px (padding 5 x 8 px, radius 5 px) |
+| Plain button / input height | ~27 px computed (5 px vertical padding + 15 px body line + 2 px border, radius 5 px) |
+| Toolbar button height | 30 px (`.ochart-tool-btn`, padding 5 x 9 px) |
 | Icon-only button | min 26 x 26 px |
 | Popover / dialog radius | 8 / 9 px |
 | Splitter hit area | 6 px |
@@ -99,14 +103,14 @@ Icons: inline SVG from `src/ui/icon-names.ts` (own 16/22 px glyphs, `stroke="cur
 
 ## 7. Toolbar, smart search, popovers and settings
 
-- **Top bar groups:** brand | symbol + venue tag, interval, chart style, volume, indicators | flexible spacer | layouts, save, settings, More menu (Favourites, Range, Import/Export, Alerts, Replay). Group separators follow the 4/8 px grid.
-- **Smart ticker search:** one popup triggered by the ticker button or `Ctrl+K`; input ranks exact/prefix/contains matches, with venue and market filter chips (spot/perp/futures) and keyboard Up/Down/Enter/Escape. Catalog merges live discovery with the offline fallback.
-- **Popovers:** anchored to their trigger and clamped to the shell viewport (8 px margin); single-open policy (`PopoverLayer.closeAll`); Escape, outside pointerdown and trigger toggle all close predictably; focus returns to the trigger. Menus cap at `70vh` with internal scrolling, never spilling off screen.
-- **Settings dialog:** tabbed (Appearance, Chart, Timezone), two-column `.ochart-settings-grid`, explicit labels, Reset to default button, live preview via CSS variables, and persisted `appearance.json`.
+- **Top bar groups (implemented in #211):** brand | symbol + venue tag, interval, chart style, volume, indicators | flexible spacer | layouts, save, right/bottom panel toggles, settings, More menu (Favourites, Range, Import/Export, Alerts, Replay). Baseline v0.2.0 exposed all 13 actions directly; the grouped More menu reduces visible top-bar buttons to 11.
+- **Smart ticker search:** one popup triggered by the ticker button or `Ctrl+K`; input ranks exact/prefix/contains matches and supports keyboard Up/Down/Enter/Escape. **Target:** venue and market filter chips (spot/perp/futures); baseline popup shows venue badges and ranking without filter chips. Catalog merges lazy venue discovery with the offline fallback.
+- **Popovers:** anchored to their trigger and clamped to the shell viewport (8 px margin); single-open policy (`PopoverLayer.closeAll`); Escape, outside pointerdown and trigger toggle all close predictably. Menus cap at `70vh` with internal scrolling, never spilling off screen.
+- **Settings dialog:** tabbed (Appearance, Chart, Timezone) with two-column `.ochart-settings-grid`, explicit labels and persisted `appearance.json`. **Target:** a prominent Reset to default action; baseline has per-field defaults via validation rather than a one-click reset.
 
 ## 8. Data visualisation semantics
 
-Candles, hollow candles, OHLC bars, Heikin Ashi, lines, area and volume all read `--up`/`--down` from the same appearance record. Volume lane bars use the candle's direction at reduced opacity; watchlist change values use the same roles; indicator plots use categorical hues (`#f0a948`, `#60a5fa`, `#c084fc`, `#38bdf8`, `#fbbf24`) that are distinct from up/down so overlays remain legible. Shape also encodes meaning: candle body direction, triangle markers for alerts, dashed lines for crosshair/snap guides.
+**Target semantics:** candles, hollow candles, OHLC bars, Heikin Ashi, lines, area and volume all read one shared up/down role set; volume lane bars match candle direction at reduced opacity; watchlist change values use the same roles; indicator plots use categorical hues (`#f0a948`, `#60a5fa`, `#c084fc`, `#38bdf8`, `#fbbf24`) distinct from up/down so overlays remain legible. Shape also encodes meaning: candle body direction, triangle markers for alerts, dashed lines for crosshair/snap guides. **Baseline:** DOM uses `--up`/`--down` from `appearance.json` while Canvas2D uses `chart/theme.ts` `THEME`; both default to `#34d399` / `#fb7185`, but customising appearance currently updates DOM only until the token binding is unified.
 
 ## 9. Responsive verification matrix
 
@@ -122,4 +126,4 @@ Resize checks: dragging the window through each size and toggling panels must ke
 
 ## 10. Architecture alignment
 
-No change to the process model in `docs/ARCHITECTURE.md`: Electron main owns networking, validated IPC and atomic storage; the sandboxed renderer owns UI, chart Canvas2D rendering and data/indicator orchestration. Design tokens live in `src/ui/settings.ts` and `src/ui/theme.css`; canvas reads the same tokens through `src/chart/theme.ts` and `readAppearanceVars`.
+No change to the process model in `docs/ARCHITECTURE.md`: Electron main owns networking, validated IPC and atomic storage; the sandboxed renderer owns UI, chart Canvas2D rendering and data/indicator orchestration. DOM design tokens live in `src/ui/theme.css` and `src/ui/settings.ts` (`appearanceToCssVars`, `readAppearanceVars`); Canvas2D reads `src/chart/theme.ts` `THEME`. Binding canvas rendering to the CSS/appearance token contract is a documented Phase 3 follow-up, not current behaviour.
