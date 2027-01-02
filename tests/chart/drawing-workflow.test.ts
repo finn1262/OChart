@@ -520,7 +520,7 @@ describe('Drawing workflow controller contract (#231)', () => {
     controller.destroy();
   });
 
-  it('keeps anchors unchanged across timeframe/bars replacement and rejects invalid anchors on empty data', () => {
+  it('keeps anchors unchanged across timeframe/bars replacement and uses finite non-zero anchors before data loads', () => {
     const harness = setup(80, 233);
     const { controller, overlay, bars } = harness;
     const drawing = drawTrendline(harness, 160, 150, 320, 230);
@@ -532,17 +532,26 @@ describe('Drawing workflow controller contract (#231)', () => {
     controller.setBars(bars);
     expect(controller.getDrawings()[0]!.anchors).toEqual(anchors);
 
-    // Empty series: drawing gestures are ignored (no zero/NaN anchors created).
+    // Empty series (fresh profile before history arrives): drawing still works and never
+    // creates NaN/zero anchors — wall-clock time keeps them near the live bars.
     const empty = installDom();
     const bare = createChartController();
     bare.attach(empty);
     const emptyOverlay = empty.children[1]!;
     bare.setMagnet('off');
     bare.setActiveTool('trendline');
+    const before = Date.now();
     fire(emptyOverlay, 'pointerdown', pointer(120, 140));
     fire(emptyOverlay, 'pointermove', pointer(260, 220));
     fire(emptyOverlay, 'pointerup', pointer(260, 220));
-    expect(bare.getDrawings()).toHaveLength(0);
+    expect(bare.getDrawings()).toHaveLength(1);
+    const fallback = bare.getDrawings()[0]!;
+    for (const anchor of fallback.anchors) {
+      expect(Number.isFinite(anchor.time)).toBe(true);
+      expect(anchor.time).toBeGreaterThanOrEqual(before - 1000);
+      expect(Number.isFinite(anchor.price)).toBe(true);
+      expect(anchor.price).not.toBe(0);
+    }
     bare.destroy();
 
     // Extreme pointer positions clamp anchor time inside the loaded bar range and keep prices finite.

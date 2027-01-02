@@ -587,7 +587,9 @@ export class ChartControllerImpl implements ChartController {
   /** Continuous UTC ms time at a pixel X (interpolated between bar open times). */
   private timeAtX(x: number, timeMapper: TimeMapper): number {
     const bars = this.viewport.bars;
-    if (bars.length === 0) return 0;
+    // Before history arrives, anchor against wall-clock time so drawings never get zero/
+    // NaN anchors (they land near live bars once history loads). */
+    if (bars.length === 0) return Date.now();
     const fractional = timeMapper.indexAtX(x);
     const i0 = clamp(Math.floor(fractional), 0, bars.length - 1);
     const i1 = clamp(i0 + 1, 0, bars.length - 1);
@@ -713,11 +715,6 @@ export class ChartControllerImpl implements ChartController {
     this.dragPreview = null;
 
     if (this.activeTool && (DRAWING_TOOLS as readonly string[]).includes(this.activeTool)) {
-      // Without loaded bars there is no valid time/price domain for an anchor; ignore the drag.
-      if (this.viewport.bars.length === 0) {
-        this.renderOverlay();
-        return;
-      }
       const tool = this.activeTool;
       this.draftTool = tool;
       this.draftAnchors = [this.anchorAt(
