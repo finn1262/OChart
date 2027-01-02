@@ -66,11 +66,19 @@ jobs:
           cd artifacts
           sha256sum O-Chart-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
-      - name: Create GitHub release
+      - name: Publish GitHub release (create or update)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$TAG" artifacts/* \
-            --title "O-Chart $TAG" \
-            --notes-file RELEASE_NOTES.md
+          # Idempotent: a release for the tag may already exist (for example when
+          # notes/assets were prepared manually). Re-upload assets and refresh notes
+          # instead of failing with "a release with the same tag name already exists".
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" artifacts/* --clobber
+            gh release edit "$TAG" --title "O-Chart $TAG" --notes-file RELEASE_NOTES.md
+          else
+            gh release create "$TAG" artifacts/* \
+              --title "O-Chart $TAG" \
+              --notes-file RELEASE_NOTES.md
+          fi
