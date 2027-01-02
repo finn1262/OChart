@@ -886,7 +886,7 @@ describe('live WS reliability (#249)', () => {
   });
 });
 
-describe('DataEngine multi-pane feeds (#245), feed error details and awaited catalog discovery (#241)', () => {
+describe('DataEngine multi-pane feeds (#245), feed error details and catalog discovery trigger (#241 follow-up)', () => {
   it('forwards adapter error detail to onState so RECONNECTING/ERROR is explainable (#249)', async () => {
     const mock = createMockBridge({
       'https://api.bybit.com/v5/market/kline': JSON.stringify(loadFixture('bybit', 'history')),

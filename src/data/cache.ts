@@ -3,7 +3,7 @@ import type { OChartBridge } from '../shared/contracts.js';
 import { validateBar } from './aggregation.js';
 
 /** Version of the on-disk bar cache record format. */
-export const BAR_CACHE_VERSION = 1 as const;
+export const BAR_CACHE_VERSION = 2 as const;
 export const DEFAULT_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 export const DEFAULT_CACHE_MAX_FILES = 48;
 export const DEFAULT_CACHE_MAX_BYTES = 12 * 1024 * 1024;
