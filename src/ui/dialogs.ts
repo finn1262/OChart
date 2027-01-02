@@ -236,6 +236,11 @@ export interface DrawingPropertiesOptions {
   readonly onReorder?: (direction: ZOrderDirection) => void;
 }
 
+/** Tools whose renderer draws style.text / style.fontSize. */
+const TEXT_DRAWING_TOOLS: ReadonlySet<string> = new Set([
+  'text', 'note', 'measure', 'info-line', 'price-range', 'regression-trend',
+]);
+
 export function openDrawingPropertiesDialog(
   layer: DialogLayer,
   tool: string,
@@ -246,6 +251,8 @@ export function openDrawingPropertiesDialog(
 ): DialogHandle {
   const body = el('div', 'ochart-dialog-body');
   body.appendChild(el('div', 'ochart-muted', `Object: ${tool}`));
+  const supportsText = TEXT_DRAWING_TOOLS.has(tool);
+  const styleLocked = options?.locked === true;
   const color = el('input');
   color.type = 'color';
   color.value = style.color;
@@ -283,6 +290,14 @@ export function openDrawingPropertiesDialog(
   text.setAttribute('aria-label', 'Label text');
   const error = el('div', 'ochart-form-error');
   let handle: DialogHandle | null = null;
+  if (styleLocked) {
+    color.disabled = true;
+    width.disabled = true;
+    lineStyle.disabled = true;
+    opacity.disabled = true;
+    fontSize.disabled = true;
+    text.disabled = true;
+  }
 
   const anchorInputs: { readonly time: HTMLInputElement; readonly price: HTMLInputElement }[] = [];
   if (options?.anchors && options.anchors.length > 0) {
@@ -292,11 +307,13 @@ export function openDrawingPropertiesDialog(
       timeInput.type = 'number';
       timeInput.step = 'any';
       timeInput.value = String(anchor.time);
+      timeInput.disabled = styleLocked;
       timeInput.setAttribute('aria-label', `Anchor ${index + 1} time`);
       const priceInput = el('input', 'ochart-input');
       priceInput.type = 'number';
       priceInput.step = 'any';
       priceInput.value = String(anchor.price);
+      priceInput.disabled = styleLocked;
       priceInput.setAttribute('aria-label', `Anchor ${index + 1} price`);
       anchorInputs.push({ time: timeInput, price: priceInput });
       body.append(field(`Anchor ${index + 1} time (UTC ms)`, timeInput), field(`Anchor ${index + 1} price`, priceInput));
@@ -350,7 +367,7 @@ export function openDrawingPropertiesDialog(
         const size = Number(fontSize.value);
         if (!Number.isFinite(lineWidth) || lineWidth < 1 || lineWidth > 16 ||
             !Number.isFinite(alpha) || alpha < 0.1 || alpha > 1 ||
-            !Number.isFinite(size) || size < 8 || size > 72) {
+            (supportsText && (!Number.isFinite(size) || size < 8 || size > 72))) {
           error.textContent = 'Width must be 1–16, opacity 0.1–1 and font size 8–72.';
           return;
         }
@@ -360,8 +377,12 @@ export function openDrawingPropertiesDialog(
           lineWidth: Math.floor(lineWidth),
           lineStyle: lineStyle.value === 'dashed' || lineStyle.value === 'dotted' ? lineStyle.value : 'solid',
           opacity: alpha,
-          fontSize: Math.floor(size),
-          ...(label.length > 0 ? { text: label } : {}),
+          ...(supportsText
+            ? { fontSize: Math.floor(size), text: label }
+            : {
+                ...(style.fontSize !== undefined ? { fontSize: style.fontSize } : {}),
+                ...(style.text !== undefined ? { text: style.text } : {}),
+              }),
         };
         let anchors: DrawingAnchor[] | undefined;
         if (anchorInputs.length > 0) {
@@ -396,11 +417,9 @@ export function openDrawingPropertiesDialog(
     field('Line width', width),
     field('Line style', lineStyle),
     field('Opacity', opacity),
-    field('Font size', fontSize),
-    field('Label text', text),
-    error,
-    footer(actions),
   );
+  if (supportsText) body.append(field('Font size', fontSize), field('Label text', text));
+  body.append(error, footer(actions));
   handle = layer.open('Drawing properties', body);
   return handle;
 }

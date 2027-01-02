@@ -285,6 +285,34 @@ export function applyShiftConstraint(
   };
 }
 
+/**
+ * Ctrl/Meta snap: snaps only the price to the nearest OHLC value of the bar under the
+ * cursor (or nearest to the anchor time when x is omitted), independent of magnet mode.
+ */
+export function snapAnchorToBarOhlc(
+  anchor: DrawingAnchor,
+  view: DrawingView,
+  x?: number,
+): DrawingAnchor {
+  if (view.bars.length === 0 || !Number.isFinite(anchor.price)) return anchor;
+  const index = x === undefined
+    ? nearestBarIndex(view.bars, anchor.time)
+    : view.timeMapper.barAtX(x).index;
+  const bar = view.bars[index];
+  if (!bar) return anchor;
+  const cursorY = view.priceMapper.map(anchor.price);
+  let bestPrice = anchor.price;
+  let bestDist = Infinity;
+  for (const candidate of [bar.open, bar.high, bar.low, bar.close]) {
+    const dist = Math.abs(view.priceMapper.map(candidate) - cursorY);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestPrice = candidate;
+    }
+  }
+  return { time: anchor.time, price: bestPrice };
+}
+
 /** Combined magnet + Shift constraint used when creating or dragging anchors. */
 export function constrainAnchor(
   anchor: DrawingAnchor,

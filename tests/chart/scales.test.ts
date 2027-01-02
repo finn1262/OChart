@@ -157,6 +157,23 @@ describe('Time scale and viewport', () => {
     expect(state.barSpacing).toBe(DEFAULT_BAR_SPACING);
     expect(state.firstVisibleIndex + priceRectWidth(state) / state.barSpacing).toBeGreaterThan(bars.length - 2);
   });
+
+  it('interpolates xOfTime between adjacent bars across gaps without average-step drift', () => {
+    const times = [0, 60_000, 120_000, 600_000, 660_000, 720_000];
+    const bars = makeBars(times.length, { seed: 21, startMs: 0, stepMs: 60_000 })
+      .map((bar, index) => ({ ...bar, time: times[index]! }));
+    const mapper = new TimeMapper(0, 10, 0, bars);
+    expect(mapper.xOfTime(0)).toBe(0);
+    expect(mapper.xOfTime(60_000)).toBeCloseTo(10, 8);
+    expect(mapper.xOfTime(360_000)).toBeCloseTo(25, 8); // halfway across the 8-minute gap -> index 2.5
+    expect(mapper.xOfTime(690_000)).toBeCloseTo(45, 8); // between bars 4 and 5 -> index 4.5
+    expect(mapper.xOfTime(-30_000)).toBeCloseTo(-5, 8); // extrapolates the first real interval
+    expect(mapper.xOfTime(750_000)).toBeCloseTo(55, 8); // extrapolates the last real interval
+    const single = new TimeMapper(0, 10, 0, [bars[0]!]);
+    expect(single.xOfTime(1_000_000)).toBe(0);
+    const empty = new TimeMapper(0, 10, 12, []);
+    expect(empty.xOfTime(0)).toBe(12);
+  });
 });
 
 function priceRectWidth(state: ViewportState): number {

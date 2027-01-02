@@ -312,20 +312,44 @@ export class TimeMapper {
     return { index, x: this.xOfIndex(index), time: bar ? bar.time : null };
   }
 
-  /** X pixel for a UTC millisecond timestamp, using nearest bar or inferred interval. */
+  /**
+   * X pixel for a UTC millisecond timestamp. Exact bar timestamps map to their index;
+   * other times interpolate between the two adjacent bars' real timestamps so anchors
+   * stay put across gaps and non-uniform (tick/range) series.
+   */
   xOfTime(time: number): number {
-    if (this.bars.length === 0) return this.plotLeft;
-    const index = nearestBarIndex(this.bars, time);
-    if (index >= 0 && index < this.bars.length) {
-      const bar = this.bars[index];
-      if (bar && bar.time === time) return this.xOfIndex(index);
+    const bars = this.bars;
+    const count = bars.length;
+    if (count === 0) return this.plotLeft;
+    const first = bars[0]!;
+    const last = bars[count - 1]!;
+    if (time === first.time) return this.xOfIndex(0);
+    if (time === last.time) return this.xOfIndex(count - 1);
+    if (time <= first.time) {
+      if (count < 2) return this.xOfIndex(0);
+      const span = bars[1]!.time - first.time;
+      return span > 0 ? this.xOfIndex((time - first.time) / span) : this.xOfIndex(0);
     }
-    const first = this.bars[0];
-    const last = this.bars[this.bars.length - 1];
-    if (!first || !last || this.bars.length < 2) return this.plotLeft;
-    const stepMs = (last.time - first.time) / (this.bars.length - 1);
-    if (stepMs <= 0) return this.plotLeft;
-    return this.xOfIndex((time - first.time) / stepMs);
+    if (time >= last.time) {
+      if (count < 2) return this.xOfIndex(count - 1);
+      const prev = bars[count - 2]!;
+      const span = last.time - prev.time;
+      return span > 0
+        ? this.xOfIndex(count - 1 + (time - last.time) / span)
+        : this.xOfIndex(count - 1);
+    }
+    let low = 0;
+    let high = count - 1;
+    while (low + 1 < high) {
+      const mid = (low + high) >>> 1;
+      if (bars[mid]!.time <= time) low = mid;
+      else high = mid;
+    }
+    const before = bars[low]!;
+    const after = bars[high]!;
+    const span = after.time - before.time;
+    if (span <= 0) return this.xOfIndex(low);
+    return this.xOfIndex(low + (time - before.time) / span);
   }
 
   /** UTC label step in bar count so labels stay roughly 110 px apart. */

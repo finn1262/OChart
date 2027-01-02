@@ -27,6 +27,18 @@ export interface ChartController {
   setDrawings(drawings: readonly Drawing[]): void;
   setPlots(plots: readonly Plot[]): void;
   setActiveTool(tool: string | null): void;
+  /** Enables or disables stay-in-drawing mode; one-shot tools clear after each drawing when false. */
+  setStayInDrawingMode?(enabled: boolean): void;
+  /** Notifies after a drawing gesture completes and creates a drawing. */
+  onToolComplete?(listener: () => void): Unsubscribe;
+  /** Notifies when the controller itself changes the active tool (one-shot completion or Esc). */
+  onActiveToolChange?(listener: (tool: string | null) => void): Unsubscribe;
+  /** Cancels an in-progress draft or drag; returns true when something was cancelled. */
+  cancelDraft?(): boolean;
+  /** Notifies when the selected drawing changes (canvas click, create, delete or external sync). */
+  onSelectionChange?(listener: (id: string | null) => void): Unsubscribe;
+  /** Selects a drawing by id so its handles show, or clears selection with null. */
+  setSelectedDrawing?(id: string | null): void;
   /** Sets drawing-anchor magnet strength (off / weak / strong). */
   setMagnet(mode: MagnetMode): void;
   /** Applies chart appearance behaviour properties across panes. */

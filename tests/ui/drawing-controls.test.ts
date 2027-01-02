@@ -308,8 +308,11 @@ describe('drawing properties dialog', () => {
     let applied: DrawingStyle | null = null;
     openDrawingPropertiesDialog(layer, 'trendline', style, (next) => { applied = next; }, () => {});
     const backdrop = root.children[0]!.children[0]!;
+    // Text-only controls are hidden for geometric tools such as trend lines.
+    expect(walk(backdrop).some((node) => node.getAttribute('aria-label') === 'Font size')).toBe(false);
+    expect(walk(backdrop).some((node) => node.getAttribute('aria-label') === 'Label text')).toBe(false);
     click(findByTitle(backdrop, 'Apply drawing style'));
-    expect(applied).toEqual({ ...style, fontSize: 12 });
+    expect(applied).toEqual(style);
     expect(layer.hasOpen).toBe(false);
   });
 
@@ -319,7 +322,7 @@ describe('drawing properties dialog', () => {
     const layer = new DialogLayer(root);
     let patch: DrawingPropertiesPatch | null = null;
     const actions: string[] = [];
-    openDrawingPropertiesDialog(layer, 'fib-retracement', style, () => {}, () => actions.push('delete'), {
+    openDrawingPropertiesDialog(layer, 'measure', style, () => {}, () => actions.push('delete'), {
       anchors: [{ time: 1000, price: 100 }, { time: 2000, price: 120 }],
       locked: false,
       hidden: false,
@@ -337,6 +340,7 @@ describe('drawing properties dialog', () => {
     findByAttr(backdrop, 'aria-label', 'Hidden').checked = true;
     click(findByTitle(backdrop, 'Apply drawing style'));
     expect(patch!.style.fontSize).toBe(16);
+    expect(patch!.style.text).toBe('');
     expect(patch!.anchors).toEqual([{ time: 1500, price: 105 }, { time: 2000, price: 120 }]);
     expect(patch!.locked).toBe(true);
     expect(patch!.hidden).toBe(true);
@@ -356,6 +360,40 @@ describe('drawing properties dialog', () => {
     click(findByTitle(second, 'Duplicate drawing'));
     click(findByTitle(second, 'Bring drawing forward'));
     expect(actions).toEqual(['lock', 'hide', 'clone', 'reorder:forward']);
+  });
+
+  it('shows label controls for text tools, clears labels and disables style edits when locked', () => {
+    installDom();
+    const root = installDom();
+    const layer = new DialogLayer(root);
+    let patch: DrawingPropertiesPatch | null = null;
+    openDrawingPropertiesDialog(layer, 'note', style, () => {}, () => {}, {
+      anchors: [{ time: 1000, price: 100 }],
+      onApplyPatch: (next) => { patch = next; },
+    });
+    const noteBackdrop = root.children[0]!.children[0]!;
+    const labelInput = findByAttr(noteBackdrop, 'aria-label', 'Label text');
+    labelInput.value = '';
+    findByAttr(noteBackdrop, 'aria-label', 'Font size').value = '14';
+    click(findByTitle(noteBackdrop, 'Apply drawing style'));
+    expect(patch!.style.text).toBe('');
+    expect(patch!.style.fontSize).toBe(14);
+
+    patch = null;
+    openDrawingPropertiesDialog(layer, 'trendline', { ...style, text: 'kept', fontSize: 13 }, () => {}, () => {}, {
+      anchors: [{ time: 1000, price: 100 }, { time: 2000, price: 120 }],
+      locked: true,
+      onApplyPatch: (next) => { patch = next; },
+    });
+    const lockedBackdrop = root.children[0]!.children[0]!;
+    expect(findByAttr(lockedBackdrop, 'aria-label', 'Colour').disabled).toBe(true);
+    expect(findByAttr(lockedBackdrop, 'aria-label', 'Anchor 1 time').disabled).toBe(true);
+    expect(findByAttr(lockedBackdrop, 'aria-label', 'Locked').disabled).toBe(false);
+    click(findByTitle(lockedBackdrop, 'Apply drawing style'));
+    // Non-text tools preserve existing text fields untouched.
+    expect(patch!.style.text).toBe('kept');
+    expect(patch!.style.fontSize).toBe(13);
+    expect(patch!.locked).toBe(true);
   });
 
   it('rejects invalid numeric coordinates and style values', () => {

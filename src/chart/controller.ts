@@ -4,8 +4,9 @@ import type { Unsubscribe } from '../shared/contracts.js';
 import { DomRenderSurface } from './canvas.js';
 import { EnvelopeCache } from './envelope.js';
 import {
-  constrainAnchor, createDrawing, defaultStyleFor, DrawingStore, DRAWING_TOOLS, hitTestDrawing,
-  requiredAnchors, type DrawingPatch, type DrawingView, type MagnetMode, type ZOrderDirection,
+  applyShiftConstraint, constrainAnchor, createDrawing, defaultStyleFor, DrawingStore, DRAWING_TOOLS,
+  hitTestDrawing, requiredAnchors, snapAnchor, snapAnchorToBarOhlc,
+  type DrawingPatch, type DrawingView, type MagnetMode, type ZOrderDirection,
 } from './drawings.js';
 import { ChartRenderer, priceAreaWithStudyPanes, type CrosshairState, type RenderState } from './renderer.js';
 import { studyPaneRects, type StudyPaneLayout } from '../indicators/panes.js';
@@ -34,13 +35,23 @@ type DragMode =
   | { readonly kind: 'time-scale'; readonly startX: number }
   | { readonly kind: 'draw' }
   | { readonly kind: 'brush' }
-  | { readonly kind: 'move-handle'; readonly drawingId: string; readonly handleIndex: number; readonly startAnchor: DrawingAnchor }
-  | { readonly kind: 'move-drawing'; readonly drawingId: string; readonly startAnchors: readonly DrawingAnchor[]; readonly startX: number; readonly startY: number };
+  | { readonly kind: 'move-handle'; readonly drawingId: string; readonly handleIndex: number; readonly startAnchors: readonly DrawingAnchor[] }
+  | { readonly kind: 'move-drawing'; readonly drawingId: string; readonly startX: number; readonly startY: number; readonly startAnchors: readonly DrawingAnchor[] };
+
+interface DragPreview {
+  readonly id: string;
+  readonly anchors: readonly DrawingAnchor[];
+}
 
 let nextControllerId = 1;
 
 function clamp(value: number, low: number, high: number): number {
   return Math.max(low, Math.min(high, value));
+}
+
+function sameAnchors(a: readonly DrawingAnchor[], b: readonly DrawingAnchor[]): boolean {
+  return a.length === b.length
+    && a.every((anchor, index) => anchor.time === b[index]?.time && anchor.price === b[index]?.price);
 }
 
 /** Canvas2D implementation of the shared {@link ChartController} contract. */
@@ -53,7 +64,11 @@ export class ChartControllerImpl implements ChartController {
   }
   private readonly viewport: ViewportState;
   private readonly drawingListeners = new Set<(drawings: readonly Drawing[]) => void>();
+  private readonly selectionListeners = new Set<(id: string | null) => void>();
+  private readonly toolCompleteListeners = new Set<() => void>();
+  private readonly activeToolListeners = new Set<(tool: string | null) => void>();
   private readonly store: DrawingStore;
+  private stayInDrawingMode = false;
   private plots: readonly Plot[] = [];
   private studyPanes: StudyPaneLayout | null = null;
   private activeTool: string | null = null;
@@ -73,6 +88,7 @@ export class ChartControllerImpl implements ChartController {
   private draftAnchors: DrawingAnchor[] = [];
   private draftTool: string | null = null;
   private drag: DragMode = { kind: 'none' };
+  private dragPreview: DragPreview | null = null;
   private container: HTMLElement | null = null;
   private historyCanvas: HTMLCanvasElement | null = null;
   private overlayCanvas: HTMLCanvasElement | null = null;
@@ -83,6 +99,10 @@ export class ChartControllerImpl implements ChartController {
     this.store = new DrawingStore();
     this.unsubscribeStore = this.store.onChange((drawings) => {
       for (const listener of this.drawingListeners) listener(drawings);
+      if (this.selectedDrawingId !== null && !drawings.some((item) => item.id === this.selectedDrawingId)) {
+        this.setSelectionInternal(null);
+      }
+      this.renderOverlay();
     });
     this.viewport = {
       bars: [],
@@ -297,8 +317,11 @@ export class ChartControllerImpl implements ChartController {
   }
 
   setDrawings(drawings: readonly Drawing[]): void {
+    this.dragPreview = null;
+    this.draftAnchors = [];
+    this.draftTool = null;
     this.store.setAll(drawings);
-    this.selectedDrawingId = null;
+    this.setSelectionInternal(null);
     this.render();
   }
 
@@ -330,7 +353,69 @@ export class ChartControllerImpl implements ChartController {
     this.draftAnchors = [];
     this.draftTool = null;
     this.drag = { kind: 'none' };
+    this.dragPreview = null;
     this.render();
+  }
+
+  /** Enables stay-in-drawing mode; otherwise a drawing tool clears after one completed drawing. */
+  setStayInDrawingMode(enabled: boolean): void {
+    this.stayInDrawingMode = enabled;
+  }
+
+  /** Registers a listener invoked after a drawing gesture completes. */
+  onToolComplete(listener: () => void): Unsubscribe {
+    this.toolCompleteListeners.add(listener);
+    return () => { this.toolCompleteListeners.delete(listener); };
+  }
+
+  /** Registers a listener invoked when the controller itself clears or changes the active tool. */
+  onActiveToolChange(listener: (tool: string | null) => void): Unsubscribe {
+    this.activeToolListeners.add(listener);
+    return () => { this.activeToolListeners.delete(listener); };
+  }
+
+  /** Registers a listener invoked whenever the selected drawing id changes. */
+  onSelectionChange(listener: (id: string | null) => void): Unsubscribe {
+    this.selectionListeners.add(listener);
+    return () => { this.selectionListeners.delete(listener); };
+  }
+
+  /** External selection sync from the shell/Object tree; shows handles without re-emitting loops. */
+  setSelectedDrawing(id: string | null): void {
+    this.setSelectionInternal(id);
+    this.renderOverlay();
+  }
+
+  private setSelectionInternal(id: string | null): void {
+    const next = id !== null && this.store.all.some((item) => item.id === id) ? id : null;
+    if (next === this.selectedDrawingId) return;
+    this.selectedDrawingId = next;
+    for (const listener of this.selectionListeners) listener(next);
+  }
+
+  /**
+   * Cancels an in-progress draft, drag preview or pan/axis drag. Returns true when something
+   * was cancelled while keeping the active tool (so Esc cancels draft first, then exits tool).
+   */
+  cancelDraft(): boolean {
+    if (this.draftTool !== null || this.draftAnchors.length > 0 || this.drag.kind === 'draw' || this.drag.kind === 'brush') {
+      this.draftAnchors = [];
+      this.draftTool = null;
+      this.drag = { kind: 'none' };
+      this.renderOverlay();
+      return true;
+    }
+    if (this.dragPreview !== null || this.drag.kind === 'move-handle' || this.drag.kind === 'move-drawing') {
+      this.dragPreview = null;
+      this.drag = { kind: 'none' };
+      this.renderOverlay();
+      return true;
+    }
+    if (this.drag.kind === 'pan' || this.drag.kind === 'price-scale' || this.drag.kind === 'time-scale') {
+      this.drag = { kind: 'none' };
+      return true;
+    }
+    return false;
   }
 
   /** Sets magnet snapping strength for new drawing anchors (engine-local default: weak). */
@@ -422,6 +507,10 @@ export class ChartControllerImpl implements ChartController {
   destroy(): void {
     this.detachDom();
     this.drawingListeners.clear();
+    this.selectionListeners.clear();
+    this.toolCompleteListeners.clear();
+    this.activeToolListeners.clear();
+    this.dragPreview = null;
     this.syncListener = null;
     this.localHoverListener = null;
     this.unsubscribeStore?.();
@@ -459,10 +548,14 @@ export class ChartControllerImpl implements ChartController {
   }
 
   private renderState(): RenderState {
+    const preview = this.dragPreview;
+    const drawings = preview === null
+      ? this.store.all
+      : this.store.all.map((drawing) => (drawing.id === preview.id ? { ...drawing, anchors: preview.anchors } : drawing));
     return {
       viewport: this.viewport,
       plots: this.plots,
-      drawings: this.store.all,
+      drawings,
       crosshair: this.crosshair,
       syncedCrosshair: this.syncedCrosshair,
       selectedDrawingId: this.selectedDrawingId,
@@ -512,9 +605,10 @@ export class ChartControllerImpl implements ChartController {
     shift = false,
     origin: DrawingAnchor | null = null,
     tool = this.draftTool ?? '',
+    ctrlSnap = false,
   ): DrawingAnchor {
     const view = this.view();
-    return constrainAnchor(
+    const anchor = constrainAnchor(
       { time: this.timeAtX(x, view.timeMapper), price: view.priceMapper.unmap(y) },
       origin,
       tool,
@@ -522,6 +616,7 @@ export class ChartControllerImpl implements ChartController {
       this.magnet,
       view.drawingView,
     );
+    return ctrlSnap ? snapAnchorToBarOhlc(anchor, view.drawingView, x) : anchor;
   }
 
   private updateCrosshair(x: number, y: number, ctrlKey: boolean): void {
@@ -614,32 +709,39 @@ export class ChartControllerImpl implements ChartController {
       return;
     }
     this.updateCrosshair(x, y, event.ctrlKey || event.metaKey);
+    this.drag = { kind: 'none' };
+    this.dragPreview = null;
 
     if (this.activeTool && (DRAWING_TOOLS as readonly string[]).includes(this.activeTool)) {
-      this.draftTool = this.activeTool;
-      this.draftAnchors = [this.anchorAt(x, y, event.shiftKey, null, this.activeTool)];
-      this.drag = { kind: this.activeTool === 'brush' ? 'brush' : 'draw' };
+      // Without loaded bars there is no valid time/price domain for an anchor; ignore the drag.
+      if (this.viewport.bars.length === 0) {
+        this.renderOverlay();
+        return;
+      }
+      const tool = this.activeTool;
+      this.draftTool = tool;
+      this.draftAnchors = [this.anchorAt(
+        x, y, event.shiftKey, null, tool, event.ctrlKey || event.metaKey,
+      )];
+      this.drag = { kind: tool === 'brush' ? 'brush' : 'draw' };
       this.renderOverlay();
       return;
     }
 
     const hit = this.hitDrawing(x, y);
     if (hit) {
-      this.selectedDrawingId = hit.id;
-      if (hit.handleIndex !== undefined) {
-        const drawing = this.store.all.find((d) => d.id === hit.id);
-        const startAnchor = drawing?.anchors[hit.handleIndex];
-        if (drawing && startAnchor && drawing.locked !== true) {
-          this.drag = { kind: 'move-handle', drawingId: hit.id, handleIndex: hit.handleIndex, startAnchor };
-        }
-      } else {
-        const drawing = this.store.all.find((d) => d.id === hit.id);
-        if (drawing && drawing.locked !== true) {
-          this.drag = { kind: 'move-drawing', drawingId: hit.id, startAnchors: drawing.anchors, startX: x, startY: y };
+      this.setSelectionInternal(hit.id);
+      const drawing = this.store.all.find((d) => d.id === hit.id);
+      if (drawing && drawing.locked !== true) {
+        const startAnchors = drawing.anchors.map((a) => ({ time: a.time, price: a.price }));
+        if (hit.handleIndex !== undefined) {
+          this.drag = { kind: 'move-handle', drawingId: hit.id, handleIndex: hit.handleIndex, startAnchors };
+        } else {
+          this.drag = { kind: 'move-drawing', drawingId: hit.id, startX: x, startY: y, startAnchors };
         }
       }
     } else {
-      this.selectedDrawingId = null;
+      this.setSelectionInternal(null);
       this.drag = { kind: 'pan', startX: x };
     }
     this.renderOverlay();
@@ -682,11 +784,13 @@ export class ChartControllerImpl implements ChartController {
       this.render();
       return;
     }
+    const ctrlSnap = event.ctrlKey || event.metaKey;
     if (this.drag.kind === 'draw') {
       const origin = this.draftAnchors[0] ?? null;
-      const constrained = this.anchorAt(x, y, event.shiftKey, origin, this.draftTool ?? '');
-      this.draftAnchors = origin === null
-        ? [constrained, constrained]
+      const tool = this.draftTool ?? '';
+      const constrained = this.anchorAt(x, y, event.shiftKey, origin, tool, ctrlSnap);
+      this.draftAnchors = requiredAnchors(tool) === 1 || origin === null
+        ? [constrained]
         : [origin, constrained];
       this.renderOverlay();
       return;
@@ -695,38 +799,50 @@ export class ChartControllerImpl implements ChartController {
       const last = this.draftAnchors[this.draftAnchors.length - 1];
       const px = last ? view.timeMapper.xOfTime(last.time) : -Infinity;
       const py = last ? view.priceMapper.map(last.price) : -Infinity;
-      if (Math.hypot(x - px, y - py) >= 3) this.draftAnchors.push(this.anchorAt(x, y, event.shiftKey, null, 'brush'));
+      if (Math.hypot(x - px, y - py) >= 3) {
+        this.draftAnchors.push(this.anchorAt(x, y, event.shiftKey, null, 'brush', ctrlSnap));
+      }
       this.renderOverlay();
       return;
     }
     if (this.drag.kind === 'move-handle') {
       const drag = this.drag;
       const drawing = this.store.all.find((d) => d.id === drag.drawingId);
-      const anchor = this.anchorAt(x, y, event.shiftKey, drawing?.anchors[0] ?? null, drawing?.tool ?? '');
-      this.store.update(drag.drawingId, {
-        anchors: this.draftedAnchors(drag.drawingId, drag.handleIndex, anchor),
-      });
+      if (!drawing) return;
+      const base = drag.startAnchors;
+      const anchor = this.anchorAt(
+        x, y, event.shiftKey, drag.startAnchors[0] ?? null, drawing.tool, ctrlSnap,
+      );
+      const anchors = base.map((a, i) => (i === drag.handleIndex ? anchor : { time: a.time, price: a.price }));
+      this.dragPreview = { id: drag.drawingId, anchors };
       this.renderOverlay();
       return;
     }
     if (this.drag.kind === 'move-drawing') {
       const { startAnchors, startX, startY, drawingId } = this.drag;
       const drawing = this.store.all.find((d) => d.id === drawingId);
-      const dxBars = (x - startX) / Math.max(0.01, this.viewport.barSpacing);
-      const dt = dxBars * this.averageBarIntervalMs();
+      // Convert pixel delta through TimeMapper bar-time interpolation instead of a global average step.
+      const dt = this.timeAtX(x, view.timeMapper) - this.timeAtX(startX, view.timeMapper);
       const dyPrice = view.priceMapper.unmap(y) - view.priceMapper.unmap(startY);
       const shifted = startAnchors.map((a) => ({ time: a.time + dt, price: a.price + dyPrice }));
-      const origin = startAnchors[0] ?? null;
-      const constrainedFirst = origin === null ? shifted[0] : this.anchorAt(
-        view.timeMapper.xOfTime(shifted[0]?.time ?? origin.time),
-        view.priceMapper.map(shifted[0]?.price ?? origin.price),
-        event.shiftKey, origin, drawing?.tool ?? '',
-      );
-      const deltaTime = constrainedFirst && shifted[0] ? constrainedFirst.time - shifted[0].time : 0;
-      const deltaPrice = constrainedFirst && shifted[0] ? constrainedFirst.price - shifted[0].price : 0;
-      this.store.update(drawingId, {
-        anchors: shifted.map((a) => ({ time: a.time + deltaTime, price: a.price + deltaPrice })),
-      });
+      let anchors: readonly DrawingAnchor[] = shifted;
+      if (ctrlSnap) {
+        anchors = shifted.map((a) => snapAnchorToBarOhlc(a, view.drawingView));
+      } else if (this.magnet !== 'off' || event.shiftKey) {
+        const first = shifted[0];
+        if (first) {
+          const origin = startAnchors[0] ?? null;
+          const magnetized = this.magnet === 'off' ? first : snapAnchor(first, view.drawingView, this.magnet);
+          const constrainedFirst = event.shiftKey && origin !== null
+            ? applyShiftConstraint(magnetized, origin, drawing?.tool ?? '', view.drawingView)
+            : magnetized;
+          const deltaTime = constrainedFirst.time - first.time;
+          const deltaPrice = constrainedFirst.price - first.price;
+          anchors = shifted.map((a) => ({ time: a.time + deltaTime, price: a.price + deltaPrice }));
+        }
+      }
+      if (!anchors.every((a) => Number.isFinite(a.time) && Number.isFinite(a.price))) return;
+      this.dragPreview = { id: drawingId, anchors };
       this.renderOverlay();
       return;
     }
@@ -737,21 +853,51 @@ export class ChartControllerImpl implements ChartController {
     if (this.overlayCanvas?.hasPointerCapture?.(event.pointerId)) {
       this.overlayCanvas.releasePointerCapture?.(event.pointerId);
     }
+    const ctrlSnap = event.ctrlKey || event.metaKey;
     if ((this.drag.kind === 'draw' || this.drag.kind === 'brush') && this.draftTool) {
       const { x, y } = this.localPoint(event);
-      if (this.drag.kind === 'draw' && this.draftAnchors.length < 2) {
-        this.draftAnchors.push(this.anchorAt(x, y, event.shiftKey, this.draftAnchors[0] ?? null, this.draftTool ?? ''));
+      const tool = this.draftTool;
+      const required = requiredAnchors(tool);
+      if (this.drag.kind === 'draw') {
+        if (required === 1) {
+          if (this.draftAnchors.length === 0) {
+            this.draftAnchors = [this.anchorAt(x, y, event.shiftKey, null, tool, ctrlSnap)];
+          }
+          this.draftAnchors = this.draftAnchors.slice(0, 1);
+        } else if (this.draftAnchors.length < 2) {
+          this.draftAnchors.push(this.anchorAt(
+            x, y, event.shiftKey, this.draftAnchors[0] ?? null, tool, ctrlSnap,
+          ));
+        }
       }
-      const needed = this.draftTool === 'brush' ? 2 : requiredAnchors(this.draftTool);
-      if (this.draftAnchors.length >= needed) {
-        const drawing = createDrawing(this.draftTool, this.draftAnchors, {
-          style: defaultStyleFor(this.draftTool),
-        });
+      const needed = this.drag.kind === 'brush' ? 2 : required;
+      const anchors = this.drag.kind === 'brush' ? this.draftAnchors : this.draftAnchors.slice(0, needed);
+      if (anchors.length >= needed && anchors.every((a) => Number.isFinite(a.time) && Number.isFinite(a.price))) {
+        const drawing = createDrawing(tool, anchors, { style: defaultStyleFor(tool) });
         this.store.add(drawing);
-        this.selectedDrawingId = drawing.id;
+        this.setSelectionInternal(drawing.id);
+        this.dragPreview = null;
+        this.draftAnchors = [];
+        this.draftTool = null;
+        if (!this.stayInDrawingMode) {
+          this.activeTool = null;
+          for (const listener of this.activeToolListeners) listener(null);
+        }
+        for (const listener of this.toolCompleteListeners) listener();
+      } else {
+        this.draftAnchors = [];
+        this.draftTool = null;
       }
-      this.draftAnchors = [];
-      this.draftTool = null;
+    } else if ((this.drag.kind === 'move-handle' || this.drag.kind === 'move-drawing') && this.dragPreview !== null) {
+      const preview = this.dragPreview;
+      const drag = this.drag;
+      this.dragPreview = null;
+      const drawing = this.store.all.find((d) => d.id === drag.drawingId);
+      if (drawing && !sameAnchors(drawing.anchors, preview.anchors)) {
+        this.store.update(drag.drawingId, { anchors: preview.anchors });
+      }
+    } else {
+      this.dragPreview = null;
     }
     this.drag = { kind: 'none' };
     this.render();
@@ -830,12 +976,26 @@ export class ChartControllerImpl implements ChartController {
     const ctrl = event.ctrlKey || event.metaKey;
     // Undo/redo is owned by the shell's document listener; handling it here too double-fires.
     if (event.key === 'Escape') {
-      this.draftAnchors = [];
-      this.draftTool = null;
-      this.selectedDrawingId = null;
-      this.activeTool = null;
-      this.drag = { kind: 'none' };
-      this.render();
+      // Esc cancels an in-progress draft/preview first without losing the active tool.
+      if (this.cancelDraft()) {
+        event.preventDefault?.();
+        event.stopPropagation?.();
+        return;
+      }
+      const hadTool = this.activeTool !== null;
+      const hadSelection = this.selectedDrawingId !== null;
+      if (hadTool || hadSelection) {
+        this.activeTool = null;
+        this.draftAnchors = [];
+        this.draftTool = null;
+        this.dragPreview = null;
+        this.drag = { kind: 'none' };
+        this.setSelectionInternal(null);
+        this.render();
+        if (hadTool) for (const listener of this.activeToolListeners) listener(null);
+        event.preventDefault?.();
+        event.stopPropagation?.();
+      }
       return;
     }
     if (event.key === 'ArrowLeft') {
@@ -873,21 +1033,6 @@ export class ChartControllerImpl implements ChartController {
     }
   };
 
-  private draftedAnchors(drawingId: string, handleIndex: number, anchor: DrawingAnchor): readonly DrawingAnchor[] {
-    const drawing = this.store.all.find((d) => d.id === drawingId);
-    if (!drawing) return [anchor];
-    return drawing.anchors.map((a, i) => (i === handleIndex ? anchor : a));
-  }
-
-  private averageBarIntervalMs(): number {
-    const bars = this.viewport.bars;
-    if (bars.length < 2) return 60_000;
-    const first = bars[0];
-    const last = bars[bars.length - 1];
-    if (!first || !last) return 60_000;
-    const step = (last.time - first.time) / (bars.length - 1);
-    return step > 0 ? step : 60_000;
-  }
 }
 
 function isFiniteBar(bar: Bar): boolean {
