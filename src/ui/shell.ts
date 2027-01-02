@@ -1,9 +1,20 @@
 import type { ChartController, DataEngine, IndicatorService } from '../shared/controller.js';
-import type { Unsubscribe } from '../shared/contracts.js';
+import type { AlertIpcChannel, Unsubscribe } from '../shared/contracts.js';
 import type {
-  Bar, ChartType, FeedState, LayoutKind, Plot, PriceScale, ScriptLanguage,
-  StudyInstance, SymbolInfo, Timeframe, WorkspaceDocument,
+  Bar, ChartLayout, ChartType, FeedState, IndicatorInputs, IndicatorPlugin, IndicatorStyles,
+  LayoutKind, Plot, PriceScale, ScriptLanguage, StudyInstance, SymbolInfo, Timeframe,
+  WorkspaceDocument,
 } from '../shared/types.js';
+import type { AlertRule, AlertSeriesKey } from '../alerts/types.js';
+import type { IndicatorScriptApi } from '../indicators/index.js';
+import { computeStudyPanes, type StudyPaneLayout } from '../indicators/panes.js';
+import {
+  normalizeIndicatorStyles, resolveIndicatorConfiguration, styleInputsFromStyles,
+} from '../indicators/settings.js';
+import { formatScriptError, toScriptError } from '../indicators/errors.js';
+import { DEFAULT_BASE_INTERVAL_MS, ReplayScheduler } from '../replay/index.js';
+import { clampBarSpacing, DEFAULT_BAR_SPACING } from '../chart/viewport.js';
+import type { MagnetMode, ZOrderDirection } from '../chart/drawings.js';
 import { clearChildren, el, isTypingTarget, makeButton } from './dom.js';
 import { icon } from './icons.js';
 import {
@@ -24,7 +35,7 @@ import {
   SHORTCUT_TO_TOOL, resolveAction, type ShortcutAction,
 } from './shortcuts.js';
 import {
-  DEFAULT_CATALOG, DEFAULT_DRAWING_STYLE, DEFAULT_SYMBOL, activeLayout, createDefaultWorkspace,
+  DEFAULT_CATALOG, DEFAULT_DRAWING_STYLE, DEFAULT_SYMBOL, DEFAULT_TIMEFRAME, activeLayout, createDefaultWorkspace,
   formatOhlc, removeWatchlistEntry, setLayoutKind, symbolKey, updatePane, validateWorkspaceDocument,
 } from './workspace.js';
 import { DEFAULT_APPEARANCE, appearanceToCssVars, validateAppearance, type ChartAppearance } from './settings.js';
@@ -33,7 +44,22 @@ import { createDrawingRail, type DrawingRailController } from './drawing-rail.js
 import { createRightPanel, type RightPanelController, type RightPanelTab } from './right-panel.js';
 import { createStatusBar, type StatusBarController } from './status-bar.js';
 import { DialogLayer, openDrawingPropertiesDialog, openIndicatorDialog, openSettingsDialog } from './dialogs.js';
-import { PopoverLayer, openChartTypeMenu, openLayoutMenu, openSymbolSearch, openTimeframeMenu } from './popovers.js';
+import {
+  PopoverLayer, createChartContextMenu, openChartTypeMenu, openLayoutMenu,
+  openSymbolSearch, openTimeframeMenu, type ChartContextMenu,
+  type ChartContextMenuCallbacks, type ChartContextMenuState,
+} from './popovers.js';
+import { openIndicatorSettingsDialog } from './indicator-dialog.js';
+import {
+  createAlertsDialog, createBridgeAlertCallbacks, createImportExportDialog, createReplayDialog,
+  DEFAULT_LAYOUT_LINKS, applyLinkedSymbol, applyLinkedTimeframe, loadLayoutLinkSettings,
+  loadWorkspaceWarnings, normalizeSplitRatios, saveLayoutLinkSettings, updateLayoutSplit,
+  type FeatureDialogHandle, type LayoutLinkSettings,
+} from './feature-dialogs.js';
+import {
+  RANGE_PRESETS, formatInterval, loadFavouriteTimeframes,
+  parseInterval, saveFavouriteTimeframes, toggleFavouriteTimeframe,
+} from './timeframes.js';
 
 /** Dependencies injected by the renderer composition root. */
 export interface ShellDeps {
@@ -61,9 +87,15 @@ interface PaneRuntime {
   pendingCommit: FrameCoalescer | null;
   stopLive: Unsubscribe | null;
   stopDrawings: Unsubscribe | null;
+  contextMenu: ChartContextMenu;
+  studyPanes: StudyPaneLayout | null;
+  lastClosedBarTime: number;
 }
 
 const DEFAULT_EMPTY_WATCHLIST = { id: 'watchlist-empty', name: 'Watchlist', entries: [] };
+const MAGNET_MODES: readonly MagnetMode[] = ['off', 'weak', 'strong'];
+
+type FeatureMode = 'import-export' | 'alerts' | 'replay';
 
 function utcClock(): string {
   return `${new Date().toISOString().slice(11, 19)} UTC`;
@@ -72,15 +104,6 @@ function utcClock(): string {
 /** Epoch-aligned monotonic clock, comparable with main's `receivedAt` timestamp. */
 function epochNow(): number {
   return performance.timeOrigin + performance.now();
-}
-
-function scriptExtension(language: ScriptLanguage): string {
-  switch (language) {
-    case 'javascript': return 'js';
-    case 'typescript': return 'ts';
-    case 'pine': return 'pine';
-    case 'python': return 'py';
-  }
 }
 
 /** Mount the dark-only O-Chart shell into root and wire contracts, persistence and shortcuts. */
@@ -98,8 +121,17 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
   let activeTool: string | null = null;
   let selectedDrawingId: string | null = null;
   let rightTab: RightPanelTab = 'watchlist';
-  let magnet = false;
+  let magnet: MagnetMode = 'off';
   let appearance: ChartAppearance = DEFAULT_APPEARANCE;
+  let layoutLinks: LayoutLinkSettings = DEFAULT_LAYOUT_LINKS;
+  let favouriteIds: readonly string[] = loadFavouriteTimeframes();
+  let quarantineWarnings: readonly string[] = [];
+  let indicatorError = '';
+  let featureMode: FeatureMode | null = null;
+  let featurePanel: (FeatureDialogHandle & { refresh?(): void }) | null = null;
+  let replayScheduler: ReplayScheduler | null = null;
+  let replayTimer: number | undefined;
+  let replayActive = false;
   let defaultDrawingStyle = DEFAULT_DRAWING_STYLE;
   let feed: FeedState = 'DEMO';
   let statusOhlc = 'O —  H —  L —  C —';
@@ -140,11 +172,16 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     },
     onSaveLayout: () => void persist().then((ok) => { if (ok) toast('Layout saved'); }),
     onSettingsClick: () => openSettings(),
+    onImportExportClick: () => openFeaturePanel('import-export'),
+    onAlertsClick: () => openFeaturePanel('alerts'),
+    onReplayClick: () => openFeaturePanel('replay'),
+    onFavouritesClick: () => openFavouritesMenu(),
+    onRangeClick: () => openRangeMenu(),
   });
 
   const rail: DrawingRailController = createDrawingRail({
     onTool: (tool) => setActiveTool(activeTool === tool ? null : tool),
-    onMagnet: () => { magnet = !magnet; refreshUI(); toast(magnet ? 'Magnet enabled' : 'Magnet disabled'); },
+    onMagnet: (mode) => { setMagnet(mode); toast(`Magnet: ${mode}`); },
     onLock: () => toggleDrawingsFlag('locked'),
     onHide: () => toggleDrawingsFlag('hidden'),
     onUndo: () => undo(),
@@ -175,15 +212,32 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       openDrawingProperties();
     },
     onDeleteDrawing: (id) => { selectedDrawingId = id; deleteSelectedDrawing(); },
+    onToggleLockDrawing: (id) => { activeController()?.toggleDrawingLock(id); refreshUI(); scheduleSave(); },
+    onToggleHiddenDrawing: (id) => { activeController()?.toggleDrawingHidden(id); refreshUI(); scheduleSave(); },
+    onCloneDrawing: (id) => { activeController()?.cloneDrawing(id); refreshUI(); scheduleSave(); },
+    onReorderDrawing: (id, direction: ZOrderDirection) => {
+      activeController()?.reorderDrawing(id, direction);
+      refreshUI();
+      scheduleSave();
+    },
   });
   body.appendChild(rightPanel.element);
 
   const statusBar: StatusBarController = createStatusBar();
+  const quarantineEl = el('div', 'ochart-quarantine-warning');
+  quarantineEl.setAttribute('role', 'alert');
+  quarantineEl.hidden = true;
+  const indicatorErrorEl = el('div', 'ochart-form-error');
+  indicatorErrorEl.setAttribute('role', 'alert');
+  indicatorErrorEl.hidden = true;
   const toastEl = el('div', 'ochart-toast');
   toastEl.hidden = true;
   const popovers = new PopoverLayer(shell);
   const dialogs = new DialogLayer(shell);
-  shell.append(toolbar.element, body, statusBar.element, popovers.element, dialogs.element, toastEl);
+  shell.append(
+    toolbar.element, body, statusBar.element, quarantineEl, indicatorErrorEl,
+    popovers.element, dialogs.element, toastEl,
+  );
 
   function currentLayout() {
     return activeLayout(doc);
@@ -200,6 +254,22 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     toastTimer = window.setTimeout(() => { toastEl.hidden = true; }, 2600);
   }
 
+  function activeController(): ChartController | undefined {
+    return panes[activePane]?.controller;
+  }
+
+  function setIndicatorError(index: number, message: string): void {
+    if (index !== activePane) return;
+    indicatorError = message;
+    indicatorErrorEl.textContent = message;
+    indicatorErrorEl.hidden = message.length === 0;
+  }
+
+  function refreshWarnings(): void {
+    quarantineEl.textContent = quarantineWarnings.join(' ');
+    quarantineEl.hidden = quarantineWarnings.length === 0;
+  }
+
   function refreshStatus(): void {
     statusBar.update({
       feed,
@@ -207,7 +277,9 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       clock: clockText,
       platform: window.ochart.platform,
       version: window.ochart.version,
+      ...(appearance.displayTimezone === undefined ? {} : { displayTimezone: appearance.displayTimezone }),
     });
+    refreshWarnings();
   }
 
   function refreshUI(): void {
@@ -221,6 +293,7 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
         chartType: state.chartType,
         volume: state.volume,
         layoutName: layout.name,
+        replayActive,
       });
     }
     const drawings = state?.drawings ?? [];
@@ -241,6 +314,8 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       selectedDrawingId,
       prices,
     });
+    indicatorErrorEl.textContent = indicatorError;
+    indicatorErrorEl.hidden = indicatorError.length === 0;
     refreshStatus();
   }
 
@@ -272,23 +347,125 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     prices.set(symbolKey(state.symbol), quote);
   }
 
-  async function applyStudies(index: number, generation: number): Promise<void> {
+  function indicatorApi(): (IndicatorService & Partial<IndicatorScriptApi>) | undefined {
+    return deps.indicators as (IndicatorService & Partial<IndicatorScriptApi>) | undefined;
+  }
+
+  /** Computes every visible study with declared inputs/styles and routes `pane` studies to scaled lanes. */
+  async function applyStudies(index: number, generation: number, barsOverride?: readonly Bar[]): Promise<void> {
     const runtime = panes[index];
     const state = paneState(index);
-    if (!runtime || !state || !deps.indicators) return;
-    const plots: Plot[] = [];
+    const service = indicatorApi();
+    if (!runtime || !state || !service) {
+      if (runtime) {
+        runtime.controller.setPlots([]);
+        runtime.controller.setStudyPanes(null);
+        runtime.studyPanes = null;
+      }
+      return;
+    }
+    const bars = barsOverride ?? runtime.bars;
+    const plugins = service.listPlugins()
+      .map((entry) => service.getPlugin?.(entry.id))
+      .filter((plugin): plugin is IndicatorPlugin => plugin !== undefined);
+    const byId = new Map<string, IndicatorPlugin | undefined>(
+      state.studies.map((study) => [study.pluginId, service.getPlugin?.(study.pluginId)]),
+    );
+    const plotsByStudy = new Map<string, readonly Plot[]>();
+    let firstError = '';
     for (const study of state.studies) {
       if (!study.visible) continue;
+      const plugin = byId.get(study.pluginId);
+      const config = plugin
+        ? resolveIndicatorConfiguration(plugin, study.inputs, study.styles)
+        : {
+          inputs: study.inputs,
+          styles: normalizeIndicatorStyles({ styles: [] }, study.styles),
+          computeInputs: { ...study.inputs, ...styleInputsFromStyles(study.styles) },
+        };
       try {
-        const computed = await deps.indicators.compute(study.pluginId, runtime.bars, study.inputs);
-        plots.push(...computed);
-      } catch {
-        // A failing study must not corrupt other plots or the main series.
+        const result = service.computeResult
+          ? await service.computeResult(study.pluginId, bars, config.computeInputs)
+          : { plots: await service.compute(study.pluginId, bars, config.computeInputs) };
+        plotsByStudy.set(study.id, result.plots);
+        if (result.error) {
+          firstError ||= `${study.pluginId}: ${formatScriptError(toScriptError(result.error))}`;
+        }
+      } catch (error) {
+        const detail = formatScriptError(toScriptError(error));
+        firstError ||= `${study.pluginId}: ${detail}`;
       }
     }
-    if (!destroyed && loadGeneration.get(index) === generation && panes[index] === runtime) {
-      runtime.controller.setPlots(plots);
+    if (destroyed || loadGeneration.get(index) !== generation || panes[index] !== runtime) return;
+    const layout = computeStudyPanes(state.studies, { plugins, plotsByStudy });
+    runtime.studyPanes = layout.panes.length > 0 ? layout : null;
+    runtime.controller.setPlots(layout.overlayPlots);
+    runtime.controller.setStudyPanes(runtime.studyPanes);
+    setIndicatorError(index, firstError);
+  }
+
+  /** Series key shared by the alerts dialog and closed-bar evaluation. */
+  function activeSeries(index: number): AlertSeriesKey {
+    const state = paneState(index);
+    return {
+      venue: (state?.symbol.venue ?? 'DEMO').toUpperCase(),
+      symbol: (state?.symbol.symbol ?? 'BTCUSDT').toUpperCase(),
+      timeframe: formatTimeframe(state?.timeframe ?? DEFAULT_TIMEFRAME),
+    };
+  }
+
+  /** Evaluates only newly closed bars (forming bars are never passed to alert evaluation). */
+  function evaluateClosedBars(index: number, bars: readonly Bar[]): void {
+    const runtime = panes[index];
+    if (!runtime) return;
+    let cursor = runtime.lastClosedBarTime;
+    // Binary-search the first bar after the cursor so hot live frames never iterate
+    // the full closed-history array.
+    let lo = 0;
+    let hi = bars.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if ((bars[mid] as Bar).time <= cursor) lo = mid + 1;
+      else hi = mid;
     }
+    const series = activeSeries(index);
+    for (let i = lo; i < bars.length; i++) {
+      const bar = bars[i] as Bar;
+      if (bar.forming === true || bar.time <= cursor) continue;
+      cursor = bar.time;
+      void window.ochart.alertInvoke('alerts:evaluate', bar, series).catch(() => undefined);
+    }
+    runtime.lastClosedBarTime = cursor;
+  }
+
+  /** Replaces the active pane's bars with the revealed no-lookahead replay prefix. */
+  function applyReplayView(): void {
+    const index = activePane;
+    const runtime = panes[index];
+    if (!runtime || destroyed) return;
+    if (replayScheduler === null) {
+      runtime.controller.setBars(runtime.bars);
+      void applyStudies(index, loadGeneration.get(index) ?? 0);
+      return;
+    }
+    const view = replayScheduler.view(runtime.bars.filter((bar) => bar.forming !== true));
+    const revealed = view.bars();
+    runtime.controller.setBars(revealed);
+    void applyStudies(index, loadGeneration.get(index) ?? 0, revealed);
+    replayActive = true;
+    refreshUI();
+  }
+
+  function stopReplay(): void {
+    if (replayTimer !== undefined) {
+      window.clearInterval(replayTimer);
+      replayTimer = undefined;
+    }
+    replayScheduler = null;
+    replayActive = false;
+    closeFeaturePanel();
+    applyReplayView();
+    refreshUI();
   }
 
   async function loadPaneData(index: number): Promise<void> {
@@ -309,6 +486,8 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       if (destroyed || loadGeneration.get(index) !== generation || panes[index] !== runtime) return;
       runtime.bars = [...bars];
       runtime.controller.setBars(runtime.bars);
+      const last = runtime.bars[runtime.bars.length - 1];
+      runtime.lastClosedBarTime = last && last.forming !== true ? last.time : 0;
       updatePricesFromBars(index);
       if (index === activePane) statusOhlc = formatOhlc(runtime.bars[runtime.bars.length - 1]);
       refreshUI();
@@ -385,9 +564,12 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
   function commitLive(index: number, full: boolean, bar: Bar | null): void {
     const runtime = panes[index];
     if (!runtime || destroyed) return;
-    if (full) runtime.controller.setBars(runtime.bars);
-    else if (bar) runtime.controller.updateFormingBar(bar);
-    else return;
+    if (replayScheduler === null) {
+      if (full) runtime.controller.setBars(runtime.bars);
+      else if (bar) runtime.controller.updateFormingBar(bar);
+      else return;
+      evaluateClosedBars(index, runtime.bars);
+    }
     updatePricesFromBars(index);
     if (index === activePane) statusOhlc = formatOhlc(runtime.bars[runtime.bars.length - 1]);
     rightPanel.updatePrices(prices);
@@ -425,6 +607,7 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       runtime.pendingCommit = null;
       runtime.stopLive?.();
       runtime.stopDrawings?.();
+      runtime.contextMenu.destroy();
       runtime.controller.destroy();
       runtime.element.remove();
     }
@@ -459,6 +642,8 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     const onUp = (): void => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      layoutLinks = updateLayoutSplit(layoutLinks, currentLayout().id, axis, split[axis]);
+      void saveLayoutLinkSettings(window.ochart, layoutLinks).catch(() => undefined);
     };
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
@@ -534,6 +719,8 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       controller.setChartType(state.chartType);
       controller.setVolume(state.volume);
       controller.setPriceScale(state.priceScale);
+      controller.setAppearance(appearance);
+      controller.setMagnet(magnet);
       controller.setDrawings(state.drawings);
       controller.setCrosshairSync((time, price) => {
         if (currentLayout().syncCrosshair) {
@@ -541,8 +728,9 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
             if (other.index !== index) other.controller.syncCrosshair(time, price);
           }
         }
-        updateStatusFromCrosshair(index, time);
       });
+      controller.setLocalHoverListener((time) => updateStatusFromCrosshair(index, time));
+      const contextMenu = createChartContextMenu(popovers, canvas, contextMenuCallbacks(index));
       const runtime: PaneRuntime = {
         index, element, controller, bars: [],
         history: createDrawingHistory(state.drawings),
@@ -550,6 +738,9 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
         pendingCommit: null,
         stopLive: null,
         stopDrawings: null,
+        contextMenu,
+        studyPanes: null,
+        lastClosedBarTime: 0,
       };
       const stopDrawings = controller.onDrawingsChanged((drawings) => {
         if (destroyed) return;
@@ -592,21 +783,44 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     });
   }
 
+  function updateLayoutOfActive(update: (layout: ChartLayout) => ChartLayout): void {
+    doc = {
+      ...doc,
+      layouts: doc.layouts.map((layout) =>
+        layout.id === doc.activeLayoutId ? update(layout) : layout),
+    };
+  }
+
   function changeSymbol(index: number, symbol: SymbolInfo): void {
-    doc = updatePane(doc, index, (pane) => ({ ...pane, symbol }));
+    const sourceId = paneState(index)?.id;
+    if (sourceId !== undefined) {
+      updateLayoutOfActive((layout) => applyLinkedSymbol(layout, sourceId, symbol, layoutLinks));
+    } else {
+      doc = updatePane(doc, index, (pane) => ({ ...pane, symbol }));
+    }
     if (index === activePane) selectedDrawingId = null;
     rebuildPaneHeaders();
     refreshUI();
     scheduleSave();
-    void loadPaneData(index);
+    for (let paneIndex = 0; paneIndex < currentLayout().panes.length; paneIndex++) {
+      if (paneState(paneIndex)?.symbol.symbol === symbol.symbol) void loadPaneData(paneIndex);
+    }
   }
 
   function changeTimeframe(index: number, timeframe: Timeframe): void {
-    doc = updatePane(doc, index, (pane) => ({ ...pane, timeframe }));
+    const sourceId = paneState(index)?.id;
+    if (sourceId !== undefined) {
+      updateLayoutOfActive((layout) => applyLinkedTimeframe(layout, sourceId, timeframe, layoutLinks));
+    } else {
+      doc = updatePane(doc, index, (pane) => ({ ...pane, timeframe }));
+    }
     rebuildPaneHeaders();
     refreshUI();
     scheduleSave();
-    void loadPaneData(index);
+    for (let paneIndex = 0; paneIndex < currentLayout().panes.length; paneIndex++) {
+      const tf = paneState(paneIndex)?.timeframe;
+      if (tf && tf.value === timeframe.value && tf.unit === timeframe.unit) void loadPaneData(paneIndex);
+    }
   }
 
   function changeChartType(index: number, chartType: ChartType): void {
@@ -666,9 +880,12 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     const runtime = panes[activePane];
     if (!state || !runtime || state.drawings.length === 0) return;
     const allFlagged = state.drawings.every((item) => item[key] === true);
-    const next = state.drawings.map((item) =>
-      key === 'locked' ? { ...item, locked: !allFlagged } : { ...item, hidden: !allFlagged });
-    runtime.controller.setDrawings(next);
+    const nextValue = !allFlagged;
+    for (const item of state.drawings) {
+      if ((item[key] === true) === nextValue) continue;
+      runtime.controller.mutateDrawing(item.id,
+        key === 'locked' ? { locked: nextValue } : { hidden: nextValue });
+    }
     refreshUI();
     scheduleSave();
   }
@@ -715,12 +932,15 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     }
   }
 
-  function deleteSelectedDrawing(): void {
-    const state = paneState(activePane);
+  function deleteSelectedDrawing(id?: string): void {
     const runtime = panes[activePane];
-    if (!state || !runtime || !selectedDrawingId) return;
-    runtime.controller.setDrawings(state.drawings.filter((item) => item.id !== selectedDrawingId));
-    selectedDrawingId = null;
+    const target = id ?? selectedDrawingId;
+    if (!runtime || !target) return;
+    if (!runtime.controller.removeDrawing(target)) {
+      toast('Drawing is locked');
+      return;
+    }
+    if (selectedDrawingId === target) selectedDrawingId = null;
     refreshUI();
     scheduleSave();
   }
@@ -736,13 +956,42 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       drawing?.style ?? defaultDrawingStyle,
       (style) => {
         defaultDrawingStyle = style;
-        if (!drawing) return;
-        runtime.controller.setDrawings(state.drawings.map((item) =>
-          item.id === drawing.id ? { ...item, style } : item));
+        if (drawing) runtime.controller.mutateDrawing(drawing.id, { style });
         refreshUI();
         scheduleSave();
       },
       () => deleteSelectedDrawing(),
+      drawing === undefined ? undefined : {
+        anchors: drawing.anchors,
+        ...(drawing.locked === undefined ? {} : { locked: drawing.locked }),
+        ...(drawing.hidden === undefined ? {} : { hidden: drawing.hidden }),
+        ...(drawing.zIndex === undefined ? {} : { zIndex: drawing.zIndex }),
+        onApplyPatch: (patch) => {
+          runtime.controller.mutateDrawing(drawing.id, patch);
+          refreshUI();
+          scheduleSave();
+        },
+        onToggleLock: () => {
+          runtime.controller.toggleDrawingLock(drawing.id);
+          refreshUI();
+          scheduleSave();
+        },
+        onToggleHidden: () => {
+          runtime.controller.toggleDrawingHidden(drawing.id);
+          refreshUI();
+          scheduleSave();
+        },
+        onClone: () => {
+          runtime.controller.cloneDrawing(drawing.id);
+          refreshUI();
+          scheduleSave();
+        },
+        onReorder: (direction) => {
+          runtime.controller.reorderDrawing(drawing.id, direction);
+          refreshUI();
+          scheduleSave();
+        },
+      },
     );
   }
 
@@ -751,18 +1000,137 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     for (const [key, value] of Object.entries(appearanceToCssVars(next))) {
       shell.style.setProperty(key, value);
     }
-    const state = paneState(activePane);
-    if (state) {
-      const scale: PriceScale = {
-        mode: next.scaleMode,
-        auto: next.autoScale,
-        invert: next.invertScale,
-      };
+    const scale: PriceScale = {
+      mode: next.scaleMode,
+      auto: next.autoScale,
+      invert: next.invertScale,
+    };
+    if (paneState(activePane)) {
       doc = updatePane(doc, activePane, (pane) => ({ ...pane, priceScale: scale }));
-      panes[activePane]?.controller.setPriceScale(scale);
-      scheduleSave();
     }
+    for (const runtime of panes) {
+      runtime.controller.setAppearance(next);
+      runtime.controller.setPriceScale(scale);
+      runtime.controller.setMagnet(magnet);
+    }
+    setSyncCrosshair(next.syncCrosshair ?? true, false);
+    refreshUI();
+    scheduleSave();
     void window.ochart.writeWorkspaceFile('appearance.json', JSON.stringify(next)).catch(() => undefined);
+  }
+
+  function setSyncCrosshair(enabled: boolean, persist = true): void {
+    doc = {
+      ...doc,
+      layouts: doc.layouts.map((layout) =>
+        layout.id === doc.activeLayoutId ? { ...layout, syncCrosshair: enabled } : layout),
+    };
+    for (const runtime of panes) runtime.controller.setSyncCrosshair(enabled);
+    shell.style.setProperty('--sync-crosshair', enabled ? '1' : '0');
+    refreshUI();
+    if (persist) scheduleSave();
+  }
+
+  function setMagnet(mode: MagnetMode): void {
+    magnet = mode;
+    if (mode !== 'off') appearance = { ...appearance, magnetStrength: mode };
+    for (const [key, value] of Object.entries(appearanceToCssVars(appearance))) {
+      shell.style.setProperty(key, value);
+    }
+    for (const runtime of panes) {
+      runtime.controller.setAppearance(appearance);
+      runtime.controller.setMagnet(mode);
+    }
+    refreshUI();
+    if (mode !== 'off') {
+      void window.ochart.writeWorkspaceFile('appearance.json', JSON.stringify(appearance)).catch(() => undefined);
+    }
+  }
+
+  function contextMenuCallbacks(index: number): ChartContextMenuCallbacks {
+    const runtime = panes[index];
+    const state = paneState(index);
+    return {
+      getState: (): ChartContextMenuState => ({
+        chartType: state?.chartType ?? 'candles',
+        showGrid: appearance.showGrid,
+        crosshairMode: appearance.crosshairMode,
+        syncCrosshair: currentLayout().syncCrosshair,
+        displayTimezone: appearance.displayTimezone ?? 'UTC',
+        barSpacing: runtime?.controller.getBarSpacing() ?? appearance.barSpacing ?? DEFAULT_BAR_SPACING,
+        ...(magnet === 'off'
+          ? (appearance.magnetStrength === undefined ? {} : { magnetStrength: appearance.magnetStrength })
+          : { magnetStrength: magnet }),
+        ...(state === undefined ? {} : { volume: state.volume }),
+        drawingId: selectedDrawingId,
+      }),
+      onChartType: (type) => changeChartType(index, type as ChartType),
+      onToggleGrid: () => applyAppearance({ ...appearance, showGrid: !appearance.showGrid }),
+      onToggleCrosshairMagnet: () => applyAppearance({
+        ...appearance,
+        crosshairMode: appearance.crosshairMode === 'magnet' ? 'normal' : 'magnet',
+      }),
+      onMagnetStrength: (mode) => setMagnet(mode),
+      onToggleSyncCrosshair: () => setSyncCrosshair(!currentLayout().syncCrosshair),
+      onToggleVolume: () => toggleVolume(index),
+      onDisplayTimezone: (zone) => applyAppearance({ ...appearance, displayTimezone: zone }),
+      onBarSpacing: (spacing) => {
+        const next = clampBarSpacing(spacing);
+        applyAppearance({ ...appearance, barSpacing: next });
+        for (const paneRuntime of panes) paneRuntime.controller.setBarSpacing(next);
+      },
+      onAutoScale: () => {
+        const current = paneState(index);
+        if (!current) return;
+        const scale: PriceScale = { ...current.priceScale, auto: true };
+        doc = updatePane(doc, index, (pane) => ({ ...pane, priceScale: scale }));
+        runtime?.controller.setPriceScale(scale);
+        scheduleSave();
+      },
+      onResetPriceScale: () => runtime?.controller.resetPriceScale(),
+      onResetTimeScale: () => runtime?.controller.resetTimeScale(),
+      onAddDrawing: () => {
+        rightTab = 'objects';
+        refreshUI();
+        toast('Select a drawing tool in the left rail');
+      },
+      onDrawingProperties: (id) => {
+        activePane = index;
+        selectedDrawingId = id;
+        rightTab = 'objects';
+        refreshUI();
+        openDrawingProperties();
+      },
+      onDuplicateDrawing: (id) => {
+        runtime?.controller.cloneDrawing(id);
+        refreshUI();
+        scheduleSave();
+      },
+      onToggleDrawingLock: (id) => {
+        runtime?.controller.toggleDrawingLock(id);
+        refreshUI();
+        scheduleSave();
+      },
+      onToggleDrawingHidden: (id) => {
+        runtime?.controller.toggleDrawingHidden(id);
+        refreshUI();
+        scheduleSave();
+      },
+      onDeleteDrawing: (id) => {
+        activePane = index;
+        deleteSelectedDrawing(id);
+      },
+      onAddStudy: () => {
+        activePane = index;
+        openIndicators();
+      },
+      onEditStudy: (id) => {
+        activePane = index;
+        editStudy(index, id);
+      },
+      onToggleStudy: (id) => toggleStudy(index, id),
+      onRemoveStudy: (id) => removeStudy(index, id),
+    };
   }
 
   function loadAppearance(): void {
@@ -817,22 +1185,88 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     });
   }
 
+  function toggleStudy(index: number, studyId: string): void {
+    doc = updatePane(doc, index, (pane) => ({
+      ...pane,
+      studies: pane.studies.map((study) =>
+        study.id === studyId ? { ...study, visible: !study.visible } : study),
+    }));
+    void applyStudies(index, loadGeneration.get(index) ?? 0);
+    refreshUI();
+    scheduleSave();
+  }
+
+  function removeStudy(index: number, studyId: string): void {
+    doc = updatePane(doc, index, (pane) => ({
+      ...pane,
+      studies: pane.studies.filter((study) => study.id !== studyId),
+    }));
+    void applyStudies(index, loadGeneration.get(index) ?? 0);
+    refreshUI();
+    scheduleSave();
+  }
+
+  function editStudy(index: number, studyId: string): void {
+    const service = indicatorApi();
+    const study = paneState(index)?.studies.find((item) => item.id === studyId);
+    const plugin = study === undefined ? undefined : service?.getPlugin?.(study.pluginId);
+    if (!study || !plugin) {
+      toast('Indicator metadata unavailable for editing');
+      return;
+    }
+    openIndicatorSettingsDialog(
+      dialogs,
+      plugin,
+      { ...study.inputs, ...styleInputsFromStyles(study.styles) },
+      (inputs: IndicatorInputs, styles: IndicatorStyles) => {
+        const resolved = resolveIndicatorConfiguration(plugin, inputs, styles);
+        doc = updatePane(doc, index, (pane) => ({
+          ...pane,
+          studies: pane.studies.map((item) => item.id === studyId
+            ? { ...item, inputs: resolved.inputs, styles: resolved.styles } : item),
+        }));
+        void applyStudies(index, loadGeneration.get(index) ?? 0);
+        refreshUI();
+        scheduleSave();
+      },
+    );
+  }
+
+  function scriptLanguageFromId(id: string): ScriptLanguage {
+    if (id.startsWith('script-typescript-')) return 'typescript';
+    if (id.startsWith('pine-')) return 'pine';
+    if (id.startsWith('python-')) return 'python';
+    return 'javascript';
+  }
+
   async function addStudy(
     pluginId: string,
-    inputs: Record<string, number | boolean | string>,
-    styles: Record<string, string>,
+    inputs: IndicatorInputs,
+    styles: IndicatorStyles,
   ): Promise<string | null> {
-    if (!deps.indicators) return 'Indicator service unavailable.';
+    const service = indicatorApi();
+    if (!service) return 'Indicator service unavailable.';
     const runtime = panes[activePane];
     if (!runtime) return 'No active chart.';
+    const plugin = service.getPlugin?.(pluginId);
+    const resolved = plugin
+      ? resolveIndicatorConfiguration(plugin, inputs, styles)
+      : {
+        inputs,
+        styles: normalizeIndicatorStyles({ styles: [] }, styles),
+        computeInputs: { ...inputs, ...styleInputsFromStyles(styles) },
+      };
     try {
-      await deps.indicators.compute(pluginId, runtime.bars, inputs);
+      const result = service.computeResult
+        ? await service.computeResult(pluginId, runtime.bars, resolved.computeInputs)
+        : { plots: await service.compute(pluginId, runtime.bars, resolved.computeInputs) };
+      if (result.error) return formatScriptError(toScriptError(result.error));
       const study: StudyInstance = {
         id: `study-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
         pluginId,
-        pane: 'overlay',
-        inputs,
-        styles,
+        pane: plugin?.pane === 'pane' ? 1 : 'overlay',
+        inputs: resolved.inputs,
+        styles: resolved.styles,
         visible: true,
       };
       doc = updatePane(doc, activePane, (pane) => ({ ...pane, studies: [...pane.studies, study] }));
@@ -841,46 +1275,141 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       scheduleSave();
       return null;
     } catch (error) {
-      return error instanceof Error ? error.message : 'Failed to compute indicator.';
+      return formatScriptError(toScriptError(error));
     }
   }
 
+  function openScriptSourceDialog(study: StudyInstance): void {
+    const service = indicatorApi();
+    const source = service?.getScriptSource?.(study.pluginId);
+    if (!service || source === undefined) {
+      toast('Script source is not available for this study');
+      return;
+    }
+    const body = el('div', 'ochart-dialog-body');
+    const area = el('textarea', 'ochart-code-area');
+    area.rows = 12;
+    area.spellcheck = false;
+    area.value = source;
+    area.setAttribute('aria-label', 'Script source');
+    const error = el('div', 'ochart-form-error');
+    error.setAttribute('role', 'alert');
+    const save = makeButton({
+      className: 'ochart-btn ochart-btn-primary',
+      label: 'Save & recompile',
+      title: 'Save and recompile source',
+      onClick: () => {
+        const next = area.value.trim();
+        if (next.length === 0) {
+          error.textContent = 'Enter script source first.';
+          return;
+        }
+        void (async () => {
+          try {
+            const result = await service.registerScript(next, scriptLanguageFromId(study.pluginId));
+            if (result.error) {
+              error.textContent = result.error;
+              return;
+            }
+            if (!result.id) {
+              error.textContent = 'Script compilation produced no module.';
+              return;
+            }
+            const nextId = result.id;
+            // Replace the study atomically so the Active list never observes a gap during recompile.
+            doc = updatePane(doc, activePane, (pane) => ({
+              ...pane,
+              studies: [
+                ...pane.studies.filter((item) => item.pluginId !== study.pluginId),
+                { ...study, pluginId: nextId },
+              ],
+            }));
+            void applyStudies(activePane, loadGeneration.get(activePane) ?? 0);
+            await service.persistScript?.(nextId, window.ochart);
+            refreshUI();
+            scheduleSave();
+            handle.close();
+          } catch (failure) {
+            error.textContent = formatScriptError(toScriptError(failure));
+          }
+        })();
+      },
+    });
+    const footer = el('div', 'ochart-dialog-footer');
+    footer.appendChild(save);
+    body.append(area, error, footer);
+    const handle = dialogs.open('Edit script source', body, true);
+  }
+
+  async function deleteScriptForStudy(study: StudyInstance): Promise<void> {
+    const service = indicatorApi();
+    if (!service?.deleteScript) {
+      toast('Script deletion unavailable');
+      return;
+    }
+    const result = await service.deleteScript(study.pluginId, window.ochart);
+    if (!result.ok) {
+      toast(result.error ?? 'Script deletion failed');
+      return;
+    }
+    doc = {
+      ...doc,
+      layouts: doc.layouts.map((layout) => ({
+        ...layout,
+        panes: layout.panes.map((pane) => ({
+          ...pane,
+          studies: pane.studies.filter((item) => item.pluginId !== study.pluginId),
+        })),
+      })),
+    };
+    void applyStudies(activePane, loadGeneration.get(activePane) ?? 0);
+    refreshUI();
+    scheduleSave();
+    toast('Script deleted');
+  }
+
+  async function recompileScript(study: StudyInstance): Promise<void> {
+    const service = indicatorApi();
+    const source = service?.getScriptSource?.(study.pluginId);
+    if (!service || source === undefined || !service.registerScript) {
+      toast('Script recompilation unavailable');
+      return;
+    }
+    const result = await service.registerScript(source, scriptLanguageFromId(study.pluginId));
+    if (result.error) {
+      toast(result.error);
+      setIndicatorError(activePane, result.error);
+      return;
+    }
+    await service.persistScript?.(study.pluginId, window.ochart);
+    void applyStudies(activePane, loadGeneration.get(activePane) ?? 0);
+    toast('Script recompiled');
+  }
+
   function openIndicators(): void {
+    const service = indicatorApi();
     openIndicatorDialog(dialogs, {
-      plugins: deps.indicators?.listPlugins() ?? [],
+      plugins: service?.listPlugins() ?? [],
       activeStudies: paneState(activePane)?.studies ?? [],
+      getActiveStudies: () => paneState(activePane)?.studies ?? [],
+      getPlugin: (id) => service?.getPlugin?.(id),
       onAddStudy: (pluginId, inputs, styles) => addStudy(pluginId, inputs, styles),
-      onToggleStudy: (studyId) => {
-        doc = updatePane(doc, activePane, (pane) => ({
-          ...pane,
-          studies: pane.studies.map((study) =>
-            study.id === studyId ? { ...study, visible: !study.visible } : study),
-        }));
-        void applyStudies(activePane, loadGeneration.get(activePane) ?? 0);
-        refreshUI();
-        scheduleSave();
-      },
-      onRemoveStudy: (studyId) => {
-        doc = updatePane(doc, activePane, (pane) => ({
-          ...pane,
-          studies: pane.studies.filter((study) => study.id !== studyId),
-        }));
-        void applyStudies(activePane, loadGeneration.get(activePane) ?? 0);
-        refreshUI();
-        scheduleSave();
-      },
+      onToggleStudy: (studyId) => toggleStudy(activePane, studyId),
+      onRemoveStudy: (studyId) => removeStudy(activePane, studyId),
+      onEditStudy: (studyId) => editStudy(activePane, studyId),
+      onEditScriptSource: (study) => openScriptSourceDialog(study),
+      onDeleteScript: (study) => deleteScriptForStudy(study),
+      onRecompileScript: (study) => recompileScript(study),
       onRegisterScript: async (source, language, name) => {
-        if (!deps.indicators) return 'Script runtime unavailable.';
+        if (!service) return 'Script runtime unavailable.';
         try {
-          const result = await deps.indicators.registerScript(source, language, name);
+          const result = await service.registerScript(source, language, name);
           if (result.error) return result.error;
           if (!result.id) return 'Script compilation produced no module.';
-          void window.ochart.writeWorkspaceFile(
-            `scripts/${result.id}.${scriptExtension(language)}`, source,
-          ).catch(() => undefined);
+          await service.persistScript?.(result.id, window.ochart);
           return addStudy(result.id, {}, {});
         } catch (error) {
-          return error instanceof Error ? error.message : 'Script compilation failed.';
+          return formatScriptError(toScriptError(error));
         }
       },
     });
@@ -906,13 +1435,32 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
       case 'indicators': openIndicators(); return;
       case 'settings': openSettings(); return;
       case 'add-watchlist': addToWatchlist(paneState(activePane)?.symbol ?? DEFAULT_SYMBOL); return;
-      case 'magnet':
-        magnet = !magnet;
-        refreshUI();
-        toast(magnet ? 'Magnet enabled' : 'Magnet disabled');
+      case 'magnet': {
+        const next = MAGNET_MODES[(MAGNET_MODES.indexOf(magnet) + 1) % MAGNET_MODES.length] ?? 'off';
+        setMagnet(next);
+        toast(`Magnet: ${next}`);
         return;
+      }
       case 'lock-drawings': toggleDrawingsFlag('locked'); return;
       case 'hide-drawings': toggleDrawingsFlag('hidden'); return;
+      case 'reset-scales':
+        for (const runtime of panes) runtime.controller.resetScales();
+        toast('Scales reset');
+        return;
+      case 'toggle-grid':
+        applyAppearance({ ...appearance, showGrid: !appearance.showGrid });
+        return;
+      case 'toggle-sync':
+        setSyncCrosshair(!currentLayout().syncCrosshair);
+        toast(currentLayout().syncCrosshair ? 'Crosshair sync on' : 'Crosshair sync off');
+        return;
+      case 'crosshair-magnet':
+        applyAppearance({
+          ...appearance,
+          crosshairMode: appearance.crosshairMode === 'magnet' ? 'normal' : 'magnet',
+        });
+        toast(appearance.crosshairMode === 'magnet' ? 'Magnet crosshair on' : 'Magnet crosshair off');
+        return;
     }
     const tool = SHORTCUT_TO_TOOL[action];
     if (tool) setActiveTool(tool);
@@ -943,13 +1491,218 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     refreshStatus();
   }, 1000);
 
+  function closeFeaturePanel(): void {
+    featurePanel?.close();
+    featurePanel = null;
+    featureMode = null;
+  }
+
+  /** Mounts the Phase 2D import/export, alerts or bar-replay panel inside the dialog layer. */
+  function openFeaturePanel(mode: FeatureMode): void {
+    if (featureMode === mode && featurePanel !== null) {
+      closeFeaturePanel();
+      return;
+    }
+    closeFeaturePanel();
+    let handle: FeatureDialogHandle & { refresh?(): void };
+    let title: string;
+    if (mode === 'import-export') {
+      title = 'Import / export';
+      handle = createImportExportDialog(window.ochart, {
+        getBars: () => (panes[activePane]?.bars ?? []).filter((bar) => bar.forming !== true),
+        getWorkspace: () => doc,
+        onBarsImported: (result) => {
+          const runtime = panes[activePane];
+          if (!runtime) return;
+          runtime.bars = [...result.bars];
+          const last = runtime.bars[runtime.bars.length - 1];
+          runtime.lastClosedBarTime = last && last.forming !== true ? last.time : 0;
+          runtime.controller.setBars(runtime.bars);
+          updatePricesFromBars(activePane);
+          void applyStudies(activePane, loadGeneration.get(activePane) ?? 0);
+          refreshUI();
+          scheduleSave();
+        },
+        onWorkspaceImported: (result) => {
+          if (result.document === null) {
+            toast(`Workspace quarantined: ${result.warnings.join('; ')}`);
+            return;
+          }
+          doc = result.document;
+          maximized = null;
+          selectedDrawingId = null;
+          rebuildPanes();
+          refreshUI();
+          scheduleSave();
+          toast('Workspace imported');
+        },
+      });
+    } else if (mode === 'alerts') {
+      title = 'Alerts';
+      const baseCallbacks = createBridgeAlertCallbacks({
+        ...window.ochart,
+        alertInvoke: (channel: string, ...args: unknown[]): Promise<unknown> =>
+          window.ochart.alertInvoke(channel as AlertIpcChannel, ...args),
+      });
+      handle = createAlertsDialog({
+        ...baseCallbacks,
+        addRule: (rule: AlertRule): Promise<void> => {
+          const active = activeSeries(activePane);
+          const series: AlertSeriesKey = {
+            venue: rule.series.venue === 'ACTIVE' ? active.venue : rule.series.venue,
+            symbol: rule.series.symbol === 'ACTIVE' ? active.symbol : rule.series.symbol,
+            timeframe: rule.series.timeframe === '1m' ? active.timeframe : rule.series.timeframe,
+          };
+          return baseCallbacks.addRule({ ...rule, series });
+        },
+      });
+    } else {
+      title = 'Bar replay';
+      const runtime = panes[activePane];
+      const closed = () => (runtime?.bars ?? []).filter((bar) => bar.forming !== true);
+      const scheduler = new ReplayScheduler({ total: closed().length, baseIntervalMs: DEFAULT_BASE_INTERVAL_MS });
+      replayScheduler = scheduler;
+      handle = createReplayDialog({
+        getCursor: () => scheduler.cursorSnapshot,
+        onToggle: () => {
+          scheduler.toggle();
+          applyReplayView();
+          handle.refresh?.();
+        },
+        onStep: (delta) => {
+          scheduler.step(delta);
+          applyReplayView();
+          handle.refresh?.();
+        },
+        onSpeed: (speed) => {
+          scheduler.setSpeed(speed);
+          handle.refresh?.();
+        },
+        onJumpToRealtime: () => stopReplay(),
+      });
+      if (replayTimer !== undefined) window.clearInterval(replayTimer);
+      replayTimer = window.setInterval(() => {
+        if (destroyed || replayScheduler !== scheduler) {
+          if (replayTimer !== undefined) window.clearInterval(replayTimer);
+          replayTimer = undefined;
+          return;
+        }
+        const newly = scheduler.advance();
+        if (newly > 0) applyReplayView();
+        handle.refresh?.();
+      }, 100);
+    }
+    const dialogHandle = dialogs.open(title, handle.element);
+    featureMode = mode;
+    featurePanel = {
+      element: handle.element,
+      ...(handle.refresh === undefined ? {} : { refresh: handle.refresh }),
+      close: () => {
+        handle.close();
+        dialogHandle.close();
+      },
+    };
+  }
+
+  /** Favourite interval menu with per-interval star toggling and custom interval parsing. */
+  function openFavouritesMenu(): void {
+    const card = el('div', 'ochart-menu-card');
+    card.appendChild(el('div', 'ochart-menu-title', 'Favourite intervals'));
+    const chips = el('div', 'ochart-menu-chips');
+    const render = (): void => {
+      clearChildren(chips);
+      for (const id of favouriteIds) {
+        chips.appendChild(makeButton({
+          className: 'ochart-chip',
+          label: id,
+          title: `Set interval ${id}`,
+          onClick: () => {
+            const parsed = parseInterval(id);
+            if (parsed && parsed.unit !== 'ranges') changeTimeframe(activePane, parsed);
+            else toast(`Range interval ${id} requires trade-derived aggregation`);
+            popovers.closeAll();
+          },
+        }));
+      }
+    };
+    render();
+    const custom = el('form', 'ochart-menu-custom');
+    const input = el('input', 'ochart-input');
+    input.placeholder = 'Add interval (e.g. 15m, 2H, 10R)';
+    input.setAttribute('aria-label', 'Favourite interval');
+    const apply = makeButton({ label: 'Star', title: 'Toggle favourite interval', onClick: () => undefined });
+    apply.type = 'submit';
+    const error = el('div', 'ochart-form-error');
+    custom.append(input, apply, error);
+    custom.addEventListener('submit', (event) => {
+      event.preventDefault();
+      const parsed = parseInterval(input.value);
+      if (parsed === null) {
+        error.textContent = 'Use a valid interval such as 15m, 4H, 100T or 10R.';
+        return;
+      }
+      favouriteIds = saveFavouriteTimeframes(toggleFavouriteTimeframe(favouriteIds, formatInterval(parsed)));
+      render();
+      input.value = '';
+      error.textContent = '';
+    });
+    const current = el('div', 'ochart-menu-section');
+    current.appendChild(makeButton({
+      label: favouriteIds.includes(formatTimeframe(paneState(activePane)?.timeframe ?? DEFAULT_TIMEFRAME))
+        ? 'Unstar current interval'
+        : 'Star current interval',
+      title: 'Toggle current interval in favourites',
+      onClick: () => {
+        favouriteIds = saveFavouriteTimeframes(toggleFavouriteTimeframe(
+          favouriteIds, formatTimeframe(paneState(activePane)?.timeframe ?? DEFAULT_TIMEFRAME),
+        ));
+        popovers.closeAll();
+      },
+    }));
+    card.append(chips, custom, current, error);
+    popovers.open(card, toolbar.favouritesButton);
+  }
+
+  /** Range-bar preset menu; range bars are shown as an explicit unavailable live mode. */
+  function openRangeMenu(): void {
+    const card = el('div', 'ochart-menu-card');
+    card.appendChild(el('div', 'ochart-menu-title', 'Range bars (1R–1000R)'));
+    card.appendChild(el('div', 'ochart-muted', 'Trade-derived range aggregation is not wired to live feeds yet.'));
+    const chips = el('div', 'ochart-menu-chips');
+    for (const preset of RANGE_PRESETS) {
+      chips.appendChild(makeButton({
+        className: 'ochart-chip',
+        label: preset.id,
+        title: `Range ${preset.id}`,
+        onClick: () => {
+          toast(`Range ${preset.id} selected: live range-bar aggregation is not available yet`);
+          popovers.closeAll();
+        },
+      }));
+    }
+    card.appendChild(chips);
+    popovers.open(card, toolbar.rangeButton);
+  }
   function init(): void {
     void Promise.resolve()
-      .then(() => window.ochart.loadWorkspace())
-      .then((raw) => {
+      .then(async () => {
+        // Load first: corrupt workspace quarantine is recorded by workspace:load,
+        // so workspace:status must be queried afterwards to surface the warning.
+        const raw = await window.ochart.loadWorkspace();
+        const [links, warnings] = await Promise.all([
+          loadLayoutLinkSettings(window.ochart),
+          loadWorkspaceWarnings(window.ochart),
+        ]);
+        return { raw, links, warnings };
+      })
+      .then(({ raw, links, warnings }) => {
         if (destroyed) return;
+        layoutLinks = links;
+        quarantineWarnings = warnings;
+        favouriteIds = loadFavouriteTimeframes();
         const valid = raw ? validateWorkspaceDocument(raw) : null;
         doc = valid ?? createDefaultWorkspace();
+        split = { ...DEFAULT_SPLIT, ...(normalizeSplitRatios(layoutLinks.splits)[activeLayout(doc).id] ?? {}) };
         rebuildPanes();
         refreshUI();
         loadAppearance();
@@ -976,6 +1729,9 @@ export function mountShell(root: HTMLElement, deps: ShellDeps): ShellController 
     openSymbolSearch: () => openSearch('pane'),
     destroy() {
       destroyed = true;
+      if (replayTimer !== undefined) window.clearInterval(replayTimer);
+      replayScheduler = null;
+      closeFeaturePanel();
       if (saveTimer !== undefined) window.clearTimeout(saveTimer);
       if (toastTimer !== undefined) window.clearTimeout(toastTimer);
       window.clearInterval(clockTimer);
